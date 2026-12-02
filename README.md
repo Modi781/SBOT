@@ -1,0 +1,132 @@
+# SBOT
+
+> 一个持续在线、跨设备、可远程托管的通用智能体。  
+> Super-agent Bot — **SBOT**（暂定名）
+
+SBOT 不是"更聪明的聊天框"，而是数字环境中的常驻协作者：它在后台观察你关心的信道，并行推进多项任务，把冗长的执行过程留在后台，只在你需要决策或验收时出现。你可以在桌面上使用它，也可以从手机远程查看、追问、审批和叫停。
+
+---
+
+## 一句话定位
+
+**把电脑、手机与云端连成同一个 Agent：执行留在数据所在处，控制权始终在你手里。**
+
+- **通用**：不只写代码。信息筛选、研究写作、文档处理、日程邮件、自动化值守、软件研发都是它的工作场景。
+- **连续**：跨 IM、邮件、GitHub、桌面与手机保持同一个"它"，不需要你记住哪个 Session 里有哪段上下文。
+- **并发**：一个常驻编排器 + 多个隔离执行器，多项任务同时推进、互不阻塞。
+- **主动**：由环境事件（消息、邮件、评论、CI、定时器、文件变化）驱动，而不只是等你输入。
+- **持久**：核心与 UI 分离，桌面窗口关闭后仍在运行；支持本地常驻与云端常驻两种形态。
+- **可控**：风险分级、审批、审计、凭据隔离、TLS 远程控制（E2EE 在 M2 提供），自治程度由你设定。
+- **可托付**：每次行动有回执，可逆操作可撤销，高风险动作可审批。
+- **不打扰**：注意力收件箱、免打扰时段与每日简报，默认只在需要你时出现。
+
+---
+
+## 文档导航
+
+| 文档 | 内容 | 读者 |
+|---|---|---|
+| [产品需求文档（PRD）](docs/product/PRD.md) | 背景、定位、用户场景、领域模型、回执/注意力、功能规格、设计系统与动效、远程控制、指标与验收 | 产品、设计、研发 |
+| [技术架构](docs/tech/ARCHITECTURE.md) | Rust Agent Core、事件驱动引擎、数据模型、协议、GPUI Kit / NSH 客户端、部署与安全 | 架构、研发 |
+| [记忆子系统](docs/tech/MEMORY.md) | 原始对话/长期/核心/技能四层记忆、内部读写路径、开关/归档/导入导出、本地向量质量等级（low/high） | 架构、研发 |
+| [UI 架构](docs/tech/UI-ARCHITECTURE.md) | 共享组件分层、工程目录、组件清单、跨端复用矩阵、桌面嵌入与原生例外 | 设计、研发 |
+| [路线图](docs/plan/ROADMAP.md) | M0–M3 阶段目标、范围、验收标准、资源与风险 | 产品、项目管理 |
+| [模型 Provider 规划](docs/product/MODEL-PROVIDERS.md) | 首批厂商、协议适配、模型能力矩阵、配置与验收 | 产品、研发 |
+| [调研报告](docs/tech/RESEARCH.md) | DeepSeek Super-agent 原文解读、官方原型分析、ZCode 远程控制、GPUI Kit / NSH 技术调研、竞品格局 | 全员 |
+
+---
+
+## 技术路线
+
+**GPUI Kit + NSH 共享组件层 + Rust Agent Core**
+
+```mermaid
+flowchart LR
+  subgraph UI["客户端层"]
+    K["共享 UI 组件层<br/>ui-tokens · ui-core · ui-kit"]
+    D["SBOT Desktop<br/>GPUI 壳 + NSH 共享界面<br/>macOS / Windows / Linux"]
+    M["SBOT Mobile · Web · TUI<br/>NSH 共享屏幕<br/>iOS / Android / Web / 终端"]
+  end
+
+  subgraph Core["Rust Agent Core（无头）"]
+    R["编排器 Router"]
+    W["执行器 Workers"]
+    E["事件与调度"]
+    P["策略与审批"]
+    T["工具运行时"]
+    S["存储与 Outbox"]
+    G["模型网关"]
+  end
+
+  subgraph Exec["执行平面"]
+    Daemon["sbotd<br/>本地设备守护进程"]
+    Sandbox["沙箱 / 容器"]
+  end
+
+  K --> D
+  K --> M
+  D --> Core
+  M --> Core
+  Core --> Daemon
+  Core --> Sandbox
+```
+
+- **Rust Agent Core**：无头常驻运行时，承载 DeepSeek Super-agent 思想的五个模块——双层架构、事件驱动、面向人的交互、计算/状态/环境分离、Watchdog。单二进制，跨平台，低内存，强并发安全。
+- **GPUI Kit**：桌面壳与驾驶舱。窗口、Dock、托盘、时间线/图表等性能敏感组件用 GPUI 原生；收件箱、任务、审批、回执、设置等跨端屏幕通过 `nsh-platform-gpui` 复用共享实现。
+- **NSH（Native Shell）**：一套 TSX/Rust 代码覆盖 iOS、Android、macOS、Windows、Linux、Web、TUI。跨端界面（收件箱、任务、审批、回执、设备、设置等）在 `packages/ui-kit` 只实现一次，桌面、手机、Web、TUI 共用同一套屏幕。
+- **共享 UI 组件层**：`packages/ui-tokens`（令牌）+ `packages/ui-core`（无头状态与 ViewModel）+ `packages/ui-kit`（原语/领域组件/屏幕/布局）；平台壳只保留启动、路由与平台能力。组件拆分、复用矩阵与原生例外见 [UI 架构](docs/tech/UI-ARCHITECTURE.md)。
+
+> 选择理由、版本与许可、风险见[技术架构](docs/tech/ARCHITECTURE.md)与[调研报告](docs/tech/RESEARCH.md)。
+
+---
+
+## 核心架构（摘要）
+
+采用 DeepSeek 提出的 Super-agent 双层结构：
+
+1. **编排器（Router）**：常驻、轻量、只做人类交互与任务分派，不直接执行具体工作；汇总全局记忆与跨任务决策。
+2. **执行器（Worker）**：上下文隔离，挂载完整工具，独立完成单一任务；不直接对外回复，由编排器统一输出。
+3. **事件驱动**：外部事件统一为 Trigger，经"程序快筛 + 模型判断"两级过滤，按 Thread 订阅直通执行器；上下文用 Inline & Spill 管理，支持链式召回。
+4. **全双工交互**：耗时工具改为 `start()` / `stop()` 异步模型，后台执行不阻塞前台对话。
+5. **计算、状态、环境分离**：Agent Loop 与持久化状态在云端（或本地服务）解耦；真实执行环境留在用户设备，由无状态 `sbotd` 按需接入。
+6. **Watchdog**：独立于主系统的控制回路，既监控进程存活，也判断任务是否有实质进展。
+
+产品层将 Session 隐藏为实现细节，用户看到的是**任务（Task）**、**审批（Approval）**、**交付物（Artifact）**与**设备（Device）**。
+
+---
+
+## 远程控制（与 ZCode 的差异）
+
+ZCode 的远程控制是把桌面窗口临时开放给手机浏览器；SBOT 从架构上把"核心"与"窗口"分开：
+
+- `sbotd` / Core 作为后台服务常驻，**桌面 UI 关闭后任务继续运行**。
+- 手机端不是像素镜像，而是**任务收件箱**：审批、追问、叫停、查看交付物；多设备切换在 M2。
+- M1 通过 **Cloudflare Tunnel（免费、出站）** 建立远程连接；局域网直连与自托管 Relay 在 M2 提供。
+- M1 使用配对码 + **TLS 1.3 + 短期令牌**；E2EE 与设备密钥在 M2 提供，Cloudflare 在 E2EE 后只承载密文。
+- 能力按工作区/设备/动作授权，高风险动作必须审批，支持一键停止全部任务与会话吊销。
+
+| 传输模式 | 用途 | 约束 |
+|---|---|---|
+| 局域网直连 | M2 / 原生 | 延迟最低；原生 App，Web 需受信本地 TLS |
+| Cloudflare Quick Tunnel | 演示 / M0 | 随机 URL、无 SLA、无 SSE；仅演示 |
+| Cloudflare Named Tunnel | 日常远程 | 需自有域名；稳定主机名；可选 Access |
+| 自托管 Relay | M2 / 企业 | 需运维；E2EE；回退方案 |
+
+详见 [PRD 远程控制章节](docs/product/PRD.md#8-远程控制规格) 与 [架构远程控制章节](docs/tech/ARCHITECTURE.md#8-远程控制与同步)。
+
+---
+
+## 当前状态
+
+- 本文档为 **v0.7 设计稿**，用于技术选型与产品评审，尚未进入编码。
+- UI 采用共享组件层：跨端界面在 NSH 中一次编写，桌面经 `nsh-platform-gpui` 复用；GPUI 原生仅限桌面壳与经基准/ADR 批准的例外。详见 [UI 架构](docs/tech/UI-ARCHITECTURE.md)。
+- 远程控制 M1 使用 **Cloudflare Tunnel**（Named 日常 / Quick 演示）+ TLS 1.3 + 配对令牌；局域网直连、自托管 Relay 与 E2EE 在 M2 提供；详见 [PRD 8.6](docs/product/PRD.md#86-cloudflare-tunnel-接入默认远程传输)。
+- M1 移动端为**手机浏览器 Web**（与 ZCode 远程控制形态一致），不要求安装 App/PWA；推送、语音、生物识别在 M2。
+- 本版新增行动回执与撤销、注意力收件箱，并把项目空间、监控中心、接管共驾等纳入 P1；判断依据见 [PRD 15.4](docs/product/PRD.md#154-产品增强决策记录)。
+- 模型 Provider 层已完成目标定义：首批 OpenCode Go、DeepSeek 官方、OpenAI、Anthropic、Google Gemini，详见[模型 Provider 规划](docs/product/MODEL-PROVIDERS.md)。
+- DeepSeek 官方原型 `dsh-superagent-prototype` 为研究代码（MIT，非生产可用），本项目借鉴其领域模型与调度思想，不复用其 TypeScript 实现。
+- GPUI Kit `0.12.x`、NSH `0.7.x` 均为 Apache-2.0，仍在快速演进，需锁定版本并做升级评估。
+
+## 许可
+
+本仓库代码默认采用 [MIT License](LICENSE)；文档版权归作者所有，引用请注明出处。
