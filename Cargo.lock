@@ -4378,9 +4378,16 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "clap",
+ "futures",
  "sbot-domain",
+ "sbot-engine",
+ "sbot-memory",
+ "sbot-model",
+ "sbot-policy",
  "sbot-store",
+ "sbot-tools",
  "serde_json",
  "tempfile",
  "tokio",

@@ -27,6 +27,9 @@ export const PRIORITY_RANK = Object.freeze({
 export const OFFLINE_QUEUE_MAX = 50;
 export const OFFLINE_QUEUE_KEY = "sbot.offline.queue";
 
+/** Per-task timeline bound shared by merge and push reducers. */
+export const MAX_TIMELINE = 1000;
+
 // Deliberately small allowlist: idempotent or server-state-guarded mutations that
 // are safe to repeat after a reconnect. Approvals, receipts/undo, email, pairing,
 // task creation/retry and purge are never queued: a timed-out retry could create
@@ -346,7 +349,7 @@ function eventKey(event, fallback) {
 
 /** Deduplicate by seq, sort ascending, and retain at most `cap` newest events. */
 export function mergeTaskEvents(existing, incoming, options = {}) {
-  const cap = Math.max(0, Math.trunc(asNumber(options.cap) ?? 1000));
+  const cap = Math.max(0, Math.trunc(asNumber(options.cap) ?? MAX_TIMELINE));
   const all = [];
   if (Array.isArray(existing)) all.push(...existing);
   if (Array.isArray(incoming)) all.push(...incoming);
@@ -444,7 +447,7 @@ function payloadOf(envelope) {
 
 /** Apply one server push to an immutable-ish client state, returning a new state. */
 export function applyPushToState(state, push, options = {}) {
-  const cap = Math.max(0, Math.trunc(asNumber(options.cap) ?? 1000));
+  const cap = Math.max(0, Math.trunc(asNumber(options.cap) ?? MAX_TIMELINE));
   const base = isObject(state) ? state : {};
   const next = {
     ...base,

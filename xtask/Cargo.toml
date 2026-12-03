@@ -10,9 +10,16 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = { workspace = true }
+async-trait = { workspace = true }
 clap = { workspace = true }
+futures = { workspace = true }
 serde_json = { workspace = true }
 sbot-domain = { workspace = true }
+sbot-engine = { workspace = true }
+sbot-memory = { workspace = true }
+sbot-model = { workspace = true }
+sbot-policy = { workspace = true }
 sbot-store = { workspace = true }
+sbot-tools = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true }

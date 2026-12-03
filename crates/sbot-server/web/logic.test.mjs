@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { performance } from "node:perf_hooks";
 
 import {
   INBOX_GROUPS,
+  MAX_TIMELINE,
   OFFLINE_QUEUE_MAX,
   applyEventsToState,
   applyPushToState,
@@ -493,6 +495,77 @@ test("backoffDelay grows exponentially, respects max and jitter bounds", () => {
   assert.equal(flat(0, 0), 800);
   assert.equal(flat(0, 1), 1200);
   assert.equal(flat(10, 1), 15_000);
+});
+
+test("remote reconnect backoff stays under 2s on the first attempt and caps", () => {
+  const delay = (attempt, random) =>
+    backoffDelay(attempt, { base: 1000, max: 15_000, jitter: 0.2, random: () => random });
+  // The first retry must land under the <2s reconnect budget even with the
+  // maximum positive jitter.
+  for (const random of [0, 0.5, 1]) {
+    assert.ok(delay(0, random) < 2000, `first retry must be <2s (random=${random})`);
+  }
+  const delays = Array.from({ length: 12 }, (_, attempt) => delay(attempt, 1));
+  for (let index = 1; index < delays.length; index += 1) {
+    assert.ok(
+      delays[index] >= delays[index - 1],
+      `delay must be non-decreasing at attempt ${index}: ${delays[index - 1]} -> ${delays[index]}`,
+    );
+  }
+  assert.equal(delays[0], 1200);
+  assert.equal(delays.at(-1), 15_000);
+  assert.ok(delays.every((value) => value <= 15_000));
+});
+
+test("applyEventsToState keeps a 1000-event timeline ordered and capped", () => {
+  const kinds = ["run_delta", "tool_call_started", "tool_call_finished", "task_state_changed"];
+  const events = Array.from({ length: MAX_TIMELINE }, (_, index) => {
+    const seq = index + 1;
+    const kind = kinds[index % kinds.length];
+    const payload =
+      kind === "run_delta"
+        ? { run_id: "run_1", task_id: "task_1", delta: `chunk-${seq}` }
+        : kind === "task_state_changed"
+          ? { task_id: "task_1", to: "running" }
+          : { run_id: "run_1", task_id: "task_1", tool: "shell.exec" };
+    return event(seq, kind, payload);
+  });
+
+  const started = performance.now();
+  const state = applyEventsToState(emptyState(), events);
+  const elapsed = performance.now() - started;
+  const timeline = state.eventsByTask.task_1;
+
+  assert.ok(elapsed < 500, `1000-event timeline took ${elapsed.toFixed(1)}ms, budget 500ms`);
+  assert.equal(MAX_TIMELINE, 1000);
+  assert.equal(timeline.length, MAX_TIMELINE);
+  assert.equal(timeline[0].seq, 1);
+  assert.equal(timeline.at(-1).seq, MAX_TIMELINE);
+  assert.ok(
+    timeline.every((item, index) => index === 0 || item.seq > timeline[index - 1].seq),
+    "timeline must stay in ascending seq order",
+  );
+
+  const next = applyEventsToState(state, [
+    event(MAX_TIMELINE + 1, "run_delta", { run_id: "run_1", task_id: "task_1", delta: "tail" }),
+  ]);
+  assert.equal(next.eventsByTask.task_1.length, MAX_TIMELINE);
+  assert.equal(next.eventsByTask.task_1[0].seq, 2);
+  assert.equal(next.eventsByTask.task_1.at(-1).seq, MAX_TIMELINE + 1);
+});
+
+test("mergeTaskEvents handles 1000 items within a generous bound", () => {
+  const events = Array.from({ length: MAX_TIMELINE + 50 }, (_, index) =>
+    event(index + 1, "run_delta", {}),
+  ).reverse();
+  const started = performance.now();
+  const merged = mergeTaskEvents([], events);
+  const elapsed = performance.now() - started;
+
+  assert.ok(elapsed < 500, `mergeTaskEvents took ${elapsed.toFixed(1)}ms, budget 500ms`);
+  assert.equal(merged.length, MAX_TIMELINE);
+  assert.equal(merged[0].seq, 51);
+  assert.equal(merged.at(-1).seq, MAX_TIMELINE + 50);
 });
 
 test("taskActions mirrors allowed task transitions", () => {

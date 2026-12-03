@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -40,3 +41,21 @@ jobs:
           node-version: 24
       - name: Test web logic
         run: node --test crates/sbot-server/web/logic.test.mjs
+
+  # Performance gates are noisy on shared CI runners and are not required for
+  # every PR. They run on main pushes and on demand, with generous budgets.
+  perf:
+    name: performance smoke
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MAX_RUNS_MS: 30000
+      MAX_TRIGGERS_MS: 180000
+      MAX_APPROVAL_MS: 15000
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Replay and load benchmarks
+        run: scripts/perf-smoke.sh
