@@ -109,6 +109,7 @@ event_kinds! {
     OutboxQueued => "outbox_queued",
     OutboxSent => "outbox_sent",
     OutboxDeadLettered => "outbox_dead_lettered",
+    EmailDraftUpdated => "email_draft_updated",
     DeviceRegistered => "device_registered",
     DeviceStatusChanged => "device_status_changed",
     MemoryCreated => "memory_created",

@@ -6,11 +6,11 @@ use sbot_domain::{
     ActionRequest, Approval, ApprovalDecision, ApprovalDelegation, ApprovalState, Artifact,
     Channel, ChannelKind, ContextPack, ContextPackId, ContextPackState, ContextSource,
     ContextSourceKind, DelegationId, DelegationScope, DelegationState, Device, DeviceStatus,
-    EventKind, Mandate, MemberRole, MemberStatus, Memory, MemoryKind, MemoryScope, MemorySource,
-    MemoryState, MemoryTier, Notification, NotificationCategory, NotificationState, OutboxEntry,
-    OutboxState, Receipt, RiskLevel, Run, RunState, Sensitivity, Task, TaskReport, TaskState,
-    Thread, Trigger, TriggerContent, TriggerDisposition, UndoState, Workspace, WorkspaceId,
-    WorkspaceMember,
+    EmailDraft, EmailDraftState, EventKind, Mandate, MemberRole, MemberStatus, Memory, MemoryKind,
+    MemoryScope, MemorySource, MemoryState, MemoryTier, Notification, NotificationCategory,
+    NotificationState, OutboxEntry, OutboxState, Receipt, RiskLevel, Run, RunState, Sensitivity,
+    Task, TaskReport, TaskState, Thread, Trigger, TriggerContent, TriggerDisposition, UndoState,
+    Workspace, WorkspaceId, WorkspaceMember,
 };
 use serde_json::json;
 
@@ -1795,6 +1795,70 @@ async fn receipt_and_device_lifecycle() {
     assert_eq!(for_device.len(), 1);
     assert_eq!(for_device[0].id, bound.id);
     assert_eq!(for_device[0].device_id, Some(device.id));
+}
+
+#[tokio::test]
+async fn email_draft_state_machine_and_listing() {
+    let store = Store::open_in_memory().unwrap();
+    let workspace = store.get_or_create_default_workspace().await.unwrap();
+    let now = now_ms();
+    let draft = EmailDraft {
+        id: sbot_domain::EmailDraftId::new(),
+        workspace_id: workspace.id,
+        to_address: "owner@example.com".to_owned(),
+        subject: "Status".to_owned(),
+        body: "All good".to_owned(),
+        in_reply_to: Some("<parent@example.com>".to_owned()),
+        references: vec!["<parent@example.com>".to_owned()],
+        state: EmailDraftState::Draft,
+        created_by: "local".to_owned(),
+        created_at: now,
+        updated_at: now,
+        approved_at: None,
+        rejected_at: None,
+        error: None,
+    };
+    let stored = store.create_email_draft(draft.clone()).await.unwrap();
+    assert_eq!(stored, draft);
+    assert_eq!(
+        store
+            .list_email_drafts(workspace.id, None, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let pending = store
+        .transition_email_draft(draft.id, EmailDraftState::PendingApproval, now, None)
+        .await
+        .unwrap();
+    assert_eq!(pending.state, EmailDraftState::PendingApproval);
+    assert!(
+        store
+            .transition_email_draft(draft.id, EmailDraftState::Queued, now, None)
+            .await
+            .is_err()
+    );
+    let approved = store
+        .transition_email_draft(draft.id, EmailDraftState::Approved, now, None)
+        .await
+        .unwrap();
+    assert!(approved.approved_at.is_some());
+    let queued = store
+        .transition_email_draft(draft.id, EmailDraftState::Queued, now, None)
+        .await
+        .unwrap();
+    assert_eq!(queued.state, EmailDraftState::Queued);
+    assert_eq!(
+        store
+            .list_email_drafts(workspace.id, Some(EmailDraftState::Queued), 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(store.get_email_draft(draft.id).await.unwrap().is_some());
 }
 
 #[tokio::test]

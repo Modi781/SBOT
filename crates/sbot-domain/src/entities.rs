@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ids::{
-    ApprovalId, ArtifactId, ChannelId, ContextPackId, DelegationId, DeviceId, MemoryId,
-    NotificationId, OutboxId, ProjectId, ReceiptId, RunId, TaskId, ThreadId, TriggerId,
+    ApprovalId, ArtifactId, ChannelId, ContextPackId, DelegationId, DeviceId, EmailDraftId,
+    MemoryId, NotificationId, OutboxId, ProjectId, ReceiptId, RunId, TaskId, ThreadId, TriggerId,
     WorkspaceId,
 };
 use crate::risk::{AutonomyLevel, NotificationCategory, Priority, RiskLevel};
@@ -450,6 +450,46 @@ pub struct Device {
     pub capabilities: Vec<String>,
     pub status: DeviceStatus,
     pub last_seen_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmailDraftState {
+    Draft,
+    PendingApproval,
+    Approved,
+    Rejected,
+    Queued,
+}
+
+impl EmailDraftState {
+    pub fn can_transition_to(&self, next: Self) -> bool {
+        matches!(
+            (self, next),
+            (Self::Draft, Self::PendingApproval)
+                | (Self::PendingApproval, Self::Approved | Self::Rejected)
+                | (Self::Approved, Self::Queued)
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EmailDraft {
+    pub id: EmailDraftId,
+    pub workspace_id: WorkspaceId,
+    pub to_address: String,
+    pub subject: String,
+    pub body: String,
+    pub in_reply_to: Option<String>,
+    #[serde(default)]
+    pub references: Vec<String>,
+    pub state: EmailDraftState,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub approved_at: Option<DateTime<Utc>>,
+    pub rejected_at: Option<DateTime<Utc>>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

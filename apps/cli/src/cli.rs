@@ -74,6 +74,12 @@ pub enum Command {
         command: TaskCommand,
     },
 
+    /// Email drafts and the approval workflow.
+    Email {
+        #[command(subcommand)]
+        command: EmailCommand,
+    },
+
     /// Stop every non-terminal task in the workspace.
     StopAll,
 
@@ -384,6 +390,42 @@ pub enum DeviceCommand {
     Status { sid: String },
     /// Revoke a pairing session / paired client.
     Revoke { sid: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum EmailCommand {
+    /// Create an email draft without sending it.
+    Create {
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        subject: String,
+        #[arg(long)]
+        body: String,
+        #[arg(long)]
+        in_reply_to: Option<String>,
+    },
+    /// List email drafts.
+    List {
+        #[arg(long)]
+        state: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Submit a draft for approval.
+    Submit { draft_id: String },
+    /// Approve a submitted draft; it is queued for SMTP delivery.
+    Approve {
+        draft_id: String,
+        #[arg(long)]
+        approved_by: Option<String>,
+    },
+    /// Reject a submitted draft.
+    Reject {
+        draft_id: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -973,6 +1015,43 @@ mod tests {
         match cli.command {
             Command::Run { device, .. } => assert_eq!(device.as_deref(), Some("dev_1")),
             _ => panic!("expected run with device"),
+        }
+    }
+
+    #[test]
+    fn email_draft_commands_parse() {
+        let cli = Cli::try_parse_from([
+            "sbot",
+            "email",
+            "create",
+            "--to",
+            "owner@example.com",
+            "--subject",
+            "Status",
+            "--body",
+            "All good",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Email {
+                command:
+                    EmailCommand::Create {
+                        to, subject, body, ..
+                    },
+            } => {
+                assert_eq!(to, "owner@example.com");
+                assert_eq!(subject, "Status");
+                assert_eq!(body, "All good");
+            }
+            _ => panic!("expected email draft create"),
+        }
+
+        let cli = Cli::try_parse_from(["sbot", "email", "approve", "emd_1"]).unwrap();
+        match cli.command {
+            Command::Email {
+                command: EmailCommand::Approve { draft_id, .. },
+            } => assert_eq!(draft_id, "emd_1"),
+            _ => panic!("expected email draft approve"),
         }
     }
 

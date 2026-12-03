@@ -52,6 +52,12 @@ pub const DEVICE_REGISTER: &str = "device.register";
 pub const DEVICE_HEARTBEAT: &str = "device.heartbeat";
 pub const DEVICE_REVOKE: &str = "device.revoke";
 
+pub const EMAIL_DRAFT_CREATE: &str = "email.draft.create";
+pub const EMAIL_DRAFT_LIST: &str = "email.draft.list";
+pub const EMAIL_DRAFT_SUBMIT: &str = "email.draft.submit";
+pub const EMAIL_DRAFT_APPROVE: &str = "email.draft.approve";
+pub const EMAIL_DRAFT_REJECT: &str = "email.draft.reject";
+
 pub const MEMORY_LIST: &str = "memory.list";
 pub const MEMORY_SEARCH: &str = "memory.search";
 pub const MEMORY_UPDATE: &str = "memory.update";

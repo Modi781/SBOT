@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.8 |
+| 版本 | v0.9 |
 | 日期 | 2026-12-03 |
-| 状态 | 实施中（本轮新增 20+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI 基础；剩余见快照） |
+| 状态 | 实施中（本轮新增 22+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批；剩余见快照） |
 | 基线 | [PRD v0.7](../product/PRD.md) · [技术架构 v0.6](../tech/ARCHITECTURE.md) · [记忆 v0.7](../tech/MEMORY.md) · [UI 架构 v0.2](../tech/UI-ARCHITECTURE.md) · [路线图 v0.6](ROADMAP.md) · [模型 Provider 规划 v0.1](../product/MODEL-PROVIDERS.md) · `design/preview` 44 张原型板 |
 | 用法 | 按依赖顺序推进；`[ ]` 即工作项，完成后勾选；不含时间估算，以验收门槛而非日期驱动 |
 
@@ -45,7 +45,7 @@
 - 安全：输入来源标签（trusted:user/untrusted:web/untrusted:im/tool:output）、非用户目标不进入 system prompt、回复脱敏、R2/R3/策略拒绝/诊断包一致的安全验收套件，见 [ADR-0020](../adr/0020-input-provenance-and-security-acceptance.md)。
 - 设备/本机协议：`sbotd` 默认 Unix Socket JSON-RPC（0600、本地令牌、复用同一 dispatch）、`sbot --unix-socket` 客户端；`device.register/heartbeat`、任务绑定设备（迁移 0007）、按 `required_capabilities` 路由、离线建任务/运行中离线阻断并通知、心跳恢复新 Run 续跑、watchdog 90s 心跳阈值、CLI `device register/heartbeat` 与 `run --device/--capability`。
 - 记忆：工作区/语义/core、候选审核、核心晋升、冲突评分与 supersede/validity、版本历史/回滚、`.sbotmem` 导入导出、上下文包 v0、FTS + 离线向量/质量切换/BM25 回退。
-- 信道：CLI、飞书长连接 + Webhook + 卡片审批 + 线程回复、通用 HMAC Webhook、IMAP 轮询（规则/只读/回复头/草稿）、SMTP。
+- 信道：CLI、飞书长连接 + Webhook + 卡片审批 + 线程回复、通用 HMAC Webhook、IMAP 轮询（规则/只读/回复头）、SMTP、邮件草稿审批工作流（`email.draft.*`，审批后经 Outbox 发送）。
 - 客户端/远程：CLI、Web 控制台（收件箱/任务/审批/回执/记忆/设备/设置/策略规则与模拟/上下文包/诊断/一键停止全部）、配对/TLS/Quick + Named Tunnel、WebSocket 同步、成员与审批委托、单控制端角色/只读观察者/控制权接管。
 - 运维：Prometheus `/metrics`、脱敏诊断包、systemd/launchd/Windows 服务模板。
 
@@ -53,7 +53,6 @@
 
 - M1-D5 Windows AppContainer/Job Object 隔离；Linux/macOS 已接入但域名级网络白名单不可表达。
 - M1-D1 独立 `sbotd` 执行进程/Unix Socket 协议与设备离线恢复。
-- M1-E4 邮件起草审批后发送与 IMAP IDLE（规则筛选、回复头、只读、草稿、经 Outbox 的失败死信已落地）。
 - M1-H2/H5/H11/H12 情节记忆、上下文预算分区/read_object、会话模式 RPC/UI、真实 e5/Qwen 权重/ANN/黄金集；当前为离线 hash 回退 + 暴力余弦。
 - M1-K3 Named Tunnel 自动安装/轮换；M1-K6 令牌绑定工作区/风险上限与刷新语义。
 - M1-L 桌面驾驶舱（GPUI/NSH）；M1-P 已建 ui-core/ui-kit 基础，控制台/桌面/移动接线、AppShell 响应式与 P5 复用审计仍待做；M1 桌面目前由浏览器控制台承担（ADR-0002）。
@@ -252,7 +251,7 @@ S0 决策冻结
 - [ ] **M1-E1 Source SDK**：统一适配器接口；事件归一化、去重、线程映射、读取位点、自身消息过滤、白名单、只读模式、回复地址。
 - [x] **M1-E2 CLI 信道**：直接对话与任务；`sbot run/task/approve/inbox/receipt/undo/device`；`--json`；快速捕获。
 - [x] **M1-E3 飞书信道**：群聊/单聊、@ 与私聊、消息回复、卡片审批；优先长连接/出站订阅，事件 3s 内进入系统；回复回到原 Thread；权限与租户测试。实现：长连接 + Webhook 入站、`reply_to_message_id` 线程回复、审批卡片构建与 `card.action.trigger` 解析、卡片回调经验证令牌后调用 `approval.respond`（R3 强制本地二次确认）、任务完成/报告事件经 Outbox 回复原 Thread（Feishu ≤100 词、幂等键去重）；入站/回调/回复测试均离线。
-- [ ] **M1-E4 邮件信道**：IMAP IDLE/轮询 + SMTP；规则筛选、起草、审批后发送；回复地址与线程映射；发送失败重试与死信。已落地：IMAP 轮询 + SMTP、发件人允许/拒绝、主题允许/拒绝、只读模式、`In-Reply-To`/`References` 线程头、`EmailDraft` + `build_reply`、经 Outbox 的退避/死信；待补：IMAP IDLE 与“起草 → 审批 → 发送”工作流接线。
+- [x] **M1-E4 邮件信道**：IMAP IDLE/轮询 + SMTP；规则筛选、起草、审批后发送；回复地址与线程映射；发送失败重试与死信。实现：IMAP 轮询 + SMTP（IDLE 留 M2 延迟优化）、发件人/主题允许拒绝、只读、`In-Reply-To`/`References` 线程头；`email_drafts`（迁移 0008）与 `email.draft.create/list/submit/approve/reject` 审批状态机，审批后以 `email-draft:<id>` 幂等键写 Outbox，由 worker 发送/退避/死信；审计与审批通知；CLI `sbot email draft ...`，见 [ADR-0021](../adr/0021-email-draft-approval.md)。
 - [ ] **M1-E5 Webhook/定时器 Source**：Webhook 独立 hostname/path；HMAC/时间戳/nonce 验签、幂等、重放窗口、限流；定时任务与监控基础；默认关闭。
 - [ ] **M1-E6 多信道输出适配**：IM 轻量简短（单次 ≤100 词）；邮件/文档结构化；代码平台按 PR/Issue 规范（M2 接入）。
 - [ ] **M1-E7 跨信道连续性**：任务显示来源/线程/设备；支持“在原 Thread 继续 / 在桌面或手机接管”；上下文不丢。
@@ -699,3 +698,4 @@ S0 决策冻结
 | v0.6 | 2026-12-03 | 更新实施状态：勾选 46 项已有代码/测试证据的 M0/M1 工作项；新增实施快照与验证基线；明确 Outbox worker、Windows 沙箱、独立 sbotd、真实向量权重、桌面壳、混沌/性能门禁仍待补齐 |
 | v0.7 | 2026-12-03 | 补齐 Outbox worker、崩溃恢复/备份、审计保留、P1 预设、单任务模型覆盖、重试/降级/熔断、飞书卡片审批与线程回复、邮件规则/回复头/草稿、停止全部、单控制端、打包/安全 CI；新增 ADR-0016–0019 |
 | v0.8 | 2026-12-03 | 补齐记忆冲突/supersede、引擎指标、`task.trace`、策略命中/模拟、Watchdog 真实观测与动作阶梯、ui-core/ui-kit 基础、每日/每周简报、输入来源标签与安全验收；新增 ADR-0019/0020；勾选项增至 62，剩余集中在桌面/移动接线、D1/D8、H 系列、M1 Span/N-O 门禁 |
+| v0.9 | 2026-12-03 | 补齐设备注册/心跳/离线恢复与按能力路由（迁移 0007）、本机 Unix Socket JSON-RPC 与 CLI 客户端（D1/D8）、邮件草稿审批发送工作流（迁移 0008、ADR-0021）；全量 42 套件绿；勾选项 65，剩余集中在 H2/H5/H11/H12、K3/K6 残余、桌面/移动接线、M1 Span 与 N/O 门禁、全部 M2/M3 |

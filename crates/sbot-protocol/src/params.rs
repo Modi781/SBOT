@@ -470,6 +470,58 @@ pub struct DeviceResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmailDraftCreateParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    pub to: String,
+    pub subject: String,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<String>,
+    #[serde(default)]
+    pub references: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EmailDraftListParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    #[serde(default)]
+    pub state: Option<sbot_domain::EmailDraftState>,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmailDraftIdParams {
+    pub draft_id: sbot_domain::EmailDraftId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EmailDraftApproveParams {
+    pub draft_id: sbot_domain::EmailDraftId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmailDraftRejectParams {
+    pub draft_id: sbot_domain::EmailDraftId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmailDraftResult {
+    pub draft: sbot_domain::EmailDraft,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmailDraftListResult {
+    pub drafts: Vec<sbot_domain::EmailDraft>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairedClient {
     pub sid: String,
     pub name: String,

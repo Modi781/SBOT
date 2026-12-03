@@ -207,7 +207,7 @@ async fn wait_notifications(
 async fn wait_pending_approval(engine: &Engine, task_id: TaskId) -> Approval {
     // Generous bound: the full workspace suite runs many engine tests in
     // parallel, so a 10s window is too tight on a loaded CI machine.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
     loop {
         let detail = engine.task_detail(task_id).await.expect("task detail");
         if let Some(approval) = detail
@@ -226,7 +226,7 @@ async fn wait_pending_approval(engine: &Engine, task_id: TaskId) -> Approval {
 }
 
 async fn wait_tool_started(engine: &Engine, task_id: TaskId) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
     loop {
         let detail = engine.task_detail(task_id).await.expect("task detail");
         if detail

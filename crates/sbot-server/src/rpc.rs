@@ -15,11 +15,15 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use url::Url;
 
+use crate::outbox::{OutboxPayload, enqueue_outbox};
+use sbot_channels::OutboundMessage;
 use sbot_domain::{
     ApprovalDelegation, ApprovalId, ContextPack, ContextPackId, ContextPackState, ContextSource,
     ContextSourceKind, DelegationId, DelegationScope, DelegationState, Device, DeviceStatus,
-    DomainError, MemberStatus, Memory, MemoryId, MemoryKind, MemoryScope, MemorySource,
-    MemoryState, MemoryTier, Sensitivity, TaskId, WorkspaceId, WorkspaceMember,
+    DomainError, EmailDraft, EmailDraftId, EmailDraftState, MemberStatus, Memory, MemoryId,
+    MemoryKind, MemoryScope, MemorySource, MemoryState, MemoryTier, Notification,
+    NotificationCategory, NotificationId, NotificationState, Priority, Sensitivity, TaskId,
+    WorkspaceId, WorkspaceMember,
 };
 use sbot_engine::{
     AttentionGate, CreateTaskRequest, EngineError, TaskDetail, build_brief, group_inbox,
@@ -110,6 +114,7 @@ fn required_capability(method: &str) -> Option<&'static str> {
         methods::RECEIPT_GET | methods::COST_SUMMARY => Some("receipt.read"),
         methods::RECEIPT_UNDO => Some("receipt.undo"),
         methods::DEVICE_LIST => Some("device.read"),
+        methods::EMAIL_DRAFT_LIST => Some("task.read"),
         methods::MEMORY_LIST | methods::MEMORY_SEARCH | methods::MEMORY_VERSIONS => {
             Some("memory.read")
         }
@@ -153,6 +158,10 @@ fn requires_controller(method: &str) -> bool {
             | methods::DEVICE_REGISTER
             | methods::DEVICE_HEARTBEAT
             | methods::DEVICE_REVOKE
+            | methods::EMAIL_DRAFT_CREATE
+            | methods::EMAIL_DRAFT_SUBMIT
+            | methods::EMAIL_DRAFT_APPROVE
+            | methods::EMAIL_DRAFT_REJECT
             | methods::TASK_EXPORT
             | methods::DIAGNOSTICS_EXPORT
             | methods::AUDIT_EXPORT
@@ -672,6 +681,194 @@ async fn handle(
                 cost_micros: brief.cost_micros,
                 summary: brief.summary,
             })
+        }
+        methods::EMAIL_DRAFT_CREATE => {
+            let params: EmailDraftCreateParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let to = params.to.trim().to_owned();
+            let subject = params.subject.trim().to_owned();
+            if !valid_email_header(&to) || !to.contains('@') {
+                return Err(RpcError::new(app_codes::BAD_PARAMS, "invalid_email_to"));
+            }
+            if !valid_email_header(&subject) {
+                return Err(RpcError::new(
+                    app_codes::BAD_PARAMS,
+                    "invalid_email_subject",
+                ));
+            }
+            if params.body.trim().is_empty() || params.body.len() > 64 * 1024 {
+                return Err(RpcError::new(app_codes::BAD_PARAMS, "invalid_email_body"));
+            }
+            if params.references.len() > 50
+                || params
+                    .references
+                    .iter()
+                    .any(|value| !valid_email_header(value))
+            {
+                return Err(RpcError::new(
+                    app_codes::BAD_PARAMS,
+                    "invalid_email_references",
+                ));
+            }
+            if params
+                .in_reply_to
+                .as_deref()
+                .is_some_and(|value| !valid_email_header(value))
+            {
+                return Err(RpcError::new(
+                    app_codes::BAD_PARAMS,
+                    "invalid_email_reply_to",
+                ));
+            }
+            let now = Utc::now();
+            let draft = state
+                .store
+                .create_email_draft(EmailDraft {
+                    id: EmailDraftId::new(),
+                    workspace_id,
+                    to_address: to,
+                    subject,
+                    body: params.body,
+                    in_reply_to: params.in_reply_to,
+                    references: params.references,
+                    state: EmailDraftState::Draft,
+                    created_by: context.principal_id.clone(),
+                    created_at: now,
+                    updated_at: now,
+                    approved_at: None,
+                    rejected_at: None,
+                    error: None,
+                })
+                .await
+                .map_err(store_error)?;
+            encode(EmailDraftResult { draft })
+        }
+        methods::EMAIL_DRAFT_LIST => {
+            let params: EmailDraftListParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let drafts = state
+                .store
+                .list_email_drafts(workspace_id, params.state, params.limit.min(500))
+                .await
+                .map_err(store_error)?;
+            encode(EmailDraftListResult { drafts })
+        }
+        methods::EMAIL_DRAFT_SUBMIT => {
+            let params: EmailDraftIdParams = parse_params(request)?;
+            let draft = state
+                .store
+                .transition_email_draft(
+                    params.draft_id,
+                    EmailDraftState::PendingApproval,
+                    Utc::now(),
+                    None,
+                )
+                .await
+                .map_err(store_error)?;
+            let notification = Notification {
+                id: NotificationId::new(),
+                workspace_id: draft.workspace_id,
+                user_id: "local".to_owned(),
+                category: NotificationCategory::NeedsDecision,
+                priority: Priority::High,
+                state: NotificationState::Queued,
+                title: "Email draft awaiting approval".to_owned(),
+                body: format!("{} → {}", draft.subject, draft.to_address),
+                why: "email draft submitted for approval".to_owned(),
+                payload: json!({
+                    "draft_id": draft.id,
+                    "to": draft.to_address,
+                    "subject": draft.subject,
+                }),
+                created_at: Utc::now(),
+                read_at: None,
+                snoozed_until: None,
+                batch_id: None,
+            };
+            let _ = state.store.create_notification(notification).await;
+            encode(EmailDraftResult { draft })
+        }
+        methods::EMAIL_DRAFT_APPROVE => {
+            let params: EmailDraftApproveParams = parse_params(request)?;
+            let draft = state
+                .store
+                .get_email_draft(params.draft_id)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "draft_not_found"))?;
+            if draft.state != EmailDraftState::PendingApproval {
+                return Err(RpcError::new(
+                    app_codes::BAD_PARAMS,
+                    "draft_not_pending_approval",
+                ));
+            }
+            let message = OutboundMessage::new(
+                draft.workspace_id,
+                draft.to_address.clone(),
+                draft.body.clone(),
+            )
+            .with_metadata(json!({
+                "to": draft.to_address,
+                "subject": draft.subject,
+                "in_reply_to": draft.in_reply_to,
+                "references": draft.references,
+            }));
+            enqueue_outbox(
+                &state.store,
+                draft.workspace_id,
+                format!("email-draft:{}", draft.id),
+                OutboxPayload::new("email", message),
+            )
+            .await
+            .map_err(store_error)?;
+            let approved = state
+                .store
+                .transition_email_draft(draft.id, EmailDraftState::Approved, Utc::now(), None)
+                .await
+                .map_err(store_error)?;
+            let queued = state
+                .store
+                .transition_email_draft(approved.id, EmailDraftState::Queued, Utc::now(), None)
+                .await
+                .map_err(store_error)?;
+            let _ = state
+                .store
+                .append_audit(
+                    queued.workspace_id,
+                    params
+                        .approved_by
+                        .as_deref()
+                        .unwrap_or(&context.principal_id),
+                    "email_draft_approved",
+                    &queued.id.to_string(),
+                    json!({"draft_id": queued.id, "to": queued.to_address}),
+                )
+                .await;
+            encode(EmailDraftResult { draft: queued })
+        }
+        methods::EMAIL_DRAFT_REJECT => {
+            let params: EmailDraftRejectParams = parse_params(request)?;
+            let rejected = state
+                .store
+                .transition_email_draft(
+                    params.draft_id,
+                    EmailDraftState::Rejected,
+                    Utc::now(),
+                    params.reason.clone(),
+                )
+                .await
+                .map_err(store_error)?;
+            let _ = state
+                .store
+                .append_audit(
+                    rejected.workspace_id,
+                    &context.principal_id,
+                    "email_draft_rejected",
+                    &rejected.id.to_string(),
+                    json!({"draft_id": rejected.id, "reason": params.reason}),
+                )
+                .await;
+            encode(EmailDraftResult { draft: rejected })
         }
         methods::DEVICE_LIST => {
             let params: DeviceListParams = parse_params(request)?;
@@ -1952,6 +2149,12 @@ fn default_endpoint(bind: SocketAddr, tls: bool) -> String {
         IpAddr::V6(ip) => format!("[{ip}]"),
     };
     format!("{scheme}://{host}:{port}")
+}
+
+/// Reject empty, overlong or header-injecting email header values.
+fn valid_email_header(value: &str) -> bool {
+    let value = value.trim();
+    !value.is_empty() && value.len() <= 900 && !value.contains(['\r', '\n'])
 }
 
 fn engine_error(error: EngineError) -> RpcError {

@@ -758,6 +758,117 @@ async fn task_create_maps_to_engine_and_lists_from_store() {
 }
 
 #[tokio::test]
+async fn email_draft_is_queued_only_after_approval() {
+    let harness = harness().await;
+    let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 5011)));
+    let (_, _, created) = rpc_call(
+        &harness,
+        rpc_body(
+            "email.draft.create",
+            json!({
+                "to": "owner@example.com",
+                "subject": "Status",
+                "body": "All good",
+                "references": ["<parent@example.com>"],
+            }),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    let draft_id = created["result"]["draft"]["id"]
+        .as_str()
+        .expect("draft id")
+        .to_owned();
+    let workspace = harness
+        .store
+        .get_or_create_default_workspace()
+        .await
+        .expect("workspace");
+    assert!(
+        harness
+            .store
+            .list_pending_outbox(workspace.id, 10)
+            .await
+            .expect("outbox")
+            .is_empty(),
+        "creating a draft must not enqueue delivery"
+    );
+
+    let (status, _, submitted) = rpc_call(
+        &harness,
+        rpc_body("email.draft.submit", json!({"draft_id": draft_id})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(submitted["result"]["draft"]["state"], "pending_approval");
+
+    let (status, _, approved) = rpc_call(
+        &harness,
+        rpc_body("email.draft.approve", json!({"draft_id": draft_id})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(approved["result"]["draft"]["state"], "queued");
+    let queued = harness
+        .store
+        .list_pending_outbox(workspace.id, 10)
+        .await
+        .expect("outbox");
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].payload["adapter"], "email");
+    assert_eq!(
+        queued[0].payload["message"]["metadata"]["to"],
+        "owner@example.com"
+    );
+
+    // A rejected draft never reaches the outbox.
+    let (_, _, second) = rpc_call(
+        &harness,
+        rpc_body(
+            "email.draft.create",
+            json!({"to": "owner@example.com", "subject": "No", "body": "Do not send"}),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    let second_id = second["result"]["draft"]["id"].as_str().unwrap().to_owned();
+    rpc_call(
+        &harness,
+        rpc_body("email.draft.submit", json!({"draft_id": second_id})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    let (status, _, rejected) = rpc_call(
+        &harness,
+        rpc_body(
+            "email.draft.reject",
+            json!({"draft_id": second_id, "reason": "not now"}),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rejected["result"]["draft"]["state"], "rejected");
+    assert_eq!(
+        harness
+            .store
+            .list_pending_outbox(workspace.id, 10)
+            .await
+            .expect("outbox")
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn task_trace_returns_why_and_runs() {
     let harness = harness().await;
     let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 5010)));

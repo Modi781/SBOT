@@ -32,7 +32,8 @@ use serde_json::{Value, json};
 
 use crate::cli::{
     AuditCommand, Cli, Command, ContextCommand, DelegationCommand, DeviceCommand,
-    DiagnosticsCommand, InboxCommand, MemberCommand, MemoryCommand, ReceiptCommand, TaskCommand,
+    DiagnosticsCommand, EmailCommand, InboxCommand, MemberCommand, MemoryCommand, ReceiptCommand,
+    TaskCommand,
 };
 use crate::render::RenderedEvent;
 
@@ -212,6 +213,7 @@ async fn dispatch(ctx: Ctx, command: Command) -> anyhow::Result<()> {
             .await
         }
         Command::Task { command } => cmd_task(&ctx, command).await,
+        Command::Email { command } => cmd_email(&ctx, command).await,
         Command::StopAll => cmd_stop_all(&ctx).await,
         Command::Approve {
             approval_id,
@@ -1925,6 +1927,128 @@ fn print_memories(memories: &[Memory], now: DateTime<Utc>) {
             render::format_timestamp(memory.updated_at),
             render::format_relative(memory.updated_at, now)
         );
+    }
+}
+
+async fn cmd_email(ctx: &Ctx, command: EmailCommand) -> anyhow::Result<()> {
+    match command {
+        EmailCommand::Create {
+            to,
+            subject,
+            body,
+            in_reply_to,
+        } => {
+            let result = ctx
+                .client
+                .create_email_draft(EmailDraftCreateParams {
+                    workspace_id: ctx.workspace,
+                    to,
+                    subject,
+                    body,
+                    in_reply_to,
+                    references: Vec::new(),
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Created email draft {} ({:?})",
+                result.draft.id, result.draft.state
+            );
+            Ok(())
+        }
+        EmailCommand::List { state, limit } => {
+            let state = state.as_deref().map(parse_email_draft_state).transpose()?;
+            let result = ctx
+                .client
+                .list_email_drafts(EmailDraftListParams {
+                    workspace_id: ctx.workspace,
+                    state,
+                    limit,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!("Email drafts ({})", result.drafts.len());
+            for draft in &result.drafts {
+                println!(
+                    "  {}  {:?}  {}  {}",
+                    draft.id, draft.state, draft.to_address, draft.subject
+                );
+            }
+            Ok(())
+        }
+        EmailCommand::Submit { draft_id } => {
+            let result = ctx
+                .client
+                .submit_email_draft(EmailDraftIdParams {
+                    draft_id: parse_email_draft_id(&draft_id)?,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!("Draft {} submitted for approval", result.draft.id);
+            Ok(())
+        }
+        EmailCommand::Approve {
+            draft_id,
+            approved_by,
+        } => {
+            let result = ctx
+                .client
+                .approve_email_draft(EmailDraftApproveParams {
+                    draft_id: parse_email_draft_id(&draft_id)?,
+                    approved_by,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Draft {} approved and queued for delivery ({:?})",
+                result.draft.id, result.draft.state
+            );
+            Ok(())
+        }
+        EmailCommand::Reject { draft_id, reason } => {
+            let result = ctx
+                .client
+                .reject_email_draft(EmailDraftRejectParams {
+                    draft_id: parse_email_draft_id(&draft_id)?,
+                    reason,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!("Draft {} rejected", result.draft.id);
+            Ok(())
+        }
+    }
+}
+
+fn parse_email_draft_id(value: &str) -> anyhow::Result<sbot_domain::EmailDraftId> {
+    value
+        .parse()
+        .map_err(|_| anyhow!("invalid email draft id `{value}`"))
+}
+
+fn parse_email_draft_state(value: &str) -> anyhow::Result<sbot_domain::EmailDraftState> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "draft" => Ok(sbot_domain::EmailDraftState::Draft),
+        "pending_approval" | "pending" => Ok(sbot_domain::EmailDraftState::PendingApproval),
+        "approved" => Ok(sbot_domain::EmailDraftState::Approved),
+        "rejected" => Ok(sbot_domain::EmailDraftState::Rejected),
+        "queued" => Ok(sbot_domain::EmailDraftState::Queued),
+        other => bail!("invalid email draft state `{other}`"),
     }
 }
 

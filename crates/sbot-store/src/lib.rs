@@ -24,6 +24,7 @@ use tokio::sync::Mutex;
 mod codec;
 mod conflicts;
 mod context_packs;
+mod email_drafts;
 mod maintenance;
 mod members;
 mod memories;
@@ -46,6 +47,7 @@ const MIGRATION_0004: &str = include_str!("../../../migrations/sqlite/0004_memor
 const MIGRATION_0005: &str = include_str!("../../../migrations/sqlite/0005_audit_anchors.sql");
 const MIGRATION_0006: &str = include_str!("../../../migrations/sqlite/0006_memory_supersede.sql");
 const MIGRATION_0007: &str = include_str!("../../../migrations/sqlite/0007_device_tasks.sql");
+const MIGRATION_0008: &str = include_str!("../../../migrations/sqlite/0008_email_drafts.sql");
 
 /// Upper bound for embedding dimensions accepted by the store.
 ///
@@ -320,6 +322,7 @@ fn migrate(conn: &Connection) -> Result<(), StoreError> {
         (5, MIGRATION_0005),
         (6, MIGRATION_0006),
         (7, MIGRATION_0007),
+        (8, MIGRATION_0008),
     ] {
         let applied = conn
             .query_row(

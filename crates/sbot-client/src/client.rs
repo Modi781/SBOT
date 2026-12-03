@@ -250,6 +250,46 @@ impl SbotClient {
         self.call(methods::TASK_GET, &params).await
     }
 
+    /// `email.draft.create`.
+    pub async fn create_email_draft(
+        &self,
+        params: EmailDraftCreateParams,
+    ) -> Result<EmailDraftResult, ClientError> {
+        self.call(methods::EMAIL_DRAFT_CREATE, &params).await
+    }
+
+    /// `email.draft.list`.
+    pub async fn list_email_drafts(
+        &self,
+        params: EmailDraftListParams,
+    ) -> Result<EmailDraftListResult, ClientError> {
+        self.call(methods::EMAIL_DRAFT_LIST, &params).await
+    }
+
+    /// `email.draft.submit`.
+    pub async fn submit_email_draft(
+        &self,
+        params: EmailDraftIdParams,
+    ) -> Result<EmailDraftResult, ClientError> {
+        self.call(methods::EMAIL_DRAFT_SUBMIT, &params).await
+    }
+
+    /// `email.draft.approve`.
+    pub async fn approve_email_draft(
+        &self,
+        params: EmailDraftApproveParams,
+    ) -> Result<EmailDraftResult, ClientError> {
+        self.call(methods::EMAIL_DRAFT_APPROVE, &params).await
+    }
+
+    /// `email.draft.reject`.
+    pub async fn reject_email_draft(
+        &self,
+        params: EmailDraftRejectParams,
+    ) -> Result<EmailDraftResult, ClientError> {
+        self.call(methods::EMAIL_DRAFT_REJECT, &params).await
+    }
+
     /// `device.register`.
     pub async fn register_device(
         &self,
