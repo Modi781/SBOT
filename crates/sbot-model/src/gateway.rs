@@ -13,7 +13,9 @@ use crate::ModelProvider;
 use crate::anthropic::AnthropicProvider;
 use crate::config::{Capabilities, ConfigError, GatewayConfig, ModelSpec, Protocol};
 use crate::error::ModelError;
+use crate::gemini::GeminiProvider;
 use crate::openai::OpenAiCompatProvider;
+use crate::responses::OpenAiResponsesProvider;
 use crate::types::{Completion, CompletionEvent, CompletionRequest, EmbeddingRequest, Role, Usage};
 
 /// A model resolved from a role or a `provider/model` reference.
@@ -63,12 +65,10 @@ impl Gateway {
                     Arc::new(OpenAiCompatProvider::from_config(provider_config)?)
                 }
                 Protocol::Anthropic => Arc::new(AnthropicProvider::from_config(provider_config)?),
-                Protocol::OpenAiResponses | Protocol::Gemini => {
-                    return Err(ConfigError::UnsupportedProtocol(format!(
-                        "{} (provider '{}')",
-                        provider_config.protocol, provider_config.id
-                    )));
+                Protocol::OpenAiResponses => {
+                    Arc::new(OpenAiResponsesProvider::from_config(provider_config)?)
                 }
+                Protocol::Gemini => Arc::new(GeminiProvider::from_config(provider_config)?),
             };
             gateway
                 .providers
@@ -648,26 +648,61 @@ mod tests {
     }
 
     #[test]
-    fn new_rejects_unimplemented_protocols_and_builds_implemented_ones() {
-        let gemini = ProviderConfig::preset("gemini").expect("preset");
-        let config = GatewayConfig {
-            providers: vec![gemini],
-            ..GatewayConfig::default()
-        };
-        assert!(matches!(
-            Gateway::new(config),
-            Err(ConfigError::UnsupportedProtocol(_))
-        ));
+    fn constructs_all_four_protocols_and_resolves_models() {
+        let providers = vec![
+            ProviderConfig::preset("openai").expect("openai"),
+            ProviderConfig::preset("opencode-go-responses").expect("responses"),
+            ProviderConfig::preset("anthropic").expect("anthropic"),
+            ProviderConfig::preset("gemini").expect("gemini"),
+        ];
+        let expected = providers
+            .iter()
+            .map(|provider| {
+                assert!(!provider.models.is_empty());
+                (
+                    provider.id.clone(),
+                    provider.models[0].id.clone(),
+                    provider.protocol,
+                )
+            })
+            .collect::<Vec<_>>();
 
         let config = GatewayConfig {
-            providers: vec![
-                ProviderConfig::preset("deepseek").expect("deepseek"),
-                ProviderConfig::preset("anthropic").expect("anthropic"),
-            ],
+            providers,
             ..GatewayConfig::default()
         };
         let gateway = Gateway::new(config).expect("gateway");
-        assert_eq!(gateway.provider_ids(), vec!["anthropic", "deepseek"]);
+        assert_eq!(
+            gateway.provider_ids(),
+            vec!["anthropic", "gemini", "openai", "opencode-go-responses"]
+        );
+
+        for (provider_id, model_id, protocol) in expected {
+            assert!(matches!(
+                protocol,
+                Protocol::OpenAiChat
+                    | Protocol::OpenAiResponses
+                    | Protocol::Anthropic
+                    | Protocol::Gemini
+            ));
+            let resolved = gateway
+                .resolve(&format!("{provider_id}/{model_id}"))
+                .expect("resolved model");
+            assert!(resolved.known);
+            assert_eq!(resolved.provider_id, provider_id);
+            assert_eq!(resolved.model_id, model_id);
+            assert_eq!(resolved.spec.id, model_id);
+        }
+
+        let resolved = gateway
+            .resolve("gemini/gemini-2.5-pro")
+            .expect("gemini model");
+        assert_eq!(resolved.spec.context_window, 1_048_576);
+
+        assert!(matches!(
+            gateway.resolve("opencode-go-responses/missing"),
+            Ok(resolved) if !resolved.known
+        ));
     }
 
     #[test]

@@ -244,8 +244,8 @@ impl ProviderConfig {
         self.models.iter().find(|spec| spec.id == model_id)
     }
 
-    /// Built-in preset by name (`opencode-go`, `deepseek`, `openai`,
-    /// `anthropic`, `gemini`).
+    /// Built-in preset by name (`opencode-go`, `opencode-go-responses`,
+    /// `deepseek`, `openai`, `anthropic`, `gemini`).
     pub fn preset(name: &str) -> Option<Self> {
         Preset::parse(name).map(Preset::provider_config)
     }
@@ -373,9 +373,9 @@ impl GatewayConfig {
         }
     }
 
-    /// Default configuration: implemented providers, a default model and role
-    /// mappings. The Gemini preset is available via [`Self::presets`] but its
-    /// native protocol adapter is not part of this crate yet.
+    /// Default configuration: implemented OpenAI Chat providers, a default model
+    /// and role mappings. The Gemini native and OpenAI Responses presets are
+    /// available via [`Self::presets`].
     pub fn defaults() -> Self {
         let providers = ["opencode-go", "deepseek", "openai", "anthropic"]
             .into_iter()
@@ -404,8 +404,8 @@ impl GatewayConfig {
         }
     }
 
-    /// All five built-in vendor presets, including the not-yet-implemented
-    /// Gemini native protocol.
+    /// All six built-in vendor presets, including Gemini native and the
+    /// OpenCode Go OpenAI Responses variant.
     pub fn presets() -> Vec<ProviderConfig> {
         Preset::ALL
             .iter()
@@ -464,6 +464,7 @@ impl GatewayConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Preset {
     OpencodeGo,
+    OpencodeGoResponses,
     Deepseek,
     OpenAi,
     Anthropic,
@@ -471,8 +472,9 @@ pub enum Preset {
 }
 
 impl Preset {
-    pub const ALL: [Preset; 5] = [
+    pub const ALL: [Preset; 6] = [
         Preset::OpencodeGo,
+        Preset::OpencodeGoResponses,
         Preset::Deepseek,
         Preset::OpenAi,
         Preset::Anthropic,
@@ -482,6 +484,9 @@ impl Preset {
     pub fn parse(name: &str) -> Option<Self> {
         Some(match name {
             "opencode-go" | "opencode_go" | "opencode" => Self::OpencodeGo,
+            "opencode-go-responses" | "opencode_go_responses" | "opencode-responses" => {
+                Self::OpencodeGoResponses
+            }
             "deepseek" => Self::Deepseek,
             "openai" => Self::OpenAi,
             "anthropic" | "claude" => Self::Anthropic,
@@ -493,6 +498,7 @@ impl Preset {
     pub fn id(self) -> &'static str {
         match self {
             Self::OpencodeGo => "opencode-go",
+            Self::OpencodeGoResponses => "opencode-go-responses",
             Self::Deepseek => "deepseek",
             Self::OpenAi => "openai",
             Self::Anthropic => "anthropic",
@@ -503,6 +509,7 @@ impl Preset {
     pub fn protocol(self) -> Protocol {
         match self {
             Self::OpencodeGo | Self::Deepseek | Self::OpenAi => Protocol::OpenAiChat,
+            Self::OpencodeGoResponses => Protocol::OpenAiResponses,
             Self::Anthropic => Protocol::Anthropic,
             Self::Gemini => Protocol::Gemini,
         }
@@ -511,7 +518,9 @@ impl Preset {
     /// Documented base URL (verify against vendor docs before release).
     pub fn base_url(self) -> &'static str {
         match self {
-            Self::OpencodeGo => "https://opencode.ai/inference/openai/v1",
+            Self::OpencodeGo | Self::OpencodeGoResponses => {
+                "https://opencode.ai/inference/openai/v1"
+            }
             Self::Deepseek => "https://api.deepseek.com",
             Self::OpenAi => "https://api.openai.com/v1",
             Self::Anthropic => "https://api.anthropic.com",
@@ -522,13 +531,15 @@ impl Preset {
     pub fn auth(self) -> AuthKind {
         match self {
             Self::Anthropic | Self::Gemini => AuthKind::XApiKey,
-            Self::OpencodeGo | Self::Deepseek | Self::OpenAi => AuthKind::Bearer,
+            Self::OpencodeGo | Self::OpencodeGoResponses | Self::Deepseek | Self::OpenAi => {
+                AuthKind::Bearer
+            }
         }
     }
 
     pub fn api_key_env(self) -> &'static str {
         match self {
-            Self::OpencodeGo => "OPENCODE_API_KEY",
+            Self::OpencodeGo | Self::OpencodeGoResponses => "OPENCODE_API_KEY",
             Self::Deepseek => "DEEPSEEK_API_KEY",
             Self::OpenAi => "OPENAI_API_KEY",
             Self::Anthropic => "ANTHROPIC_API_KEY",
@@ -552,6 +563,7 @@ impl Preset {
 
     pub fn models(self) -> Vec<ModelSpec> {
         match self {
+            Self::OpencodeGoResponses => Self::OpencodeGo.models(),
             Self::OpencodeGo => vec![
                 ModelSpec {
                     id: "deepseek-v4.1-flash".into(),
@@ -780,9 +792,31 @@ captain = "x/y"
     }
 
     #[test]
+    fn parses_responses_and_gemini_protocol_names() {
+        let config = GatewayConfig::from_toml_str(
+            r#"
+[[providers]]
+id = "responses"
+protocol = "openai_responses"
+base_url = "https://opencode.ai/inference/openai/v1"
+
+[[providers]]
+id = "gemini"
+protocol = "gemini"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+auth = "x_api_key"
+"#,
+        )
+        .expect("config");
+        assert_eq!(config.providers[0].protocol, Protocol::OpenAiResponses);
+        assert_eq!(config.providers[1].protocol, Protocol::Gemini);
+        assert_eq!(config.providers[1].auth, AuthKind::XApiKey);
+    }
+
+    #[test]
     fn presets_have_documented_urls_and_models() {
         let presets = GatewayConfig::presets();
-        assert_eq!(presets.len(), 5);
+        assert_eq!(presets.len(), 6);
         let gemini = ProviderConfig::preset("gemini").expect("gemini preset");
         assert_eq!(gemini.protocol, Protocol::Gemini);
         assert_eq!(gemini.api_key_env.as_deref(), Some("GEMINI_API_KEY"));
@@ -790,6 +824,16 @@ captain = "x/y"
             gemini.base_url,
             "https://generativelanguage.googleapis.com/v1beta"
         );
+        let responses = ProviderConfig::preset("opencode-go-responses").expect("responses preset");
+        assert_eq!(responses.id, "opencode-go-responses");
+        assert_eq!(responses.protocol, Protocol::OpenAiResponses);
+        assert_eq!(responses.auth, AuthKind::Bearer);
+        assert_eq!(
+            responses.base_url,
+            "https://opencode.ai/inference/openai/v1"
+        );
+        assert_eq!(responses.api_key_env.as_deref(), Some("OPENCODE_API_KEY"));
+        assert_eq!(responses.models.len(), 3);
         assert_eq!(
             ProviderConfig::preset("opencode-go").unwrap().base_url,
             "https://opencode.ai/inference/openai/v1"

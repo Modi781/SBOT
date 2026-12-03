@@ -8,9 +8,11 @@ pub mod anthropic;
 pub mod config;
 pub mod error;
 pub mod gateway;
+pub mod gemini;
 mod http;
 pub mod mock;
 pub mod openai;
+pub mod responses;
 mod sse;
 pub mod types;
 
@@ -23,8 +25,10 @@ pub use config::{
 };
 pub use error::ModelError;
 pub use gateway::{Gateway, ResolvedModel};
+pub use gemini::GeminiProvider;
 pub use mock::MockProvider;
 pub use openai::OpenAiCompatProvider;
+pub use responses::OpenAiResponsesProvider;
 pub use types::{
     ChatMessage, ChatRole, Completion, CompletionEvent, CompletionRequest, EmbeddingRequest, Role,
     ToolCall, ToolDefinition, Usage, estimate_tokens, object_schema,
