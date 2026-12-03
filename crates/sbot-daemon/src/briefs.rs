@@ -340,12 +340,8 @@ pub fn spawn_brief_scheduler(
                 _ = cancel.cancelled() => break,
                 _ = ticker.tick() => {}
             }
-            match run_brief_tick(&store, &state_path, &schedule, Utc::now()).await {
-                Ok(Some(_)) => {}
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::warn!(error = %error, "scheduled brief failed; will retry");
-                }
+            if let Err(error) = run_brief_tick(&store, &state_path, &schedule, Utc::now()).await {
+                tracing::warn!(error = %error, "scheduled brief failed; will retry");
             }
         }
         tracing::debug!("brief scheduler stopped");
@@ -411,6 +407,7 @@ fn channel_address(channel: &Channel) -> Option<String> {
     let keys: &[&str] = match channel.kind {
         ChannelKind::Feishu => &[
             "chat_id",
+            "chat",
             "chat_external_id",
             "receive_id",
             "thread_external_id",
@@ -470,7 +467,10 @@ fn read_last_run(path: &Path) -> Result<Option<DateTime<Utc>>, BriefError> {
 }
 
 fn write_last_run(path: &Path, now: DateTime<Utc>) -> Result<(), BriefError> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         std::fs::create_dir_all(parent).map_err(|source| BriefError::StateIo {
             path: parent.to_path_buf(),
             source,
