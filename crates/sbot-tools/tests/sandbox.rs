@@ -8,7 +8,7 @@ use serde_json::json;
 
 use sbot_tools::{
     NetworkPolicy, Sandbox, SandboxPolicy, ToolContext, ToolOutput, ToolRegistry,
-    default_read_roots, default_write_roots, seatbelt_profile, system_read_roots,
+    default_read_roots, default_write_roots, seatbelt_profile,
 };
 
 fn context(root: &Path, policy: SandboxPolicy) -> ToolContext {
@@ -53,9 +53,10 @@ fn same_path(a: &Path, b: &Path) -> bool {
 
 /// Policy that allows only the workspace plus system read roots. Neither the
 /// temp dir nor other workspace siblings are readable or writable.
+#[cfg(target_os = "linux")]
 fn confined_policy(workspace: &Path) -> SandboxPolicy {
     let mut read_roots = vec![workspace.to_path_buf()];
-    read_roots.extend(system_read_roots());
+    read_roots.extend(sbot_tools::system_read_roots());
     SandboxPolicy {
         read_roots,
         write_roots: vec![workspace.to_path_buf()],
