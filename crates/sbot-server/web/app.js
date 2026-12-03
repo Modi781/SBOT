@@ -25,6 +25,7 @@ import {
   feedbackStateLabel,
   filterProjects,
   filterSubscriptions,
+  formatProjectMembers,
   parseProjectMembers,
   formatCost,
   formatDuration,
@@ -52,6 +53,9 @@ import {
   parseContextSourceRows,
   parseRpcError,
   privacyStatusView,
+  projectItemGroups,
+  projectListSummary,
+  projectOverviewStats,
   projectPolicySummary,
   projectStatusLabel,
   safeJsonParse,
@@ -5475,6 +5479,13 @@ function projectById(id) {
   return state.projects.find((project) => project?.id === id) || null;
 }
 
+function replaceProject(project) {
+  if (!project || typeof project.id !== "string" || !project.id.trim()) return;
+  const index = state.projects.findIndex((item) => item?.id === project.id);
+  if (index >= 0) state.projects[index] = project;
+  else state.projects.push(project);
+}
+
 function projectName(id) {
   return projectById(id)?.name || id || "project";
 }
@@ -5555,6 +5566,23 @@ function renderProjectsScreen() {
     nodes.push(errorBlock({ message: state.projectsError }, () => loadRoute({ quiet: true })));
   }
 
+  if (state.projects.length) {
+    const summary = projectListSummary(state.projects);
+    nodes.push(
+      renderProjectStatCards([
+        { label: "Projects", value: summary.total, hint: "in this workspace" },
+        { label: "Active", value: summary.active, hint: "accept new tasks" },
+        { label: "Archived", value: summary.archived, hint: "read-only history" },
+        {
+          label: "With defaults",
+          value: summary.withDefaults,
+          hint: "policy inherited by new tasks",
+        },
+        { label: "Members", value: summary.members, hint: "user id slots across projects" },
+      ]),
+    );
+  }
+
   const filter = state.projectFilter || "active";
   const rows = filterProjects(state.projects, filter);
   nodes.push(
@@ -5630,15 +5658,97 @@ function renderProjectsScreen() {
   return nodes;
 }
 
-function renderProjectTasks(project, tasks) {
+function projectDetailFromOverview(overview) {
+  const project = overview?.project;
+  if (!project || typeof project.id !== "string" || !project.id.trim()) return null;
+  return {
+    project,
+    policy: overview.policy || project.policy || {},
+    members: parseProjectMembers(overview.members ?? project.members),
+    status: overview.status || project.status || "active",
+    tasks: (Array.isArray(overview.tasks) ? overview.tasks : []).filter(
+      (task) => task && typeof task.id === "string" && task.id.trim(),
+    ),
+    items: Array.isArray(overview.items) ? overview.items : [],
+    itemsByKind: projectItemGroups(overview),
+    memories: (Array.isArray(overview.memories) ? overview.memories : []).filter(
+      (memory) => memory && typeof memory.id === "string" && memory.id.trim(),
+    ),
+    counts: overview.counts && typeof overview.counts === "object" ? overview.counts : null,
+    generatedAt: overview.generated_at || null,
+    source: "overview",
+  };
+}
+
+/**
+ * Older daemons without `projects.overview` still power the cockpit from the
+ * existing get/tasks pair; memories and overview counts are simply absent.
+ */
+function projectDetailFromParts(project, items, tasks) {
+  const list = Array.isArray(items) ? items : [];
+  return {
+    project,
+    policy: project.policy || {},
+    members: parseProjectMembers(project.members),
+    status: project.status || "active",
+    tasks: Array.isArray(tasks) ? tasks : [],
+    items: list,
+    itemsByKind: projectItemGroups({ items: list }),
+    memories: [],
+    counts: null,
+    generatedAt: null,
+    source: "detail",
+  };
+}
+
+function renderProjectStatCards(cells) {
+  return el(
+    "div",
+    { class: "project-stat-grid", role: "list" },
+    cells.map((cell) =>
+      el(
+        "div",
+        { class: "project-stat", role: "listitem" },
+        el("div", { class: "project-stat-value", text: String(cell.value ?? 0) }),
+        el("div", { class: "project-stat-label", text: cell.label }),
+        cell.hint ? el("div", { class: "project-stat-hint", text: cell.hint }) : null,
+      ),
+    ),
+  );
+}
+
+function projectSectionCard(title, body, options = {}) {
+  return el(
+    "section",
+    { class: ["card", "project-section", options.className].filter(Boolean).join(" ") },
+    el(
+      "div",
+      { class: "card-head" },
+      el(
+        "div",
+        { class: "project-section-heading" },
+        el("div", { class: "card-title", text: title }),
+        options.note ? el("div", { class: "small-note", text: options.note }) : null,
+      ),
+      el("span", { class: "spacer" }),
+      Number.isFinite(Number(options.count)) ? badge(String(options.count), "mono") : null,
+      options.action || null,
+    ),
+    el("div", { class: "card-body" }, body),
+  );
+}
+
+function renderProjectTasks(tasks) {
   if (!tasks.length) {
     return el("p", { class: "small-note", text: "No tasks in this project yet." });
   }
   return el(
     "div",
     { class: "task-list", role: "list" },
-    tasks.map((task) =>
-      el(
+    tasks.map((task) => {
+      const cost = taskCostMicros(task);
+      const updated = task.ended_at || task.created_at;
+      return el(
         "div",
         { role: "listitem" },
         el(
@@ -5647,36 +5757,113 @@ function renderProjectTasks(project, tasks) {
           el(
             "div",
             { class: "task-card-top" },
+            task.state === "running"
+              ? el("span", { class: "running-dot", "aria-hidden": "true" })
+              : null,
             el("span", { class: "task-title", text: task.title || task.id }),
-            stateBadge(task.state),
+            cost > 0 ? el("span", { class: "task-cost", text: formatCost(cost) }) : null,
           ),
           el(
             "div",
             { class: "task-meta" },
+            stateBadge(task.state),
             riskBadge(task.mandate?.risk_ceiling),
             badge(task.mandate?.autonomy || "L2", "mono"),
-            el("span", { class: "chip", text: formatRelativeTime(task.created_at) }),
+            task.thread_id ? chip("thread", truncate(task.thread_id, 18)) : null,
+            el("span", {
+              class: "chip",
+              text: `updated ${formatRelativeTime(updated)}`,
+              title: formatTimestamp(updated),
+            }),
           ),
         ),
-      ),
-    ),
+      );
+    }),
   );
 }
 
-function renderProjectItems(items) {
-  if (!items.length) {
-    return el("p", { class: "small-note", text: "No attributed items yet. Tasks appear here automatically." });
+function renderProjectIdList(ids, options = {}) {
+  if (!ids.length) {
+    return el("p", { class: "small-note", text: options.empty || "None yet." });
+  }
+  const hrefFor = typeof options.hrefFor === "function" ? options.hrefFor : null;
+  return el(
+    "ul",
+    { class: "project-id-list" },
+    ids.map((id) => {
+      const href = hrefFor ? hrefFor(id) : null;
+      return el(
+        "li",
+        { class: "project-id-row" },
+        options.kind ? badge(options.kind, "mono") : null,
+        href
+          ? el("a", { class: "project-id mono", href, text: id, title: id })
+          : el("span", { class: "project-id mono", text: id, title: id }),
+      );
+    }),
+  );
+}
+
+function renderProjectMemories(memories) {
+  if (!memories.length) {
+    return el("p", {
+      class: "small-note",
+      text: "No project-scoped memories yet. Task extraction writes candidates here after the project setting is active.",
+    });
   }
   return el(
     "div",
-    { class: "task-meta" },
-    items.map((item) =>
-      el("span", {
-        class: "chip mono",
-        text: `${item.kind}: ${item.item_id}`,
-        title: item.id,
-      }),
-    ),
+    { class: "project-memory-list", role: "list" },
+    memories.map((memory) => {
+      const confidence = Number(memory.confidence);
+      const title = memory.title || memory.id;
+      return el(
+        "article",
+        { class: "project-memory", role: "listitem" },
+        el(
+          "div",
+          { class: "project-memory-head" },
+          el("span", { class: "project-memory-title", text: title, title }),
+          stateBadge(memory.state),
+        ),
+        el(
+          "div",
+          { class: "task-meta" },
+          badge(formatState(memory.kind), "mono"),
+          badge(formatState(memory.tier), "mono"),
+          chip("confidence", Number.isFinite(confidence) ? confidence.toFixed(2) : "—"),
+          chip("scope", memory.scope || "project"),
+          memory.updated_at ? chip("updated", formatRelativeTime(memory.updated_at)) : null,
+        ),
+        memory.content
+          ? el("p", { class: "project-memory-preview", text: truncate(memory.content, 260) })
+          : null,
+      );
+    }),
+  );
+}
+
+function renderProjectMembers(members) {
+  if (!members.length) {
+    return el("p", {
+      class: "small-note",
+      text: "No members. Members are user ids for grouping; they do not grant workspace access.",
+    });
+  }
+  return el(
+    "div",
+    { class: "chips" },
+    members.map((member) => chip("member", member)),
+  );
+}
+
+function renderProjectPolicy(policy) {
+  return el(
+    "div",
+    { class: "kv-grid" },
+    kv("Default autonomy", policy.autonomy || "inherit"),
+    kv("Default risk ceiling", policy.risk_ceiling ? formatRisk(policy.risk_ceiling).label : "inherit"),
+    kv("Memory scope", policy.memory_scope || "inherit"),
   );
 }
 
@@ -5700,9 +5887,15 @@ function renderProjectScreen(projectId) {
   }
 
   const archived = String(project.status).toLowerCase() === "archived";
+  const edit = button("Edit", () => openProjectEditor(project), {
+    size: "sm",
+    variant: "quiet",
+    title: "Edit name, goal, policy defaults and members",
+  });
   const actions = el(
     "div",
     { class: "task-actions" },
+    edit,
     button(
       archived ? "Restore" : "Archive",
       async (event) => {
@@ -5759,74 +5952,153 @@ function renderProjectScreen(projectId) {
     state.isLocal ? null : localOnlyTag(),
   );
 
+  const overviewNote = cached.generatedAt
+    ? `Overview generated ${formatRelativeTime(cached.generatedAt)}.`
+    : "Loaded from the fallback detail endpoint; project memories are unavailable.";
+  const headerMembers = cached.members.slice(0, 8);
   nodes.push(
     el(
       "div",
-      { class: "task-detail-head" },
+      { class: "task-detail-head project-head" },
       el(
         "div",
         { class: "task-detail-meta" },
         projectStatusBadge(project),
-        badge(projectPolicySummary(project.policy), "mono"),
-        el("span", { class: "chip", text: `${project.members?.length || 0} member(s)` }),
-        el("span", { class: "chip", text: `created by ${project.created_by}` }),
-        el("span", { class: "chip", text: `updated ${formatTimestamp(project.updated_at)}` }),
+        badge(projectPolicySummary(cached.policy), "mono"),
+        el("span", {
+          class: "chip",
+          text: `${cached.members.length} member${cached.members.length === 1 ? "" : "s"}`,
+        }),
+        el("span", { class: "chip", text: `created by ${project.created_by || "unknown"}` }),
+        el("span", {
+          class: "chip",
+          text: `created ${formatRelativeTime(project.created_at)}`,
+          title: formatTimestamp(project.created_at),
+        }),
+        el("span", {
+          class: "chip",
+          text: `updated ${formatRelativeTime(project.updated_at)}`,
+          title: formatTimestamp(project.updated_at),
+        }),
+        cached.source === "overview" ? null : badge("detail fallback", "badge-warn"),
       ),
       project.goal ? el("p", { class: "card-sub", text: project.goal }) : null,
+      headerMembers.length
+        ? el(
+            "div",
+            { class: "chips project-head-members" },
+            headerMembers.map((member) => chip("member", member)),
+            cached.members.length > headerMembers.length
+              ? badge(`+${cached.members.length - headerMembers.length}`, "mono")
+              : null,
+          )
+        : null,
+      el("div", { class: "project-overview-note small-note", text: overviewNote }),
       actions,
     ),
   );
 
-  nodes.push(
-    el(
-      "div",
-      { class: "card" },
-      el("div", { class: "card-body" },
-        el("div", { class: "card-title", text: "Policy defaults" }),
-        el("p", {
-          class: "small-note",
-          text: "These values apply only when a task omits autonomy or risk. Explicit task values always win; memory scope is reserved for M2-G2.",
-        }),
-        el("div", { class: "task-meta" },
-          badge(`autonomy ${project.policy?.autonomy || "inherit"}`, "mono"),
-          badge(`risk ${project.policy?.risk_ceiling || "inherit"}`, "mono"),
-          badge(`memory ${project.policy?.memory_scope || "-"}`, "mono"),
-        ),
-        el("div", { class: "card-title mt-3", text: "Members" }),
-        project.members?.length
-          ? el("div", { class: "task-meta" }, project.members.map((member) => chip("member", member)))
-          : el("p", { class: "small-note", text: "No members. Members are user ids for M2." }),
-      ),
-    ),
-  );
+  nodes.push(renderProjectStatCards(projectOverviewStats(cached)));
 
+  const groups = cached.itemsByKind;
   nodes.push(
-    el(
-      "div",
-      { class: "card" },
-      el("div", { class: "card-body" },
-        el("div", { class: "card-title", text: "Tasks" }),
-        renderProjectTasks(project, cached.tasks || []),
-      ),
-    ),
+    projectSectionCard("Tasks", renderProjectTasks(cached.tasks), {
+      count: cached.tasks.length,
+      note: "Newest first. Cost appears once the client has loaded a receipt for the task.",
+    }),
   );
   nodes.push(
     el(
       "div",
-      { class: "card" },
-      el("div", { class: "card-body" },
-        el("div", { class: "card-title", text: "Items" }),
-        renderProjectItems(cached.items || []),
+      { class: "project-cockpit-grid" },
+      projectSectionCard(
+        "Deliverables",
+        renderProjectIdList(groups.artifact, {
+          empty: "No artifacts attributed yet.",
+          kind: "artifact",
+        }),
+        {
+          count: groups.artifact.length,
+          note: "Artifact ids only; titles are available on the owning task.",
+        },
       ),
+      projectSectionCard(
+        "Decisions",
+        renderProjectIdList(groups.decision, {
+          empty: "No approval decisions attributed yet.",
+          kind: "approval",
+        }),
+        {
+          count: groups.decision.length,
+          note: "Approval ids only. Open Approvals to inspect a pending decision.",
+        },
+      ),
+      projectSectionCard(
+        "Threads",
+        renderProjectIdList(groups.thread, {
+          empty: "No threads attributed yet.",
+          kind: "thread",
+        }),
+        {
+          count: groups.thread.length,
+          note: "Thread ids only; the task list has no thread filter yet.",
+        },
+      ),
+      projectSectionCard(
+        "Context packs",
+        renderProjectIdList(groups.context_pack, {
+          empty: "No context packs attached yet.",
+          kind: "context pack",
+          hrefFor: contextPackHref,
+        }),
+        {
+          count: groups.context_pack.length,
+        },
+      ),
+    ),
+  );
+  nodes.push(
+    projectSectionCard("Project memories", renderProjectMemories(cached.memories), {
+      count: cached.memories.length,
+      note: "Project-scoped memories recalled by tasks in this project.",
+      action: el("a", { class: "btn btn-ghost btn-sm", href: "#/memory", text: "Open memory" }),
+    }),
+  );
+  nodes.push(
+    el(
+      "div",
+      { class: "project-cockpit-grid" },
+      projectSectionCard("Members", renderProjectMembers(cached.members), {
+        count: cached.members.length,
+        action: button("Edit", () => openProjectEditor(project), { size: "sm", variant: "quiet" }),
+      }),
+      projectSectionCard("Policy", renderProjectPolicy(cached.policy), {
+        note: "Applied only when a task omits its own value; explicit task values always win.",
+        action: button("Edit", () => openProjectEditor(project), { size: "sm", variant: "quiet" }),
+      }),
     ),
   );
   return nodes;
 }
 
-function openProjectEditor() {
+function openProjectEditor(project = null) {
+  const editing = Boolean(project && project.id);
+  const policy = editing && project.policy && typeof project.policy === "object" ? project.policy : {};
   const formError = el("div", { class: "field-error", role: "alert" });
-  const name = inputField({ placeholder: "Release 2.0", required: true, name: "name", maxlength: 200 });
-  const goal = textareaField({ placeholder: "Ship the project aggregate and migration.", name: "goal", rows: 3, maxlength: 8000 });
+  const name = inputField({
+    placeholder: "Release 2.0",
+    required: true,
+    name: "name",
+    maxlength: 200,
+    value: editing ? project.name || "" : "",
+  });
+  const goal = textareaField({
+    placeholder: "Ship the project aggregate and migration.",
+    name: "goal",
+    rows: 3,
+    maxlength: 8000,
+    value: editing ? project.goal || "" : "",
+  });
   const autonomy = el(
     "select",
     { class: "select", name: "autonomy" },
@@ -5837,6 +6109,7 @@ function openProjectEditor() {
       ),
     ],
   );
+  autonomy.value = String(policy.autonomy || "");
   const risk = el(
     "select",
     { class: "select", name: "risk_ceiling" },
@@ -5847,16 +6120,21 @@ function openProjectEditor() {
       ),
     ],
   );
+  risk.value = String(policy.risk_ceiling || "");
   const memoryScope = inputField({
-    placeholder: "project (reserved for M2-G2)",
+    placeholder: "project",
     name: "memory_scope",
     maxlength: 64,
+    value: policy.memory_scope || "",
   });
   const members = inputField({
     placeholder: "alice, bob",
     name: "members",
+    value: editing ? formatProjectMembers(project.members) : "",
   });
-  const submit = button("Create project", () => submitProject(), { variant: "primary" });
+  const submit = button(editing ? "Save changes" : "Create project", () => submitProject(), {
+    variant: "primary",
+  });
   const form = el(
     "form",
     { class: "form-grid", novalidate: true },
@@ -5864,8 +6142,12 @@ function openProjectEditor() {
     el("div", { class: "span-all" }, field("Goal", goal, "Optional context shown on the project page.")),
     field("Default autonomy", autonomy, "Applied only when a task creation request omits autonomy."),
     field("Default risk ceiling", risk, "Applied only when a task creation request omits risk."),
-    field("Memory scope", memoryScope, "Stored for project memory partitioning in M2-G2."),
-    field("Members", members, "Comma separated user ids; no new role system in M2."),
+    field(
+      "Memory scope",
+      memoryScope,
+      "Project memory metadata. Leave blank to inherit the workspace setting.",
+    ),
+    field("Members", members, "Comma separated user ids; they do not grant access by themselves."),
     el("div", { class: "form-actions span-all" }, submit, formError),
   );
   const submitProject = async () => {
@@ -5886,24 +6168,40 @@ function openProjectEditor() {
     }
     setBusy(submit, true);
     try {
-      const policy = {};
-      if (autonomy.value) policy.autonomy = autonomy.value;
-      if (risk.value) policy.risk_ceiling = risk.value;
-      if (memoryScope.value.trim()) policy.memory_scope = memoryScope.value.trim();
+      const payloadPolicy = {};
+      if (autonomy.value) payloadPolicy.autonomy = autonomy.value;
+      if (risk.value) payloadPolicy.risk_ceiling = risk.value;
+      if (memoryScope.value.trim()) payloadPolicy.memory_scope = memoryScope.value.trim();
+      if (editing) {
+        const result = await client.rpc("projects.update", {
+          project_id: project.id,
+          name: name.value.trim(),
+          goal: goal.value.trim(),
+          policy: payloadPolicy,
+          members: memberList,
+        });
+        const updated = result?.project;
+        closeModal();
+        if (updated) replaceProject(updated);
+        state.projectDetail = null;
+        setNotice(updated ? `Project “${updated.name}” updated.` : "Project updated.");
+        await loadRoute({ quiet: true, forceRender: true });
+        return;
+      }
       const result = await client.rpc("projects.create", {
         workspace_id: state.workspaceId || undefined,
         name: name.value.trim(),
         goal: goal.value.trim() || undefined,
-        policy,
+        policy: payloadPolicy,
         members: memberList,
       });
-      const project = result?.project;
+      const created = result?.project;
       closeModal();
-      if (project) {
-        state.projects = [project, ...state.projects.filter((item) => item.id !== project.id)];
+      if (created) {
+        replaceProject(created);
         state.projectDetail = null;
-        setNotice(`Project “${project.name}” created.`);
-        navigate(projectHref(project.id));
+        setNotice(`Project “${created.name}” created.`);
+        navigate(projectHref(created.id));
       } else {
         await loadRoute({ quiet: true, forceRender: true });
       }
@@ -5921,8 +6219,10 @@ function openProjectEditor() {
     submitProject();
   });
   openModal({
-    title: "Create a project",
-    subtitle: "A project groups tasks under one goal and can supply policy defaults.",
+    title: editing ? "Edit project" : "Create a project",
+    subtitle: editing
+      ? `Update policy defaults and members for ${project.name || project.id}.`
+      : "A project groups tasks under one goal and can supply policy defaults.",
     body: form,
     foot: [button("Cancel", () => closeModal(), { variant: "quiet" }), submit],
   });
@@ -10966,6 +11266,32 @@ async function loadProjectDetail(projectId) {
       authRequired: false,
     });
   }
+  let overview = null;
+  try {
+    overview = await client.rpc("projects.overview", { project_id: projectId });
+  } catch (error) {
+    const info = extractInfo(error);
+    // Older daemons predate projects.overview; keep the cockpit usable from
+    // the existing get/tasks pair. Every other failure is surfaced with a
+    // scoped Retry instead of silently hiding the error.
+    if (info.kind !== "method_not_found") throw error;
+  }
+  if (overview) {
+    const detail = projectDetailFromOverview(overview);
+    if (!detail) {
+      throw new ClientError({
+        code: 40401,
+        kind: "not_found",
+        message: "Project not found.",
+        localOnly: false,
+        authRequired: false,
+      });
+    }
+    state.projectDetail = detail;
+    replaceProject(detail.project);
+    return;
+  }
+
   const [detail, tasks] = await Promise.all([
     client.rpc("projects.get", { project_id: projectId }),
     client.rpc("projects.tasks", { project_id: projectId, limit: PROJECT_TASKS_LIMIT }),
@@ -10980,14 +11306,12 @@ async function loadProjectDetail(projectId) {
       authRequired: false,
     });
   }
-  state.projectDetail = {
+  state.projectDetail = projectDetailFromParts(
     project,
-    items: Array.isArray(detail?.items) ? detail.items : [],
-    tasks: Array.isArray(tasks?.tasks) ? tasks.tasks : [],
-  };
-  const index = state.projects.findIndex((item) => item.id === project.id);
-  if (index >= 0) state.projects[index] = project;
-  else state.projects.push(project);
+    detail?.items,
+    tasks?.tasks,
+  );
+  replaceProject(project);
 }
 
 async function loadDevices() {

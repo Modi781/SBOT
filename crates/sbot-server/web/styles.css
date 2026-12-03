@@ -2998,6 +2998,135 @@ pre.code {
   overflow-wrap: anywhere;
 }
 
+/* ------------------------------------------------------------- projects */
+
+.project-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+}
+
+.project-stat {
+  min-width: 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-2);
+  background: var(--color-surface);
+}
+
+.project-stat-value {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-5);
+  font-weight: 650;
+  line-height: var(--line-tight);
+}
+
+.project-stat-label {
+  margin-top: 2px;
+  color: var(--color-text-2);
+  font-size: var(--font-size-2);
+}
+
+.project-stat-hint {
+  margin-top: 2px;
+  color: var(--color-text-3);
+  font-size: 10px;
+}
+
+.project-head-members,
+.project-overview-note {
+  margin-top: var(--space-2);
+}
+
+.project-cockpit-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: var(--space-3);
+  margin-top: var(--space-3);
+}
+
+.project-cockpit-grid > .card + .card {
+  margin-top: 0;
+}
+
+.project-cockpit-grid + .project-section {
+  margin-top: var(--space-3);
+}
+
+.project-section {
+  min-width: 0;
+}
+
+.project-section-heading {
+  min-width: 0;
+}
+
+.project-id-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.project-id-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-wrap: wrap;
+}
+
+.project-id {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.project-id-row a {
+  color: var(--color-accent);
+}
+
+.project-memory-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.project-memory {
+  padding: var(--space-2);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-2);
+  background: var(--color-surface-2);
+}
+
+.project-memory-head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+}
+
+.project-memory-title {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.project-memory-preview {
+  margin: var(--space-2) 0 0;
+  color: var(--color-text-2);
+  font-size: var(--font-size-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 759.98px) {
+  .project-cockpit-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 /* ------------------------------------------------------- memory versions */
 
 .version-list {

@@ -34,6 +34,7 @@ import {
   formatCost,
   formatDuration,
   formatJson,
+  formatProjectMembers,
   formatRelativeTime,
   formatRisk,
   formatState,
@@ -57,6 +58,9 @@ import {
   parseProjectMembers,
   parseRpcError,
   privacyStatusView,
+  projectItemGroups,
+  projectListSummary,
+  projectOverviewStats,
   projectPolicySummary,
   projectStatusLabel,
   safeJsonParse,
@@ -1615,3 +1619,103 @@ test("parseProjectMembers trims, splits and deduplicates user ids", () => {
   assert.deepEqual(parseProjectMembers("   , ; \n"), []);
   assert.deepEqual(parseProjectMembers(null), []);
 });
+
+test("formatProjectMembers round-trips the editor value", () => {
+  assert.equal(formatProjectMembers(["alice", "bob"]), "alice, bob");
+  assert.equal(formatProjectMembers("alice, alice; carol"), "alice, carol");
+  assert.equal(formatProjectMembers(null), "");
+});
+
+test("projectItemGroups normalizes and deduplicates overview attribution", () => {
+  const groups = projectItemGroups({
+    items_by_kind: {
+      task: ["tsk_a", " tsk_b ", "tsk_a", null],
+      artifact: ["art_a"],
+      decision: ["apr_a", ""],
+      thread: ["thr_a"],
+      context_pack: ["ctx_a"],
+    },
+    items: [
+      { kind: "artifact", item_id: "art_a" },
+      { kind: "artifact", item_id: "art_b" },
+      { kind: "decision", item_id: "apr_b" },
+      { kind: "unknown", item_id: "mystery" },
+      { kind: "thread", item_id: 7 },
+      null,
+    ],
+  });
+  assert.deepEqual(groups, {
+    task: ["tsk_a", "tsk_b"],
+    artifact: ["art_a", "art_b"],
+    decision: ["apr_a", "apr_b"],
+    thread: ["thr_a"],
+    context_pack: ["ctx_a"],
+  });
+});
+
+test("projectItemGroups tolerates missing or malformed overview payloads", () => {
+  const empty = { task: [], artifact: [], decision: [], thread: [], context_pack: [] };
+  assert.deepEqual(projectItemGroups(null), empty);
+  assert.deepEqual(projectItemGroups("bad"), empty);
+  assert.deepEqual(projectItemGroups({ items_by_kind: "bad", items: "bad" }), empty);
+  assert.deepEqual(
+    projectItemGroups({ itemsByKind: { task: ["tsk_a"] } }).task,
+    ["tsk_a"],
+  );
+});
+
+test("projectOverviewStats returns stable cockpit cells", () => {
+  const stats = projectOverviewStats({
+    tasks: [{ id: "tsk_a" }, { id: "tsk_b" }, { id: "" }, null],
+    items_by_kind: {
+      artifact: ["art_a"],
+      decision: ["apr_a"],
+      thread: ["thr_a", "thr_b"],
+      context_pack: ["ctx_a"],
+      task: ["tsk_a", "tsk_b"],
+    },
+    memories: [{ id: "mem_a" }, { id: "mem_b" }, { id: "" }],
+  });
+  assert.deepEqual(
+    stats.map((cell) => [cell.key, cell.label, cell.value]),
+    [
+      ["tasks", "Tasks", 2],
+      ["artifacts", "Deliverables", 1],
+      ["decisions", "Decisions", 1],
+      ["threads", "Threads", 2],
+      ["context_packs", "Context packs", 1],
+      ["memories", "Project memories", 2],
+    ],
+  );
+  const fallback = projectOverviewStats({
+    items_by_kind: { task: ["tsk_a", "tsk_b"] },
+    memories: [],
+  });
+  assert.equal(fallback[0].value, 0);
+  assert.equal(fallback[5].value, 0);
+});
+
+test("projectListSummary counts active, archived, members and policy defaults", () => {
+  const summary = projectListSummary([
+    { id: "prj_a", status: "active", members: ["alice", "bob"], policy: { autonomy: "L2" } },
+    { id: "prj_b", status: "archived", members: ["carol", ""] },
+    { id: "prj_c", members: ["dave"], policy: { memory_scope: "project" } },
+    { id: "", status: "active" },
+    null,
+  ]);
+  assert.deepEqual(summary, {
+    total: 3,
+    active: 2,
+    archived: 1,
+    members: 4,
+    withDefaults: 2,
+  });
+  assert.deepEqual(projectListSummary("bad"), {
+    total: 0,
+    active: 0,
+    archived: 0,
+    members: 0,
+    withDefaults: 0,
+  });
+});
+

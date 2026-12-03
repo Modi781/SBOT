@@ -1154,6 +1154,107 @@ export function parseProjectMembers(value) {
   return out;
 }
 
+/** Render a member list back into the comma-separated editor input. */
+export function formatProjectMembers(value) {
+  return parseProjectMembers(value).join(", ");
+}
+
+/**
+ * Normalize the item attribution returned by `projects.overview` (or a plain
+ * `projects.get` item list) into the five documented groups. `items_by_kind`
+ * is the primary source; `items` fills gaps and keeps the helper useful for
+ * older daemons that only return raw rows. Unknown kinds, empty ids and
+ * duplicates are dropped without throwing.
+ */
+export function projectItemGroups(overview) {
+  const source = isObject(overview) ? overview : {};
+  const byKind = isObject(source.items_by_kind)
+    ? source.items_by_kind
+    : isObject(source.itemsByKind)
+      ? source.itemsByKind
+      : {};
+  const groups = {
+    task: [],
+    artifact: [],
+    decision: [],
+    thread: [],
+    context_pack: [],
+  };
+  const push = (kind, value) => {
+    if (!Array.isArray(groups[kind])) return;
+    if (typeof value !== "string") return;
+    const id = value.trim();
+    if (!id || groups[kind].includes(id)) return;
+    groups[kind].push(id);
+  };
+  for (const kind of Object.keys(groups)) {
+    const list = Array.isArray(byKind[kind]) ? byKind[kind] : [];
+    for (const id of list) push(kind, id);
+  }
+  const items = Array.isArray(source.items) ? source.items : [];
+  for (const item of items) {
+    if (!isObject(item)) continue;
+    push(String(item.kind ?? "").trim(), item.item_id);
+  }
+  return groups;
+}
+
+/**
+ * Stat-row cells for the project cockpit. Counts come from the same normalized
+ * groups rendered by the sections so a missing overview group can never show a
+ * number that disagrees with its list.
+ */
+export function projectOverviewStats(overview) {
+  const source = isObject(overview) ? overview : {};
+  const groups = projectItemGroups(source);
+  const tasks = Array.isArray(source.tasks) ? source.tasks : [];
+  const taskCount = tasks.filter(
+    (task) => isObject(task) && typeof task.id === "string" && task.id.trim() !== "",
+  ).length;
+  const memories = Array.isArray(source.memories) ? source.memories : [];
+  const memoryCount = memories.filter(
+    (memory) => isObject(memory) && typeof memory.id === "string" && memory.id.trim() !== "",
+  ).length;
+  return [
+    { key: "tasks", label: "Tasks", value: taskCount, hint: "latest loaded" },
+    { key: "artifacts", label: "Deliverables", value: groups.artifact.length, hint: "artifact ids" },
+    { key: "decisions", label: "Decisions", value: groups.decision.length, hint: "approval ids" },
+    { key: "threads", label: "Threads", value: groups.thread.length, hint: "thread ids" },
+    {
+      key: "context_packs",
+      label: "Context packs",
+      value: groups.context_pack.length,
+      hint: "pack ids",
+    },
+    { key: "memories", label: "Project memories", value: memoryCount, hint: "project scope" },
+  ];
+}
+
+/**
+ * Aggregate card values for the project list. The list RPC has no per-project
+ * counts, so this intentionally summarizes only fields already present and
+ * never triggers a per-project overview request (no N+1).
+ */
+export function projectListSummary(items) {
+  const rows = filterProjects(items, "all");
+  let active = 0;
+  let archived = 0;
+  let members = 0;
+  let withDefaults = 0;
+  for (const row of rows) {
+    const status = String(row.status ?? "active").trim().toLowerCase();
+    if (status === "archived") archived += 1;
+    else active += 1;
+    if (Array.isArray(row.members)) {
+      members += row.members.filter(
+        (member) => typeof member === "string" && member.trim() !== "",
+      ).length;
+    }
+    if (projectPolicySummary(row.policy) !== "No defaults") withDefaults += 1;
+  }
+  return { total: rows.length, active, archived, members, withDefaults };
+}
+
 /**
  * Keep only well-formed subscription views matching `state` (`all` keeps
  * everything). Rows without an id are ignored so corrupted responses cannot
