@@ -116,8 +116,14 @@ pub struct PolicyConfig {
 
 impl Default for PolicyConfig {
     fn default() -> Self {
-        Self::from_toml_str(DEFAULT_CONFIG_TOML)
-            .expect("embedded default policy configuration is valid")
+        // The embedded config is covered by tests. If it is ever corrupted,
+        // fail closed to the conservative defaults rather than panicking in a
+        // production binary.
+        Self::from_toml_str(DEFAULT_CONFIG_TOML).unwrap_or_else(|_| Self {
+            version: 1,
+            defaults: PolicyDefaults::default(),
+            rules: Vec::new(),
+        })
     }
 }
 
