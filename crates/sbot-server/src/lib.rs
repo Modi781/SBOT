@@ -2,6 +2,7 @@
 
 pub mod auth;
 mod diagnostics;
+pub mod health;
 mod metrics;
 pub mod outbox;
 pub mod pairing;

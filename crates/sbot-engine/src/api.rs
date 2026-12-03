@@ -114,6 +114,28 @@ pub struct EngineMetricsSnapshot {
     pub queue_depth: u64,
 }
 
+/// Configured model for one gateway role (or `default`).
+///
+/// `model` is a canonical `provider/model` reference when the configured
+/// value resolves, otherwise the raw configuration value. `None` means the
+/// role is not configured.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRoleView {
+    pub role: String,
+    pub model: Option<String>,
+}
+
+/// Outcome of a minimal, bounded model connectivity probe.
+///
+/// The probe never carries credentials: `detail` is redacted and bounded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelProbe {
+    pub ok: bool,
+    pub model: Option<String>,
+    pub latency_ms: u64,
+    pub detail: String,
+}
+
 /// Policy rule and its in-process match count.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PolicyRuleOverview {
@@ -372,6 +394,21 @@ pub trait EngineApi: Send + Sync {
     /// In-process engine counters for the metrics endpoint and diagnostics.
     async fn metrics_snapshot(&self) -> EngineMetricsSnapshot {
         EngineMetricsSnapshot::default()
+    }
+    /// Configured model roles exposed by the health center.
+    ///
+    /// Engines without a gateway return an empty list.
+    fn model_roles(&self) -> Vec<ModelRoleView> {
+        Vec::new()
+    }
+    /// Run a minimal model completion to verify provider connectivity.
+    ///
+    /// Implementations must bound the probe (timeout) and redact errors. The
+    /// default reports that the engine does not support probes.
+    async fn test_model(&self) -> Result<ModelProbe, EngineError> {
+        Err(EngineError::Invalid(
+            "model probe is not supported by this engine".to_owned(),
+        ))
     }
     /// Explain what a task did: durable, redacted steps and totals.
     async fn task_trace(&self, task_id: TaskId) -> Result<crate::trace::TaskTrace, EngineError> {

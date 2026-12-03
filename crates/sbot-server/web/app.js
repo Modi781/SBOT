@@ -23,6 +23,7 @@ import {
   formatTimestamp,
   groupNotifications,
   groupReportCitations,
+  healthStatusView,
   isQueueableRpc,
   isTerminalTaskState,
   memoryVersionSummary,
@@ -58,6 +59,7 @@ const NAV_ITEMS = [
   { key: "memory", label: "Memory", glyph: "Mm", href: "#/memory" },
   { key: "devices", label: "Devices", glyph: "Dv", href: "#/devices" },
   { key: "watchdog", label: "Watchdog", glyph: "Wd", href: "#/watchdog" },
+  { key: "health", label: "Health", glyph: "Hl", href: "#/health" },
   { key: "settings", label: "Settings", glyph: "St", href: "#/settings" },
 ];
 
@@ -162,6 +164,8 @@ let state = {
   watchdog: null,
   serverInfo: null,
   privacy: null,
+  health: null,
+  healthProbes: {},
   onboarding: null,
   onboardingStartRequested: false,
   welcomeChecked: false,
@@ -893,6 +897,7 @@ function parseRoute() {
   if (head === "memory") return { name: "memory", id: null, query };
   if (head === "devices") return { name: "devices", id: null, query };
   if (head === "watchdog") return { name: "watchdog", id: null, query };
+  if (head === "health") return { name: "health", id: null, query };
   if (head === "settings") return { name: "settings", id: null, query };
   if (head === "welcome") return { name: "welcome", id: null, query };
   return { name: "inbox", id: null, query };
@@ -1480,6 +1485,9 @@ function renderCurrentScreen() {
       break;
     case "watchdog":
       nodes = renderWatchdogScreen();
+      break;
+    case "health":
+      nodes = renderHealthScreen();
       break;
     case "settings":
       nodes = renderSettingsScreen();
@@ -5163,6 +5171,381 @@ async function pollPairing() {
 
 /* ------------------------------------------------------------- watchdog */
 
+function renderHealthScreen() {
+  const nodes = [
+    screenHead(
+      "Operations",
+      "Health",
+      "Server, model, channels, devices, watchdog, storage and pairing status.",
+      [
+        button("Refresh", () => loadRoute({ quiet: true, forceRender: true }), {
+          size: "sm",
+          title: "Reload the health snapshot and recent watchdog alerts",
+        }),
+      ],
+    ),
+  ];
+  nodes.push(...screenAlerts());
+  if (loadingOrError(nodes, Boolean(state.health))) return nodes;
+  if (!state.health) {
+    nodes.push(
+      emptyBlock(
+        "Health unavailable",
+        "No health snapshot was returned by the daemon.",
+        [button("Retry", () => loadRoute({ quiet: false, forceRender: true }))],
+      ),
+    );
+    return nodes;
+  }
+
+  const view = healthStatusView(state.health);
+
+  if (view.warnings.length) {
+    nodes.push(
+      el("div", {
+        class: "demo-warning",
+        role: "status",
+        text: `Some checks are unavailable: ${view.warnings.join(", ")}.`,
+      }),
+    );
+  }
+
+  const statusSection = el("section", { class: "settings-section" });
+  statusSection.append(el("h2", { class: "settings-title", text: "Status" }));
+  statusSection.append(
+    el(
+      "div",
+      { class: "kv-grid" },
+      kv("Uptime", view.uptimeLabel),
+      kv("Version", view.version),
+      kv("TLS", view.tlsLabel),
+      kv("Tunnel", view.tunnelLabel),
+      kv("Model", view.modelLabel),
+      kv("Generated", view.generatedAt ? formatRelativeTime(view.generatedAt) : "—"),
+    ),
+  );
+  nodes.push(statusSection);
+
+  const providersSection = el("section", { class: "settings-section" });
+  providersSection.append(el("h2", { class: "settings-title", text: "Model providers" }));
+  if (!view.providers.length) {
+    providersSection.append(
+      el("div", { class: "small-note", text: "No model roles were reported by the engine." }),
+    );
+  } else {
+    providersSection.append(
+      el(
+        "div",
+        { class: "table-wrap" },
+        el(
+          "table",
+          { class: "data-table" },
+          el(
+            "thead",
+            {},
+            el("tr", {}, el("th", { scope: "col", text: "Role" }), el("th", { scope: "col", text: "Model" })),
+          ),
+          el(
+            "tbody",
+            {},
+            ...view.providers.map((provider) =>
+              el(
+                "tr",
+                {},
+                el("td", {}, badge(provider.role, "mono")),
+                el("td", { class: "mono", text: provider.model }),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+  providersSection.append(
+    el(
+      "div",
+      { class: "card-actions mt-2" },
+      button("Test model", () => runHealthProbe("model"), {
+        size: "sm",
+        disabled: state.healthProbes.model?.loading === true,
+        title: "Send one tiny completion with the worker model (may cost tokens)",
+      }),
+      healthProbeBlock("model"),
+    ),
+  );
+  nodes.push(providersSection);
+
+  const channelsSection = el("section", { class: "settings-section" });
+  channelsSection.append(el("h2", { class: "settings-title", text: "Channels" }));
+  channelsSection.append(
+    el("div", {
+      class: "small-note",
+      text: `${view.channels.length} channel${view.channels.length === 1 ? "" : "s"} configured. Channel probes check configuration only; they never send a message.`,
+    }),
+  );
+  if (!view.channels.length) {
+    channelsSection.append(el("div", { class: "small-note mt-2", text: "No channels in this workspace." }));
+  } else {
+    channelsSection.append(
+      el(
+        "div",
+        { class: "stack mt-2" },
+        ...view.channels.map((channel) => {
+          const target = `channel:${channel.id}`;
+          return el(
+            "div",
+            { class: "card" },
+            el(
+              "div",
+              { class: "row" },
+              badge(channel.kind, "mono"),
+              el("span", { class: "spacer" }),
+              badge(channel.status, channel.enabled ? "badge-ok" : "badge-danger"),
+            ),
+            el("div", { class: "card-title mt-2", text: channel.name }),
+            el("div", { class: "small-note mono mt-1", text: channel.id }),
+            el(
+              "div",
+              { class: "card-actions mt-2" },
+              button("Probe", () => runHealthProbe(target), {
+                size: "sm",
+                variant: "quiet",
+                disabled: state.healthProbes[target]?.loading === true,
+                title: "Check channel configuration without sending anything",
+              }),
+            ),
+            healthProbeBlock(target),
+          );
+        }),
+      ),
+    );
+  }
+  nodes.push(channelsSection);
+
+  const devicesSection = el("section", { class: "settings-section" });
+  devicesSection.append(el("h2", { class: "settings-title", text: "Devices" }));
+  devicesSection.append(
+    el(
+      "div",
+      { class: "kv-grid" },
+      kv("Total", String(view.deviceCounts.total)),
+      kv("Online", String(view.deviceCounts.online)),
+      kv("Offline", String(view.deviceCounts.offline)),
+      kv("Stale", String(view.deviceCounts.stale)),
+      kv("Revoked", String(view.deviceCounts.revoked)),
+    ),
+  );
+  devicesSection.append(
+    el("div", {
+      class: "small-note mt-2",
+      text: `Stale means marked online with no heartbeat for more than ${view.staleAfterSecs}s. Listing the first ${view.deviceItems.length} of ${view.deviceCounts.total}.`,
+    }),
+  );
+  if (!view.deviceItems.length) {
+    devicesSection.append(el("div", { class: "small-note mt-2", text: "No devices registered." }));
+  } else {
+    devicesSection.append(
+      el(
+        "div",
+        { class: "stack mt-2" },
+        ...view.deviceItems.map((device) => {
+          const target = `device:${device.id}`;
+          const statusClass =
+            device.status === "online" ? "badge-ok" : device.status === "revoked" ? "badge-danger" : "";
+          return el(
+            "div",
+            { class: "card" },
+            el(
+              "div",
+              { class: "row" },
+              badge(device.status, statusClass),
+              el("span", { class: "spacer" }),
+              el("span", {
+                class: "muted",
+                text: device.lastSeenAt ? formatRelativeTime(device.lastSeenAt) : "never seen",
+              }),
+            ),
+            el("div", { class: "card-title mt-2", text: device.name }),
+            el("div", { class: "small-note mono mt-1", text: device.id }),
+            el("div", { class: "chips mt-2" }, ...device.capabilities.map((capability) =>
+              el("span", { class: "chip", text: capability }),
+            )),
+            el(
+              "div",
+              { class: "card-actions mt-2" },
+              button("Probe", () => runHealthProbe(target), {
+                size: "sm",
+                variant: "quiet",
+                disabled: state.healthProbes[target]?.loading === true,
+                title: "Check device liveness and heartbeat age",
+              }),
+            ),
+            healthProbeBlock(target),
+          );
+        }),
+      ),
+    );
+  }
+  nodes.push(devicesSection);
+
+  const watchdogSection = el("section", { class: "settings-section" });
+  watchdogSection.append(el("h2", { class: "settings-title", text: "Watchdog" }));
+  watchdogSection.append(
+    el(
+      "div",
+      { class: "kv-grid" },
+      kv("Running", view.watchdogLabel),
+      kv("Last tick", view.watchdogLastTick ? formatRelativeTime(view.watchdogLastTick) : "—"),
+      kv("Active runs", String(view.activeRuns)),
+      kv("Alerts", String(view.alertCount)),
+    ),
+  );
+  const alerts = Array.isArray(state.watchdog?.alerts) ? state.watchdog.alerts : [];
+  watchdogSection.append(
+    el(
+      "div",
+      { class: "card-actions mt-2" },
+      button("Open Watchdog", () => navigate("#/watchdog"), { size: "sm", variant: "quiet" }),
+    ),
+  );
+  if (!state.watchdog) {
+    watchdogSection.append(
+      el("div", { class: "small-note mt-2", text: "Alert details are unavailable; counts came from the health snapshot." }),
+    );
+  } else if (!alerts.length) {
+    watchdogSection.append(el("div", { class: "small-note mt-2", text: "No watchdog alerts." }));
+  } else {
+    watchdogSection.append(
+      el(
+        "div",
+        { class: "stack mt-2", role: "list" },
+        ...alerts
+          .slice()
+          .reverse()
+          .slice(0, 10)
+          .map((alert) => renderWatchdogAlertCard(alert)),
+      ),
+    );
+    watchdogSection.append(
+      el("div", {
+        class: "small-note mt-2",
+        text: "Use Diagnose on an alert to explain why its task is stuck, failed or waiting.",
+      }),
+    );
+  }
+  nodes.push(watchdogSection);
+
+  const storageSection = el("section", { class: "settings-section" });
+  storageSection.append(el("h2", { class: "settings-title", text: "Storage" }));
+  storageSection.append(
+    el(
+      "div",
+      { class: "kv-grid" },
+      kv("Integrity", view.storageLabel),
+      kv("Foreign key violations", String(view.foreignKeyViolations)),
+      kv("Database size", view.dbBytesLabel),
+      kv("Data directory", view.dataDir),
+      kv("Workspace root", view.workspaceRoot),
+    ),
+  );
+  storageSection.append(
+    el(
+      "div",
+      { class: "card-actions mt-2" },
+      button("Check storage", () => runHealthProbe("storage"), {
+        size: "sm",
+        variant: "quiet",
+        disabled: state.healthProbes.storage?.loading === true,
+        title: "Run PRAGMA quick_check and foreign key validation",
+      }),
+      healthProbeBlock("storage"),
+    ),
+  );
+  nodes.push(storageSection);
+
+  const tunnelSection = el("section", { class: "settings-section" });
+  tunnelSection.append(el("h2", { class: "settings-title", text: "Tunnel" }));
+  tunnelSection.append(
+    el(
+      "div",
+      { class: "kv-grid" },
+      kv("Mode", view.tunnelLabel),
+      kv("Demo only", view.tunnelDemo ? "yes" : "no"),
+      kv("Endpoint", view.tunnelLabel === "off" ? "off" : "run Test tunnel"),
+    ),
+  );
+  if (view.tunnelDemo) {
+    tunnelSection.append(
+      el("div", {
+        class: "demo-warning",
+        text: "Quick Tunnel is demo-only: random URL, no SLA, no uptime guarantee. Use a Named Tunnel for everyday remote access.",
+      }),
+    );
+  }
+  tunnelSection.append(
+    el(
+      "div",
+      { class: "card-actions mt-2" },
+      button("Test tunnel", () => runHealthProbe("tunnel"), {
+        size: "sm",
+        disabled: state.healthProbes.tunnel?.loading === true,
+        title: "Check the selected tunnel mode and public endpoint",
+      }),
+      healthProbeBlock("tunnel"),
+    ),
+  );
+  nodes.push(tunnelSection);
+
+  const pairingSection = el("section", { class: "settings-section" });
+  pairingSection.append(el("h2", { class: "settings-title", text: "Pairing" }));
+  pairingSection.append(
+    el(
+      "div",
+      { class: "kv-grid" },
+      kv("Your role", view.pairingRole),
+      kv("Controller", view.pairingController),
+      kv("Viewers", String(view.pairingViewers)),
+      kv("Controller stale", view.pairingStale ? "yes" : "no"),
+    ),
+  );
+  nodes.push(pairingSection);
+
+  return nodes;
+}
+
+async function runHealthProbe(target) {
+  state.healthProbes[target] = { loading: true };
+  renderAll({ force: true });
+  try {
+    const result = await client.rpc("health.test", { target });
+    state.healthProbes[target] = result;
+  } catch (error) {
+    const info = extractInfo(error);
+    if (info.authRequired) {
+      handleAuthLost(info);
+      return;
+    }
+    state.healthProbes[target] = { ok: false, detail: info.message || "Probe failed." };
+  }
+  renderAll({ force: true });
+}
+
+function healthProbeBlock(target) {
+  const probe = state.healthProbes[target];
+  if (!probe) return null;
+  if (probe.loading === true) {
+    return el("div", { class: "small-note mt-2", role: "status", text: "Probing…" });
+  }
+  const ok = probe.ok === true;
+  const latency = Number.isFinite(Number(probe.latency_ms)) ? ` · ${Number(probe.latency_ms)} ms` : "";
+  return el(
+    "div",
+    { class: `inline-status mt-2${ok ? "" : " is-error"}`, role: "status" },
+    badge(ok ? "ok" : "failed", ok ? "badge-ok" : "badge-danger"),
+    el("span", { text: `${probe.detail || (ok ? "ok" : "failed")}${latency}` }),
+  );
+}
+
 function renderWatchdogScreen() {
   const nodes = [
     screenHead("Operations", "Watchdog", "Health, alerts, interventions and thresholds.", [
@@ -6623,6 +7006,9 @@ function resetSessionData() {
   state.costs = null;
   state.watchdog = null;
   state.serverInfo = null;
+  state.privacy = null;
+  state.health = null;
+  state.healthProbes = {};
   state.onboarding = null;
   state.onboardingStartRequested = false;
   state.welcomeChecked = false;
@@ -6917,6 +7303,9 @@ async function loadForRoute(route) {
     case "watchdog":
       await loadWatchdog();
       break;
+    case "health":
+      await loadHealth();
+      break;
     case "settings":
       await loadSettings();
       break;
@@ -7192,6 +7581,25 @@ async function loadWatchdog() {
     errors.watchdog = info.message;
   }
   state.settingsErrors = errors;
+}
+
+async function loadHealth() {
+  requireWorkspace();
+  const [healthResult, watchdogResult] = await Promise.allSettled([
+    client.rpc("health.status", { workspace_id: state.workspaceId }),
+    client.rpc("watchdog.status", {}),
+  ]);
+  if (healthResult.status === "rejected") throw healthResult.reason;
+  state.health = healthResult.value;
+  if (watchdogResult.status === "fulfilled") {
+    state.watchdog = watchdogResult.value;
+  } else {
+    const info = extractInfo(watchdogResult.reason);
+    if (info.authRequired) throw watchdogResult.reason;
+    // The health snapshot still carries watchdog counts; alert details are
+    // simply unavailable on this load.
+    state.watchdog = null;
+  }
 }
 
 async function mapLimit(items, limit, worker) {

@@ -123,6 +123,10 @@ pub const WATCHDOG_STATUS: &str = "watchdog.status";
 pub const WATCHDOG_DIAGNOSE: &str = "watchdog.diagnose";
 pub const SERVER_HEALTH: &str = "server.health";
 pub const SERVER_INFO: &str = "server.info";
+/// Aggregated control-plane health center snapshot.
+pub const HEALTH_STATUS: &str = "health.status";
+/// Bounded connectivity/configuration probe for one health target.
+pub const HEALTH_TEST: &str = "health.test";
 /// Local-only: write a redacted diagnostics bundle JSON file.
 pub const DIAGNOSTICS_EXPORT: &str = "diagnostics.export";
 /// Read the local-first privacy/compliance posture.

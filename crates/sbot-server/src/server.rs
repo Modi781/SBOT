@@ -79,6 +79,11 @@ pub struct ServerConfig {
     pub local_token: String,
     pub allow_loopback_without_token: bool,
     pub workspace_root: PathBuf,
+    /// Daemon data directory. Used by the health center for diagnostics.
+    pub data_dir: Option<PathBuf>,
+    /// Actual SQLite database path reported by the daemon. The health center
+    /// stats this path directly instead of assuming a filename.
+    pub database_path: Option<PathBuf>,
     pub model_name: Option<String>,
     pub tls: Option<TlsSettings>,
     pub public_endpoint: Option<String>,
@@ -97,6 +102,8 @@ impl ServerConfig {
             local_token: local_token.into(),
             allow_loopback_without_token: false,
             workspace_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            data_dir: None,
+            database_path: None,
             model_name: None,
             tls: None,
             public_endpoint: None,
@@ -115,6 +122,11 @@ pub struct ServerState {
     pub authorizer: Arc<Authorizer>,
     pub attention: AttentionConfig,
     pub model_name: Option<String>,
+    pub workspace_root: PathBuf,
+    /// Daemon data directory when known; used by the health center.
+    pub data_dir: Option<PathBuf>,
+    /// Actual SQLite database path when known; zero-filename assumptions.
+    pub database_path: Option<PathBuf>,
     pub tls: bool,
     pub bind: SocketAddr,
     pub public_endpoint: Option<String>,
@@ -143,6 +155,9 @@ impl ServerState {
             authorizer,
             attention,
             model_name: None,
+            workspace_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            data_dir: None,
+            database_path: None,
             tls: false,
             bind: SocketAddr::from(([127, 0, 0, 1], 8787)),
             public_endpoint: None,
@@ -174,6 +189,9 @@ impl ServerState {
             )),
             attention: config.attention.clone(),
             model_name: config.model_name.clone(),
+            workspace_root: config.workspace_root.clone(),
+            data_dir: config.data_dir.clone(),
+            database_path: config.database_path.clone(),
             tls: config.tls.is_some(),
             bind: config.bind,
             public_endpoint: config.public_endpoint.clone(),
@@ -192,6 +210,16 @@ impl ServerState {
 
     pub fn with_model_name(mut self, model_name: Option<String>) -> Self {
         self.model_name = model_name;
+        self
+    }
+
+    pub fn with_data_dir(mut self, data_dir: Option<PathBuf>) -> Self {
+        self.data_dir = data_dir;
+        self
+    }
+
+    pub fn with_database_path(mut self, database_path: Option<PathBuf>) -> Self {
+        self.database_path = database_path;
         self
     }
 
@@ -218,6 +246,9 @@ impl ServerState {
         self.tunnel_demo_only = config.tunnel_demo_only;
         self.tls = config.tls.is_some();
         self.model_name = config.model_name.clone();
+        self.workspace_root = config.workspace_root.clone();
+        self.data_dir = config.data_dir.clone();
+        self.database_path = config.database_path.clone();
         self.attention = config.attention.clone();
         self.started_at = config.started_at;
     }

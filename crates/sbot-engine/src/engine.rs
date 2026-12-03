@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, MutexGuard, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -41,8 +41,9 @@ use sbot_watchdog::{RunObservation, Watchdog, WatchdogAction, WatchdogConfig};
 
 use crate::api::{
     ApprovalOutcome, CreateTaskRequest, CreatedTask, EngineApi, EngineError, EngineMetricsSnapshot,
-    InboundEvent, InboundOutcome, SecondCode, SourceTrust, StopAllFailure, TaskDetail,
-    TaskStopAllOutcome, UndoOutcome, WatchdogSnapshot, default_trust_for_source,
+    InboundEvent, InboundOutcome, ModelProbe, ModelRoleView, SecondCode, SourceTrust,
+    StopAllFailure, TaskDetail, TaskStopAllOutcome, UndoOutcome, WatchdogSnapshot,
+    default_trust_for_source,
 };
 use crate::attention::{AttentionConfig, AttentionGate, DeliveryDecision, InterruptionRequest};
 use crate::credentials::{
@@ -810,6 +811,90 @@ impl Engine {
             .resolve(value)
             .map(|resolved| resolved.reference())
             .unwrap_or_else(|_| value.to_owned())
+    }
+
+    /// Configured model per gateway role, including the effective worker model.
+    fn model_role_views(&self) -> Vec<ModelRoleView> {
+        let mut roles = Vec::with_capacity(Role::ALL.len() + 1);
+        roles.push(ModelRoleView {
+            role: "default".to_owned(),
+            model: self
+                .deps
+                .gateway
+                .default_model()
+                .map(|value| self.canonical_model(value)),
+        });
+        for role in Role::ALL {
+            let model = if role == Role::Worker {
+                self.default_run_model()
+            } else {
+                self.deps
+                    .gateway
+                    .role_model(role)
+                    .map(|value| self.canonical_model(value))
+            };
+            roles.push(ModelRoleView {
+                role: role.as_str().to_owned(),
+                model,
+            });
+        }
+        roles
+    }
+
+    /// Bounded, redacted connectivity probe against the effective worker model.
+    async fn probe_worker_model(&self) -> Result<ModelProbe, EngineError> {
+        let Some(model) = self.default_run_model() else {
+            return Ok(ModelProbe {
+                ok: false,
+                model: None,
+                latency_ms: 0,
+                detail: "no model configured: set worker_model or configure a worker role"
+                    .to_owned(),
+            });
+        };
+        let request =
+            CompletionRequest::new(vec![ChatMessage::user("Reply with the single word OK.")])
+                .with_temperature(0.0)
+                .with_max_tokens(8);
+        let started = Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.deps.gateway.complete(&model, request),
+        )
+        .await;
+        let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        match outcome {
+            Ok(Ok(completion)) => {
+                let reply = completion.text.trim();
+                Ok(ModelProbe {
+                    ok: true,
+                    model: Some(model),
+                    latency_ms,
+                    detail: if reply.is_empty() {
+                        "model replied with no text".to_owned()
+                    } else {
+                        format!("reply: {}", truncate_chars(reply, 40))
+                    },
+                })
+            }
+            Ok(Err(error)) => Ok(ModelProbe {
+                ok: false,
+                model: Some(model),
+                latency_ms,
+                detail: format!(
+                    "{}: {}",
+                    error.code(),
+                    truncate_chars(&redact_secrets(&error.to_string(), &[]), 200)
+                ),
+            }),
+            Err(_) => Ok(ModelProbe {
+                ok: false,
+                model: Some(model),
+                latency_ms,
+                detail: "probe timed out after 5s".to_owned(),
+            }),
+        }
     }
 
     async fn resolve_workspace(
@@ -4028,6 +4113,14 @@ impl EngineApi for Engine {
 
     async fn metrics_snapshot(&self) -> EngineMetricsSnapshot {
         Engine::metrics_snapshot(self).await
+    }
+
+    fn model_roles(&self) -> Vec<ModelRoleView> {
+        self.model_role_views()
+    }
+
+    async fn test_model(&self) -> Result<ModelProbe, EngineError> {
+        self.probe_worker_model().await
     }
 
     async fn task_trace(&self, task_id: TaskId) -> Result<crate::trace::TaskTrace, EngineError> {

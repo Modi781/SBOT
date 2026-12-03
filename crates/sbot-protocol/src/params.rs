@@ -1163,6 +1163,187 @@ pub struct ServerInfoResult {
     pub tunnel_demo_only: bool,
 }
 
+/// Parameters for the read-only `health.status` method.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthStatusParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+}
+
+/// Immutable listener/process facts in a health snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthServerView {
+    pub uptime_secs: u64,
+    pub version: String,
+    pub tls: bool,
+    /// Selected tunnel mode: `"off"`, `"quick"` or `"named"`.
+    pub tunnel_mode: Option<String>,
+    pub tunnel_demo_only: bool,
+    pub model_name: Option<String>,
+}
+
+/// One channel entry. Channel configuration (and therefore secrets) is never
+/// serialized; only the id, kind, display name and enabled state are exposed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthChannelView {
+    pub id: sbot_domain::ChannelId,
+    pub kind: String,
+    pub name: Option<String>,
+    pub enabled: bool,
+    pub status: String,
+}
+
+/// One device entry used by the health center short list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthDeviceView {
+    pub id: sbot_domain::DeviceId,
+    pub name: String,
+    pub status: String,
+    pub last_seen_at: Option<DateTime<Utc>>,
+    pub capabilities: Vec<String>,
+}
+
+/// Device counts plus a bounded short list.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthDeviceSummary {
+    pub total: usize,
+    pub online: usize,
+    pub offline: usize,
+    pub stale: usize,
+    pub revoked: usize,
+    pub devices: Vec<HealthDeviceView>,
+}
+
+/// Watchdog liveness and alert count (alert bodies stay on `watchdog.status`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthWatchdogView {
+    pub running: bool,
+    pub last_tick_at: Option<DateTime<Utc>>,
+    pub active_runs: usize,
+    pub alerts: usize,
+}
+
+/// One fixed latency histogram bucket in a health snapshot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthLatencyBucket {
+    pub le_ms: u64,
+    pub count: u64,
+}
+
+/// Protocol-owned copy of an engine latency histogram snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthLatencyView {
+    #[serde(default)]
+    pub buckets: Vec<HealthLatencyBucket>,
+    #[serde(default)]
+    pub sum_ms: u64,
+    #[serde(default)]
+    pub count: u64,
+}
+
+/// Protocol-owned copy of the engine counters exposed by the health center.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthMetricsView {
+    pub runs_started: u64,
+    pub runs_completed: u64,
+    pub runs_failed: u64,
+    pub runs_cancelled: u64,
+    pub tool_calls: u64,
+    pub model_errors: u64,
+    pub approvals_requested: u64,
+    pub approvals_approved: u64,
+    pub approvals_rejected: u64,
+    pub tokens_input: u64,
+    pub tokens_output: u64,
+    pub cost_micros: u64,
+    pub queue_depth: u64,
+    #[serde(default)]
+    pub run_latency: HealthLatencyView,
+    #[serde(default)]
+    pub tool_latency: HealthLatencyView,
+    #[serde(default)]
+    pub model_latency: HealthLatencyView,
+}
+
+/// One configured model role in the health snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthModelRole {
+    pub role: String,
+    pub model: Option<String>,
+}
+
+/// Protocol-owned copy of a model connectivity probe result.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthModelProbe {
+    pub ok: bool,
+    pub model: Option<String>,
+    pub latency_ms: u64,
+    pub detail: String,
+}
+
+/// Local store integrity and sizing facts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthStorageView {
+    pub integrity_ok: bool,
+    pub foreign_key_violations: usize,
+    /// Database file size when the daemon reports the actual database path.
+    pub db_bytes: Option<u64>,
+    pub data_dir: Option<String>,
+    pub workspace_root: String,
+}
+
+/// Controller/viewer summary from the pairing manager.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthPairingController {
+    pub client_id: String,
+    pub name: String,
+    pub since: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthPairingView {
+    pub role: String,
+    pub controller: Option<HealthPairingController>,
+    pub viewers: usize,
+    pub stale: bool,
+}
+
+/// Aggregated health-center snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HealthStatusResult {
+    pub generated_at: DateTime<Utc>,
+    pub server: HealthServerView,
+    /// Configured gateway roles and their effective model references.
+    pub providers: Vec<HealthModelRole>,
+    pub channels: Vec<HealthChannelView>,
+    pub devices: HealthDeviceSummary,
+    pub watchdog: HealthWatchdogView,
+    pub metrics: HealthMetricsView,
+    pub storage: HealthStorageView,
+    pub pairing: HealthPairingView,
+    /// Stable, non-secret notices about subsystems that could not be read.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Parameters for `health.test`.
+///
+/// `target` is `model`, `channel:<id>`, `device:<id>`, `tunnel` or `storage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthTestParams {
+    pub target: String,
+}
+
+/// Bounded probe result. Probe failures are reported as `ok: false` with a
+/// redacted `detail`; they are not JSON-RPC errors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthTestResult {
+    pub target: String,
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub detail: String,
+}
+
 /// Parameters for the local-only `diagnostics.export` method.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnosticsExportParams {

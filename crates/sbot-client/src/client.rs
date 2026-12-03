@@ -764,6 +764,23 @@ impl SbotClient {
             .await
     }
 
+    /// `health.status` (local or paired `task.read`).
+    pub async fn health_status(
+        &self,
+        params: HealthStatusParams,
+    ) -> Result<HealthStatusResult, ClientError> {
+        self.call(methods::HEALTH_STATUS, &params).await
+    }
+
+    /// `health.test` (local or paired `task.read`; `model` also needs
+    /// `task.write` and the controller role).
+    pub async fn health_test(
+        &self,
+        params: HealthTestParams,
+    ) -> Result<HealthTestResult, ClientError> {
+        self.call(methods::HEALTH_TEST, &params).await
+    }
+
     /// `audit.list` (local or paired `task.read`).
     pub async fn audit_list(
         &self,

@@ -1057,6 +1057,21 @@ export function diagnosticsConfirmOptions() {
   };
 }
 
+/** Human-readable byte count for storage health facts. */
+export function formatBytes(value) {
+  const n = asNumber(value);
+  if (n === null || n < 0) return "—";
+  if (n < 1024) return `${Math.round(n)} B`;
+  const units = ["KiB", "MiB", "GiB", "TiB"];
+  let size = n / 1024;
+  let unit = 0;
+  while (size >= 1024 && unit < units.length - 1) {
+    size /= 1024;
+    unit += 1;
+  }
+  return `${size.toFixed(size < 10 ? 1 : 0)} ${units[unit]}`;
+}
+
 const DEFAULT_MODEL_DATA_POLICY =
   "Only task input, selected context/memory and tool results needed for a run are sent to the configured model provider; no background file uploads.";
 
@@ -1094,5 +1109,82 @@ export function privacyStatusView(status) {
     modelDataPolicy: asString(source.model_data_policy) || DEFAULT_MODEL_DATA_POLICY,
     exportTargets: asList(source.export_targets),
     deleteTargets: asList(source.delete_targets),
+  };
+}
+
+const DEFAULT_DEVICE_STALE_SECS = 90;
+
+/** Normalize `health.status` into labels the Health screen can render. */
+export function healthStatusView(status) {
+  const source = status && typeof status === "object" ? status : {};
+  const server = source.server && typeof source.server === "object" ? source.server : {};
+  const devices = source.devices && typeof source.devices === "object" ? source.devices : {};
+  const watchdog = source.watchdog && typeof source.watchdog === "object" ? source.watchdog : {};
+  const storage = source.storage && typeof source.storage === "object" ? source.storage : {};
+  const pairing = source.pairing && typeof source.pairing === "object" ? source.pairing : {};
+  const count = (value) => {
+    const n = asNumber(value);
+    return n === null ? 0 : Math.max(0, Math.trunc(n));
+  };
+  const list = (value) => (Array.isArray(value) ? value : []);
+  const uptimeSecs = count(server.uptime_secs);
+  const tunnelMode = asString(server.tunnel_mode) || "off";
+  const tunnelDemo = server.tunnel_demo_only === true || tunnelMode === "quick";
+  const controller =
+    pairing.controller && typeof pairing.controller === "object" ? pairing.controller : null;
+  const controllerName = controller ? asString(controller.name) || "controller" : "local";
+  const deviceCounts = {
+    total: count(devices.total),
+    online: count(devices.online),
+    offline: count(devices.offline),
+    stale: count(devices.stale),
+    revoked: count(devices.revoked),
+  };
+  return {
+    generatedAt: asString(source.generated_at) || null,
+    uptimeLabel: formatDuration(uptimeSecs * 1000),
+    version: asString(server.version) || "—",
+    tlsLabel: server.tls === true ? "enabled" : "disabled",
+    tunnelLabel: `${tunnelMode}${tunnelDemo ? " (demo-only)" : ""}`,
+    tunnelDemo,
+    modelLabel: asString(server.model_name) || "not configured",
+    providers: list(source.providers).map((role) => ({
+      role: String(role?.role || "unknown"),
+      model: asString(role?.model) || "not configured",
+    })),
+    channels: list(source.channels).map((channel) => ({
+      id: String(channel?.id || ""),
+      kind: String(channel?.kind || "unknown"),
+      name: asString(channel?.name) || String(channel?.kind || "channel"),
+      enabled: channel?.enabled === true,
+      status: String(channel?.status || (channel?.enabled === true ? "enabled" : "disabled")),
+    })),
+    deviceCounts,
+    deviceSummary: `${deviceCounts.total} total · ${deviceCounts.online} online · ${deviceCounts.offline} offline · ${deviceCounts.stale} stale`,
+    deviceItems: list(devices.devices).map((device) => ({
+      id: String(device?.id || ""),
+      name: asString(device?.name) || "device",
+      status: String(device?.status || "unknown"),
+      lastSeenAt: asString(device?.last_seen_at) || null,
+      capabilities: list(device?.capabilities).map((capability) => String(capability)),
+    })),
+    staleAfterSecs: DEFAULT_DEVICE_STALE_SECS,
+    watchdogRunning: watchdog.running === true,
+    watchdogLabel: watchdog.running === true ? "running" : "stopped",
+    watchdogLastTick: asString(watchdog.last_tick_at) || null,
+    activeRuns: count(watchdog.active_runs),
+    alertCount: count(watchdog.alerts),
+    storageOk: storage.integrity_ok === true,
+    storageLabel: storage.integrity_ok === true ? "ok" : "needs attention",
+    foreignKeyViolations: count(storage.foreign_key_violations),
+    dbBytes: asNumber(storage.db_bytes),
+    dbBytesLabel: formatBytes(storage.db_bytes),
+    dataDir: asString(storage.data_dir) || "—",
+    workspaceRoot: asString(storage.workspace_root) || "—",
+    pairingRole: String(pairing.role || "unknown"),
+    pairingController: controllerName,
+    pairingViewers: count(pairing.viewers),
+    pairingStale: pairing.stale === true,
+    warnings: list(source.warnings).map((warning) => String(warning)),
   };
 }

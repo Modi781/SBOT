@@ -2776,3 +2776,48 @@ async fn model_extraction_falls_back_to_rule_based_on_invalid_json() {
     let expected_ref = task.id.to_string();
     assert_eq!(candidate.source_ref.as_deref(), Some(expected_ref.as_str()));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_model_probes_the_worker_model() {
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::TextDelta("OK".to_owned()),
+        CompletionEvent::Done,
+    ]]));
+    let harness = build_harness(provider.clone(), "mock").await;
+
+    let probe = harness.engine.test_model().await.expect("model probe");
+    assert!(probe.ok, "probe failed: {}", probe.detail);
+    assert_eq!(probe.model.as_deref(), Some("mock/test"));
+    assert!(probe.latency_ms < 5_000, "probe must be bounded");
+    assert!(
+        probe.detail.contains("OK"),
+        "detail should echo the tiny reply: {}",
+        probe.detail
+    );
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1, "exactly one probe request");
+    assert_eq!(requests[0].max_tokens, Some(8));
+    assert!(
+        requests[0]
+            .messages
+            .iter()
+            .any(|message| message.content.as_deref() == Some("Reply with the single word OK.")),
+        "probe must send only the tiny connectivity prompt"
+    );
+
+    for marker in ["sk-", "Bearer ", "token=", "password="] {
+        assert!(
+            !probe.detail.contains(marker),
+            "probe detail leaked {marker}: {}",
+            probe.detail
+        );
+    }
+
+    let roles = harness.engine.model_roles();
+    let worker = roles
+        .iter()
+        .find(|role| role.role == "worker")
+        .expect("worker role");
+    assert_eq!(worker.model.as_deref(), Some("mock/test"));
+}

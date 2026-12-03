@@ -232,7 +232,9 @@ fn required_capability(method: &str) -> Option<&'static str> {
         | methods::SYNC_STATUS
         | methods::WATCHDOG_STATUS
         | methods::WATCHDOG_DIAGNOSE
-        | methods::PRIVACY_STATUS => Some("task.read"),
+        | methods::PRIVACY_STATUS
+        | methods::HEALTH_STATUS
+        | methods::HEALTH_TEST => Some("task.read"),
         methods::TASK_CREATE
         | methods::TASK_SEND
         | methods::TASK_PAUSE
@@ -2187,6 +2189,30 @@ async fn handle(
                 tunnel_mode: state.tunnel_mode.clone(),
                 tunnel_demo_only: state.tunnel_demo_only,
             })
+        }
+        methods::HEALTH_STATUS => {
+            let params: HealthStatusParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            encode(crate::health::status(state, workspace_id, context.role_label()).await)
+        }
+        methods::HEALTH_TEST => {
+            let params: HealthTestParams = parse_params(request)?;
+            let target = params.target.trim();
+            // A model probe performs a real completion and may cost tokens.
+            // Channel/device/tunnel/storage probes are read-only.
+            if target == "model" {
+                require(context, "task.write")?;
+                if !context.is_controller() {
+                    return Err(not_controller());
+                }
+            }
+            let workspace_id = resolve_workspace(state, context.workspace_id).await?;
+            match crate::health::probe(state, workspace_id, target).await {
+                Ok(result) => encode(result),
+                Err(crate::health::InvalidTarget) => {
+                    Err(RpcError::new(app_codes::BAD_PARAMS, "invalid_target"))
+                }
+            }
         }
         _ => Err(RpcError::new(
             METHOD_NOT_FOUND,

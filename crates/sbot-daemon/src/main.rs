@@ -242,6 +242,8 @@ async fn main() -> Result<()> {
         local_token,
         allow_loopback_without_token: false,
         workspace_root: config.workspace_root.clone(),
+        data_dir: Some(config.data_dir.clone()),
+        database_path: Some(config.database_path()),
         model_name: Some(model.model.clone()),
         tls,
         public_endpoint: None,

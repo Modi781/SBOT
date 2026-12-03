@@ -19,6 +19,7 @@ import {
   enqueueOfflineCommand,
   escapeHtml,
   eventKindToPushMethod,
+  formatBytes,
   formatCost,
   formatDuration,
   formatJson,
@@ -27,6 +28,7 @@ import {
   formatState,
   groupNotifications,
   groupReportCitations,
+  healthStatusView,
   isQueueableRpc,
   isTerminalTaskState,
   memoryVersionSummary,
@@ -783,6 +785,90 @@ test("privacyStatusView normalizes status fields and retention labels", () => {
   assert.match(fallback.modelDataPolicy, /no background file uploads/);
   assert.deepEqual(fallback.exportTargets, []);
   assert.deepEqual(fallback.deleteTargets, []);
+});
+
+test("formatBytes uses binary units and bounds invalid input", () => {
+  assert.equal(formatBytes(0), "0 B");
+  assert.equal(formatBytes(900), "900 B");
+  assert.equal(formatBytes(2048), "2.0 KiB");
+  assert.equal(formatBytes(5 * 1024 * 1024), "5.0 MiB");
+  assert.equal(formatBytes(20 * 1024 * 1024), "20 MiB");
+  assert.equal(formatBytes(null), "—");
+  assert.equal(formatBytes(-1), "—");
+});
+
+test("healthStatusView summarizes health.status without trusting raw fields", () => {
+  const view = healthStatusView({
+    generated_at: nowIso,
+    server: {
+      uptime_secs: 125,
+      version: "0.1.0",
+      tls: false,
+      tunnel_mode: "quick",
+      tunnel_demo_only: true,
+      model_name: "mock/test",
+    },
+    providers: [{ role: "worker", model: "mock/test" }, { role: "judge", model: null }],
+    channels: [{ id: "ch_1", kind: "feishu", name: "Alerts", enabled: true }],
+    devices: {
+      total: 3,
+      online: 1,
+      offline: 1,
+      stale: 1,
+      revoked: 1,
+      devices: [
+        {
+          id: "dev_1",
+          name: "Laptop",
+          status: "online",
+          last_seen_at: nowIso,
+          capabilities: ["shell"],
+        },
+      ],
+    },
+    watchdog: { running: true, last_tick_at: nowIso, active_runs: 2, alerts: 4 },
+    storage: {
+      integrity_ok: true,
+      foreign_key_violations: 0,
+      db_bytes: 4096,
+      data_dir: "/tmp/sbot",
+      workspace_root: "/tmp/work",
+    },
+    pairing: { role: "local", controller: null, viewers: 1, stale: false },
+    warnings: ["channels unavailable"],
+  });
+  assert.equal(view.uptimeLabel, "2m 5s");
+  assert.equal(view.version, "0.1.0");
+  assert.equal(view.tlsLabel, "disabled");
+  assert.equal(view.tunnelLabel, "quick (demo-only)");
+  assert.equal(view.modelLabel, "mock/test");
+  assert.deepEqual(view.providers, [
+    { role: "worker", model: "mock/test" },
+    { role: "judge", model: "not configured" },
+  ]);
+  assert.equal(view.channels[0].status, "enabled");
+  assert.equal(view.channels[0].name, "Alerts");
+  assert.equal(view.deviceCounts.total, 3);
+  assert.equal(view.deviceCounts.stale, 1);
+  assert.match(view.deviceSummary, /3 total · 1 online · 1 offline · 1 stale/);
+  assert.equal(view.deviceItems[0].capabilities[0], "shell");
+  assert.equal(view.watchdogLabel, "running");
+  assert.equal(view.alertCount, 4);
+  assert.equal(view.storageOk, true);
+  assert.equal(view.dbBytesLabel, "4.0 KiB");
+  assert.equal(view.foreignKeyViolations, 0);
+  assert.equal(view.pairingController, "local");
+  assert.equal(view.pairingViewers, 1);
+  assert.deepEqual(view.warnings, ["channels unavailable"]);
+
+  const fallback = healthStatusView(null);
+  assert.equal(fallback.version, "—");
+  assert.equal(fallback.modelLabel, "not configured");
+  assert.equal(fallback.tunnelLabel, "off");
+  assert.equal(fallback.storageOk, false);
+  assert.equal(fallback.dbBytesLabel, "—");
+  assert.deepEqual(fallback.channels, []);
+  assert.equal(fallback.deviceCounts.total, 0);
 });
 
 test("diagnosticsConfirmOptions demands a review checkbox", () => {

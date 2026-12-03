@@ -14,14 +14,15 @@ use tower::ServiceExt;
 
 use sbot_domain::{
     ActionRequest, Approval, ApprovalDecision, ApprovalDelegation, ApprovalId, ApprovalState,
-    AutonomyLevel, ContextPack, ContextPackId, ContextPackState, DelegationId, DelegationScope,
-    DelegationState, Mandate, MemoryId, Notification, NotificationCategory, NotificationId,
-    NotificationState, Priority, RiskLevel, Run, RunState, Task, TaskId, TaskState, UndoState,
-    Workspace, WorkspaceId,
+    AutonomyLevel, Channel, ChannelId, ChannelKind, ContextPack, ContextPackId, ContextPackState,
+    DelegationId, DelegationScope, DelegationState, Device, DeviceId, DeviceStatus, Mandate,
+    MemoryId, Notification, NotificationCategory, NotificationId, NotificationState, Priority,
+    RiskLevel, Run, RunState, Task, TaskId, TaskState, UndoState, Workspace, WorkspaceId,
 };
 use sbot_engine::{
-    ApprovalOutcome, CreateTaskRequest, CreatedTask, EngineApi, EngineError, InboundEvent,
-    InboundOutcome, SecondCode, TaskDetail, UndoOutcome, WatchdogConfigView, WatchdogSnapshot,
+    ApprovalOutcome, CreateTaskRequest, CreatedTask, EngineApi, EngineError, EngineMetricsSnapshot,
+    InboundEvent, InboundOutcome, ModelProbe, ModelRoleView, SecondCode, TaskDetail, UndoOutcome,
+    WatchdogConfigView, WatchdogSnapshot,
 };
 use sbot_protocol::{INVALID_PARAMS, METHOD_NOT_FOUND, app_codes};
 use sbot_server::{Server, ServerConfig, ServerState, session_token_for};
@@ -317,6 +318,46 @@ impl EngineApi for FakeEngine {
             rule_id: "test.rule".to_owned(),
             reason: Some(format!("synthetic preview for {}", request.tool)),
             ttl_secs: Some(60),
+        })
+    }
+
+    async fn metrics_snapshot(&self) -> EngineMetricsSnapshot {
+        EngineMetricsSnapshot {
+            runs_started: 3,
+            runs_completed: 2,
+            runs_failed: 1,
+            tool_calls: 5,
+            model_errors: 1,
+            approvals_requested: 2,
+            approvals_approved: 1,
+            approvals_rejected: 1,
+            tokens_input: 100,
+            tokens_output: 50,
+            cost_micros: 1_234,
+            ..EngineMetricsSnapshot::default()
+        }
+    }
+
+    fn model_roles(&self) -> Vec<ModelRoleView> {
+        vec![
+            ModelRoleView {
+                role: "default".to_owned(),
+                model: Some("fake-model".to_owned()),
+            },
+            ModelRoleView {
+                role: "worker".to_owned(),
+                model: Some("fake-model".to_owned()),
+            },
+        ]
+    }
+
+    async fn test_model(&self) -> Result<ModelProbe, EngineError> {
+        self.record("test_model");
+        Ok(ModelProbe {
+            ok: true,
+            model: Some("fake-model".to_owned()),
+            latency_ms: 4,
+            detail: "reply: OK".to_owned(),
         })
     }
 
@@ -2964,4 +3005,313 @@ async fn diagnostics_export_fails_closed_when_the_local_token_appears() {
     assert_eq!(response["error"]["code"], 50001);
     assert_eq!(response["error"]["message"], "diagnostics_redaction_failed");
     assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn health_status_aggregates_channels_devices_and_metrics() {
+    let harness = harness().await;
+    let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 7201)));
+    let workspace = harness
+        .store
+        .get_or_create_default_workspace()
+        .await
+        .expect("workspace")
+        .id;
+    let channel = harness
+        .store
+        .ensure_channel(Channel {
+            id: ChannelId::new(),
+            workspace_id: workspace,
+            kind: ChannelKind::Feishu,
+            config: json!({"name": "Alerts", "app_secret": "CHANNEL-SECRET"}),
+            enabled: true,
+            read_position: None,
+            created_at: Utc::now(),
+        })
+        .await
+        .expect("channel");
+    let now = Utc::now();
+    let online = harness
+        .store
+        .register_device(Device {
+            id: DeviceId::new(),
+            workspace_id: workspace,
+            name: "Laptop".to_owned(),
+            platform: "linux".to_owned(),
+            public_key: String::new(),
+            capabilities: vec!["shell".to_owned()],
+            status: DeviceStatus::Online,
+            last_seen_at: Some(now),
+        })
+        .await
+        .expect("online device");
+    let offline = harness
+        .store
+        .register_device(Device {
+            id: DeviceId::new(),
+            workspace_id: workspace,
+            name: "Phone".to_owned(),
+            platform: "ios".to_owned(),
+            public_key: String::new(),
+            capabilities: Vec::new(),
+            status: DeviceStatus::Online,
+            last_seen_at: Some(now - ChronoDuration::seconds(300)),
+        })
+        .await
+        .expect("offline device");
+    harness
+        .store
+        .update_device_status(offline.id, DeviceStatus::Offline)
+        .await
+        .expect("offline status");
+
+    let (status, _, body) = rpc_call(
+        &harness,
+        rpc_body("health.status", json!({})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["error"].is_null(), "health.status failed: {body}");
+    let result = &body["result"];
+
+    assert!(result["generated_at"].as_str().is_some());
+    assert_eq!(result["server"]["version"], "0.1.0");
+    assert_eq!(result["server"]["tls"], false);
+    assert_eq!(result["server"]["model_name"], "fake-model");
+    assert!(result["server"]["uptime_secs"].as_u64().is_some());
+
+    let providers = result["providers"].as_array().expect("providers");
+    assert!(
+        providers
+            .iter()
+            .any(|role| role["role"] == "worker" && role["model"] == "fake-model"),
+        "providers: {providers:?}"
+    );
+
+    let channels = result["channels"].as_array().expect("channels");
+    assert_eq!(channels.len(), 1);
+    assert_eq!(channels[0]["id"], channel.id.to_string());
+    assert_eq!(channels[0]["kind"], "feishu");
+    assert_eq!(channels[0]["name"], "Alerts");
+    assert_eq!(channels[0]["enabled"], true);
+    assert_eq!(channels[0]["status"], "enabled");
+
+    let devices = &result["devices"];
+    assert_eq!(devices["total"], 2);
+    assert_eq!(devices["online"], 1);
+    assert_eq!(devices["offline"], 1);
+    assert_eq!(devices["stale"], 0);
+    assert_eq!(devices["devices"].as_array().unwrap().len(), 2);
+    assert!(
+        devices["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|device| device["id"] == online.id.to_string() && device["status"] == "online")
+    );
+
+    assert_eq!(result["watchdog"]["running"], true);
+    assert_eq!(result["watchdog"]["active_runs"], 1);
+    assert_eq!(result["watchdog"]["alerts"], 1);
+
+    assert_eq!(result["metrics"]["runs_started"], 3);
+    assert_eq!(result["metrics"]["runs_failed"], 1);
+    assert_eq!(result["metrics"]["tool_calls"], 5);
+    assert_eq!(result["metrics"]["tokens_input"], 100);
+    assert_eq!(result["metrics"]["cost_micros"], 1_234);
+
+    assert_eq!(result["storage"]["integrity_ok"], true);
+    assert_eq!(result["storage"]["foreign_key_violations"], 0);
+    assert!(result["storage"]["workspace_root"].as_str().is_some());
+
+    assert_eq!(result["pairing"]["role"], "local");
+    assert_eq!(result["pairing"]["viewers"], 0);
+    assert!(result["warnings"].as_array().is_some());
+
+    let serialized = serde_json::to_string(&body).unwrap();
+    for secret in ["CHANNEL-SECRET", "app_secret", "test-token"] {
+        assert!(
+            !serialized.contains(secret),
+            "health.status leaked {secret}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn health_test_device_probe_reports_age() {
+    let harness = harness().await;
+    let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 7202)));
+    let workspace = harness
+        .store
+        .get_or_create_default_workspace()
+        .await
+        .expect("workspace")
+        .id;
+    let now = Utc::now();
+    let online = harness
+        .store
+        .register_device(Device {
+            id: DeviceId::new(),
+            workspace_id: workspace,
+            name: "Laptop".to_owned(),
+            platform: "linux".to_owned(),
+            public_key: String::new(),
+            capabilities: vec!["shell".to_owned(), "files".to_owned()],
+            status: DeviceStatus::Online,
+            last_seen_at: Some(now - ChronoDuration::seconds(5)),
+        })
+        .await
+        .expect("online device");
+    let offline = harness
+        .store
+        .register_device(Device {
+            id: DeviceId::new(),
+            workspace_id: workspace,
+            name: "Phone".to_owned(),
+            platform: "ios".to_owned(),
+            public_key: String::new(),
+            capabilities: Vec::new(),
+            status: DeviceStatus::Offline,
+            last_seen_at: Some(now - ChronoDuration::seconds(400)),
+        })
+        .await
+        .expect("offline device");
+
+    let (status, _, body) = rpc_call(
+        &harness,
+        rpc_body(
+            "health.test",
+            json!({"target": format!("device:{}", online.id)}),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["error"].is_null(), "probe failed: {body}");
+    assert_eq!(body["result"]["ok"], true);
+    assert_eq!(body["result"]["target"], format!("device:{}", online.id));
+    let detail = body["result"]["detail"].as_str().unwrap();
+    assert!(detail.contains("online"), "{detail}");
+    assert!(detail.contains("last heartbeat"), "{detail}");
+    assert!(detail.contains("shell"), "{detail}");
+
+    let (_, _, body) = rpc_call(
+        &harness,
+        rpc_body(
+            "health.test",
+            json!({"target": format!("device:{}", offline.id)}),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(body["result"]["ok"], false);
+    assert!(
+        body["result"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("offline")
+    );
+
+    // Malformed targets are protocol errors, not probe results.
+    for target in ["nope", "device:not-an-id", "channel:", "device:"] {
+        let (status, _, body) = rpc_call(
+            &harness,
+            rpc_body("health.test", json!({"target": target})),
+            Some("test-token"),
+            loopback,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["error"]["code"], 40001);
+        assert_eq!(body["error"]["message"], "invalid_target");
+    }
+}
+
+#[tokio::test]
+async fn health_test_model_returns_probe() {
+    let harness = harness().await;
+    let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 7203)));
+    let (status, _, body) = rpc_call(
+        &harness,
+        rpc_body("health.test", json!({"target": "model"})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["error"].is_null(), "model probe failed: {body}");
+    assert_eq!(body["result"]["target"], "model");
+    assert_eq!(body["result"]["ok"], true);
+    assert_eq!(body["result"]["latency_ms"], 4);
+    let detail = body["result"]["detail"].as_str().unwrap();
+    assert!(detail.contains("OK"), "{detail}");
+    assert!(detail.contains("fake-model"), "{detail}");
+    assert!(!detail.contains("test-token"));
+    assert!(harness.engine.called("test_model"));
+
+    // A viewer may read health but may not spend tokens on the model probe.
+    let (_controller_sid, _controller) = pair_client(&harness, 7211, "Desktop").await;
+    let (_viewer_sid, viewer) = pair_client(&harness, 7221, "Phone").await;
+    let (_, _, denied) = rpc_call(
+        &harness,
+        rpc_body("health.test", json!({"target": "model"})),
+        Some(&viewer),
+        Some(remote_addr(7222)),
+    )
+    .await;
+    assert_eq!(denied["error"]["code"], 40350);
+    assert_eq!(denied["error"]["message"], "not_controller");
+
+    // Read-only probes remain available to the viewer.
+    let (_, _, tunnel) = rpc_call(
+        &harness,
+        rpc_body("health.test", json!({"target": "tunnel"})),
+        Some(&viewer),
+        Some(remote_addr(7223)),
+    )
+    .await;
+    assert!(tunnel["error"].is_null(), "viewer tunnel probe: {tunnel}");
+    assert_eq!(tunnel["result"]["ok"], true);
+
+    // Channel probes are configuration-only and bounded.
+    let workspace = harness
+        .store
+        .get_or_create_default_workspace()
+        .await
+        .expect("workspace")
+        .id;
+    let channel = harness
+        .store
+        .ensure_channel(Channel {
+            id: ChannelId::new(),
+            workspace_id: workspace,
+            kind: ChannelKind::Cli,
+            config: json!({"name": "Local CLI"}),
+            enabled: true,
+            read_position: None,
+            created_at: Utc::now(),
+        })
+        .await
+        .expect("channel");
+    let (_, _, channel_probe) = rpc_call(
+        &harness,
+        rpc_body(
+            "health.test",
+            json!({"target": format!("channel:{}", channel.id)}),
+        ),
+        Some(&viewer),
+        Some(remote_addr(7224)),
+    )
+    .await;
+    assert_eq!(channel_probe["result"]["ok"], true);
+    assert!(
+        channel_probe["result"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("configuration probe only")
+    );
 }

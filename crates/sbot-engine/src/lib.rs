@@ -13,9 +13,10 @@ pub mod trace;
 
 pub use api::{
     ApprovalOutcome, CreateTaskRequest, CreatedTask, EngineApi, EngineError, EngineMetricsSnapshot,
-    InboundEvent, InboundOutcome, PolicyOverview, PolicyPreview, PolicyPreviewRequest,
-    PolicyRuleOverview, SecondCode, SourceTrust, StopAllFailure, TaskDetail, TaskStopAllOutcome,
-    UndoOutcome, WatchdogConfigView, WatchdogSnapshot, default_trust_for_source,
+    InboundEvent, InboundOutcome, ModelProbe, ModelRoleView, PolicyOverview, PolicyPreview,
+    PolicyPreviewRequest, PolicyRuleOverview, SecondCode, SourceTrust, StopAllFailure, TaskDetail,
+    TaskStopAllOutcome, UndoOutcome, WatchdogConfigView, WatchdogSnapshot,
+    default_trust_for_source,
 };
 pub use attention::{
     AttentionConfig, AttentionGate, Brief, DeliveryDecision, InboxGroupCount, InterruptionRequest,
