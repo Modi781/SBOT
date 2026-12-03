@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.13 |
+| 版本 | v0.14 |
 | 日期 | 2026-12-03 |
-| 状态 | 实施中（本轮新增 26+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理；剩余见快照） |
+| 状态 | 实施中（本轮新增 27+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收；剩余见快照） |
 | 基线 | [PRD v0.7](../product/PRD.md) · [技术架构 v0.6](../tech/ARCHITECTURE.md) · [记忆 v0.7](../tech/MEMORY.md) · [UI 架构 v0.2](../tech/UI-ARCHITECTURE.md) · [路线图 v0.6](ROADMAP.md) · [模型 Provider 规划 v0.1](../product/MODEL-PROVIDERS.md) · `design/preview` 44 张原型板 |
 | 用法 | 按依赖顺序推进；`[ ]` 即工作项，完成后勾选；不含时间估算，以验收门槛而非日期驱动 |
 
@@ -30,7 +30,8 @@
 - 记忆续作：`c2553e8` 情节记忆检索/链式召回、`30b4d93` 按任务记忆模式；`61f5b14` 上下文预算五区与 `read_object` 溢出续读（ADR-0024）。
 - 安全/远程：`16db982` 能力令牌工作区绑定、风险上限（默认 R2）、过期必须重新配对（`reauth_required`）与对象 id 跨工作区校验（ADR-0025）。
 - 记忆续作：`46ff0e1` Trigger/Thread/Task/Run/Artifact/Approval/Memory 稳定 ID、按引用图逐跳召回（默认深度 2、上限 3、100 节点）与提示词关联 ID 注入（ADR-0026）。
-- 回执/撤销：本提交补齐审批补偿方案展示、无补偿 R1 工具升级 R2 审批、撤销失败告警与手工修复入口（ADR-0027）。
+- 回执/撤销：`c5682ff` 审批补偿方案展示、无补偿 R1 工具升级 R2 审批、撤销失败告警与手工修复入口（ADR-0027）。
+- 记忆验收：本提交新增 `memory_acceptance` 端到端套件（跨任务召回、删除后不召回、上下文包引用可追溯、候选审核 + 核心晋升）。
 - 运维：`03b33a8` 安装/服务/签名模板 + 安全 CI。
 
 **已落地（已勾选）**
@@ -67,7 +68,7 @@
 
 **验证基线（本轮结束）**
 
-- `cargo test --workspace` 全绿（56 个 test result，含 H5 预算/溢出/续读新增测试）；`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check` clean。
+- `cargo test --workspace` 全绿（57 个 test result，含 H5 预算/溢出/续读与 H9 记忆验收新增测试）；`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check` clean。
 - 前端 `node --test` 39/39；GitHub Actions Ubuntu/macOS/Windows 三平台 fmt/clippy/test + Web node 测试全绿；security workflow（cargo-audit/gitleaks/cargo-deny）已配置。
 - `cargo run -p xtask -- replay-bench --events 100000`：append p95 0.494ms、100k 事件回放 2.8s、投影重建 5.4s（本机）。
 - 运行时冒烟：mock `sbotd`、CLI 任务、任务导出、上下文包注入、记忆核心晋升/版本/回滚、成员/委托、Outbox 投递/死信、备份/恢复、审计导出/保留、`/metrics`、诊断包导出、未配对 401。
@@ -297,7 +298,7 @@ S0 决策冻结
 - [x] **M1-H6 链式召回**：Trigger/Thread/Task/Run/Artifact/Memory 稳定 ID；注入关联 ID；沿引用图逐跳召回。实现：`sbot-memory::episodes::chain_with_depth` 以 `kind:<id>` 稳定 ID 构建 Task/Run/Thread/Trigger/Artifact/Approval/Memory 引用图，BFS 默认深度 2、上限 3、100 节点并带 `truncated`；Thread 作为枢纽连接触发消息与同线程任务，兄弟任务在下一跳展开；上下文块为每条情节注入 `task:/thread:/run:/artifact:` ID；`memory.episodes --depth` 与结果 `nodes/edges/truncated` 暴露图，见 [ADR-0026](../adr/0026-chain-of-recall.md)。
 - [x] **M1-H7 上下文包 v0**：任务附加文件、文件夹、URL（项目归属 M2 启用）；引用注入；回答与交付物带引用；来源可查看/移除。
 - [x] **M1-H8 记忆 UI**：原型 03；记忆列表、来源、置信度、编辑/删除、上下文包管理、引用追溯；候选审核入口与核心晋升 diff。
-- [ ] **M1-H9 记忆验收**：跨任务引用先前结论；删除后不再召回；上下文包引用可追溯；候选审核与核心晋升可操作。
+- [x] **M1-H9 记忆验收**：跨任务引用先前结论；删除后不再召回；上下文包引用可追溯；候选审核与核心晋升可操作。实现：`crates/sbot-engine/tests/memory_acceptance.rs` 端到端覆盖——任务 A 抽取候选、审核激活后任务 B 系统提示以 `<recall id=...>` 引用该结论；硬删除后直接召回为空且后续任务提示不再出现原句/记忆 id；上下文包注入 `<context_pack`、`[source: notes]`、报告 citations 与 `ContextPackLoaded` 事件；候选审核→Active→核心晋升（Core/pinned/Active + 版本快照）后无关键词任务仍在固定区收到 `<core>`。
 - [x] **M1-H10 候选审核与核心晋升**：候选列表、批量审核、冲突/来源展示；核心记忆晋升需用户确认；旧版本与 diff 可回滚；冲突检测。
 - [x] **M1-H11 归档、清空与会话模式**：归档/恢复、硬删除确认、`.sbotmem` 导入导出与 dry-run；会话模式 `inherit/read_only/off/ephemeral` 与“使用记忆/记住这次对话”开关。实现：归档/恢复、硬删除、`.sbotmem` 导入导出/dry-run 已有；新增 `tasks.memory_mode`（迁移 0009）与 `MemorySessionMode`，引擎在召回与抽取两个检查点执行模式，重试继承；协议/CLI `--memory`/Web 创建表单选择，见 [ADR-0023](../adr/0023-memory-session-modes.md)。
 - [ ] **M1-H12 质量等级与模型管理**：`low/high` 等级、模型下载/校验、后台重嵌入、原子切换与回滚；BM25 回退；黄金集验收。
@@ -710,3 +711,4 @@ S0 决策冻结
 | v0.11 | 2026-12-03 | 补齐能力令牌工作区绑定与风险上限（默认 R2）、dispatch 级跨工作区拒绝与对象 id 归属校验、无参方法按绑定工作区过滤、审批 approve/modify 风险上限、过期令牌 `reauth_required`（ADR-0025）；全量 workspace 测试绿；勾选项 69、未勾选 255，剩余集中在 H 系列余项、K3、桌面/移动接线、M1 Span 与 N/O 门禁、全部 M2/M3 |
 | v0.12 | 2026-12-03 | 补齐 Trigger/Thread/Task/Run/Artifact/Approval/Memory 稳定 ID、多跳引用图链式召回（默认深度 2/上限 3/100 节点/truncated）、上下文关联 ID 注入、`memory.episodes --depth` 与图结果（ADR-0026）；全量 workspace 测试绿；勾选项 70、未勾选 254，剩余集中在 H 系列余项、K3、桌面/移动接线、M1 Span 与 N/O 门禁、全部 M2/M3 |
 | v0.13 | 2026-12-03 | 补齐审批补偿方案展示、无补偿 R1 工具升级 R2、撤销失败 Anomaly 告警与手工修复入口（ADR-0027）；全量 workspace 测试绿；勾选项 71、未勾选 253，剩余集中在 H3/H4/H9/H12、G3、K3、桌面/移动接线、M1 Span 与 N/O 门禁、全部 M2/M3 |
+| v0.14 | 2026-12-03 | 新增 `memory_acceptance` 端到端验收（跨任务召回、删除后不召回、上下文包引用、候选审核 + 核心晋升）；全量 workspace 57 个 test result 绿；勾选项 72、未勾选 252，剩余集中在 H3/H4/H12、G3、K3、桌面/移动接线、M1 Span 与 N/O 门禁、全部 M2/M3 |
