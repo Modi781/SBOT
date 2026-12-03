@@ -27,7 +27,7 @@
 - 工具：fs/shell/http、MCP（stdio/HTTP-SSE）、DOCX/XLSX/PPTX/PDF、日历/定时器、Git、浏览器 CDP、剪贴板、截图、PTY；补偿元数据/回执。
 - 引擎：Run 循环、任务时间/Token/成本/工具调用预算、审批生命周期、策略优先级/L0–L4/R0–R3、能力令牌、收据/撤销、Router Eval + 线程直通、注意力预算/DND/摘要、Watchdog。
 - 记忆：工作区/语义/core、候选审核、核心晋升、版本历史/回滚、`.sbotmem` 导入导出、上下文包 v0、FTS + 离线向量/质量切换/BM25 回退。
-- 信道：CLI、飞书长连接 + Webhook、通用 HMAC Webhook、IMAP 轮询、SMTP。
+- 信道：CLI、飞书长连接 + Webhook + 卡片审批 + 线程回复、通用 HMAC Webhook、IMAP 轮询（规则/只读/回复头/草稿）、SMTP。
 - 客户端/远程：CLI、Web 控制台（收件箱/任务/审批/回执/记忆/设备/设置/上下文包/诊断）、配对/TLS/Quick + Named Tunnel、WebSocket 同步、成员与审批委托。
 - 运维：Prometheus `/metrics`、脱敏诊断包、systemd/launchd/Windows 服务模板。
 
@@ -35,7 +35,7 @@
 
 - M1-D5 Windows AppContainer/Job Object 隔离；Linux/macOS 已接入但域名级网络白名单不可表达。
 - M1-D1 独立 `sbotd` 执行进程/Unix Socket 协议与设备离线恢复。
-- M1-E3 飞书卡片回调接线与任务完成后 Outbox 回复原 Thread（threaded reply/卡片原语已落地）；M1-E4 邮件规则筛选、起草/审批发送、失败死信。
+- M1-E4 邮件起草审批后发送与 IMAP IDLE（规则筛选、回复头、只读、草稿、经 Outbox 的失败死信已落地）。
 - M1-H12 真实 e5/Qwen 权重、ANN 与黄金集；当前为离线 hash 回退 + 暴力余弦。
 - M1-K8 单控制端强制、K3 Named Tunnel 自动安装/轮换、K6 stop-all。
 - M1-L 桌面驾驶舱（GPUI/NSH）与 M1-P 共享 UI 覆盖；M1 桌面目前由浏览器控制台承担（ADR-0002）。
@@ -232,7 +232,7 @@ S0 决策冻结
 
 - [ ] **M1-E1 Source SDK**：统一适配器接口；事件归一化、去重、线程映射、读取位点、自身消息过滤、白名单、只读模式、回复地址。
 - [x] **M1-E2 CLI 信道**：直接对话与任务；`sbot run/task/approve/inbox/receipt/undo/device`；`--json`；快速捕获。
-- [ ] **M1-E3 飞书信道**：群聊/单聊、@ 与私聊、消息回复、卡片审批；优先长连接/出站订阅，事件 3s 内进入系统；回复回到原 Thread；权限与租户测试。已落地：长连接/Webhook 入站、`reply_to_message_id` 线程回复、审批卡片 JSON 与回调解析；待补：卡片回调 → `approval.respond` 接线、任务完成后经 Outbox 回复原 Thread。
+- [x] **M1-E3 飞书信道**：群聊/单聊、@ 与私聊、消息回复、卡片审批；优先长连接/出站订阅，事件 3s 内进入系统；回复回到原 Thread；权限与租户测试。实现：长连接 + Webhook 入站、`reply_to_message_id` 线程回复、审批卡片构建与 `card.action.trigger` 解析、卡片回调经验证令牌后调用 `approval.respond`（R3 强制本地二次确认）、任务完成/报告事件经 Outbox 回复原 Thread（Feishu ≤100 词、幂等键去重）；入站/回调/回复测试均离线。
 - [ ] **M1-E4 邮件信道**：IMAP IDLE/轮询 + SMTP；规则筛选、起草、审批后发送；回复地址与线程映射；发送失败重试与死信。
 - [ ] **M1-E5 Webhook/定时器 Source**：Webhook 独立 hostname/path；HMAC/时间戳/nonce 验签、幂等、重放窗口、限流；定时任务与监控基础；默认关闭。
 - [ ] **M1-E6 多信道输出适配**：IM 轻量简短（单次 ≤100 词）；邮件/文档结构化；代码平台按 PR/Issue 规范（M2 接入）。

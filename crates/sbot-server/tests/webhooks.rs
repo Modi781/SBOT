@@ -20,7 +20,10 @@ use tower::ServiceExt;
 use sbot_channels::{
     HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP, WebhookAdapter, WebhookConfig,
 };
-use sbot_domain::{ApprovalDecision, ApprovalId, ChannelKind, EventEnvelope, Task, TaskId};
+use sbot_domain::{
+    ActionRequest, Approval, ApprovalDecision, ApprovalId, ApprovalState, Channel, ChannelKind,
+    EventEnvelope, Mandate, RiskLevel, Run, RunId, RunState, Task, TaskId, TaskState, WorkspaceId,
+};
 use sbot_engine::{
     ApprovalOutcome, CreateTaskRequest, CreatedTask, EngineApi, EngineError, InboundEvent,
     InboundOutcome, SecondCode, TaskDetail, UndoOutcome, WatchdogSnapshot,
@@ -33,9 +36,18 @@ use sbot_store::Store;
 const FEISHU_TOKEN: &str = "feishu-verification-secret";
 const GENERIC_SECRET: &str = "generic-hmac-secret";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ApprovalCall {
+    approval_id: ApprovalId,
+    decision: ApprovalDecision,
+    decided_by: Option<String>,
+    second_code: Option<String>,
+}
+
 struct FakeEngine {
     submitted: Mutex<Vec<InboundEvent>>,
     outcome: Mutex<InboundOutcome>,
+    approval_calls: Mutex<Vec<ApprovalCall>>,
     fail: AtomicBool,
     events: broadcast::Sender<EventEnvelope>,
 }
@@ -50,6 +62,7 @@ impl FakeEngine {
                 task_id: None,
                 disposition: "accepted".to_owned(),
             }),
+            approval_calls: Mutex::new(Vec::new()),
             fail: AtomicBool::new(false),
             events,
         }
@@ -57,6 +70,13 @@ impl FakeEngine {
 
     fn submitted(&self) -> Vec<InboundEvent> {
         self.submitted.lock().expect("submitted lock").clone()
+    }
+
+    fn approval_calls(&self) -> Vec<ApprovalCall> {
+        self.approval_calls
+            .lock()
+            .expect("approval calls lock")
+            .clone()
     }
 
     fn set_outcome(&self, accepted: bool, disposition: &str) {
@@ -69,6 +89,65 @@ impl FakeEngine {
 
     fn set_failing(&self) {
         self.fail.store(true, Ordering::SeqCst);
+    }
+}
+
+fn approval_outcome(id: ApprovalId, decision: &ApprovalDecision) -> ApprovalOutcome {
+    let workspace_id = WorkspaceId::new();
+    let task_id = TaskId::new();
+    let run_id = RunId::new();
+    let now = Utc::now();
+    let state = match decision {
+        ApprovalDecision::Reject { .. } => ApprovalState::Rejected,
+        _ => ApprovalState::Approved,
+    };
+    ApprovalOutcome {
+        approval: Approval {
+            id,
+            workspace_id,
+            task_id,
+            run_id,
+            action: ActionRequest {
+                tool: "shell".to_owned(),
+                arguments: json!({}),
+                summary: "test action".to_owned(),
+                impact: "test".to_owned(),
+                preview: None,
+                reversible: true,
+                compensator: None,
+                idempotency_key: format!("approval-{id}"),
+            },
+            risk: RiskLevel::R2,
+            policy_rule_id: None,
+            state,
+            requested_at: now,
+            expires_at: now,
+            decided_at: Some(now),
+            decided_by: Some("tester".to_owned()),
+            delegation_id: None,
+            decision: Some(decision.clone()),
+            second_confirmed: false,
+        },
+        task: Task {
+            id: task_id,
+            workspace_id,
+            thread_id: None,
+            title: "test task".to_owned(),
+            state: TaskState::Running,
+            mandate: Mandate::for_task("test", "test"),
+            policy_version: 1,
+            created_at: now,
+            ended_at: None,
+        },
+        run: Run {
+            id: run_id,
+            task_id,
+            state: RunState::Running,
+            model: None,
+            started_at: now,
+            ended_at: None,
+            report: None,
+        },
     }
 }
 
@@ -106,12 +185,21 @@ impl EngineApi for FakeEngine {
 
     async fn respond_approval(
         &self,
-        _approval_id: ApprovalId,
-        _decision: ApprovalDecision,
-        _decided_by: Option<String>,
-        _second_code: Option<String>,
+        approval_id: ApprovalId,
+        decision: ApprovalDecision,
+        decided_by: Option<String>,
+        second_code: Option<String>,
     ) -> Result<ApprovalOutcome, EngineError> {
-        unimplemented!("webhook tests never respond to approvals")
+        self.approval_calls
+            .lock()
+            .expect("approval calls lock")
+            .push(ApprovalCall {
+                approval_id,
+                decision: decision.clone(),
+                decided_by,
+                second_code,
+            });
+        Ok(approval_outcome(approval_id, &decision))
     }
 
     async fn undo_receipt(
@@ -257,6 +345,107 @@ fn feishu_text_event(token: &str, sender_type: &str, message_type: &str, text: &
             }
         }
     })
+}
+
+fn feishu_card_action_event(token: &str, approval_id: &str, action: &str) -> Value {
+    json!({
+        "schema": "2.0",
+        "header": {
+            "event_id": "evt_card_1",
+            "event_type": "card.action.trigger",
+            "create_time": "1700000000000",
+            "token": token,
+        },
+        "event": {
+            "operator": { "open_id": "ou_approver" },
+            "action": {
+                "tag": "button",
+                "value": { "sbot_action": action, "approval_id": approval_id },
+            },
+            "context": { "open_message_id": "om_card_1", "open_chat_id": "oc_chat_1" },
+        }
+    })
+}
+
+async fn seed_approval(store: &Store, risk: RiskLevel) -> ApprovalId {
+    let workspace = store
+        .get_or_create_default_workspace()
+        .await
+        .expect("workspace");
+    let channel = store
+        .ensure_channel(Channel {
+            id: sbot_domain::ChannelId::new(),
+            workspace_id: workspace.id,
+            kind: ChannelKind::Feishu,
+            config: json!({}),
+            enabled: true,
+            read_position: None,
+            created_at: Utc::now(),
+        })
+        .await
+        .expect("channel");
+    let thread = store
+        .get_or_create_thread(channel.id, "oc_chat_1", Some("Approval thread"))
+        .await
+        .expect("thread");
+    let now = Utc::now();
+    let task_id = TaskId::new();
+    let run_id = RunId::new();
+    let task = Task {
+        id: task_id,
+        workspace_id: workspace.id,
+        thread_id: Some(thread.id),
+        title: "Approval task".to_owned(),
+        state: TaskState::WaitingApproval,
+        mandate: Mandate::for_task("needs approval", "user"),
+        policy_version: 1,
+        created_at: now,
+        ended_at: None,
+    };
+    let run = Run {
+        id: run_id,
+        task_id,
+        state: RunState::WaitingApproval,
+        model: None,
+        started_at: now,
+        ended_at: None,
+        report: None,
+    };
+    store
+        .create_task_with_run(task, run)
+        .await
+        .expect("task and run");
+    let approval_id = ApprovalId::new();
+    store
+        .create_approval(Approval {
+            id: approval_id,
+            workspace_id: workspace.id,
+            task_id,
+            run_id,
+            action: ActionRequest {
+                tool: "shell".to_owned(),
+                arguments: json!({}),
+                summary: "run a command".to_owned(),
+                impact: "test".to_owned(),
+                preview: None,
+                reversible: true,
+                compensator: None,
+                idempotency_key: format!("approval-{approval_id}"),
+            },
+            risk,
+            policy_rule_id: None,
+            state: ApprovalState::Pending,
+            requested_at: now,
+            expires_at: now + chrono::Duration::minutes(5),
+            decided_at: None,
+            decided_by: None,
+            delegation_id: None,
+            decision: None,
+            second_confirmed: false,
+        })
+        .await
+        .expect("approval");
+    approval_id
 }
 
 fn signed_headers(secret: &str, timestamp: i64, nonce: &str, body: &[u8]) -> HeaderMap {
@@ -500,6 +689,190 @@ async fn feishu_engine_error_is_generic_internal_error() {
     );
     assert!(!body.contains("engine-detail-should-not-leak"));
     assert!(!body.contains(FEISHU_TOKEN), "token leaked into response");
+}
+
+#[tokio::test]
+async fn feishu_card_approve_reaches_the_engine() {
+    let harness = feishu_harness();
+    let approval_id = seed_approval(&harness.state.store, RiskLevel::R2).await;
+
+    let (status, body) = post_json(
+        &harness.app,
+        "/webhook/feishu",
+        feishu_card_action_event(FEISHU_TOKEN, &approval_id.to_string(), "approve"),
+        remote(4112),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    let value: Value = serde_json::from_str(&body).expect("card response");
+    assert_eq!(value["toast"]["content"], json!("Approval approved"));
+    assert_eq!(value["card"]["data"]["header"]["template"], json!("green"));
+    assert!(!body.contains(FEISHU_TOKEN), "token leaked into response");
+
+    let calls = harness.engine.approval_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].approval_id, approval_id);
+    assert_eq!(calls[0].decision, ApprovalDecision::Approve);
+    assert_eq!(calls[0].decided_by.as_deref(), Some("ou_approver"));
+    assert_eq!(calls[0].second_code, None);
+}
+
+#[tokio::test]
+async fn feishu_card_reject_reaches_the_engine() {
+    let harness = feishu_harness();
+    let approval_id = seed_approval(&harness.state.store, RiskLevel::R2).await;
+
+    let (status, body) = post_json(
+        &harness.app,
+        "/webhook/feishu",
+        feishu_card_action_event(FEISHU_TOKEN, &approval_id.to_string(), "reject"),
+        remote(4113),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    let value: Value = serde_json::from_str(&body).expect("card response");
+    assert_eq!(value["toast"]["content"], json!("Approval rejected"));
+
+    let calls = harness.engine.approval_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].approval_id, approval_id);
+    assert!(matches!(calls[0].decision, ApprovalDecision::Reject { .. }));
+    assert_eq!(calls[0].second_code, None);
+}
+
+#[tokio::test]
+async fn feishu_card_r3_requires_local_second_code() {
+    let harness = feishu_harness();
+    let approval_id = seed_approval(&harness.state.store, RiskLevel::R3).await;
+
+    let (status, body) = post_json(
+        &harness.app,
+        "/webhook/feishu",
+        feishu_card_action_event(FEISHU_TOKEN, &approval_id.to_string(), "approve"),
+        remote(4114),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    let value: Value = serde_json::from_str(&body).expect("card response");
+    let toast = value["toast"]["content"]
+        .as_str()
+        .expect("toast content string");
+    assert!(
+        toast.contains("local confirmation"),
+        "unexpected toast: {toast}"
+    );
+    assert_eq!(value["card"]["data"]["header"]["template"], json!("red"));
+    assert!(
+        harness.engine.approval_calls().is_empty(),
+        "R3 must never reach the engine without a local second code"
+    );
+}
+
+#[tokio::test]
+async fn feishu_card_rejects_invalid_or_missing_token() {
+    let harness = feishu_harness();
+    let approval_id = seed_approval(&harness.state.store, RiskLevel::R2).await;
+    let id = approval_id.to_string();
+
+    let (status, _) = post_json(
+        &harness.app,
+        "/webhook/feishu",
+        feishu_card_action_event("wrong-token", &id, "approve"),
+        remote(4115),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let mut missing = feishu_card_action_event(FEISHU_TOKEN, &id, "approve");
+    missing["header"]
+        .as_object_mut()
+        .expect("header object")
+        .remove("token");
+    let (status, _) = post_json(&harness.app, "/webhook/feishu", missing, remote(4116)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    assert!(harness.engine.approval_calls().is_empty());
+}
+
+#[tokio::test]
+async fn feishu_card_unknown_approval_is_a_clean_business_error() {
+    let harness = feishu_harness();
+    let unknown = ApprovalId::new().to_string();
+
+    let (status, body) = post_json(
+        &harness.app,
+        "/webhook/feishu",
+        feishu_card_action_event(FEISHU_TOKEN, &unknown, "approve"),
+        remote(4117),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    let value: Value = serde_json::from_str(&body).expect("card response");
+    assert_eq!(value["toast"]["content"], json!("Unknown approval."));
+    assert!(harness.engine.approval_calls().is_empty());
+}
+
+#[tokio::test]
+async fn feishu_card_already_decided_is_refused() {
+    let harness = feishu_harness();
+    let approval_id = seed_approval(&harness.state.store, RiskLevel::R2).await;
+    harness
+        .state
+        .store
+        .decide_approval(
+            approval_id,
+            ApprovalState::Approved,
+            Some(ApprovalDecision::Approve),
+            "local",
+            false,
+        )
+        .await
+        .expect("decide approval");
+
+    let (status, body) = post_json(
+        &harness.app,
+        "/webhook/feishu",
+        feishu_card_action_event(FEISHU_TOKEN, &approval_id.to_string(), "approve"),
+        remote(4118),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    let value: Value = serde_json::from_str(&body).expect("card response");
+    assert_eq!(
+        value["toast"]["content"],
+        json!("This approval was already decided.")
+    );
+    assert!(harness.engine.approval_calls().is_empty());
+}
+
+#[tokio::test]
+async fn feishu_malformed_card_callback_is_bad_request() {
+    let harness = feishu_harness();
+    let (status, body) = post_json(
+        &harness.app,
+        "/webhook/feishu",
+        json!({
+            "header": {
+                "event_type": "card.action.trigger",
+                "token": FEISHU_TOKEN,
+            },
+            "event": { "action": { "value": { "sbot_action": "approve" } } },
+        }),
+        remote(4119),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).expect("error body")["msg"],
+        json!("invalid_card_action")
+    );
+    assert!(harness.engine.approval_calls().is_empty());
 }
 
 #[tokio::test]

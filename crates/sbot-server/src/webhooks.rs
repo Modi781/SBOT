@@ -22,10 +22,11 @@ use serde_json::{Map, Value, json};
 use subtle::ConstantTimeEq;
 
 use sbot_channels::{
-    ChannelError, FeishuAdapter, FeishuConfig, SourceEvent, WebhookAdapter, WebhookConfig,
+    CardAction, CardActionKind, ChannelError, FeishuAdapter, FeishuConfig, SourceEvent,
+    WebhookAdapter, WebhookConfig, card_action_response, parse_card_action,
 };
-use sbot_domain::ChannelKind;
-use sbot_engine::InboundEvent;
+use sbot_domain::{ApprovalDecision, ApprovalId, ChannelKind};
+use sbot_engine::{EngineError, InboundEvent};
 use sbot_protocol::rpc::app_codes;
 
 use crate::server::{ServerState, request_ip};
@@ -213,6 +214,10 @@ pub(crate) async fn feishu_webhook(
         return json_response(StatusCode::OK, json!({ "challenge": challenge }));
     }
 
+    if is_feishu_card_action(&payload) {
+        return handle_feishu_card_action(&state, &payload, token).await;
+    }
+
     let adapter = match state.webhook_adapters.feishu(token) {
         Ok(adapter) => adapter,
         Err(_) => return internal_error("ingress_configuration_error"),
@@ -318,6 +323,168 @@ pub(crate) async fn generic_webhook(
             internal_error("engine_unavailable")
         }
     }
+}
+
+/// Detect Feishu interactive-card callbacks.
+///
+/// Feishu v2 delivers `header.event_type = "card.action.trigger"`; older and
+/// flattened fixtures put the `action` object at the top level or under
+/// `event`. Message events never carry an `action` object.
+fn is_feishu_card_action(payload: &Value) -> bool {
+    let event_type = payload
+        .pointer("/header/event_type")
+        .or_else(|| payload.get("event_type"))
+        .or_else(|| payload.get("type"))
+        .and_then(Value::as_str);
+    matches!(event_type, Some("card.action.trigger" | "card_action"))
+        || payload.get("action").is_some_and(Value::is_object)
+        || payload
+            .pointer("/event/action")
+            .is_some_and(Value::is_object)
+}
+
+/// Extract the verification token from a card callback envelope.
+fn feishu_callback_token(payload: &Value) -> Option<&str> {
+    payload
+        .pointer("/header/token")
+        .or_else(|| payload.pointer("/event/token"))
+        .or_else(|| payload.get("token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+}
+
+/// Handle a `card.action.trigger` callback for an approval card.
+///
+/// The verification token is checked before the payload is parsed; malformed
+/// callbacks are rejected with 4xx. Business rejections (unknown approval, R3
+/// without a local second code, already decided) return HTTP 200 with a toast
+/// and an updated card. The callback never supplies or forwards a second code.
+async fn handle_feishu_card_action(
+    state: &ServerState,
+    payload: &Value,
+    configured_token: &str,
+) -> Response {
+    let supplied = feishu_callback_token(payload).unwrap_or_default();
+    if !constant_time_eq(supplied, configured_token) {
+        return forbidden("invalid_token");
+    }
+
+    let action = match parse_card_action(payload) {
+        Ok(action) => action,
+        Err(_) => return bad_request("invalid_card_action"),
+    };
+    let Ok(approval_id) = action.approval_id.parse::<ApprovalId>() else {
+        return bad_request("invalid_card_action");
+    };
+
+    let approval = match state.store.get_approval(approval_id).await {
+        Ok(Some(approval)) => approval,
+        Ok(None) => {
+            return card_business_response(card_failure_response(
+                &action,
+                "Unknown approval.",
+                "error",
+            ));
+        }
+        Err(_) => return internal_error("approval_unavailable"),
+    };
+    if approval.state.is_terminal() {
+        return card_business_response(card_failure_response(
+            &action,
+            "This approval was already decided.",
+            "warning",
+        ));
+    }
+    if approval.risk.requires_second_confirmation() {
+        return card_business_response(card_failure_response(
+            &action,
+            "This R3 approval requires local confirmation with a one-time code.",
+            "warning",
+        ));
+    }
+
+    let decision = match action.action {
+        CardActionKind::Approve => ApprovalDecision::Approve,
+        CardActionKind::Reject => ApprovalDecision::Reject {
+            reason: Some("rejected via Feishu approval card".to_owned()),
+        },
+    };
+    let decided_by = action
+        .operator
+        .clone()
+        .or_else(|| Some("feishu".to_owned()));
+    match state
+        .engine
+        .respond_approval(approval_id, decision, decided_by, None)
+        .await
+    {
+        Ok(_) => json_response(StatusCode::OK, card_action_response(&action)),
+        Err(EngineError::InvalidState(_)) => card_business_response(card_failure_response(
+            &action,
+            "This approval was already decided.",
+            "warning",
+        )),
+        Err(EngineError::Validation(_)) => card_business_response(card_failure_response(
+            &action,
+            "This approval needs local confirmation before it can be decided.",
+            "warning",
+        )),
+        Err(error) => {
+            tracing::warn!(code = error.code(), "feishu card approval response failed");
+            internal_error("engine_unavailable")
+        }
+    }
+}
+
+/// Card callback response for a handled business rejection.
+fn card_business_response(body: Value) -> Response {
+    json_response(StatusCode::OK, body)
+}
+
+/// Build a card callback response that explains why no decision was recorded.
+fn card_failure_response(action: &CardAction, reason: &str, toast_type: &str) -> Value {
+    let title = match action.action {
+        CardActionKind::Approve => "Approval not approved",
+        CardActionKind::Reject => "Approval not rejected",
+    };
+    let mut lines = vec![format!("**Approval ID:** {}", action.approval_id)];
+    if let Some(task_id) = action.task_id.as_deref() {
+        lines.push(format!("**Task:** {task_id}"));
+    }
+    lines.push(String::new());
+    lines.push(reason.to_owned());
+    json!({
+        "toast": {
+            "type": toast_type,
+            "content": reason,
+        },
+        "card": {
+            "type": "raw",
+            "data": {
+                "config": { "wide_screen_mode": true, "update_multi": true },
+                "header": {
+                    "template": "red",
+                    "title": { "tag": "plain_text", "content": title },
+                },
+                "elements": [
+                    {
+                        "tag": "div",
+                        "text": { "tag": "lark_md", "content": lines.join("\n") },
+                    },
+                    {
+                        "tag": "note",
+                        "elements": [
+                            {
+                                "tag": "plain_text",
+                                "content": "No decision was recorded.",
+                            },
+                        ],
+                    },
+                ],
+            },
+        },
+    })
 }
 
 async fn submit_feishu(state: &ServerState, event: SourceEvent) -> Response {

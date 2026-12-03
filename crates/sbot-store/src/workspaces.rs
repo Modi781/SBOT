@@ -192,6 +192,32 @@ impl Store {
         .await
     }
 
+    /// Fetch one channel by id.
+    pub async fn get_channel(&self, id: ChannelId) -> Result<Option<Channel>, StoreError> {
+        self.with_read(|conn| {
+            codec::query_opt(
+                conn,
+                &format!("SELECT {CHANNEL_COLUMNS} FROM channels WHERE id = ?1"),
+                params![id.as_str()],
+                rows::channel,
+            )
+        })
+        .await
+    }
+
+    /// Fetch one thread by id.
+    pub async fn get_thread(&self, id: ThreadId) -> Result<Option<Thread>, StoreError> {
+        self.with_read(|conn| {
+            codec::query_opt(
+                conn,
+                &format!("SELECT {THREAD_COLUMNS} FROM threads WHERE id = ?1"),
+                params![id.as_str()],
+                rows::thread,
+            )
+        })
+        .await
+    }
+
     /// Fetch a thread by its channel-native external id, creating it if needed.
     pub async fn get_or_create_thread(
         &self,

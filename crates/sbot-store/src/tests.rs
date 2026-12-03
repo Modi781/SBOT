@@ -178,6 +178,35 @@ async fn seed(store: &Store) -> (Workspace, Channel, Thread) {
 }
 
 #[tokio::test]
+async fn get_channel_and_thread_return_stored_rows_and_none() {
+    let store = Store::open_in_memory().unwrap();
+    let (_workspace, channel, thread) = seed(&store).await;
+
+    assert_eq!(
+        store.get_channel(channel.id).await.unwrap(),
+        Some(channel.clone())
+    );
+    assert_eq!(
+        store.get_thread(thread.id).await.unwrap(),
+        Some(thread.clone())
+    );
+    assert!(
+        store
+            .get_channel(sbot_domain::ChannelId::new())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .get_thread(sbot_domain::ThreadId::new())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn open_applies_migration_and_persists() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nested").join("sbot.db");

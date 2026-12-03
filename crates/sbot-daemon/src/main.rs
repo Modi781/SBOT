@@ -165,6 +165,14 @@ async fn main() -> Result<()> {
     );
     let _outbox_shutdown = outbox_cancel.drop_guard();
 
+    // Task-completion replies to Feishu/email threads flow through the outbox.
+    // The dispatcher only logs failures and stops with its own cancellation
+    // token when main exits.
+    let replies_cancel = CancellationToken::new();
+    let _reply_dispatcher =
+        sbot_daemon::spawn_reply_dispatcher(store.clone(), engine.clone(), replies_cancel.clone());
+    let _replies_shutdown = replies_cancel.drop_guard();
+
     // Feishu long-connection ingress is opt-in via SBOT_FEISHU_APP_ID/SECRET.
     // The drop guard cancels the task when main exits.
     let feishu_cancel = CancellationToken::new();
