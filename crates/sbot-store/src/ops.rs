@@ -680,6 +680,140 @@ impl Store {
         .await
     }
 
+    /// Atomically claim a pending outbox entry for delivery.
+    ///
+    /// Returns `false` when the entry does not exist or is no longer pending;
+    /// concurrent workers therefore never deliver the same row twice.
+    pub async fn claim_outbox(&self, id: OutboxId) -> Result<bool, StoreError> {
+        self.with_write(|conn| {
+            let changed = conn.execute(
+                "UPDATE outbox SET state = 'sending' WHERE id = ?1 AND state = 'pending'",
+                params![id.as_str()],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    /// Schedule a failed outbox entry for another attempt.
+    ///
+    /// Increments the attempt counter, returns the entry to `pending` and sets
+    /// `next_attempt_at`. Emits `outbox_queued` with `transition = "retry"`.
+    pub async fn mark_outbox_retry(
+        &self,
+        id: OutboxId,
+        next_attempt_at: DateTime<Utc>,
+        reason: &str,
+    ) -> Result<OutboxEntry, StoreError> {
+        let next_attempt_at = codec::truncate(next_attempt_at);
+        self.with_write(|conn| {
+            let entry = fetch_outbox(conn, id)?;
+            let attempts = entry.attempts.saturating_add(1);
+            conn.execute(
+                "UPDATE outbox
+                 SET state = 'pending', attempts = ?2, next_attempt_at = ?3
+                 WHERE id = ?1",
+                params![
+                    id.as_str(),
+                    i64::from(attempts),
+                    codec::millis(next_attempt_at)
+                ],
+            )?;
+            let updated = OutboxEntry {
+                state: sbot_domain::OutboxState::Pending,
+                attempts,
+                next_attempt_at: Some(next_attempt_at),
+                ..entry
+            };
+            append_event_tx(
+                conn,
+                updated.workspace_id,
+                EventKind::OutboxQueued,
+                updated.id.as_str(),
+                json!({
+                    "transition": "retry",
+                    "reason": reason,
+                }),
+            )?;
+            Ok(updated)
+        })
+        .await
+    }
+
+    /// Move an outbox entry to the terminal dead-letter state.
+    ///
+    /// Increments the attempt counter, clears `next_attempt_at` and emits
+    /// `outbox_dead_lettered`.
+    pub async fn mark_outbox_dead_lettered(
+        &self,
+        id: OutboxId,
+        reason: &str,
+    ) -> Result<OutboxEntry, StoreError> {
+        self.with_write(|conn| {
+            let entry = fetch_outbox(conn, id)?;
+            let attempts = entry.attempts.saturating_add(1);
+            conn.execute(
+                "UPDATE outbox
+                 SET state = 'dead_lettered', attempts = ?2, next_attempt_at = NULL
+                 WHERE id = ?1",
+                params![id.as_str(), i64::from(attempts)],
+            )?;
+            let updated = OutboxEntry {
+                state: sbot_domain::OutboxState::DeadLettered,
+                attempts,
+                next_attempt_at: None,
+                ..entry
+            };
+            append_event_tx(
+                conn,
+                updated.workspace_id,
+                EventKind::OutboxDeadLettered,
+                updated.id.as_str(),
+                json!({
+                    "transition": "dead_lettered",
+                    "reason": reason,
+                }),
+            )?;
+            Ok(updated)
+        })
+        .await
+    }
+
+    /// Recover entries left in `sending` by a crashed worker.
+    ///
+    /// Every in-flight row returns to `pending` and emits `outbox_queued` with
+    /// `transition = "requeued"`. Returns the number of recovered rows.
+    pub async fn requeue_inflight_outbox(&self) -> Result<usize, StoreError> {
+        self.with_write(|conn| {
+            let entries = codec::query_vec(
+                conn,
+                &format!(
+                    "SELECT {OUTBOX_COLUMNS} FROM outbox
+                     WHERE state = 'sending'
+                     ORDER BY created_at ASC, id ASC"
+                ),
+                params![],
+                rows::outbox_entry,
+            )?;
+            for entry in &entries {
+                conn.execute(
+                    "UPDATE outbox SET state = 'pending'
+                     WHERE id = ?1 AND state = 'sending'",
+                    params![entry.id.as_str()],
+                )?;
+                append_event_tx(
+                    conn,
+                    entry.workspace_id,
+                    EventKind::OutboxQueued,
+                    entry.id.as_str(),
+                    json!({"transition": "requeued"}),
+                )?;
+            }
+            Ok(entries.len())
+        })
+        .await
+    }
+
     /// Read the workspace settings JSON object.
     pub async fn get_settings(&self, workspace_id: WorkspaceId) -> Result<Value, StoreError> {
         self.with_read(|conn| read_settings(conn, workspace_id))

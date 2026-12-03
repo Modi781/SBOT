@@ -1,7 +1,7 @@
 //! In-crate integration tests for the SQLite store.
 
 use chrono::Duration;
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 use sbot_domain::{
     ActionRequest, Approval, ApprovalDecision, ApprovalDelegation, ApprovalState, Artifact,
     Channel, ChannelKind, ContextPack, ContextPackId, ContextPackState, ContextSource,
@@ -440,6 +440,20 @@ async fn trigger_insert_is_idempotent_on_external_id() {
     assert_eq!(store.find_trigger(first.id).await.unwrap().unwrap(), first);
 }
 
+async fn outbox_state(store: &Store, id: sbot_domain::OutboxId) -> String {
+    store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT state FROM outbox WHERE id = ?1",
+                params![id.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(StoreError::from)
+        })
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn outbox_is_idempotent_and_tracks_attempts() {
     let store = Store::open_in_memory().unwrap();
@@ -483,6 +497,167 @@ async fn outbox_is_idempotent_and_tracks_attempts() {
     let failed = store.mark_outbox_failed(failing_id).await.unwrap();
     assert_eq!(failed.state, OutboxState::Failed);
     assert_eq!(failed.attempts, 1);
+}
+
+#[tokio::test]
+async fn outbox_claim_transitions_pending_to_sending_once() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, _thread) = seed(&store).await;
+    let id = sbot_domain::OutboxId::new();
+    store
+        .enqueue_outbox(outbox(workspace.id, "claim-1", id))
+        .await
+        .unwrap();
+
+    assert!(store.claim_outbox(id).await.unwrap());
+    assert_eq!(outbox_state(&store, id).await, "sending");
+    assert!(!store.claim_outbox(id).await.unwrap());
+    assert!(
+        store
+            .list_pending_outbox(workspace.id, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let missing = sbot_domain::OutboxId::new();
+    assert!(!store.claim_outbox(missing).await.unwrap());
+}
+
+#[tokio::test]
+async fn outbox_retry_reschedules_and_emits_queued_event() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, _thread) = seed(&store).await;
+    let id = sbot_domain::OutboxId::new();
+    store
+        .enqueue_outbox(outbox(workspace.id, "retry-1", id))
+        .await
+        .unwrap();
+    assert!(store.claim_outbox(id).await.unwrap());
+
+    let next = now_ms() + Duration::seconds(30);
+    let updated = store
+        .mark_outbox_retry(id, next, "adapter unavailable")
+        .await
+        .unwrap();
+    assert_eq!(updated.state, OutboxState::Pending);
+    assert_eq!(updated.attempts, 1);
+    assert_eq!(updated.next_attempt_at, Some(next));
+    assert_eq!(outbox_state(&store, id).await, "pending");
+    assert!(
+        store
+            .list_pending_outbox(workspace.id, 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "future next_attempt_at must not be listed as ready"
+    );
+
+    let events = store.events_since(workspace.id, 0, 100).await.unwrap();
+    let retry = events
+        .iter()
+        .rev()
+        .find(|event| event.kind == EventKind::OutboxQueued)
+        .expect("retry event");
+    assert_eq!(retry.aggregate_id, id.as_str());
+    assert_eq!(retry.payload["transition"], "retry");
+    assert_eq!(retry.payload["reason"], "adapter unavailable");
+
+    // A retry scheduled in the past is immediately visible again.
+    assert!(store.claim_outbox(id).await.unwrap());
+    let due = store
+        .mark_outbox_retry(id, now_ms() - Duration::seconds(1), "retry now")
+        .await
+        .unwrap();
+    assert_eq!(due.attempts, 2);
+    assert_eq!(
+        store
+            .list_pending_outbox(workspace.id, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn outbox_dead_letter_is_terminal_and_emits_event() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, _thread) = seed(&store).await;
+    let id = sbot_domain::OutboxId::new();
+    store
+        .enqueue_outbox(outbox(workspace.id, "dead-1", id))
+        .await
+        .unwrap();
+    assert!(store.claim_outbox(id).await.unwrap());
+
+    let dead = store
+        .mark_outbox_dead_lettered(id, "unknown adapter")
+        .await
+        .unwrap();
+    assert_eq!(dead.state, OutboxState::DeadLettered);
+    assert_eq!(dead.attempts, 1);
+    assert_eq!(dead.next_attempt_at, None);
+    assert_eq!(outbox_state(&store, id).await, "dead_lettered");
+    assert!(!store.claim_outbox(id).await.unwrap());
+    assert!(
+        store
+            .list_pending_outbox(workspace.id, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let events = store.events_since(workspace.id, 0, 100).await.unwrap();
+    let dead_event = events
+        .iter()
+        .rev()
+        .find(|event| event.kind == EventKind::OutboxDeadLettered)
+        .expect("dead-letter event");
+    assert_eq!(dead_event.aggregate_id, id.as_str());
+    assert_eq!(dead_event.payload["transition"], "dead_lettered");
+    assert_eq!(dead_event.payload["reason"], "unknown adapter");
+}
+
+#[tokio::test]
+async fn outbox_requeue_recovers_only_inflight_entries() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, _thread) = seed(&store).await;
+    let inflight = sbot_domain::OutboxId::new();
+    let delivered = sbot_domain::OutboxId::new();
+    store
+        .enqueue_outbox(outbox(workspace.id, "requeue-1", inflight))
+        .await
+        .unwrap();
+    store
+        .enqueue_outbox(outbox(workspace.id, "requeue-2", delivered))
+        .await
+        .unwrap();
+    assert!(store.claim_outbox(inflight).await.unwrap());
+    assert!(store.claim_outbox(delivered).await.unwrap());
+    store.mark_outbox_sent(delivered).await.unwrap();
+
+    assert_eq!(store.requeue_inflight_outbox().await.unwrap(), 1);
+    assert_eq!(outbox_state(&store, inflight).await, "pending");
+    assert_eq!(outbox_state(&store, delivered).await, "sent");
+    assert_eq!(
+        store
+            .list_pending_outbox(workspace.id, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(store.requeue_inflight_outbox().await.unwrap(), 0);
+
+    let events = store.events_since(workspace.id, 0, 100).await.unwrap();
+    let requeued = events
+        .iter()
+        .rev()
+        .find(|event| event.kind == EventKind::OutboxQueued)
+        .expect("requeue event");
+    assert_eq!(requeued.aggregate_id, inflight.as_str());
+    assert_eq!(requeued.payload["transition"], "requeued");
 }
 
 #[tokio::test]

@@ -14,7 +14,9 @@ use sbot_engine::attention::AttentionConfig;
 use sbot_engine::{Engine, EngineApi, EngineConfig, EngineDeps, InboundEvent};
 use sbot_memory::{MemoryPort, MemorySettings, StoreMemoryRepository, StoreMemoryService};
 use sbot_policy::PolicyEngine;
-use sbot_server::{NamedTunnelConfig, Server, ServerConfig, TlsSettings, TunnelManager};
+use sbot_server::{
+    NamedTunnelConfig, OutboxWorkerConfig, Server, ServerConfig, TlsSettings, TunnelManager,
+};
 use sbot_store::Store;
 use sbot_tools::ToolRegistry;
 use sbot_watchdog::WatchdogConfig;
@@ -151,6 +153,17 @@ async fn main() -> Result<()> {
         scheduler_cancel.clone(),
     );
     let _scheduler_shutdown = scheduler_cancel.drop_guard();
+
+    // Outbox delivery runs after commit; rows left in `sending` by a previous
+    // crash are requeued before the first drain. The drop guard cancels the
+    // worker when main exits.
+    let outbox_cancel = CancellationToken::new();
+    let _outbox_worker = sbot_daemon::spawn_outbox_worker(
+        store.clone(),
+        OutboxWorkerConfig::default(),
+        outbox_cancel.clone(),
+    );
+    let _outbox_shutdown = outbox_cancel.drop_guard();
 
     // Feishu long-connection ingress is opt-in via SBOT_FEISHU_APP_ID/SECRET.
     // The drop guard cancels the task when main exits.

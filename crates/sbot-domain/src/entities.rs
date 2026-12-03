@@ -523,6 +523,7 @@ pub enum OutboxState {
     Sending,
     Sent,
     Failed,
+    DeadLettered,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

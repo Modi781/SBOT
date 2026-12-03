@@ -3,6 +3,7 @@
 pub mod auth;
 mod diagnostics;
 mod metrics;
+pub mod outbox;
 pub mod pairing;
 pub mod rpc;
 pub mod server;
@@ -10,6 +11,11 @@ pub mod tunnel;
 mod webhooks;
 
 pub use auth::{AuthContext, AuthError, Authorizer};
+pub use outbox::{
+    DEFAULT_BASE_BACKOFF, DEFAULT_BATCH_LIMIT, DEFAULT_JITTER_CAP, DEFAULT_MAX_ATTEMPTS,
+    DEFAULT_MAX_BACKOFF, DEFAULT_MAX_PER_SECOND_PER_ADAPTER, DEFAULT_POLL_INTERVAL,
+    OutboxDrainStats, OutboxPayload, OutboxWorker, OutboxWorkerConfig, enqueue_outbox,
+};
 pub use pairing::{PairedClient, PairingManager, PairingSession};
 pub use rpc::dispatch;
 pub use server::{RateLimiter, Server, ServerConfig, ServerState, TlsSettings, session_token_for};

@@ -22,6 +22,7 @@
 **已落地（已勾选）**
 
 - 工程/协议：Rust workspace、CI 三平台、JSON-RPC 协议骨架、领域模型与状态机、SQLite 事件日志/投影/同步、闭环测试。
+- 存储/投递：Outbox worker（事务内排队、提交后投递、指数退避 + 抖动、死信事件与异常通知、按适配器令牌桶限流、崩溃后 `sending` 回收），见 [ADR-0016](../adr/0016-outbox-delivery.md)。
 - 模型：`ModelProvider` trait、OpenAI Chat（SSE/工具/用量）、Mock 契约测试、能力目录、模型网关测试与配置文档。
 - 工具：fs/shell/http、MCP（stdio/HTTP-SSE）、DOCX/XLSX/PPTX/PDF、日历/定时器、Git、浏览器 CDP、剪贴板、截图、PTY；补偿元数据/回执。
 - 引擎：Run 循环、任务时间/Token/成本/工具调用预算、审批生命周期、策略优先级/L0–L4/R0–R3、能力令牌、收据/撤销、Router Eval + 线程直通、注意力预算/DND/摘要、Watchdog。
@@ -32,7 +33,6 @@
 
 **仍待补齐（未勾选）**
 
-- M1-B3 Outbox worker（事务内排队、提交后发送、退避、死信）。
 - M1-D5 Windows AppContainer/Job Object 隔离；Linux/macOS 已接入但域名级网络白名单不可表达。
 - M1-D1 独立 `sbotd` 执行进程/Unix Socket 协议与设备离线恢复。
 - M1-E3 飞书卡片审批/回复原 Thread 的 Outbox 投递；M1-E4 邮件规则筛选、起草/审批发送、失败死信。
@@ -198,7 +198,7 @@ S0 决策冻结
 
 - [x] **M1-B1 落地 MVP schema**：架构 5.3 全部表 + `workspace_members/approval_delegations/context_packs/receipts/notifications`；索引、唯一约束、级联规则；P1 实体（projects/project_items/watches/feedback）在 M2 对应功能落地时新增迁移。
 - [ ] **M1-B2 迁移与快照**：SQLite 双向迁移可回滚；定期快照 + 回放；启动时间受控；备份/恢复演练。
-- [ ] **M1-B3 Outbox worker**：事务内排队、提交后发送；至少一次 + 幂等；退避重试、死信、告警；按信道限流。
+- [x] **M1-B3 Outbox worker**：事务内排队、提交后发送；至少一次 + 幂等；退避重试、死信、告警；按信道限流。实现：`sbot-server::outbox`（payload 契约、claim、指数退避 + 确定性抖动、死信事件/异常通知、令牌桶限流）、`Store::{claim_outbox,mark_outbox_retry,mark_outbox_dead_lettered,requeue_inflight_outbox}`、`sbotd` 启动接线；18 个测试 + ADR-0016。
 - [ ] **M1-B4 同步协议**：`last_seq`、事件窗口（本地默认 30 天）、增量拉齐、命令幂等、协议版本不兼容拒绝；重复提交返回同一结果。
 - [ ] **M1-B5 一致性与恢复**：Core 崩溃后从事件日志恢复；未完成 Run 标记并由 Watchdog 接管；数据库完整性检查与备份策略。
 - [ ] **M1-B6 大对象策略**：交付物存本地文件/对象存储；事件只存引用与摘要；按需读取，避免全量序列化。
