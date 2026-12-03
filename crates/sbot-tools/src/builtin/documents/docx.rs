@@ -393,3 +393,36 @@ fn paragraph_xml(text: &str) -> String {
     out.push_str("</w:p>");
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_paragraphs_and_simple_tables() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+            <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:body>
+                <w:p><w:r><w:t>Before &amp; &lt;tag&gt;</w:t></w:r></w:p>
+                <w:tbl>
+                  <w:tr>
+                    <w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc>
+                    <w:tc><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc>
+                  </w:tr>
+                  <w:tr>
+                    <w:tc><w:p><w:r><w:t>C</w:t></w:r></w:p></w:tc>
+                    <w:tc><w:p><w:r><w:t>D</w:t></w:r></w:p></w:tc>
+                  </w:tr>
+                </w:tbl>
+                <w:p><w:r><w:t>After</w:t></w:r></w:p>
+              </w:body>
+            </w:document>"#;
+
+        let parsed = parse_document(xml).unwrap();
+        assert_eq!(
+            parsed.lines,
+            vec!["Before & <tag>", "A | B", "C | D", "After"]
+        );
+        assert_eq!(parsed.paragraphs, 6);
+    }
+}

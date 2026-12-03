@@ -14,8 +14,8 @@ use super::ooxml::{
     resolve_part_path,
 };
 use super::{
-    MAX_CELLS, MAX_COLUMNS, MAX_ROWS, MAX_SHEETS, read_workspace_bytes, require_extension,
-    write_reversible, write_risk,
+    MAX_CELLS, MAX_COLUMNS, MAX_INPUT_BYTES, MAX_ROWS, MAX_SHEETS, MAX_TEXT_BYTES,
+    read_workspace_bytes, require_extension, serialize_bounded_json, write_reversible, write_risk,
 };
 use crate::builtin::parse_args;
 use crate::context::ToolContext;
@@ -172,9 +172,15 @@ impl Tool for XlsxReadTool {
             .unwrap_or_default();
 
         let parsed = parse_worksheet(&sheet_xml, &shared, max_rows)?;
-        let rows_json = serde_json::to_string_pretty(&parsed.rows)
-            .map_err(|err| ToolError::Internal(format!("serialize worksheet rows: {err}")))?;
-        let columns = parsed.rows.iter().map(Vec::len).max().unwrap_or(0);
+        let (rows_json, returned_rows, text_truncated) =
+            serialize_bounded_json(&parsed.rows, MAX_TEXT_BYTES)?;
+        let columns = parsed
+            .rows
+            .iter()
+            .take(returned_rows)
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0);
         let names = sheet_names(&sheets);
 
         Ok(ToolStart::Completed(ToolOutput {
@@ -186,10 +192,10 @@ impl Tool for XlsxReadTool {
                 "sheet_index": selected,
                 "sheets": names,
                 "sheets_truncated": sheets_truncated,
-                "rows": parsed.rows.len(),
+                "rows": returned_rows,
                 "columns": columns,
                 "bytes": bytes.len(),
-                "truncated": parsed.truncated || sheets_truncated,
+                "truncated": parsed.truncated || sheets_truncated || text_truncated,
             }),
             affected: None,
             preview: None,
@@ -373,8 +379,8 @@ fn parse_worksheet(
                 "t" => in_text = true,
                 _ => {}
             },
-            Event::Empty(element) => {
-                if element.local_name().as_ref() == "c" {
+            Event::Empty(element) => match element.local_name().as_ref() {
+                "c" => {
                     let column = attr_value(&element, "r")
                         .and_then(|reference| column_index(&reference))
                         .unwrap_or(row.len());
@@ -385,7 +391,26 @@ fn parse_worksheet(
                         row[column] = Value::Null;
                     }
                 }
-            }
+                "row" => {
+                    let target = attr_value(&element, "r")
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .map(|value| value.saturating_sub(1))
+                        .unwrap_or(rows.len());
+                    if target >= max_rows {
+                        truncated = true;
+                        break 'parse;
+                    }
+                    while rows.len() < target {
+                        rows.push(Vec::new());
+                    }
+                    if rows.len() == target {
+                        rows.push(Vec::new());
+                    } else {
+                        rows[target].clear();
+                    }
+                }
+                _ => {}
+            },
             Event::Text(text) => {
                 let decoded = text.xml_content(XmlVersion::Implicit1_0);
                 if in_value {
@@ -638,6 +663,8 @@ fn validate_sheets(sheets: &[SheetInput]) -> Result<(), ToolError> {
     }
 
     let mut seen = HashSet::new();
+    let mut total_cells = 0usize;
+    let mut text_bytes = 0usize;
     for sheet in sheets {
         let name = sheet.name.trim();
         if name.is_empty() {
@@ -680,7 +707,25 @@ fn validate_sheets(sheets: &[SheetInput]) -> Result<(), ToolError> {
                     ),
                 ));
             }
+            total_cells += row.len();
+            for value in row {
+                if let Value::String(text) = value {
+                    text_bytes += text.len();
+                }
+            }
         }
+    }
+    if total_cells > MAX_CELLS {
+        return Err(ToolError::invalid(
+            XLSX_WRITE,
+            format!("workbook has {total_cells} cells; the maximum is {MAX_CELLS}"),
+        ));
+    }
+    if text_bytes as u64 > MAX_INPUT_BYTES {
+        return Err(ToolError::invalid(
+            XLSX_WRITE,
+            format!("cell text is {text_bytes} bytes; the maximum is {MAX_INPUT_BYTES}"),
+        ));
     }
     Ok(())
 }

@@ -128,6 +128,37 @@ pub(crate) fn require_extension(tool: &str, path: &str, expected: &str) -> Resul
     Ok(())
 }
 
+/// Serialize a JSON array with a byte budget, dropping trailing entries until
+/// the encoded output fits. Returns `(json, entries_kept, truncated)`; the
+/// result stays valid JSON even when truncated.
+pub(crate) fn serialize_bounded_json<T: serde::Serialize>(
+    items: &[T],
+    max_bytes: usize,
+) -> Result<(String, usize, bool), ToolError> {
+    let text = serde_json::to_string_pretty(items)
+        .map_err(|err| ToolError::Internal(format!("serialize output: {err}")))?;
+    if text.len() <= max_bytes {
+        return Ok((text, items.len(), false));
+    }
+
+    let mut low = 0usize;
+    let mut high = items.len();
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        let fits = serde_json::to_string_pretty(&items[..mid])
+            .map(|candidate| candidate.len() <= max_bytes)
+            .unwrap_or(false);
+        if fits {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    let text = serde_json::to_string_pretty(&items[..low])
+        .map_err(|err| ToolError::Internal(format!("serialize output: {err}")))?;
+    Ok((text, low, true))
+}
+
 /// Back up any previous file, then replace the destination atomically.
 ///
 /// The backup follows the `fs.write` format (`<id>.bak` plus `<id>.json`

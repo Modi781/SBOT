@@ -184,7 +184,7 @@ async fn xlsx_write_read_roundtrip_with_gaps_and_bools() {
                     ]
                 },
                 {
-                    "name": "Second",
+                    "name": "Second & More",
                     "rows": [[1, 2], [3]]
                 }
             ]
@@ -222,10 +222,10 @@ async fn xlsx_write_read_roundtrip_with_gaps_and_bools() {
         &registry,
         &ctx,
         "xlsx.read",
-        json!({ "path": "books/data.xlsx", "sheet": "Second" }),
+        json!({ "path": "books/data.xlsx", "sheet": "Second & More" }),
     )
     .await;
-    assert_eq!(by_name.metadata["sheet"], "Second");
+    assert_eq!(by_name.metadata["sheet"], "Second & More");
     assert_eq!(by_name.metadata["sheet_index"].as_u64(), Some(1));
     assert_eq!(rows_of(&by_name), json!([[1, 2], [3]]));
 

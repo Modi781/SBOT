@@ -19,8 +19,8 @@ use super::ooxml::{
     resolve_part_path,
 };
 use super::{
-    MAX_INPUT_BYTES, MAX_SLIDES, read_workspace_bytes, require_extension, write_reversible,
-    write_risk,
+    MAX_INPUT_BYTES, MAX_SLIDES, MAX_TEXT_BYTES, read_workspace_bytes, require_extension,
+    serialize_bounded_json, write_reversible, write_risk,
 };
 use crate::builtin::parse_args;
 use crate::context::ToolContext;
@@ -44,6 +44,8 @@ const SLIDE_LAYOUT_REL: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout";
 const SLIDE_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide";
 const THEME_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme";
+/// Total slide XML budget across a presentation read.
+const MAX_TOTAL_XML_BYTES: usize = 64 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // pptx.read
@@ -99,10 +101,17 @@ impl Tool for PptxReadTool {
         let (parts, truncated) = slide_parts(&mut zip, &presentation)?;
 
         let mut slides = Vec::with_capacity(parts.len());
+        let mut total_xml_bytes = 0usize;
+        let mut truncated = truncated;
         for (index, part) in parts.iter().enumerate() {
             let xml = read_xml_part(PPTX_READ, &mut zip, part)?.ok_or_else(|| {
                 ToolError::invalid(PPTX_READ, format!("missing slide part {part}"))
             })?;
+            total_xml_bytes += xml.len();
+            if total_xml_bytes > MAX_TOTAL_XML_BYTES {
+                truncated = true;
+                break;
+            }
             let parsed = parse_slide(&xml);
             slides.push(json!({
                 "slide": index + 1,
@@ -111,16 +120,16 @@ impl Tool for PptxReadTool {
             }));
         }
 
-        let content = serde_json::to_string_pretty(&slides)
-            .map_err(|err| ToolError::Internal(format!("serialize slides: {err}")))?;
+        let (content, returned_slides, text_truncated) =
+            serialize_bounded_json(&slides, MAX_TEXT_BYTES)?;
         Ok(ToolStart::Completed(ToolOutput {
             content,
             metadata: json!({
                 "path": ws.relative,
                 "format": PPTX_EXT,
-                "slides": slides.len(),
+                "slides": returned_slides,
                 "bytes": bytes.len(),
-                "truncated": truncated,
+                "truncated": truncated || text_truncated,
             }),
             affected: None,
             preview: None,
