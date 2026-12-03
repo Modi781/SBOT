@@ -45,18 +45,41 @@ async fn main() -> Result<()> {
     let _telemetry =
         sbot_daemon::telemetry::TelemetryGuard::new(init_tracing(&config, args.verbose));
 
-    // Backup and restore are one-shot maintenance commands: they run before
-    // any engine/server construction and exit without starting the daemon.
-    if args.backup_to.is_some() || args.restore_from.is_some() {
+    // Cleanup, backup and restore are one-shot maintenance commands: they run
+    // before any engine/server construction and exit without starting the
+    // daemon.
+    if args.clean || args.backup_to.is_some() || args.restore_from.is_some() {
         sbot_daemon::run_cli(&args, &config)
             .await
-            .context("database maintenance command failed")?;
+            .context("maintenance command failed")?;
         return Ok(());
     }
 
     let local_token = config
         .ensure_data_dir()
         .context("preparing data directory and local token")?;
+
+    // Reclaim old spills, undo backups and logs once at startup, then once a
+    // day while the daemon runs. Cleanup is best-effort: it never blocks
+    // startup on an I/O error and SBOT_CLEANUP_DAYS=0 disables it entirely.
+    let cleanup_days = sbot_daemon::cleanup::cleanup_days_from_env();
+    let _cleanup_scheduler = if cleanup_days == 0 {
+        tracing::info!("scheduled cleanup disabled by SBOT_CLEANUP_DAYS=0");
+        None
+    } else {
+        let summary = sbot_daemon::cleanup::cleanup(
+            &config.data_dir,
+            &config.workspace_root,
+            &sbot_daemon::CleanupPolicy::from_days(cleanup_days, false),
+        );
+        log_cleanup(&summary);
+        Some(spawn_cleanup_scheduler(
+            config.data_dir.clone(),
+            config.workspace_root.clone(),
+            cleanup_days,
+        ))
+    };
+
     let store = Arc::new(
         Store::open(config.database_path())
             .with_context(|| format!("opening {}", config.database_path().display()))?,
@@ -396,6 +419,63 @@ fn spawn_email_ingress(
             tracing::error!(error = %error, "IMAP email ingress stopped");
         }
     }))
+}
+
+/// Log one cleanup summary. Counts are sufficient for normal operation; only
+/// failure reasons (already reduced to file names) are emitted on warnings.
+fn log_cleanup(summary: &sbot_daemon::CleanupSummary) {
+    if summary.errors.is_empty() {
+        tracing::info!(
+            scanned = summary.scanned,
+            removed = summary.removed,
+            freed_bytes = summary.freed_bytes,
+            skipped = summary.skipped,
+            dry_run = summary.dry_run,
+            "cleanup pass finished"
+        );
+    } else {
+        tracing::warn!(
+            scanned = summary.scanned,
+            removed = summary.removed,
+            freed_bytes = summary.freed_bytes,
+            skipped = summary.skipped,
+            dry_run = summary.dry_run,
+            errors = ?summary.errors,
+            "cleanup pass finished with errors"
+        );
+    }
+}
+
+/// Repeat the startup cleanup once a day without blocking the runtime.
+fn spawn_cleanup_scheduler(
+    data_dir: std::path::PathBuf,
+    workspace_root: std::path::PathBuf,
+    cleanup_days: u64,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(sbot_daemon::cleanup::CLEANUP_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // The startup pass already ran; wait one full interval before the
+        // first scheduled pass.
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let data_dir = data_dir.clone();
+            let workspace_root = workspace_root.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                sbot_daemon::cleanup::cleanup(
+                    &data_dir,
+                    &workspace_root,
+                    &sbot_daemon::CleanupPolicy::from_days(cleanup_days, false),
+                )
+            })
+            .await;
+            match result {
+                Ok(summary) => log_cleanup(&summary),
+                Err(error) => tracing::warn!(error = %error, "scheduled cleanup task failed"),
+            }
+        }
+    })
 }
 
 fn apply_overrides(config: &mut sbot_daemon::DaemonConfig, args: &Args) {

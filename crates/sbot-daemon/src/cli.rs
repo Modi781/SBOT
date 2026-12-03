@@ -43,6 +43,15 @@ pub struct Args {
     /// Allow --restore-from to replace the current database.
     #[arg(long)]
     pub force: bool,
+    /// Remove old spills, undo backups, logs and temp files, print JSON and exit.
+    #[arg(long)]
+    pub clean: bool,
+    /// Retention window in days for --clean and scheduled cleanup.
+    #[arg(long, default_value_t = 30)]
+    pub clean_days: u64,
+    /// Report what --clean would remove without deleting anything.
+    #[arg(long)]
+    pub clean_dry_run: bool,
     /// Unix socket for local JSON-RPC (default: <data_dir>/sbotd.sock).
     #[arg(long, value_name = "PATH")]
     pub unix_socket: Option<PathBuf>,
@@ -105,11 +114,29 @@ mod tests {
     }
 
     #[test]
+    fn clean_flags_parse() {
+        let args =
+            Args::try_parse_from(["sbotd", "--clean", "--clean-days", "7", "--clean-dry-run"])
+                .expect("parse clean flags");
+        assert!(args.clean);
+        assert_eq!(args.clean_days, 7);
+        assert!(args.clean_dry_run);
+        assert!(args.backup_to.is_none());
+        assert!(args.restore_from.is_none());
+
+        let defaults = Args::try_parse_from(["sbotd", "--clean"]).expect("parse clean defaults");
+        assert_eq!(defaults.clean_days, 30);
+        assert!(!defaults.clean_dry_run);
+    }
+
+    #[test]
     fn default_arguments_keep_normal_daemon_behavior() {
         let args = Args::try_parse_from(["sbotd"]).expect("parse defaults");
         assert!(args.backup_to.is_none());
         assert!(args.restore_from.is_none());
         assert!(!args.force);
+        assert!(!args.clean);
+        assert!(!args.clean_dry_run);
         assert!(!args.mock);
     }
 }

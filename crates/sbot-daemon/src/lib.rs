@@ -1,6 +1,7 @@
 //! `sbotd` daemon: configuration, local token management and process wiring.
 
 pub mod briefs;
+pub mod cleanup;
 pub mod cli;
 pub mod config;
 pub mod feishu;
@@ -16,6 +17,7 @@ pub use briefs::{
     BRIEF_STATE_FILE, BriefDelivery, BriefError, BriefSchedule, brief_message, build_daily_brief,
     deliver_brief, deliver_brief_with_kind, is_due, spawn_brief_scheduler,
 };
+pub use cleanup::{CleanupPolicy, CleanupSummary, cleanup};
 pub use cli::Args;
 pub use config::{DaemonConfig, ModelConfig, TlsConfig, TunnelConfig};
 pub use feishu::spawn_feishu_long_connection;

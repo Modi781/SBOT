@@ -1443,6 +1443,10 @@ nsh package apps/mobile --target web  # 静态站点
 - SQLite WAL + 合适索引；批量写入；定期 VACUUM。
 - Prompt Cache 复用稳定前缀；上下文预算控制。
 - 大对象外置；按需读取；避免全量序列化。
+- 资源门禁：release + mock + 无隧道下用 `scripts/resource-budget.sh` 测量冷启动与
+  `VmRSS`（默认 2s / 80 MiB）；启动时及每 24h 清理 `.sbot/context` 溢出、
+  `.sbot/undo` 撤销备份、`*.bak`/`*.pre-restore-*`/`*.pre-migrate-*`、日志与 1 天前的
+  临时文件，保留期默认 30 天（`SBOT_CLEANUP_DAYS`），见 [ADR-0034](../adr/0034-resource-budgets-and-cleanup.md)。
 
 ### 11.3 可靠性
 

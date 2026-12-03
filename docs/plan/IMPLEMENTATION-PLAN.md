@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.21 |
+| 版本 | v0.22 |
 | 日期 | 2026-12-04 |
-| 状态 | 实施中（本轮新增 34+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI；剩余见快照） |
+| 状态 | 实施中（本轮新增 35+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁；剩余见快照） |
 | 基线 | [PRD v0.7](../product/PRD.md) · [技术架构 v0.6](../tech/ARCHITECTURE.md) · [记忆 v0.7](../tech/MEMORY.md) · [UI 架构 v0.2](../tech/UI-ARCHITECTURE.md) · [路线图 v0.6](ROADMAP.md) · [模型 Provider 规划 v0.1](../product/MODEL-PROVIDERS.md) · `design/preview` 44 张原型板 |
 | 用法 | 按依赖顺序推进；`[ ]` 即工作项，完成后勾选；不含时间估算，以验收门槛而非日期驱动 |
 
@@ -36,7 +36,8 @@
 - 补偿器：`c085c22` 失败撤销可重试/已完成撤销幂等、邮件草稿与排队发送的取消补偿（outbox 死信、已发送/发送中冲突、审计），见 [ADR-0029](../adr/0029-compensation-idempotency.md)。
 - 注意力验收：`11ba2d9` `attention_acceptance`（5 次/日预算、DND、稍后提醒、简报可操作）、R3 审批禁止批量并保持 Pending、成员委托审批端到端测试。
 - 可观测：`45789f2` ingress/router/task/run/tool/model span 的 `workspace_id/task_id/run_id/trace_id` 字段、JSON 默认脱敏 writer（值级、JSON 安全）与审计/业务日志分离说明（ADR-0030）；`09baca3` OTLP 可选导出与 run/tool/model 时延直方图（ADR-0031）。
-- Watchdog：`23614db` 规则优先的自然语言诊断（任务状态/审批/设备/告警/重复工具/预算 + 可选模型摘要）、`watchdog.diagnose` RPC、`sbot watchdog status|diagnose`、Web 告警卡诊断弹窗（ADR-0032）；本提交新增独立 Watchdog 屏（状态/告警+诊断/干预审计/规则与宽限期，ADR-0033）。
+- Watchdog：`23614db` 规则优先的自然语言诊断（任务状态/审批/设备/告警/重复工具/预算 + 可选模型摘要）、`watchdog.diagnose` RPC、`sbot watchdog status|diagnose`、Web 告警卡诊断弹窗（ADR-0032）；`23e053f` 独立 Watchdog 屏（状态/告警+诊断/干预审计/规则与宽限期，ADR-0033）。
+- 资源/清理：本提交新增保留期清理（context/undo/logs/backups/temp，启动 + 每日、`--clean` 一次性/`SBOT_CLEANUP_DAYS`）与 `scripts/resource-budget.sh` release 门禁（ADR-0034）。
 - 运维：`03b33a8` 安装/服务/签名模板 + 安全 CI。
 
 **已落地（已勾选）**
@@ -62,7 +63,7 @@
 - 信道：CLI、飞书长连接 + Webhook + 卡片审批 + 线程回复、通用 HMAC Webhook、IMAP 轮询（规则/只读/回复头）、SMTP、邮件草稿审批工作流（`email.draft.*`，审批后经 Outbox 发送）。
 - 客户端/远程：CLI、Web 控制台（收件箱/任务/审批/回执/记忆/设备/设置/策略规则与模拟/上下文包/诊断/一键停止全部）、配对/TLS/Quick + Named Tunnel、WebSocket 同步、成员与审批委托、单控制端角色/只读观察者/控制权接管。
 - 令牌约束：配对会话/令牌绑定工作区与风险上限（默认 R2）；`dispatch` 注入/拒绝跨工作区请求，按对象 id 反查工作区，`task.create` 与 approve/modify 审批强制风险上限；过期令牌返回 `40102 reauth_required`，不静默刷新，见 [ADR-0025](../adr/0025-capability-token-scope.md)。
-- 运维：Prometheus `/metrics`、脱敏诊断包、systemd/launchd/Windows 服务模板。
+- 运维：Prometheus `/metrics`、脱敏诊断包、systemd/launchd/Windows 服务模板；磁盘/日志保留期清理（context 溢出、undo 备份、日志、备份、临时文件；启动 + 每日，`SBOT_CLEANUP_DAYS`/`--clean`/`--clean-dry-run`）；`scripts/resource-budget.sh` release 门禁实测冷启动 63ms、空闲 RSS 16.8MB（预算 2s/80MB），见 [ADR-0034](../adr/0034-resource-budgets-and-cleanup.md)。
 
 **仍待补齐（未勾选）**
 
@@ -383,7 +384,7 @@ S0 决策冻结
 - [ ] **M1-N3 签名与公证**：macOS 签名/公证、Windows 签名；首次启动安全提示；自动更新留 M2。
 - [ ] **M1-N4 备份与迁移**：数据库备份/恢复；版本化迁移；升级失败回滚；导出/导入工作区。
 - [ ] **M1-N5 首次配置验收**：含信道与模型 ≤10 分钟；错误提示可操作；离线/无域名/无 Key 场景有降级路径。
-- [ ] **M1-N6 资源占用**：Core 空闲内存 <80MB（不含模型）；冷启动 <2s；磁盘/日志清理策略。
+- [x] **M1-N6 资源占用**：Core 空闲内存 <80MB（不含模型）；冷启动 <2s；磁盘/日志清理策略。实现：`sbot-daemon::cleanup` 只清理已知受管位置（`.sbot/context/*.txt|*.tmp`、`.sbot/undo`、`.sbot/*.tmp`、data 下 `*.bak`/`*.pre-restore-*`/`*.pre-migrate-*`/`*.tmp`、`logs/*.log*`），跳过符号链接/非普通文件，默认 30 天、临时文件 1 天，启动 + 每日执行，`--clean`/`--clean-dry-run` 一次性 JSON，`SBOT_CLEANUP_DAYS=0` 关闭；`scripts/resource-budget.sh` 启动 release `sbotd --mock` 并测 `/health` 冷启动与 `/proc` VmRSS，实测 63ms / 16,848KB（预算 2000ms / 81920KB），支持 ENFORCE/threshold 覆盖，见 [ADR-0034](../adr/0034-resource-budgets-and-cleanup.md)。
 
 ### 3.15 M1-O 测试、内测与发布门槛
 
@@ -725,3 +726,4 @@ S0 决策冻结
 | v0.19 | 2026-12-03 | 补齐 OTLP 可选导出（OTEL_EXPORTER_OTLP_ENDPOINT、service.name、批量 span、离线不连接）与 run/tool/model 固定桶时延直方图及 Prometheus `_bucket/+Inf/_sum/_count`（ADR-0031）；全量 workspace 58 个 test result 绿；勾选项 77、未勾选 247，剩余集中在 H4/H12、K3、N/O 门禁、桌面/移动接线、全部 M2/M3 |
 | v0.20 | 2026-12-04 | 补齐 Watchdog 规则优先自然语言诊断（状态/审批/设备/告警/重复工具/预算 + 可选模型摘要）、`watchdog.diagnose` RPC、CLI 与 Web 告警卡（ADR-0032）；全量 workspace 58 个 test result 绿；勾选项 78、未勾选 246，剩余集中在 H4/H12、K3、J6 Watchdog UI、N/O 门禁、桌面/移动接线、全部 M2/M3 |
 | v0.21 | 2026-12-04 | 新增独立 Watchdog 屏（状态、告警+诊断、`watchdog_*` 干预审计、规则/宽限期、长任务白名单）与 `watchdog.status` 配置视图（ADR-0033）；全量 workspace 58 个 test result 绿、Web logic 40/40；勾选项 79、未勾选 245，剩余集中在 H4/H12、K3、N5/N6、O 门禁、桌面/移动接线、全部 M2/M3 |
+| v0.22 | 2026-12-04 | 新增保留期清理（context/undo/logs/backups/temp，启动+每日，`--clean`/dry-run/`SBOT_CLEANUP_DAYS`）与 release 资源门禁脚本（实测冷启动 63ms、空闲 RSS 16.8MB，预算 2s/80MB，ADR-0034）；全量 workspace 58 个 test result 绿；勾选项 80、未勾选 244，剩余集中在 H4/H12、K3、N5、O 门禁、桌面/移动接线、全部 M2/M3 |

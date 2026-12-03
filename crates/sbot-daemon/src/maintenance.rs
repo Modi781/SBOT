@@ -1,6 +1,6 @@
-//! Database maintenance commands used by `sbotd --backup-to/--restore-from`.
+//! Maintenance commands used by `sbotd --clean/--backup-to/--restore-from`.
 //!
-//! Both commands run before the engine or server is constructed and print a
+//! All commands run before the engine or server is constructed and print a
 //! single-line JSON summary on success. Restore is destructive by design and
 //! therefore requires `--force`; the previous database is retained next to the
 //! target as `<db>.pre-restore-<ulid>`.
@@ -14,6 +14,7 @@ use thiserror::Error;
 
 use sbot_store::{Store, StoreError};
 
+use crate::cleanup::{CleanupPolicy, cleanup};
 use crate::cli::Args;
 use crate::config::DaemonConfig;
 
@@ -40,7 +41,7 @@ pub struct RestoreSummary {
 
 #[derive(Debug, Error)]
 pub enum MaintenanceError {
-    #[error("--backup-to and --restore-from cannot be used together")]
+    #[error("--clean, --backup-to and --restore-from cannot be used together")]
     ConflictingActions,
     #[error("--restore-from requires --force to replace the current database")]
     ForceRequired,
@@ -58,8 +59,18 @@ pub enum MaintenanceError {
     Json(#[from] serde_json::Error),
 }
 
-/// Dispatch `--backup-to` / `--restore-from` for the daemon entry point.
+/// Dispatch `--clean` / `--backup-to` / `--restore-from` for the daemon entry
+/// point.
 pub async fn run_cli(args: &Args, config: &DaemonConfig) -> Result<(), MaintenanceError> {
+    if args.clean {
+        if args.backup_to.is_some() || args.restore_from.is_some() {
+            return Err(MaintenanceError::ConflictingActions);
+        }
+        let policy = CleanupPolicy::from_days(args.clean_days, args.clean_dry_run);
+        let summary = cleanup(&config.data_dir, &config.workspace_root, &policy);
+        println!("{}", serde_json::to_string(&summary)?);
+        return Ok(());
+    }
     match (&args.backup_to, &args.restore_from) {
         (Some(_), Some(_)) => Err(MaintenanceError::ConflictingActions),
         (Some(destination), None) => {
@@ -214,8 +225,19 @@ fn remove_sidecar(database: &Path, suffix: &str) -> Result<(), io::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser as _;
     use sbot_domain::EventKind;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn clean_cannot_be_combined_with_database_actions() {
+        let args = Args::try_parse_from(["sbotd", "--clean", "--backup-to", "sbot-backup.db"])
+            .expect("parse clean + backup");
+        let error = run_cli(&args, &DaemonConfig::default())
+            .await
+            .expect_err("conflicting actions");
+        assert!(matches!(error, MaintenanceError::ConflictingActions));
+    }
 
     #[tokio::test]
     async fn backup_helper_writes_a_verified_readable_copy() {
