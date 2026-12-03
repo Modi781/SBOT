@@ -35,7 +35,7 @@
 
 - M1-D5 Windows AppContainer/Job Object 隔离；Linux/macOS 已接入但域名级网络白名单不可表达。
 - M1-D1 独立 `sbotd` 执行进程/Unix Socket 协议与设备离线恢复。
-- M1-E3 飞书卡片审批/回复原 Thread 的 Outbox 投递；M1-E4 邮件规则筛选、起草/审批发送、失败死信。
+- M1-E3 飞书卡片回调接线与任务完成后 Outbox 回复原 Thread（threaded reply/卡片原语已落地）；M1-E4 邮件规则筛选、起草/审批发送、失败死信。
 - M1-H12 真实 e5/Qwen 权重、ANN 与黄金集；当前为离线 hash 回退 + 暴力余弦。
 - M1-K8 单控制端强制、K3 Named Tunnel 自动安装/轮换、K6 stop-all。
 - M1-L 桌面驾驶舱（GPUI/NSH）与 M1-P 共享 UI 覆盖；M1 桌面目前由浏览器控制台承担（ADR-0002）。
@@ -232,7 +232,7 @@ S0 决策冻结
 
 - [ ] **M1-E1 Source SDK**：统一适配器接口；事件归一化、去重、线程映射、读取位点、自身消息过滤、白名单、只读模式、回复地址。
 - [x] **M1-E2 CLI 信道**：直接对话与任务；`sbot run/task/approve/inbox/receipt/undo/device`；`--json`；快速捕获。
-- [ ] **M1-E3 飞书信道**：群聊/单聊、@ 与私聊、消息回复、卡片审批；优先长连接/出站订阅，事件 3s 内进入系统；回复回到原 Thread；权限与租户测试。
+- [ ] **M1-E3 飞书信道**：群聊/单聊、@ 与私聊、消息回复、卡片审批；优先长连接/出站订阅，事件 3s 内进入系统；回复回到原 Thread；权限与租户测试。已落地：长连接/Webhook 入站、`reply_to_message_id` 线程回复、审批卡片 JSON 与回调解析；待补：卡片回调 → `approval.respond` 接线、任务完成后经 Outbox 回复原 Thread。
 - [ ] **M1-E4 邮件信道**：IMAP IDLE/轮询 + SMTP；规则筛选、起草、审批后发送；回复地址与线程映射；发送失败重试与死信。
 - [ ] **M1-E5 Webhook/定时器 Source**：Webhook 独立 hostname/path；HMAC/时间戳/nonce 验签、幂等、重放窗口、限流；定时任务与监控基础；默认关闭。
 - [ ] **M1-E6 多信道输出适配**：IM 轻量简短（单次 ≤100 词）；邮件/文档结构化；代码平台按 PR/Issue 规范（M2 接入）。
