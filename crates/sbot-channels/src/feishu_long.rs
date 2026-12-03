@@ -932,6 +932,31 @@ mod tests {
     }
 
     #[test]
+    fn token_mismatch_is_counted_as_filtered() {
+        let (tx, _rx) = mpsc::channel(4);
+        let stats = Arc::new(Mutex::new(FeishuLongConnectionStats::default()));
+        let handler = FeishuWsHandler {
+            filter: Mutex::new(filter(&[], Some("expected"))),
+            stats: stats.clone(),
+            tx,
+        };
+        assert!(matches!(
+            handler.process(payload("om_1", "user", "ou_user", Some("wrong"))),
+            HandleOutcome::TokenMismatch
+        ));
+        assert!(matches!(
+            handler.process(payload("om_2", "user", "ou_user", None)),
+            HandleOutcome::TokenMismatch
+        ));
+
+        let stats = *stats.lock().unwrap();
+        assert_eq!(stats.received, 2);
+        assert_eq!(stats.filtered, 2);
+        assert_eq!(stats.forwarded, 0);
+        assert_eq!(stats.errors, 0);
+    }
+
+    #[test]
     fn connection_health_reports_counters_without_secrets() {
         let config = FeishuLongConnectionConfig::from_lookup(lookup(HashMap::from([
             (ENV_FEISHU_APP_ID.to_owned(), "cli_app".to_owned()),
