@@ -24,6 +24,7 @@ use tokio::sync::Mutex;
 mod codec;
 mod conflicts;
 mod context_packs;
+mod costs;
 mod email_drafts;
 mod maintenance;
 mod members;
@@ -59,6 +60,7 @@ const MIGRATION_0009: &str = include_str!("../../../migrations/sqlite/0009_memor
 pub const MAX_VECTOR_DIM: usize = 8_192;
 
 pub use conflicts::{CONFLICT_THRESHOLD, conflict_score};
+pub use costs::{CostDayTotal, CostTaskBucket, CostTotals};
 pub use memories::MemoryVersion;
 pub use ops::{AUDIT_QUERY_LIMIT_MAX, OutboxCancelOutcome, redact_audit_detail};
 pub use purge::TaskPurgeReport;

@@ -1854,6 +1854,7 @@ async fn receipt_and_device_lifecycle() {
         )
         .await
         .unwrap();
+    assert_eq!(touched.status, DeviceStatus::Online);
     assert_eq!(touched.capabilities, vec!["shell".to_owned()]);
     assert!(touched.last_seen_at.is_some());
     let due = store
@@ -1876,6 +1877,189 @@ async fn receipt_and_device_lifecycle() {
     assert_eq!(for_device.len(), 1);
     assert_eq!(for_device[0].id, bound.id);
     assert_eq!(for_device[0].device_id, Some(device.id));
+}
+
+fn cost_action(
+    tool: &str,
+    cost_micros: u64,
+    at: chrono::DateTime<chrono::Utc>,
+) -> sbot_domain::ReceiptAction {
+    sbot_domain::ReceiptAction {
+        tool: tool.to_owned(),
+        summary: format!("{tool} action"),
+        arguments_digest: "sha256:00".to_owned(),
+        affected: None,
+        preview: None,
+        result: Some("ok".to_owned()),
+        cost_micros,
+        duration_ms: 1,
+        reversible: false,
+        compensated: false,
+        at,
+    }
+}
+
+#[tokio::test]
+async fn cost_aggregation_filters_since_and_workspace() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, _thread) = seed(&store).await;
+    let other = store
+        .create_workspace(Workspace {
+            id: WorkspaceId::new(),
+            name: "Other workspace".to_owned(),
+            settings: json!({}),
+            created_at: now_ms(),
+        })
+        .await
+        .unwrap();
+
+    let first = task(workspace.id, None);
+    let first_id = first.id;
+    let (first, _) = store
+        .create_task_with_run(first, run(first_id))
+        .await
+        .unwrap();
+    let second = task(workspace.id, None);
+    let second_id = second.id;
+    let (second, _) = store
+        .create_task_with_run(second, run(second_id))
+        .await
+        .unwrap();
+    // A task in another workspace receives the same amount; it must never leak.
+    let foreign = task(other.id, None);
+    let foreign_id = foreign.id;
+    store
+        .create_task_with_run(foreign, run(foreign_id))
+        .await
+        .unwrap();
+
+    let day_one = chrono::DateTime::parse_from_rfc3339("2026-12-01T08:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let day_two = chrono::DateTime::parse_from_rfc3339("2026-12-02T08:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let cutoff = chrono::DateTime::parse_from_rfc3339("2026-12-02T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+
+    let receipt = |task_id: sbot_domain::TaskId,
+                   workspace_id: WorkspaceId,
+                   actions: Vec<sbot_domain::ReceiptAction>| Receipt {
+        id: sbot_domain::ReceiptId::new(),
+        workspace_id,
+        task_id,
+        actions,
+        state: UndoState::NotReversible,
+        undo_expires_at: None,
+        undone_at: None,
+        created_at: day_one,
+    };
+    store
+        .upsert_receipt(receipt(
+            first.id,
+            workspace.id,
+            vec![
+                cost_action("shell", 100, day_one),
+                cost_action("fs.write", 200, day_two),
+            ],
+        ))
+        .await
+        .unwrap();
+    store
+        .upsert_receipt(receipt(
+            second.id,
+            workspace.id,
+            vec![cost_action("shell", 300, day_two)],
+        ))
+        .await
+        .unwrap();
+    store
+        .upsert_receipt(receipt(
+            foreign_id,
+            other.id,
+            vec![cost_action("shell", 400, day_two)],
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store.cost_since(workspace.id, cutoff).await.unwrap(),
+        500,
+        "only actions at or after the cutoff count"
+    );
+    let totals = store
+        .cost_totals(workspace.id, chrono::DateTime::UNIX_EPOCH)
+        .await
+        .unwrap();
+    assert_eq!(totals.micros, 600);
+    assert_eq!(totals.calls, 3);
+
+    let by_day = store
+        .cost_by_day(workspace.id, chrono::DateTime::UNIX_EPOCH)
+        .await
+        .unwrap();
+    assert_eq!(by_day.len(), 2);
+    assert_eq!(by_day[0].date, "2026-12-01");
+    assert_eq!(by_day[0].micros, 100);
+    assert_eq!(by_day[0].calls, 1);
+    assert_eq!(by_day[1].date, "2026-12-02");
+    assert_eq!(by_day[1].micros, 500);
+    assert_eq!(by_day[1].calls, 2);
+
+    let by_task = store.cost_by_task(workspace.id, 20).await.unwrap();
+    assert_eq!(by_task.len(), 2);
+    // Equal cost breaks the tie on action count, then name.
+    assert_eq!(by_task[0].task_id, first.id);
+    assert_eq!(by_task[0].name, first.title);
+    assert_eq!(by_task[0].micros, 300);
+    assert_eq!(by_task[0].calls, 2);
+    assert_eq!(by_task[1].task_id, second.id);
+    assert_eq!(by_task[1].micros, 300);
+    assert_eq!(by_task[1].calls, 1);
+    assert_eq!(store.cost_by_task(workspace.id, 1).await.unwrap().len(), 1);
+
+    // Workspace isolation: the other workspace totals include only its receipt.
+    let other_totals = store
+        .cost_totals(other.id, chrono::DateTime::UNIX_EPOCH)
+        .await
+        .unwrap();
+    assert_eq!(other_totals.micros, 400);
+    assert_eq!(other_totals.calls, 1);
+    assert_eq!(
+        store
+            .cost_since(WorkspaceId::new(), chrono::DateTime::UNIX_EPOCH)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn cost_queries_return_empty_results_without_receipts() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, _thread) = seed(&store).await;
+    assert_eq!(
+        store
+            .cost_since(workspace.id, chrono::DateTime::UNIX_EPOCH)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        store
+            .cost_by_day(workspace.id, chrono::DateTime::UNIX_EPOCH)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .cost_by_task(workspace.id, 20)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]

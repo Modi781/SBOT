@@ -949,10 +949,25 @@ pub struct CostSummaryParams {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CostSummaryResult {
+    /// Summary total: the larger of receipt-action cost and run-report cost for
+    /// the most recent 500 tasks. Dimension rows are receipt-action based.
     pub total_micros: u64,
     pub tasks: usize,
     pub by_tool: Vec<CostBucket>,
     pub by_model: Vec<CostBucket>,
+    /// Top tasks by receipt-action cost.
+    #[serde(default)]
+    pub by_task: Vec<CostBucket>,
+    /// Every visible workspace, by receipt-action cost.
+    #[serde(default)]
+    pub by_workspace: Vec<CostBucket>,
+    /// UTC days for the last 30 days, oldest first; days without actions are
+    /// present with zero cost.
+    #[serde(default)]
+    pub by_day: Vec<CostDay>,
+    /// Budget settings plus today/month usage for this workspace.
+    #[serde(default)]
+    pub budget: CostBudgetStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -960,6 +975,133 @@ pub struct CostBucket {
     pub name: String,
     pub micros: u64,
     pub calls: u64,
+}
+
+/// One UTC day of cost. `date` is `YYYY-MM-DD`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CostDay {
+    pub date: String,
+    pub micros: u64,
+    pub calls: u64,
+}
+
+/// Default alert threshold when a budget is stored without one.
+pub const DEFAULT_COST_ALERT_PERCENT: u8 = 80;
+
+fn default_cost_alert_percent() -> u8 {
+    DEFAULT_COST_ALERT_PERCENT
+}
+
+/// Workspace budget stored under the `budget` key of workspace settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CostBudgetSettings {
+    #[serde(default)]
+    pub daily_micros: Option<u64>,
+    #[serde(default)]
+    pub monthly_micros: Option<u64>,
+    /// Percentage of a configured budget that triggers the dashboard alert.
+    #[serde(default = "default_cost_alert_percent")]
+    pub alert_at_percent: u8,
+}
+
+impl Default for CostBudgetSettings {
+    fn default() -> Self {
+        Self {
+            daily_micros: None,
+            monthly_micros: None,
+            alert_at_percent: DEFAULT_COST_ALERT_PERCENT,
+        }
+    }
+}
+
+/// Budget settings with the current UTC day/month usage and alert state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CostBudgetStatus {
+    #[serde(default)]
+    pub daily_micros: Option<u64>,
+    #[serde(default)]
+    pub monthly_micros: Option<u64>,
+    #[serde(default)]
+    pub alert_at_percent: u8,
+    #[serde(default)]
+    pub today_micros: u64,
+    #[serde(default)]
+    pub month_micros: u64,
+    /// `None` when the corresponding budget is not configured.
+    #[serde(default)]
+    pub today_percent: Option<f64>,
+    #[serde(default)]
+    pub month_percent: Option<f64>,
+    /// True when a configured budget reached its alert threshold.
+    #[serde(default)]
+    pub alert: bool,
+}
+
+impl Default for CostBudgetStatus {
+    fn default() -> Self {
+        Self {
+            daily_micros: None,
+            monthly_micros: None,
+            alert_at_percent: DEFAULT_COST_ALERT_PERCENT,
+            today_micros: 0,
+            month_micros: 0,
+            today_percent: None,
+            month_percent: None,
+            alert: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CostBudgetGetParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CostBudgetGetResult {
+    pub budget: CostBudgetSettings,
+    pub status: CostBudgetStatus,
+}
+
+/// Local-only budget replacement. Omitted budget fields clear that limit;
+/// `alert_at_percent` defaults to 80 when omitted.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CostBudgetSetParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    #[serde(default)]
+    pub daily_micros: Option<u64>,
+    #[serde(default)]
+    pub monthly_micros: Option<u64>,
+    #[serde(default)]
+    pub alert_at_percent: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CostExportFormat {
+    #[default]
+    Csv,
+    Json,
+}
+
+/// Local-only cost export. The destination's parent directory must exist.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CostExportParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    pub path: String,
+    #[serde(default)]
+    pub format: CostExportFormat,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CostExportResult {
+    pub path: String,
+    pub bytes: u64,
+    pub format: CostExportFormat,
+    pub generated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1944,6 +2086,66 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap();
         assert_eq!(decoded.format, TaskExportFormat::Markdown);
         assert_eq!(decoded.bytes, 42);
+    }
+
+    #[test]
+    fn cost_export_defaults_to_csv_and_budget_settings_are_stable() {
+        let params: CostExportParams =
+            serde_json::from_str(r#"{"path": "/tmp/cost.csv"}"#).unwrap();
+        assert_eq!(params.format, CostExportFormat::Csv);
+        assert_eq!(params.path, "/tmp/cost.csv");
+        let json: CostExportParams =
+            serde_json::from_str(r#"{"path": "/tmp/cost.json", "format": "json"}"#).unwrap();
+        assert_eq!(json.format, CostExportFormat::Json);
+        assert!(
+            serde_json::from_str::<CostExportParams>(r#"{"path": "x", "format": "pdf"}"#).is_err()
+        );
+
+        let budget = CostBudgetSettings::default();
+        assert_eq!(budget.alert_at_percent, DEFAULT_COST_ALERT_PERCENT);
+        assert_eq!(
+            serde_json::from_str::<CostBudgetSettings>(r#"{"daily_micros": 1000}"#)
+                .unwrap()
+                .alert_at_percent,
+            DEFAULT_COST_ALERT_PERCENT
+        );
+        let status = CostBudgetStatus {
+            daily_micros: Some(1000),
+            monthly_micros: None,
+            alert_at_percent: 80,
+            today_micros: 900,
+            month_micros: 1200,
+            today_percent: Some(90.0),
+            month_percent: None,
+            alert: true,
+        };
+        let encoded = serde_json::to_string(&status).unwrap();
+        let decoded: CostBudgetStatus = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, status);
+
+        let summary = CostSummaryResult {
+            total_micros: 10,
+            tasks: 1,
+            by_tool: Vec::new(),
+            by_model: Vec::new(),
+            by_task: vec![CostBucket {
+                name: "Task".to_owned(),
+                micros: 10,
+                calls: 2,
+            }],
+            by_workspace: Vec::new(),
+            by_day: vec![CostDay {
+                date: "2026-12-04".to_owned(),
+                micros: 10,
+                calls: 2,
+            }],
+            budget: status,
+        };
+        let decoded: CostSummaryResult =
+            serde_json::from_str(&serde_json::to_string(&summary).unwrap()).unwrap();
+        assert_eq!(decoded.by_task[0].name, "Task");
+        assert_eq!(decoded.by_day[0].date, "2026-12-04");
+        assert!(decoded.budget.alert);
     }
 
     #[test]

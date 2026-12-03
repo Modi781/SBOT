@@ -94,6 +94,12 @@ pub const POLICY_GET: &str = "policy.get";
 /// Evaluate a synthetic policy context (no execution).
 pub const POLICY_PREVIEW: &str = "policy.preview";
 pub const COST_SUMMARY: &str = "cost.summary";
+/// Read the workspace cost budget and its current usage.
+pub const COST_BUDGET_GET: &str = "cost.budget.get";
+/// Local-only: replace the workspace cost budget.
+pub const COST_BUDGET_SET: &str = "cost.budget.set";
+/// Local-only: write the cost summary to a local CSV or JSON file.
+pub const COST_EXPORT: &str = "cost.export";
 pub const SETTINGS_GET: &str = "settings.get";
 pub const SETTINGS_UPDATE: &str = "settings.update";
 

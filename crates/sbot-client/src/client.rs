@@ -659,6 +659,30 @@ impl SbotClient {
         self.call(methods::COST_SUMMARY, &params).await
     }
 
+    /// `cost.budget.get`.
+    pub async fn cost_budget_get(
+        &self,
+        params: CostBudgetGetParams,
+    ) -> Result<CostBudgetGetResult, ClientError> {
+        self.call(methods::COST_BUDGET_GET, &params).await
+    }
+
+    /// `cost.budget.set` (local-only).
+    pub async fn cost_budget_set(
+        &self,
+        params: CostBudgetSetParams,
+    ) -> Result<CostBudgetGetResult, ClientError> {
+        self.call(methods::COST_BUDGET_SET, &params).await
+    }
+
+    /// `cost.export` (local-only).
+    pub async fn cost_export(
+        &self,
+        params: CostExportParams,
+    ) -> Result<CostExportResult, ClientError> {
+        self.call(methods::COST_EXPORT, &params).await
+    }
+
     /// `settings.get`.
     pub async fn settings_get(&self) -> Result<SettingsGetResult, ClientError> {
         self.call(methods::SETTINGS_GET, &empty_params()).await

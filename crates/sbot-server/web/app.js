@@ -6,8 +6,10 @@ import {
   applyEventsToState,
   applyPushToState,
   backoffDelay,
+  budgetPercent,
   budgetStatus,
   canBatchApprove,
+  costRows,
   canRetryTask,
   contextPackSourceCounts,
   countdownUrgency,
@@ -161,6 +163,10 @@ let state = {
   settingsErrors: {},
   policy: null,
   costs: null,
+  costDimension: "task",
+  costExportPath: "",
+  costExportFormat: "csv",
+  costExportResult: null,
   watchdog: null,
   serverInfo: null,
   privacy: null,
@@ -6020,16 +6026,7 @@ function renderSettingsScreen() {
   if (state.settingsErrors.costs) {
     costs.append(errorBlock({ message: state.settingsErrors.costs }, () => loadRoute({ quiet: true })));
   } else if (state.costs) {
-    costs.append(
-      el(
-        "div",
-        { class: "kv-grid" },
-        kv("Total", formatCost(state.costs.total_micros)),
-        kv("Tasks", String(state.costs.tasks ?? 0)),
-      ),
-    );
-    costs.append(renderCostBuckets("By tool", state.costs.by_tool));
-    costs.append(renderCostBuckets("By model", state.costs.by_model));
+    costs.append(renderCostConsole(state.costs));
   }
   nodes.push(costs);
 
@@ -6461,29 +6458,326 @@ function openMetricsModal() {
   load();
 }
 
-function renderCostBuckets(title, buckets) {
-  const wrap = el("div", { class: "mt-3" });
-  wrap.append(el("div", { class: "summary-label", text: title }));
-  if (!Array.isArray(buckets) || !buckets.length) {
-    wrap.append(el("div", { class: "small-note", text: "No cost data." }));
-    return wrap;
+const COST_DIMENSIONS = [
+  ["task", "Tasks"],
+  ["model", "Models"],
+  ["tool", "Tools"],
+  ["workspace", "Workspaces"],
+  ["day", "Days"],
+];
+
+function costDollarsInput(micros) {
+  const n = Number(micros);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  return String(n / 1_000_000);
+}
+
+function costMicrosFromDollars(raw) {
+  const text = String(raw ?? "").trim();
+  if (!text) return { value: null };
+  const dollars = Number(text);
+  if (!Number.isFinite(dollars) || dollars <= 0) {
+    return { error: "Enter a positive dollar amount, or leave blank to unset." };
   }
-  const max = Math.max(...buckets.map((bucket) => Number(bucket.micros) || 0), 1);
-  for (const bucket of buckets) {
+  return { value: Math.round(dollars * 1_000_000) };
+}
+
+function formatPercent(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "—";
+  return `${n >= 100 ? n.toFixed(0) : n.toFixed(1)}%`;
+}
+
+function renderCostConsole(costs) {
+  const wrap = el("div", { class: "stack" });
+  const budget = costs?.budget || {};
+  const threshold = Number(budget.alert_at_percent ?? 80);
+  const todayPercent = budgetPercent(budget.today_micros, budget.daily_micros);
+  const monthPercent = budgetPercent(budget.month_micros, budget.monthly_micros);
+  if (budget.alert === true) {
+    const reached = [];
+    if (todayPercent !== null && todayPercent >= threshold) {
+      reached.push(`daily ${formatPercent(todayPercent)}`);
+    }
+    if (monthPercent !== null && monthPercent >= threshold) {
+      reached.push(`monthly ${formatPercent(monthPercent)}`);
+    }
     wrap.append(
-      el(
-        "div",
-        { class: "cost-bucket" },
-        el("span", { class: "cost-name", text: bucket.name || "unknown" }),
-        el("progress", {
-          max: String(max),
-          value: String(Number(bucket.micros) || 0),
-          "aria-label": `${bucket.name || "unknown"} cost`,
-        }),
-        el("span", { class: "cost-value", text: `${formatCost(bucket.micros)} · ${bucket.calls ?? 0}` }),
-      ),
+      el("div", {
+        class: "cost-alert",
+        role: "alert",
+        text: `Budget alert: ${reached.length ? reached.join(" and ") : "threshold reached"} of the configured budget (alert at ${threshold}%).`,
+      }),
     );
   }
+  wrap.append(
+    el(
+      "div",
+      { class: "kv-grid" },
+      kv("Total", formatCost(costs.total_micros)),
+      kv("Tasks", String(costs.tasks ?? 0)),
+      kv(
+        "Today",
+        `${formatCost(budget.today_micros)}${
+          budget.today_percent !== null && budget.today_percent !== undefined
+            ? ` · ${formatPercent(budget.today_percent)}`
+            : ""
+        }`,
+      ),
+      kv(
+        "This month",
+        `${formatCost(budget.month_micros)}${
+          budget.month_percent !== null && budget.month_percent !== undefined
+            ? ` · ${formatPercent(budget.month_percent)}`
+            : ""
+        }`,
+      ),
+    ),
+  );
+  wrap.append(renderCostBudgetForm(budget));
+  wrap.append(renderCostBreakdown(costs));
+  wrap.append(renderCostExportForm());
+  return wrap;
+}
+
+function renderCostBudgetForm(budget) {
+  const wrap = el("div", { class: "card mt-3" });
+  wrap.append(el("h3", { class: "settings-subtitle", text: "Budget" }));
+  wrap.append(
+    el("div", {
+      class: "small-note",
+      text: "Limits are enforced on receipted action cost, using UTC day and month boundaries. Blank limits are unset.",
+    }),
+  );
+  const daily = inputField({
+    type: "number",
+    value: costDollarsInput(budget.daily_micros),
+    placeholder: "unset",
+    min: "0.01",
+    step: "0.01",
+    ariaLabel: "Daily budget in USD",
+  });
+  const monthly = inputField({
+    type: "number",
+    value: costDollarsInput(budget.monthly_micros),
+    placeholder: "unset",
+    min: "0.01",
+    step: "0.01",
+    ariaLabel: "Monthly budget in USD",
+  });
+  const alert = inputField({
+    type: "number",
+    value: String(budget.alert_at_percent ?? 80),
+    min: "1",
+    max: "100",
+    step: "1",
+    ariaLabel: "Budget alert threshold percent",
+  });
+  const message = el("div", { class: "small-note", role: "status" });
+  const save = button("Save budget", null, { type: "submit", variant: "primary", size: "sm" });
+  const form = el(
+    "form",
+    { class: "form-grid mt-2", novalidate: true },
+    field("Daily (USD)", daily, "Daily limit; blank disables it."),
+    field("Monthly (USD)", monthly, "Monthly limit; blank disables it."),
+    field("Alert at (%)", alert, "1–100. Dashboard warning only in M2."),
+    el("div", { class: "form-actions span-all" }, save, message),
+  );
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (save.disabled) return;
+    message.className = "small-note";
+    message.textContent = "";
+    const dailyParsed = costMicrosFromDollars(daily.value);
+    const monthlyParsed = costMicrosFromDollars(monthly.value);
+    const percent = Number(alert.value);
+    if (dailyParsed.error || monthlyParsed.error) {
+      message.textContent = dailyParsed.error || monthlyParsed.error;
+      message.classList.add("field-error");
+      return;
+    }
+    if (!Number.isInteger(percent) || percent < 1 || percent > 100) {
+      message.textContent = "Alert percent must be a whole number between 1 and 100.";
+      message.classList.add("field-error");
+      return;
+    }
+    setBusy(save, true);
+    try {
+      const result = await client.rpc("cost.budget.set", {
+        workspace_id: state.workspaceId,
+        daily_micros: dailyParsed.value,
+        monthly_micros: monthlyParsed.value,
+        alert_at_percent: percent,
+      });
+      state.costs = { ...state.costs, budget: result?.status || budget };
+      state.actionNotice = "Cost budget saved.";
+      scheduleRender();
+    } catch (error) {
+      const info = extractInfo(error);
+      if (info.authRequired) {
+        handleAuthLost(info);
+        return;
+      }
+      message.textContent = info.localOnly
+        ? "Cost budgets can be changed only from the local desktop console."
+        : info.message || "Could not save the cost budget.";
+      message.classList.add("field-error");
+    } finally {
+      setBusy(save, false);
+    }
+  });
+  wrap.append(form);
+  return wrap;
+}
+
+function renderCostBreakdown(costs) {
+  const wrap = el("div", { class: "mt-3" });
+  wrap.append(el("h3", { class: "settings-subtitle", text: "Breakdown" }));
+  const dimension = COST_DIMENSIONS.some(([key]) => key === state.costDimension)
+    ? state.costDimension
+    : "task";
+  const tabs = el(
+    "div",
+    { class: "memory-filters", role: "tablist", "aria-label": "Cost dimension" },
+    COST_DIMENSIONS.map(([key, label]) =>
+      el("button", {
+        type: "button",
+        class: `tab ${dimension === key ? "is-active" : ""}`,
+        role: "tab",
+        "aria-selected": String(dimension === key),
+        text: label,
+        onClick: () => {
+          state.costDimension = key;
+          scheduleRender();
+        },
+      }),
+    ),
+  );
+  wrap.append(tabs);
+  const rows = costRows(costs, dimension);
+  if (!rows.length) {
+    wrap.append(el("div", { class: "small-note", text: "No cost data for this dimension." }));
+    return wrap;
+  }
+  wrap.append(
+    el(
+      "div",
+      { class: "table-wrap" },
+      el(
+        "table",
+        { class: "data-table" },
+        el(
+          "thead",
+          {},
+          el(
+            "tr",
+            {},
+            el("th", { text: dimension === "day" ? "Date" : "Name" }),
+            el("th", { text: "Cost" }),
+            el("th", { text: "Calls" }),
+          ),
+        ),
+        el(
+          "tbody",
+          {},
+          ...rows.map((row) =>
+            el(
+              "tr",
+              {},
+              el("td", { class: "mono", text: row.name }),
+              el("td", { text: formatCost(row.micros) }),
+              el("td", { text: String(row.calls) }),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+  return wrap;
+}
+
+function renderCostExportForm() {
+  const wrap = el("div", { class: "card mt-3" });
+  wrap.append(el("h3", { class: "settings-subtitle", text: "Export" }));
+  wrap.append(el("div", { class: "row gap" }, el("span", { text: "Write a local CSV or JSON summary." }), localOnlyTag()));
+  wrap.append(
+    el("div", {
+      class: "small-note",
+      text: "The parent directory must already exist. CSV is a flat dimension,name,micros,calls table; JSON contains the full summary.",
+    }),
+  );
+  const pathInput = inputField({
+    value: state.costExportPath || "",
+    placeholder: "/home/you/sbot-cost.csv",
+    ariaLabel: "Cost export path",
+    onInput: (event) => {
+      state.costExportPath = event.currentTarget.value;
+    },
+  });
+  const formatSelect = el(
+    "select",
+    {
+      class: "select",
+      "aria-label": "Cost export format",
+      onChange: (event) => {
+        state.costExportFormat = event.currentTarget.value;
+      },
+    },
+    el("option", { value: "csv", text: "CSV", selected: state.costExportFormat !== "json" }),
+    el("option", { value: "json", text: "JSON", selected: state.costExportFormat === "json" }),
+  );
+  const message = el("div", { class: "small-note", role: "status" });
+  if (state.costExportResult) {
+    const result = state.costExportResult;
+    message.textContent = `Wrote ${result.bytes ?? 0} bytes to ${result.path || "the export path"} (${
+      result.format || "csv"
+    }).`;
+  }
+  const submit = button("Export", null, { type: "submit", variant: "primary", size: "sm" });
+  const form = el(
+    "form",
+    { class: "form-grid mt-2", novalidate: true },
+    field("Path", pathInput, "Absolute path recommended."),
+    field("Format", formatSelect),
+    el("div", { class: "form-actions span-all" }, submit, message),
+  );
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    message.className = "small-note";
+    message.textContent = "";
+    const path = String(pathInput.value || "").trim();
+    if (!path) {
+      message.textContent = "Enter a destination path.";
+      message.classList.add("field-error");
+      return;
+    }
+    setBusy(submit, true);
+    try {
+      const result = await client.rpc("cost.export", {
+        workspace_id: state.workspaceId,
+        path,
+        format: formatSelect.value,
+      });
+      state.costExportResult = result || null;
+      state.costExportPath = result?.path || path;
+      state.actionNotice = `Cost export written to ${result?.path || path}.`;
+      scheduleRender();
+    } catch (error) {
+      const info = extractInfo(error);
+      if (info.authRequired) {
+        handleAuthLost(info);
+        return;
+      }
+      message.textContent = info.localOnly
+        ? "Cost export is available only from the local desktop console."
+        : info.message || "Could not write the cost export.";
+      message.classList.add("field-error");
+    } finally {
+      setBusy(submit, false);
+    }
+  });
+  wrap.append(form);
   return wrap;
 }
 
@@ -7004,6 +7298,10 @@ function resetSessionData() {
   state.settingsErrors = {};
   state.policy = null;
   state.costs = null;
+  state.costDimension = "task";
+  state.costExportPath = "";
+  state.costExportFormat = "csv";
+  state.costExportResult = null;
   state.watchdog = null;
   state.serverInfo = null;
   state.privacy = null;

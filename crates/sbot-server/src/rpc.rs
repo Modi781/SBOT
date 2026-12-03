@@ -10,7 +10,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{Datelike, Days, NaiveTime, Utc};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -243,7 +243,9 @@ fn required_capability(method: &str) -> Option<&'static str> {
         | methods::EMAIL_DRAFT_CANCEL => Some("task.write"),
         methods::TASK_STOP | methods::TASK_STOP_ALL => Some("task.stop"),
         methods::APPROVAL_RESPOND | methods::APPROVAL_BATCH_RESPOND => Some("approval.respond"),
-        methods::RECEIPT_GET | methods::COST_SUMMARY => Some("receipt.read"),
+        methods::RECEIPT_GET | methods::COST_SUMMARY | methods::COST_BUDGET_GET => {
+            Some("receipt.read")
+        }
         methods::RECEIPT_UNDO => Some("receipt.undo"),
         methods::DEVICE_LIST => Some("device.read"),
         methods::EMAIL_DRAFT_LIST => Some("task.read"),
@@ -303,6 +305,8 @@ fn requires_controller(method: &str) -> bool {
             | methods::EMAIL_DRAFT_CANCEL
             | methods::TASK_EXPORT
             | methods::TASK_PURGE
+            | methods::COST_BUDGET_SET
+            | methods::COST_EXPORT
             | methods::DIAGNOSTICS_EXPORT
             | methods::AUDIT_EXPORT
             | methods::AUDIT_PRUNE
@@ -331,6 +335,8 @@ fn is_local_only(method: &str) -> bool {
             | methods::CONTEXT_PACK_CREATE
             | methods::CONTEXT_PACK_UPDATE
             | methods::CONTEXT_PACK_DELETE
+            | methods::COST_BUDGET_SET
+            | methods::COST_EXPORT
             | methods::DIAGNOSTICS_EXPORT
             | methods::AUDIT_EXPORT
             | methods::AUDIT_PRUNE
@@ -1842,55 +1848,114 @@ async fn handle(
         methods::COST_SUMMARY => {
             let params: CostSummaryParams = parse_params(request)?;
             let workspace_id = resolve_workspace(state, params.workspace_id).await?;
-            let tasks = state
-                .store
-                .list_tasks(workspace_id, None, 500)
-                .await
-                .map_err(store_error)?;
-            let task_count = tasks.len();
-            let mut by_tool: HashMap<String, CostBucket> = HashMap::new();
-            let mut by_model: HashMap<String, CostBucket> = HashMap::new();
-            let mut receipt_total = 0u64;
-            let mut report_total = 0u64;
-
-            for task in &tasks {
-                for run in state.store.list_runs(task.id).await.map_err(store_error)? {
-                    let model = run.model.unwrap_or_else(|| "unknown".to_owned());
-                    let bucket = by_model.entry(model.clone()).or_insert(CostBucket {
-                        name: model,
-                        micros: 0,
-                        calls: 0,
-                    });
-                    bucket.calls += 1;
-                    if let Some(report) = run.report {
-                        bucket.micros += report.cost_micros;
-                        report_total += report.cost_micros;
-                    }
-                }
-                if let Some(receipt) = state
-                    .store
-                    .get_receipt(task.id)
-                    .await
-                    .map_err(store_error)?
-                {
-                    for action in receipt.actions {
-                        receipt_total += action.cost_micros;
-                        let bucket = by_tool.entry(action.tool.clone()).or_insert(CostBucket {
-                            name: action.tool,
-                            micros: 0,
-                            calls: 0,
-                        });
-                        bucket.micros += action.cost_micros;
-                        bucket.calls += 1;
-                    }
+            encode(cost_summary_for(state, context, workspace_id, Utc::now()).await?)
+        }
+        methods::COST_BUDGET_GET => {
+            let params: CostBudgetGetParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let (budget, status) = cost_budget_snapshot(state, workspace_id, Utc::now()).await?;
+            encode(CostBudgetGetResult { budget, status })
+        }
+        methods::COST_BUDGET_SET => {
+            let params: CostBudgetSetParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            for value in [params.daily_micros, params.monthly_micros]
+                .into_iter()
+                .flatten()
+            {
+                if value == 0 {
+                    return Err(RpcError::new(app_codes::BAD_PARAMS, "invalid_budget"));
                 }
             }
-
-            encode(CostSummaryResult {
-                total_micros: receipt_total.max(report_total),
-                tasks: task_count,
-                by_tool: sorted_buckets(by_tool),
-                by_model: sorted_buckets(by_model),
+            let alert_at_percent = params
+                .alert_at_percent
+                .unwrap_or(sbot_protocol::params::DEFAULT_COST_ALERT_PERCENT);
+            if !(1..=100).contains(&alert_at_percent) {
+                return Err(RpcError::new(
+                    app_codes::BAD_PARAMS,
+                    "invalid_alert_percent",
+                ));
+            }
+            let budget = CostBudgetSettings {
+                daily_micros: params.daily_micros,
+                monthly_micros: params.monthly_micros,
+                alert_at_percent,
+            };
+            let mut settings = state
+                .store
+                .get_settings(workspace_id)
+                .await
+                .map_err(store_error)?;
+            let object = settings
+                .as_object_mut()
+                .ok_or_else(|| RpcError::new(app_codes::INTERNAL, "internal_error"))?;
+            object.insert(
+                "budget".to_owned(),
+                serde_json::to_value(&budget)
+                    .map_err(|_| RpcError::new(app_codes::INTERNAL, "internal_error"))?,
+            );
+            state
+                .store
+                .set_settings(workspace_id, settings)
+                .await
+                .map_err(store_error)?;
+            if let Err(error) = state
+                .store
+                .append_audit(
+                    workspace_id,
+                    &context.principal_id,
+                    "cost_budget_updated",
+                    &workspace_id.to_string(),
+                    json!({
+                        "daily_micros": budget.daily_micros,
+                        "monthly_micros": budget.monthly_micros,
+                        "alert_at_percent": budget.alert_at_percent,
+                    }),
+                )
+                .await
+            {
+                tracing::error!(error = %error, "failed to record the cost budget audit entry");
+            }
+            let (budget, status) = cost_budget_snapshot(state, workspace_id, Utc::now()).await?;
+            encode(CostBudgetGetResult { budget, status })
+        }
+        methods::COST_EXPORT => {
+            let params: CostExportParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let path = validate_export_path(&params.path)?;
+            let generated_at = Utc::now();
+            let summary = cost_summary_for(state, context, workspace_id, generated_at).await?;
+            let bytes = match params.format {
+                CostExportFormat::Csv => render_cost_csv(&summary).into_bytes(),
+                CostExportFormat::Json => render_cost_json(&summary, generated_at)?,
+            };
+            write_export_atomic(&path, &bytes).map_err(|error| {
+                tracing::warn!(kind = ?error.kind(), "cost export write failed");
+                RpcError::new(app_codes::INTERNAL, "cost_export_write_failed")
+            })?;
+            let exported_path = path.to_string_lossy().into_owned();
+            if let Err(error) = state
+                .store
+                .append_audit(
+                    workspace_id,
+                    &context.principal_id,
+                    "cost_exported",
+                    &exported_path,
+                    json!({
+                        "path": exported_path,
+                        "bytes": bytes.len() as u64,
+                        "format": params.format,
+                    }),
+                )
+                .await
+            {
+                tracing::error!(error = %error, "failed to record the cost export audit entry");
+            }
+            encode(CostExportResult {
+                path: exported_path,
+                bytes: bytes.len() as u64,
+                format: params.format,
+                generated_at,
             })
         }
         methods::SETTINGS_GET => {
@@ -2514,6 +2579,395 @@ fn render_task_json(
     });
     serde_json::to_vec_pretty(&document)
         .map_err(|_| RpcError::new(app_codes::INTERNAL, "internal_error"))
+}
+
+/// Build the cost summary shared by `cost.summary` and `cost.export`.
+///
+/// Model/tool totals keep the historical bounded scan over the newest 500
+/// tasks; receipt-based dimensions, budget usage and by-workspace totals come
+/// from workspace-scoped SQL aggregation.
+async fn cost_summary_for(
+    state: &ServerState,
+    context: &AuthContext,
+    workspace_id: WorkspaceId,
+    now: chrono::DateTime<Utc>,
+) -> Result<CostSummaryResult, RpcError> {
+    let tasks = state
+        .store
+        .list_tasks(workspace_id, None, 500)
+        .await
+        .map_err(store_error)?;
+    let task_count = tasks.len();
+    let mut by_tool: HashMap<String, CostBucket> = HashMap::new();
+    let mut by_model: HashMap<String, CostBucket> = HashMap::new();
+    let mut receipt_total = 0u64;
+    let mut report_total = 0u64;
+
+    for task in &tasks {
+        for run in state.store.list_runs(task.id).await.map_err(store_error)? {
+            let model = run.model.unwrap_or_else(|| "unknown".to_owned());
+            let bucket = by_model.entry(model.clone()).or_insert(CostBucket {
+                name: model,
+                micros: 0,
+                calls: 0,
+            });
+            bucket.calls += 1;
+            if let Some(report) = run.report {
+                bucket.micros += report.cost_micros;
+                report_total += report.cost_micros;
+            }
+        }
+        if let Some(receipt) = state
+            .store
+            .get_receipt(task.id)
+            .await
+            .map_err(store_error)?
+        {
+            for action in receipt.actions {
+                receipt_total += action.cost_micros;
+                let bucket = by_tool.entry(action.tool.clone()).or_insert(CostBucket {
+                    name: action.tool,
+                    micros: 0,
+                    calls: 0,
+                });
+                bucket.micros += action.cost_micros;
+                bucket.calls += 1;
+            }
+        }
+    }
+
+    let today = state
+        .store
+        .cost_totals(workspace_id, utc_day_start(now))
+        .await
+        .map_err(store_error)?;
+    let month = state
+        .store
+        .cost_totals(workspace_id, utc_month_start(now))
+        .await
+        .map_err(store_error)?;
+    let settings = state
+        .store
+        .get_settings(workspace_id)
+        .await
+        .map_err(store_error)?;
+    let budget_settings = budget_from_settings(&settings);
+    let budget = cost_budget_status(&budget_settings, today.micros, month.micros);
+
+    let by_task = state
+        .store
+        .cost_by_task(workspace_id, 20)
+        .await
+        .map_err(store_error)?
+        .into_iter()
+        .map(|bucket| CostBucket {
+            name: bucket.name,
+            micros: bucket.micros,
+            calls: bucket.calls,
+        })
+        .collect();
+
+    let mut workspaces = state.store.list_workspaces().await.map_err(store_error)?;
+    if let Some(bound) = context.workspace_id {
+        workspaces.retain(|workspace| workspace.id == bound);
+    }
+    let mut by_workspace = Vec::with_capacity(workspaces.len());
+    for workspace in &workspaces {
+        let totals = state
+            .store
+            .cost_totals(workspace.id, chrono::DateTime::<Utc>::UNIX_EPOCH)
+            .await
+            .map_err(store_error)?;
+        by_workspace.push(CostBucket {
+            name: workspace.name.clone(),
+            micros: totals.micros,
+            calls: totals.calls,
+        });
+    }
+    by_workspace.sort_by(|left, right| {
+        right
+            .micros
+            .cmp(&left.micros)
+            .then_with(|| left.name.cmp(&right.name))
+    });
+
+    Ok(CostSummaryResult {
+        total_micros: receipt_total.max(report_total),
+        tasks: task_count,
+        by_tool: sorted_buckets(by_tool),
+        by_model: sorted_buckets(by_model),
+        by_task,
+        by_workspace,
+        by_day: cost_window_days(state, workspace_id, now).await?,
+        budget,
+    })
+}
+
+/// Contiguous UTC days for the last 30 days, filling missing days with zero.
+async fn cost_window_days(
+    state: &ServerState,
+    workspace_id: WorkspaceId,
+    now: chrono::DateTime<Utc>,
+) -> Result<Vec<CostDay>, RpcError> {
+    let today = now.date_naive();
+    let start = today.checked_sub_days(Days::new(29)).unwrap_or(today);
+    let rows = state
+        .store
+        .cost_by_day(workspace_id, start.and_time(NaiveTime::MIN).and_utc())
+        .await
+        .map_err(store_error)?;
+    let mut totals: HashMap<String, (u64, u64)> = rows
+        .into_iter()
+        .map(|row| (row.date, (row.micros, row.calls)))
+        .collect();
+    let mut days = Vec::with_capacity(30);
+    let mut date = start;
+    for _ in 0..30 {
+        let key = date.format("%Y-%m-%d").to_string();
+        let (micros, calls) = totals.remove(&key).unwrap_or((0, 0));
+        days.push(CostDay {
+            date: key,
+            micros,
+            calls,
+        });
+        if let Some(next) = date.succ_opt() {
+            date = next;
+        }
+    }
+    Ok(days)
+}
+
+async fn cost_budget_snapshot(
+    state: &ServerState,
+    workspace_id: WorkspaceId,
+    now: chrono::DateTime<Utc>,
+) -> Result<(CostBudgetSettings, CostBudgetStatus), RpcError> {
+    let settings = state
+        .store
+        .get_settings(workspace_id)
+        .await
+        .map_err(store_error)?;
+    let budget = budget_from_settings(&settings);
+    let today = state
+        .store
+        .cost_totals(workspace_id, utc_day_start(now))
+        .await
+        .map_err(store_error)?;
+    let month = state
+        .store
+        .cost_totals(workspace_id, utc_month_start(now))
+        .await
+        .map_err(store_error)?;
+    let status = cost_budget_status(&budget, today.micros, month.micros);
+    Ok((budget, status))
+}
+
+/// Parse the `budget` settings key, falling back to defaults on malformed data.
+fn budget_from_settings(settings: &Value) -> CostBudgetSettings {
+    let mut budget: CostBudgetSettings = settings
+        .get("budget")
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .unwrap_or_default();
+    if !(1..=100).contains(&budget.alert_at_percent) {
+        budget.alert_at_percent = sbot_protocol::params::DEFAULT_COST_ALERT_PERCENT;
+    }
+    budget
+}
+
+fn cost_budget_status(
+    budget: &CostBudgetSettings,
+    today_micros: u64,
+    month_micros: u64,
+) -> CostBudgetStatus {
+    let today_percent = budget
+        .daily_micros
+        .filter(|limit| *limit > 0)
+        .map(|limit| percent_of(today_micros, limit));
+    let month_percent = budget
+        .monthly_micros
+        .filter(|limit| *limit > 0)
+        .map(|limit| percent_of(month_micros, limit));
+    let threshold = f64::from(budget.alert_at_percent);
+    let alert = today_percent.is_some_and(|percent| percent >= threshold)
+        || month_percent.is_some_and(|percent| percent >= threshold);
+    CostBudgetStatus {
+        daily_micros: budget.daily_micros,
+        monthly_micros: budget.monthly_micros,
+        alert_at_percent: budget.alert_at_percent,
+        today_micros,
+        month_micros,
+        today_percent,
+        month_percent,
+        alert,
+    }
+}
+
+fn percent_of(value: u64, limit: u64) -> f64 {
+    (value as f64 / limit as f64) * 100.0
+}
+
+fn utc_day_start(now: chrono::DateTime<Utc>) -> chrono::DateTime<Utc> {
+    now.date_naive().and_time(NaiveTime::MIN).and_utc()
+}
+
+fn utc_month_start(now: chrono::DateTime<Utc>) -> chrono::DateTime<Utc> {
+    let today = now.date_naive();
+    today
+        .with_day(1)
+        .unwrap_or(today)
+        .and_time(NaiveTime::MIN)
+        .and_utc()
+}
+
+fn render_cost_json(
+    summary: &CostSummaryResult,
+    generated_at: chrono::DateTime<Utc>,
+) -> Result<Vec<u8>, RpcError> {
+    let mut document = serde_json::to_value(summary)
+        .map_err(|_| RpcError::new(app_codes::INTERNAL, "internal_error"))?;
+    if let Value::Object(map) = &mut document {
+        map.insert("generated_at".to_owned(), json!(generated_at));
+    }
+    serde_json::to_vec_pretty(&document)
+        .map_err(|_| RpcError::new(app_codes::INTERNAL, "internal_error"))
+}
+
+/// Flat, stable `dimension,name,micros,calls` table.
+///
+/// Summary and budget rows use the same four columns. For budget rows the
+/// numeric value lives in `micros` (percent rows are percentages and the alert
+/// row is 0/1); unset limits leave the cell empty.
+fn render_cost_csv(summary: &CostSummaryResult) -> String {
+    let mut out = String::new();
+    out.push_str("dimension,name,micros,calls\n");
+    push_cost_csv_row(
+        &mut out,
+        "summary",
+        "total_micros",
+        &summary.total_micros.to_string(),
+        "0",
+    );
+    push_cost_csv_row(
+        &mut out,
+        "summary",
+        "tasks",
+        &summary.tasks.to_string(),
+        "0",
+    );
+    for bucket in &summary.by_task {
+        push_cost_bucket(&mut out, "task", bucket);
+    }
+    for bucket in &summary.by_model {
+        push_cost_bucket(&mut out, "model", bucket);
+    }
+    for bucket in &summary.by_tool {
+        push_cost_bucket(&mut out, "tool", bucket);
+    }
+    for bucket in &summary.by_workspace {
+        push_cost_bucket(&mut out, "workspace", bucket);
+    }
+    for day in &summary.by_day {
+        push_cost_csv_row(
+            &mut out,
+            "day",
+            &day.date,
+            &day.micros.to_string(),
+            &day.calls.to_string(),
+        );
+    }
+    let budget = &summary.budget;
+    push_cost_budget_micros(&mut out, "daily_micros", budget.daily_micros);
+    push_cost_budget_micros(&mut out, "monthly_micros", budget.monthly_micros);
+    push_cost_csv_row(
+        &mut out,
+        "budget",
+        "alert_at_percent",
+        &budget.alert_at_percent.to_string(),
+        "0",
+    );
+    push_cost_csv_row(
+        &mut out,
+        "budget",
+        "today_micros",
+        &budget.today_micros.to_string(),
+        "0",
+    );
+    push_cost_csv_row(
+        &mut out,
+        "budget",
+        "month_micros",
+        &budget.month_micros.to_string(),
+        "0",
+    );
+    push_cost_budget_percent(&mut out, "today_percent", budget.today_percent);
+    push_cost_budget_percent(&mut out, "month_percent", budget.month_percent);
+    push_cost_csv_row(
+        &mut out,
+        "budget",
+        "alert",
+        if budget.alert { "1" } else { "0" },
+        "0",
+    );
+    out
+}
+
+fn push_cost_bucket(out: &mut String, dimension: &str, bucket: &CostBucket) {
+    push_cost_csv_row(
+        out,
+        dimension,
+        &bucket.name,
+        &bucket.micros.to_string(),
+        &bucket.calls.to_string(),
+    );
+}
+
+fn push_cost_budget_micros(out: &mut String, name: &str, value: Option<u64>) {
+    push_cost_csv_row(
+        out,
+        "budget",
+        name,
+        &value.map(|value| value.to_string()).unwrap_or_default(),
+        "0",
+    );
+}
+
+fn push_cost_budget_percent(out: &mut String, name: &str, value: Option<f64>) {
+    push_cost_csv_row(
+        out,
+        "budget",
+        name,
+        &value.map(|value| format!("{value:.2}")).unwrap_or_default(),
+        "0",
+    );
+}
+
+fn push_cost_csv_row(out: &mut String, dimension: &str, name: &str, micros: &str, calls: &str) {
+    out.push_str(&csv_cell(dimension));
+    out.push(',');
+    out.push_str(&csv_cell(name));
+    out.push(',');
+    out.push_str(micros);
+    out.push(',');
+    out.push_str(calls);
+    out.push('\n');
+}
+
+/// Quote CSV cells and neutralize spreadsheet formula prefixes.
+fn csv_cell(value: &str) -> String {
+    let guarded = value
+        .chars()
+        .next()
+        .is_some_and(|ch| matches!(ch, '=' | '+' | '-' | '@' | '\t' | '\r'));
+    let cell = if guarded {
+        format!("'{value}")
+    } else {
+        value.to_owned()
+    };
+    if cell.chars().any(|ch| matches!(ch, ',' | '"' | '\n' | '\r')) {
+        format!("\"{}\"", cell.replace('"', "\"\""))
+    } else {
+        cell
+    }
 }
 
 fn invalid_export_path() -> RpcError {
@@ -3731,6 +4185,335 @@ mod tests {
             let error = response.error.expect("invalid path is rejected");
             assert_eq!(error.code, app_codes::BAD_PARAMS);
             assert_eq!(error.message, "invalid_path");
+        }
+    }
+
+    fn remote_cost_read_context() -> AuthContext {
+        AuthContext {
+            principal_id: "phone".to_owned(),
+            local: false,
+            sid: Some("sid_cost".to_owned()),
+            capabilities: vec!["receipt.read".to_owned()],
+            expires_at: None,
+            role: crate::pairing::ClientRole::Viewer,
+            workspace_id: None,
+            max_risk: None,
+            pairing_key: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn cost_summary_includes_task_workspace_day_and_budget_dimensions() {
+        let state = test_state().await;
+        let workspace = state.store.get_or_create_default_workspace().await.unwrap();
+        seed_task(&state.store, workspace.id, TaskState::Done, "First task").await;
+        seed_task(&state.store, workspace.id, TaskState::Done, "Second task").await;
+
+        let response = call(
+            &state,
+            &AuthContext::local(),
+            methods::COST_BUDGET_SET,
+            json!({
+                "daily_micros": 10,
+                "monthly_micros": 1_000_000,
+                "alert_at_percent": 80,
+            }),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let saved = response.result.unwrap();
+        assert_eq!(saved["budget"]["daily_micros"], 10);
+        assert_eq!(saved["budget"]["alert_at_percent"], 80);
+        assert_eq!(saved["status"]["today_micros"], 14);
+        assert_eq!(saved["status"]["alert"], true);
+
+        let response = call(
+            &state,
+            &AuthContext::local(),
+            methods::COST_SUMMARY,
+            json!({"workspace_id": workspace.id}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let summary = response.result.unwrap();
+        assert_eq!(summary["tasks"], 2);
+        // Two run reports of 123 micros outweigh two receipts of 7.
+        assert_eq!(summary["total_micros"], 246);
+        assert_eq!(summary["by_tool"].as_array().unwrap().len(), 1);
+        assert_eq!(summary["by_tool"][0]["name"], "fs.write");
+        assert_eq!(summary["by_tool"][0]["micros"], 14);
+        assert_eq!(summary["by_tool"][0]["calls"], 2);
+        assert_eq!(summary["by_model"][0]["calls"], 2);
+
+        let by_task = summary["by_task"].as_array().unwrap();
+        assert_eq!(by_task.len(), 2);
+        assert!(
+            by_task
+                .iter()
+                .any(|bucket| bucket["name"] == "First task" && bucket["micros"] == 7)
+        );
+        let by_workspace = summary["by_workspace"].as_array().unwrap();
+        assert_eq!(by_workspace.len(), 1);
+        assert_eq!(by_workspace[0]["name"], workspace.name);
+        assert_eq!(by_workspace[0]["micros"], 14);
+        assert_eq!(by_workspace[0]["calls"], 2);
+
+        let by_day = summary["by_day"].as_array().unwrap();
+        assert_eq!(by_day.len(), 30);
+        let today = Utc::now().date_naive().format("%Y-%m-%d").to_string();
+        let last = by_day.last().unwrap();
+        assert_eq!(last["date"], today);
+        assert_eq!(last["micros"], 14);
+        assert_eq!(last["calls"], 2);
+        assert!(
+            by_day[..by_day.len() - 1]
+                .iter()
+                .all(|day| day["micros"] == 0)
+        );
+
+        let budget = &summary["budget"];
+        assert_eq!(budget["daily_micros"], 10);
+        assert_eq!(budget["monthly_micros"], 1_000_000);
+        assert_eq!(budget["today_micros"], 14);
+        assert_eq!(budget["month_micros"], 14);
+        assert_eq!(budget["today_percent"], 140.0);
+        assert_eq!(budget["month_percent"], 0.0014);
+        assert_eq!(budget["alert"], true);
+
+        // A remote viewer with receipt.read may read the summary and budget but
+        // never sees other workspaces or the local-only mutation surface.
+        let response = call(
+            &state,
+            &remote_cost_read_context(),
+            methods::COST_BUDGET_GET,
+            json!({"workspace_id": workspace.id}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let read = response.result.unwrap();
+        assert_eq!(read["budget"]["daily_micros"], 10);
+        assert_eq!(read["status"]["alert"], true);
+    }
+
+    #[tokio::test]
+    async fn cost_budget_set_validates_round_trips_and_audits() {
+        let state = test_state().await;
+        let workspace = state.store.get_or_create_default_workspace().await.unwrap();
+
+        for (params, message) in [
+            (json!({"daily_micros": 0}), "invalid_budget"),
+            (json!({"monthly_micros": 0}), "invalid_budget"),
+            (json!({"alert_at_percent": 0}), "invalid_alert_percent"),
+            (json!({"alert_at_percent": 101}), "invalid_alert_percent"),
+        ] {
+            let response = call(
+                &state,
+                &AuthContext::local(),
+                methods::COST_BUDGET_SET,
+                params,
+            )
+            .await;
+            let error = response.error.expect("invalid budget is rejected");
+            assert_eq!(error.code, app_codes::BAD_PARAMS);
+            assert_eq!(error.message, message);
+        }
+        // Validation failures must not change the stored settings.
+        assert_eq!(
+            state.store.get_settings(workspace.id).await.unwrap(),
+            json!({})
+        );
+
+        let response = call(
+            &state,
+            &AuthContext::local(),
+            methods::COST_BUDGET_SET,
+            json!({
+                "daily_micros": 2_000_000,
+                "monthly_micros": 30_000_000,
+                "alert_at_percent": 75,
+            }),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result = response.result.unwrap();
+        assert_eq!(result["budget"]["daily_micros"], 2_000_000);
+        assert_eq!(result["budget"]["monthly_micros"], 30_000_000);
+        assert_eq!(result["budget"]["alert_at_percent"], 75);
+        assert_eq!(result["status"]["today_percent"], 0.0);
+        assert_eq!(result["status"]["alert"], false);
+
+        let settings = state.store.get_settings(workspace.id).await.unwrap();
+        assert_eq!(
+            settings["budget"],
+            json!({
+                "daily_micros": 2_000_000,
+                "monthly_micros": 30_000_000,
+                "alert_at_percent": 75,
+            })
+        );
+        assert!(
+            !settings.to_string().contains("test-token"),
+            "settings never contain the local token"
+        );
+
+        let response = call(
+            &state,
+            &AuthContext::local(),
+            methods::COST_BUDGET_GET,
+            json!({"workspace_id": workspace.id}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let read = response.result.unwrap();
+        assert_eq!(read["budget"], result["budget"]);
+
+        let audit = state.store.list_audit(workspace.id, 20).await.unwrap();
+        let entry = audit
+            .iter()
+            .find(|entry| entry.action == "cost_budget_updated")
+            .expect("budget audit entry");
+        assert_eq!(entry.detail["daily_micros"], 2_000_000);
+        assert_eq!(entry.detail["alert_at_percent"], 75);
+        assert_eq!(entry.actor, "local");
+
+        // Omitted values clear the limits and fall back to the default alert.
+        let response = call(
+            &state,
+            &AuthContext::local(),
+            methods::COST_BUDGET_SET,
+            json!({}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let cleared = response.result.unwrap();
+        assert!(cleared["budget"]["daily_micros"].is_null());
+        assert!(cleared["budget"]["monthly_micros"].is_null());
+        assert_eq!(cleared["budget"]["alert_at_percent"], 80);
+        assert_eq!(cleared["status"]["today_percent"], Value::Null);
+        assert_eq!(cleared["status"]["alert"], false);
+
+        let remote = call(
+            &state,
+            &remote_task_context(),
+            methods::COST_BUDGET_SET,
+            json!({"daily_micros": 10}),
+        )
+        .await;
+        let error = remote.error.expect("remote budget set is denied");
+        assert_eq!(error.code, app_codes::POLICY_DENIED);
+        assert_eq!(error.message, "local_only");
+    }
+
+    #[tokio::test]
+    async fn cost_export_writes_csv_and_json_and_stays_local() {
+        let (state, store, dir) = engine_state().await;
+        let workspace = store.get_or_create_default_workspace().await.unwrap().id;
+        seed_task(
+            &store,
+            workspace,
+            TaskState::Done,
+            "Export, \"quoted\" cost",
+        )
+        .await;
+        seed_task(&store, workspace, TaskState::Done, "=formula task").await;
+        let response = call(
+            &state,
+            &AuthContext::local(),
+            methods::COST_BUDGET_SET,
+            json!({"daily_micros": 100, "alert_at_percent": 90}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+
+        let csv_path = dir.path().join("cost.csv");
+        let response = call(
+            &state,
+            &AuthContext::local(),
+            methods::COST_EXPORT,
+            json!({"path": csv_path, "format": "csv"}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result = response.result.unwrap();
+        assert_eq!(result["format"], "csv");
+        let content = std::fs::read_to_string(&csv_path).expect("csv export");
+        assert_eq!(content.len() as u64, result["bytes"].as_u64().unwrap());
+        assert!(result["generated_at"].as_str().is_some());
+        assert!(content.starts_with("dimension,name,micros,calls\n"));
+        assert!(content.contains("summary,total_micros,246,0\n"));
+        assert!(content.contains("task,\"Export, \"\"quoted\"\" cost\",7,1\n"));
+        assert!(content.contains("task,'=formula task,7,1\n"));
+        assert!(content.contains("budget,daily_micros,100,0\n"));
+        assert!(content.contains("budget,alert_at_percent,90,0\n"));
+        assert!(!content.contains("test-token"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&csv_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let json_path = dir.path().join("cost.json");
+        let response = call(
+            &state,
+            &AuthContext::local(),
+            methods::COST_EXPORT,
+            json!({"path": json_path, "format": "json"}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let document: Value =
+            serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+        assert!(document["generated_at"].as_str().is_some());
+        assert_eq!(document["tasks"], 2);
+        assert_eq!(document["by_day"].as_array().unwrap().len(), 30);
+        assert_eq!(document["budget"]["daily_micros"], 100);
+        assert!(
+            document["by_task"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|bucket| bucket["name"] == "Export, \"quoted\" cost")
+        );
+        assert!(!document.to_string().contains("test-token"));
+
+        let audit = store.list_audit(workspace, 20).await.unwrap();
+        let entry = audit
+            .iter()
+            .find(|entry| entry.action == "cost_exported")
+            .expect("export audit entry");
+        assert_eq!(entry.detail["bytes"], result["bytes"]);
+        assert!(entry.detail["path"].as_str().is_some());
+
+        let remote_path = dir.path().join("remote.csv");
+        let response = call(
+            &state,
+            &remote_task_context(),
+            methods::COST_EXPORT,
+            json!({"path": remote_path}),
+        )
+        .await;
+        let error = response.error.expect("remote export is denied");
+        assert_eq!(error.code, app_codes::POLICY_DENIED);
+        assert_eq!(error.message, "local_only");
+        assert!(!remote_path.exists());
+
+        for path in [
+            String::new(),
+            ".".to_owned(),
+            "/definitely/not/a/real/parent/cost.csv".to_owned(),
+        ] {
+            let response = call(
+                &state,
+                &AuthContext::local(),
+                methods::COST_EXPORT,
+                json!({"path": path}),
+            )
+            .await;
+            let error = response.error.expect("invalid path is rejected");
+            assert_eq!(error.code, app_codes::BAD_PARAMS);
+            assert_eq!(error.message, "invalid_path");
+            assert!(!format!("{error:?}").contains("test-token"));
         }
     }
 

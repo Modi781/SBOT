@@ -741,6 +741,42 @@ export function formatCost(micros) {
   return `$${dollars.toFixed(2)}`;
 }
 
+/** Percentage of a configured cost budget used; null when unset/invalid. */
+export function budgetPercent(used, limit) {
+  const usedMicros = asNumber(used);
+  const limitMicros = asNumber(limit);
+  if (usedMicros === null || limitMicros === null || limitMicros <= 0) return null;
+  return (Math.max(0, usedMicros) / limitMicros) * 100;
+}
+
+const COST_DIMENSION_SOURCES = Object.freeze({
+  task: "by_task",
+  model: "by_model",
+  tool: "by_tool",
+  workspace: "by_workspace",
+  day: "by_day",
+});
+
+/**
+ * Normalize one cost-summary dimension into `{key, name, micros, calls}` rows.
+ * Task/model/tool/workspace rows use `name`; day rows use `date`.
+ */
+export function costRows(summary, dimension) {
+  const sourceKey = COST_DIMENSION_SOURCES[dimension];
+  if (!sourceKey) return [];
+  const source = summary?.[sourceKey];
+  if (!Array.isArray(source)) return [];
+  return source.map((row, index) => {
+    const label = String(row?.date ?? row?.name ?? "unknown");
+    return {
+      key: `${dimension}:${index}:${label}`,
+      name: label,
+      micros: Math.max(0, Math.trunc(asNumber(row?.micros) ?? 0)),
+      calls: Math.max(0, Math.trunc(asNumber(row?.calls) ?? 0)),
+    };
+  });
+}
+
 export function formatDuration(ms) {
   const n = asNumber(ms);
   if (n === null) return "—";

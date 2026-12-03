@@ -9,8 +9,10 @@ import {
   applyEventsToState,
   applyPushToState,
   backoffDelay,
+  budgetPercent,
   budgetStatus,
   canBatchApprove,
+  costRows,
   canRetryTask,
   contextPackSourceCounts,
   countdownText,
@@ -441,6 +443,43 @@ test("budgetStatus reports used, remaining and overspend", () => {
   assert.equal(over.tone, "danger");
   assert.equal(over.remaining, 0);
   assert.equal(budgetStatus("bad", "bad").text, "0/0");
+});
+
+test("budgetPercent reports unset, partial and over-budget usage", () => {
+  assert.equal(budgetPercent(500, 2000), 25);
+  assert.equal(budgetPercent(2000, 2000), 100);
+  assert.equal(budgetPercent(3000, 2000), 150);
+  assert.equal(budgetPercent("500", "2000"), 25);
+  assert.equal(budgetPercent(0, 2000), 0);
+  assert.equal(budgetPercent(-10, 2000), 0);
+  assert.equal(budgetPercent(500, null), null);
+  assert.equal(budgetPercent(500, 0), null);
+  assert.equal(budgetPercent("bad", 2000), null);
+});
+
+test("costRows normalizes each dimension and ignores unknown sources", () => {
+  const summary = {
+    by_task: [{ name: "Fix bug", micros: "120", calls: "2" }],
+    by_model: [{ name: "mock", micros: 5, calls: 1 }],
+    by_tool: [{ name: "shell", micros: 7, calls: 1 }],
+    by_workspace: [{ name: "Home", micros: 12, calls: 3 }],
+    by_day: [{ date: "2026-12-04", micros: 9, calls: 1 }],
+  };
+  assert.deepEqual(costRows(summary, "task"), [
+    { key: "task:0:Fix bug", name: "Fix bug", micros: 120, calls: 2 },
+  ]);
+  assert.deepEqual(costRows(summary, "day"), [
+    { key: "day:0:2026-12-04", name: "2026-12-04", micros: 9, calls: 1 },
+  ]);
+  assert.equal(costRows(summary, "model")[0].name, "mock");
+  assert.equal(costRows(summary, "tool")[0].micros, 7);
+  assert.equal(costRows(summary, "workspace")[0].calls, 3);
+  assert.deepEqual(costRows(summary, "unknown"), []);
+  assert.deepEqual(costRows(null, "task"), []);
+  assert.deepEqual(costRows({ by_task: "nope" }, "task"), []);
+  assert.deepEqual(costRows({ by_task: [null] }, "task"), [
+    { key: "task:0:unknown", name: "unknown", micros: 0, calls: 0 },
+  ]);
 });
 
 test("formatCost and formatDuration are deterministic and compact", () => {
