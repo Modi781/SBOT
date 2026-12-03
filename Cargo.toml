@@ -62,6 +62,12 @@ anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
+# Telemetry (OTLP trace export is opt-in at runtime)
+opentelemetry = { version = "0.27", default-features = false, features = ["trace", "internal-logs"] }
+opentelemetry_sdk = { version = "0.27", default-features = false, features = ["trace", "rt-tokio", "internal-logs"] }
+opentelemetry-otlp = { version = "0.27", default-features = false, features = ["grpc-tonic", "trace"] }
+tracing-opentelemetry = { version = "0.28", default-features = false }
+
 # IDs/time
 ulid = { version = "1", features = ["serde"] }
 chrono = { version = "0.4", features = ["serde"] }

@@ -11,6 +11,10 @@ level = "info"
 json = false
 # Redact credential-looking values before a line is written.
 redact = true
+# OTLP trace export is opt-in through standard environment variables, not this
+# file. Set OTEL_EXPORTER_OTLP_ENDPOINT (or OTEL_EXPORTER_OTLP_TRACES_ENDPOINT)
+# to enable it; OTEL_SERVICE_NAME overrides the default "sbotd" service name.
+# Console logging and redaction are unchanged whether export is on or off.
 
 [tls]
 # Cloudflare Quick/Named Tunnel terminates TLS at the edge. Enable this for

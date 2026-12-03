@@ -6,6 +6,7 @@ pub mod budget;
 mod context;
 pub mod credentials;
 pub mod engine;
+pub mod latency;
 pub mod memory_extract;
 pub mod trace;
 
@@ -25,4 +26,5 @@ pub use credentials::{
     substitute_handles,
 };
 pub use engine::{Engine, EngineConfig, EngineDeps, RecoveryReport};
+pub use latency::{LATENCY_BUCKETS_MS, LatencyBucket, LatencyRecorder, LatencySnapshot};
 pub use trace::{TaskTrace, TraceRun, TraceStep, TraceTotals, build_task_trace};

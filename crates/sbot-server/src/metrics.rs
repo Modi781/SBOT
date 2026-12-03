@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use sbot_domain::{ApprovalState, TaskState};
+use sbot_engine::LatencySnapshot;
 
 use crate::server::ServerState;
 
@@ -250,7 +251,43 @@ pub(crate) async fn render(state: &ServerState) -> Result<String, sbot_store::St
     let _ = writeln!(out, "# TYPE sbot_engine_task_success_ratio gauge");
     let _ = writeln!(out, "sbot_engine_task_success_ratio {success_ratio:.4}");
 
+    render_latency(
+        &mut out,
+        "sbot_engine_run_duration_ms",
+        "Wall-clock run duration at terminal state, including approval pauses.",
+        &metrics.run_latency,
+    );
+    render_latency(
+        &mut out,
+        "sbot_engine_tool_duration_ms",
+        "Wall-clock tool execution duration per call.",
+        &metrics.tool_latency,
+    );
+    render_latency(
+        &mut out,
+        "sbot_engine_model_duration_ms",
+        "Wall-clock model stream duration per attempt.",
+        &metrics.model_latency,
+    );
+
     Ok(out)
+}
+
+/// Render one engine latency histogram in Prometheus text format.
+///
+/// Engine snapshots store non-cumulative finite buckets; the exposition makes
+/// them cumulative and adds the `+Inf` bucket from the overall sample count.
+fn render_latency(out: &mut String, name: &str, help: &str, snapshot: &LatencySnapshot) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} histogram");
+    let mut cumulative = 0u64;
+    for bucket in &snapshot.buckets {
+        cumulative = cumulative.saturating_add(bucket.count);
+        let _ = writeln!(out, "{name}_bucket{{le=\"{}\"}} {cumulative}", bucket.le_ms);
+    }
+    let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {}", snapshot.count);
+    let _ = writeln!(out, "{name}_sum {}", snapshot.sum_ms);
+    let _ = writeln!(out, "{name}_count {}", snapshot.count);
 }
 
 pub(crate) fn state_label(state: TaskState) -> &'static str {
@@ -283,11 +320,58 @@ fn sanitize_label(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sbot_engine::{LatencyBucket, LatencySnapshot};
 
     #[test]
     fn labels_are_sanitized_and_stable() {
         assert_eq!(sanitize_label("0.1.0"), "0.1.0");
         assert_eq!(sanitize_label("a\"b\\c\nd"), "a_b_c_d");
         assert_eq!(state_label(TaskState::WaitingApproval), "waiting_approval");
+    }
+
+    #[test]
+    fn latency_histogram_is_rendered_cumulatively() {
+        let snapshot = LatencySnapshot {
+            buckets: vec![
+                LatencyBucket {
+                    le_ms: 50,
+                    count: 1,
+                },
+                LatencyBucket {
+                    le_ms: 100,
+                    count: 2,
+                },
+                LatencyBucket {
+                    le_ms: 60_000,
+                    count: 0,
+                },
+            ],
+            sum_ms: 275,
+            count: 4,
+        };
+        let mut out = String::new();
+        render_latency(&mut out, "sbot_engine_run_duration_ms", "help", &snapshot);
+        assert!(out.contains("# TYPE sbot_engine_run_duration_ms histogram"));
+        assert!(out.contains("sbot_engine_run_duration_ms_bucket{le=\"50\"} 1"));
+        assert!(out.contains("sbot_engine_run_duration_ms_bucket{le=\"100\"} 3"));
+        assert!(out.contains("sbot_engine_run_duration_ms_bucket{le=\"60000\"} 3"));
+        assert!(out.contains("sbot_engine_run_duration_ms_bucket{le=\"+Inf\"} 4"));
+        assert!(out.contains("sbot_engine_run_duration_ms_sum 275"));
+        assert!(out.contains("sbot_engine_run_duration_ms_count 4"));
+    }
+
+    #[test]
+    fn empty_histogram_still_exposes_inf_and_zeros() {
+        let mut out = String::new();
+        render_latency(
+            &mut out,
+            "sbot_engine_model_duration_ms",
+            "help",
+            &LatencySnapshot::default(),
+        );
+        assert!(out.contains("sbot_engine_model_duration_ms_bucket{le=\"+Inf\"} 0"));
+        assert!(out.contains("sbot_engine_model_duration_ms_sum 0"));
+        assert!(out.contains("sbot_engine_model_duration_ms_count 0"));
+        assert!(!out.contains("le=\"50\""));
     }
 }

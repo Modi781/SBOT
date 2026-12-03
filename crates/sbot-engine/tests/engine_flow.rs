@@ -862,6 +862,17 @@ async fn engine_metrics_track_runs_tools_and_tokens() {
     assert!(metrics.tool_calls >= 1);
     assert!(metrics.tokens_input >= 11);
     assert!(metrics.tokens_output >= 7);
+    assert!(metrics.run_latency.count >= 1);
+    assert!(metrics.tool_latency.count >= 1);
+    assert!(metrics.model_latency.count >= 1);
+    assert_eq!(metrics.tool_latency.buckets.len(), 10);
+    assert!(
+        metrics
+            .tool_latency
+            .buckets
+            .iter()
+            .all(|bucket| bucket.le_ms > 0)
+    );
     // The worker removes its control just after marking the task Done, so a
     // short poll avoids racing that cleanup.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);

@@ -4,7 +4,12 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use tracing_subscriber::EnvFilter;
+use opentelemetry::trace::TracerProvider as _;
+use opentelemetry_sdk::trace::TracerProvider;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::registry::Registry;
+use tracing_subscriber::util::SubscriberInitExt as _;
+use tracing_subscriber::{EnvFilter, Layer};
 
 use sbot_channels::ChannelError;
 use sbot_channels::imap::{EmailPoller, ImapConfig, ImapMailbox, MailboxSource};
@@ -36,7 +41,9 @@ async fn main() -> Result<()> {
         }
     };
     apply_overrides(&mut config, &args);
-    init_tracing(&config, args.verbose);
+    // Kept alive for the process lifetime so batched OTLP spans flush on exit.
+    let _telemetry =
+        sbot_daemon::telemetry::TelemetryGuard::new(init_tracing(&config, args.verbose));
 
     // Backup and restore are one-shot maintenance commands: they run before
     // any engine/server construction and exit without starting the daemon.
@@ -410,7 +417,7 @@ fn apply_overrides(config: &mut sbot_daemon::DaemonConfig, args: &Args) {
     config.normalize();
 }
 
-fn init_tracing(config: &sbot_daemon::DaemonConfig, verbose: bool) {
+fn init_tracing(config: &sbot_daemon::DaemonConfig, verbose: bool) -> Option<TracerProvider> {
     let level = if verbose {
         "debug".to_owned()
     } else {
@@ -419,23 +426,58 @@ fn init_tracing(config: &sbot_daemon::DaemonConfig, verbose: bool) {
     let filter = EnvFilter::try_from_default_env()
         .or_else(|_| EnvFilter::try_new(&level))
         .unwrap_or_else(|_| EnvFilter::new("info"));
-    let subscriber = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(true);
+
+    let provider = sbot_daemon::telemetry::otlp_provider();
+    let otel_layer = provider.as_ref().map(|provider| {
+        let tracer = provider.tracer(sbot_daemon::telemetry::TRACER_NAME);
+        tracing_opentelemetry::layer().with_tracer(tracer)
+    });
+
+    tracing_subscriber::registry()
+        .with(fmt_layer(config))
+        .with(filter)
+        .with(otel_layer)
+        .init();
+
+    // `otlp_provider` builds before the subscriber exists, so repeat the
+    // opt-in check now that a warning can actually be emitted.
+    if provider.is_none()
+        && sbot_daemon::telemetry::otlp_endpoint_configured(
+            std::env::var(sbot_daemon::telemetry::OTLP_ENDPOINT_ENV)
+                .ok()
+                .as_deref(),
+            std::env::var(sbot_daemon::telemetry::OTLP_TRACES_ENDPOINT_ENV)
+                .ok()
+                .as_deref(),
+        )
+    {
+        tracing::warn!("OTLP trace export requested but unavailable; using local logs only");
+    }
+    provider
+}
+
+/// Local human/JSON log layer. An optional OTLP layer is added alongside it,
+/// so exporter availability never changes the console format or redaction.
+fn fmt_layer(config: &sbot_daemon::DaemonConfig) -> Box<dyn Layer<Registry> + Send + Sync> {
     if config.log.json {
         if config.log.redact {
-            subscriber
+            tracing_subscriber::fmt::layer()
+                .with_target(true)
                 .with_writer(sbot_daemon::logging::RedactingMakeWriter)
                 .json()
-                .init();
+                .boxed()
         } else {
-            subscriber.json().init();
+            tracing_subscriber::fmt::layer()
+                .with_target(true)
+                .json()
+                .boxed()
         }
     } else if config.log.redact {
-        subscriber
+        tracing_subscriber::fmt::layer()
+            .with_target(true)
             .with_writer(sbot_daemon::logging::RedactingMakeWriter)
-            .init();
+            .boxed()
     } else {
-        subscriber.init();
+        tracing_subscriber::fmt::layer().with_target(true).boxed()
     }
 }

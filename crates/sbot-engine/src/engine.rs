@@ -49,6 +49,7 @@ use crate::credentials::{
     CredentialBroker, CredentialError, SecretString, collect_handles, redact_secrets, redact_value,
     substitute_handles,
 };
+use crate::latency::LatencyRecorder;
 
 /// Upper bound for task titles and inputs.
 const MAX_TEXT_CHARS: usize = 100_000;
@@ -280,7 +281,8 @@ impl RouterVerdict {
     }
 }
 
-/// Monotonic in-process counters for the metrics endpoint and diagnostics.
+/// Monotonic in-process counters and latency histograms for the metrics
+/// endpoint and diagnostics.
 #[derive(Debug, Default)]
 struct EngineMetrics {
     runs_started: AtomicU64,
@@ -295,6 +297,15 @@ struct EngineMetrics {
     tokens_input: AtomicU64,
     tokens_output: AtomicU64,
     cost_micros: AtomicU64,
+    /// Wall-clock run duration, sampled when a run reaches a terminal state.
+    ///
+    /// This includes any time a run spent paused for approval or input; it is
+    /// not a measure of active CPU or step time.
+    run_latency: LatencyRecorder,
+    /// Wall-clock tool execution duration, sampled per tool call.
+    tool_latency: LatencyRecorder,
+    /// Wall-clock model round-trip duration, sampled per stream attempt.
+    model_latency: LatencyRecorder,
 }
 
 impl EngineMetrics {
@@ -316,6 +327,9 @@ impl EngineMetrics {
             tokens_input: self.tokens_input.load(Ordering::Relaxed),
             tokens_output: self.tokens_output.load(Ordering::Relaxed),
             cost_micros: self.cost_micros.load(Ordering::Relaxed),
+            run_latency: self.run_latency.snapshot(),
+            tool_latency: self.tool_latency.snapshot(),
+            model_latency: self.model_latency.snapshot(),
             queue_depth,
         }
     }
@@ -1704,6 +1718,7 @@ impl Engine {
             return;
         }
         EngineMetrics::add(&self.metrics.runs_cancelled, 1);
+        self.metrics.run_latency.record(elapsed_ms(run.started_at));
         if let Err(err) = self
             .deps
             .store
@@ -1745,6 +1760,7 @@ impl Engine {
             return;
         }
         EngineMetrics::add(&self.metrics.runs_failed, 1);
+        self.metrics.run_latency.record(elapsed_ms(run.started_at));
         let report = TaskReport {
             summary: reason.to_owned(),
             artifacts: Vec::new(),
@@ -1905,6 +1921,7 @@ impl Engine {
         citations: &[String],
     ) -> Result<(), EngineError> {
         EngineMetrics::add(&self.metrics.runs_completed, 1);
+        self.metrics.run_latency.record(elapsed_ms(run.started_at));
         let report = TaskReport {
             summary: answer.to_owned(),
             artifacts: Vec::new(),
@@ -2207,11 +2224,14 @@ impl Engine {
                     model = %model,
                     attempt = attempt,
                 );
-                match self
+                let started = std::time::Instant::now();
+                let result = self
                     .stream_batch(&model, &messages, &tools, &control, &task, &run, deadline)
                     .instrument(span)
-                    .await
-                {
+                    .await;
+                let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                self.metrics.model_latency.record(duration_ms);
+                match result {
                     Ok(Some(batch)) => break batch,
                     Ok(None) => {
                         self.finish_cancelled(&task, &run, &control).await;
@@ -2744,6 +2764,7 @@ impl Engine {
             )),
         };
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.metrics.tool_latency.record(duration_ms);
         let result = redact_tool_result(result, secrets);
 
         let finished_payload = match &result {

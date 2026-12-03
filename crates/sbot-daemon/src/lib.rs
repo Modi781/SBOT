@@ -10,6 +10,7 @@ pub mod model_bootstrap;
 pub mod outbox;
 pub mod replies;
 pub mod scheduler;
+pub mod telemetry;
 
 pub use briefs::{
     BRIEF_STATE_FILE, BriefDelivery, BriefError, BriefSchedule, brief_message, build_daily_brief,

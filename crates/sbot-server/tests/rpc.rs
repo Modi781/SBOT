@@ -2639,6 +2639,9 @@ async fn metrics_require_auth_and_expose_only_aggregates() {
         "sbot_engine_cost_micros_total",
         "sbot_engine_queue_depth",
         "sbot_engine_task_success_ratio",
+        "sbot_engine_run_duration_ms_bucket{le=\"+Inf\"}",
+        "sbot_engine_tool_duration_ms_sum",
+        "sbot_engine_model_duration_ms_count",
     ] {
         assert!(body.contains(metric), "missing metric {metric}");
     }

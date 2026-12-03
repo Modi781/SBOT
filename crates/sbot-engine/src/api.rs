@@ -16,6 +16,8 @@ use sbot_domain::{
     EventEnvelope, Receipt, RiskLevel, Run, Task, TaskId, ThreadId, WorkspaceId,
 };
 
+use crate::latency::LatencySnapshot;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateTaskRequest {
     #[serde(default)]
@@ -84,8 +86,9 @@ pub struct TaskStopAllOutcome {
     pub failed: Vec<StopAllFailure>,
 }
 
-/// Point-in-time engine counters exposed through `/metrics` and diagnostics.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Point-in-time engine counters and latency histograms exposed through
+/// `/metrics` and diagnostics.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineMetricsSnapshot {
     pub runs_started: u64,
     pub runs_completed: u64,
@@ -99,6 +102,15 @@ pub struct EngineMetricsSnapshot {
     pub tokens_input: u64,
     pub tokens_output: u64,
     pub cost_micros: u64,
+    /// Wall-clock run duration at terminal state (includes approval pauses).
+    #[serde(default)]
+    pub run_latency: LatencySnapshot,
+    /// Wall-clock tool execution duration per call.
+    #[serde(default)]
+    pub tool_latency: LatencySnapshot,
+    /// Wall-clock model round-trip duration per stream attempt.
+    #[serde(default)]
+    pub model_latency: LatencySnapshot,
     pub queue_depth: u64,
 }
 
