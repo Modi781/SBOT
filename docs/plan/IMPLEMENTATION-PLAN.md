@@ -343,7 +343,7 @@ S0 决策冻结
 ### 3.13 M1-M 可观测、成本与诊断
 
 - [ ] **M1-M1 结构化日志**：JSON；`workspace_id/task_id/run_id/trace_id`；默认脱敏；审计日志与业务日志分离。
-- [ ] **M1-M2 追踪与指标**：OpenTelemetry Span 覆盖 Trigger→Eval→Task→Run→Tool→Model；本地指标：任务数、成功率、时延、Token、成本、队列、错误率。
+- [ ] **M1-M2 追踪与指标**：OpenTelemetry Span 覆盖 Trigger→Eval→Task→Run→Tool→Model；本地指标：任务数、成功率、时延、Token、成本、队列、错误率。已落地：`EngineMetrics` + `/metrics`（runs 状态、工具调用、模型错误、审批、Token、成本、队列、成功率）；待补：OTel Span 与时延直方图。
 - [ ] **M1-M3 运行轨迹面板**：时间线、工具耗时、成本、审批等待；任务可回答“为什么这样做”。
 - [x] **M1-M4 诊断包**：一键导出，脱敏；含配置、事件摘要、日志、指标快照；导出前用户确认。
 - [ ] **M1-M5 成本与预算 UI**：原型 31 的 MVP 子集；任务/工作区成本、预算进度、导出账本；超限暂停提示。
