@@ -4,18 +4,22 @@
 //! real clipboard, display or `PATH`. Tests that execute scripts are Unix-only;
 //! registry/validation assertions run everywhere.
 
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::json;
 
 use sbot_domain::RiskLevel;
+#[cfg(unix)]
+use sbot_tools::MAX_CLIPBOARD_BYTES;
 use sbot_tools::{
     CaptureRegion, ClipboardBackend, ClipboardReadTool, ClipboardWriteTool,
-    CommandClipboardBackend, CommandScreenshotBackend, CommandSpec, DeviceTools,
-    MAX_CLIPBOARD_BYTES, ScreenshotBackend, ToolContext, ToolError, ToolRegistry,
+    CommandClipboardBackend, CommandScreenshotBackend, CommandSpec, DeviceTools, ScreenshotBackend,
+    ToolContext, ToolError, ToolRegistry,
 };
 
+#[cfg(unix)]
 const TINY_PNG: [u8; 70] = [
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
     0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
