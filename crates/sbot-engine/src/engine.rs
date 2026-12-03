@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
@@ -39,9 +39,9 @@ use sbot_tools::{ToolContext, ToolRegistry};
 use sbot_watchdog::{RunObservation, Watchdog, WatchdogAction, WatchdogConfig};
 
 use crate::api::{
-    ApprovalOutcome, CreateTaskRequest, CreatedTask, EngineApi, EngineError, InboundEvent,
-    InboundOutcome, SecondCode, StopAllFailure, TaskDetail, TaskStopAllOutcome, UndoOutcome,
-    WatchdogSnapshot,
+    ApprovalOutcome, CreateTaskRequest, CreatedTask, EngineApi, EngineError, EngineMetricsSnapshot,
+    InboundEvent, InboundOutcome, SecondCode, StopAllFailure, TaskDetail, TaskStopAllOutcome,
+    UndoOutcome, WatchdogSnapshot,
 };
 use crate::attention::{AttentionConfig, AttentionGate, DeliveryDecision, InterruptionRequest};
 use crate::credentials::{
@@ -227,6 +227,47 @@ impl RouterVerdict {
     }
 }
 
+/// Monotonic in-process counters for the metrics endpoint and diagnostics.
+#[derive(Debug, Default)]
+struct EngineMetrics {
+    runs_started: AtomicU64,
+    runs_completed: AtomicU64,
+    runs_failed: AtomicU64,
+    runs_cancelled: AtomicU64,
+    tool_calls: AtomicU64,
+    model_errors: AtomicU64,
+    approvals_requested: AtomicU64,
+    approvals_approved: AtomicU64,
+    approvals_rejected: AtomicU64,
+    tokens_input: AtomicU64,
+    tokens_output: AtomicU64,
+    cost_micros: AtomicU64,
+}
+
+impl EngineMetrics {
+    fn add(counter: &AtomicU64, value: u64) {
+        counter.fetch_add(value, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self, queue_depth: u64) -> EngineMetricsSnapshot {
+        EngineMetricsSnapshot {
+            runs_started: self.runs_started.load(Ordering::Relaxed),
+            runs_completed: self.runs_completed.load(Ordering::Relaxed),
+            runs_failed: self.runs_failed.load(Ordering::Relaxed),
+            runs_cancelled: self.runs_cancelled.load(Ordering::Relaxed),
+            tool_calls: self.tool_calls.load(Ordering::Relaxed),
+            model_errors: self.model_errors.load(Ordering::Relaxed),
+            approvals_requested: self.approvals_requested.load(Ordering::Relaxed),
+            approvals_approved: self.approvals_approved.load(Ordering::Relaxed),
+            approvals_rejected: self.approvals_rejected.load(Ordering::Relaxed),
+            tokens_input: self.tokens_input.load(Ordering::Relaxed),
+            tokens_output: self.tokens_output.load(Ordering::Relaxed),
+            cost_micros: self.cost_micros.load(Ordering::Relaxed),
+            queue_depth,
+        }
+    }
+}
+
 /// The execution engine. Construct with [`Engine::new`], then call
 /// [`Engine::start`] once to resolve the default workspace and spawn the
 /// background loops.
@@ -258,6 +299,7 @@ pub struct Engine {
     /// Guards the one-time startup recovery pass so calling `start` again (or
     /// after in-process workers exist) never cancels runs this process owns.
     recovery_done: AtomicBool,
+    metrics: EngineMetrics,
     self_ref: OnceLock<Weak<Engine>>,
 }
 
@@ -289,6 +331,7 @@ impl Engine {
             credential_broker: std::sync::RwLock::new(credential_broker),
             attention: Mutex::new(attention),
             recovery_done: AtomicBool::new(false),
+            metrics: EngineMetrics::default(),
             self_ref: OnceLock::new(),
         });
         let _ = engine.self_ref.set(Arc::downgrade(&engine));
@@ -466,6 +509,12 @@ impl Engine {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = broker;
         Arc::clone(self)
+    }
+
+    /// Snapshot the in-process counters plus the current queue depth.
+    pub async fn metrics_snapshot(&self) -> EngineMetricsSnapshot {
+        let queue_depth = self.controls.lock().await.len() as u64;
+        self.metrics.snapshot(queue_depth)
     }
 
     fn credentials(&self) -> Arc<CredentialBroker> {
@@ -1194,6 +1243,7 @@ impl Engine {
     // -----------------------------------------------------------------
 
     async fn spawn_worker(&self, task_id: TaskId, run_id: RunId, initial: Option<String>) {
+        EngineMetrics::add(&self.metrics.runs_started, 1);
         let control = Arc::new(RunControl::new());
         let engine = self.this();
         engine
@@ -1339,9 +1389,16 @@ impl Engine {
         let mut stream = tokio::select! {
             _ = control.cancel.cancelled() => return Ok(None),
             _ = tokio::time::sleep_until(deadline) => {
+                EngineMetrics::add(&self.metrics.model_errors, 1);
                 return Err(ModelError::network("run timed out"));
             }
-            result = self.deps.gateway.stream(model, request) => result?,
+            result = self.deps.gateway.stream(model, request) => match result {
+                Ok(stream) => stream,
+                Err(error) => {
+                    EngineMetrics::add(&self.metrics.model_errors, 1);
+                    return Err(error);
+                }
+            },
         };
 
         let mut batch = StreamBatch::default();
@@ -1349,6 +1406,7 @@ impl Engine {
             tokio::select! {
                 _ = control.cancel.cancelled() => return Ok(None),
                 _ = tokio::time::sleep_until(deadline) => {
+                    EngineMetrics::add(&self.metrics.model_errors, 1);
                     return Err(ModelError::network("run timed out"));
                 }
                 next = stream.next() => {
@@ -1368,9 +1426,22 @@ impl Engine {
                             control.touch();
                         }
                         Some(Ok(CompletionEvent::ToolCall(call))) => batch.calls.push(call),
-                        Some(Ok(CompletionEvent::Usage(usage))) => batch.merge_usage(&usage),
+                        Some(Ok(CompletionEvent::Usage(usage))) => {
+                            EngineMetrics::add(
+                                &self.metrics.tokens_input,
+                                u64::from(usage.input_tokens),
+                            );
+                            EngineMetrics::add(
+                                &self.metrics.tokens_output,
+                                u64::from(usage.output_tokens),
+                            );
+                            batch.merge_usage(&usage);
+                        }
                         Some(Ok(CompletionEvent::Done)) => break,
-                        Some(Err(err)) => return Err(err),
+                        Some(Err(err)) => {
+                            EngineMetrics::add(&self.metrics.model_errors, 1);
+                            return Err(err);
+                        }
                     }
                 }
             }
@@ -1383,6 +1454,7 @@ impl Engine {
         if task.state.is_terminal() || run.state.is_terminal() {
             return;
         }
+        EngineMetrics::add(&self.metrics.runs_cancelled, 1);
         if let Err(err) = self
             .deps
             .store
@@ -1423,6 +1495,7 @@ impl Engine {
         if task.state.is_terminal() || run.state.is_terminal() {
             return;
         }
+        EngineMetrics::add(&self.metrics.runs_failed, 1);
         let report = TaskReport {
             summary: reason.to_owned(),
             artifacts: Vec::new(),
@@ -1582,6 +1655,7 @@ impl Engine {
         input: &str,
         citations: &[String],
     ) -> Result<(), EngineError> {
+        EngineMetrics::add(&self.metrics.runs_completed, 1);
         let report = TaskReport {
             summary: answer.to_owned(),
             artifacts: Vec::new(),
@@ -1764,6 +1838,7 @@ impl Engine {
                 .unwrap_or(0);
             total_cost = total_cost.saturating_add(batch_cost);
             usage_cost_micros = usage_cost_micros.saturating_add(batch_cost);
+            EngineMetrics::add(&self.metrics.cost_micros, batch_cost);
             tokens_used = tokens_used.saturating_add(batch.usage.total_tokens());
             if let Some(exceeded) = self.budget_exceeded(tokens_used, usage_cost_micros, tool_calls)
             {
@@ -1899,6 +1974,7 @@ impl Engine {
                             &mut total_cost,
                         )
                         .await?;
+                        EngineMetrics::add(&self.metrics.tool_calls, 1);
                         tool_calls = tool_calls.saturating_add(1);
                         if let Some(exceeded) =
                             self.budget_exceeded(tokens_used, usage_cost_micros, tool_calls)
@@ -1935,6 +2011,7 @@ impl Engine {
                             &mut total_cost,
                         )
                         .await?;
+                        EngineMetrics::add(&self.metrics.tool_calls, 1);
                         tool_calls = tool_calls.saturating_add(1);
                         if let Some(exceeded) =
                             self.budget_exceeded(tokens_used, usage_cost_micros, tool_calls)
@@ -2241,6 +2318,7 @@ impl Engine {
         }
         *action_index += 1;
         *total_cost = total_cost.saturating_add(output.cost_micros);
+        EngineMetrics::add(&self.metrics.cost_micros, output.cost_micros);
 
         messages.push(tool_message(call, output.content));
         self.audit(
@@ -2335,6 +2413,7 @@ impl Engine {
             .create_approval(approval)
             .await
             .map_err(map_store_error)?;
+        EngineMetrics::add(&self.metrics.approvals_requested, 1);
         self.audit(
             task.workspace_id,
             "approval_requested",
@@ -2957,6 +3036,10 @@ impl EngineApi for Engine {
         self.stop_task_inner(task_id).await
     }
 
+    async fn metrics_snapshot(&self) -> EngineMetricsSnapshot {
+        Engine::metrics_snapshot(self).await
+    }
+
     async fn stop_all_tasks(
         &self,
         workspace_id: Option<WorkspaceId>,
@@ -3417,6 +3500,15 @@ impl EngineApi for Engine {
             )
             .await
             .map_err(map_store_error)?;
+        match state {
+            ApprovalState::Approved => {
+                EngineMetrics::add(&self.metrics.approvals_approved, 1);
+            }
+            ApprovalState::Rejected => {
+                EngineMetrics::add(&self.metrics.approvals_rejected, 1);
+            }
+            _ => {}
+        }
         self.second_codes.lock().await.remove(&approval_id);
         self.audit(
             approval.workspace_id,

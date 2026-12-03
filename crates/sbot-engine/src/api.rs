@@ -73,6 +73,24 @@ pub struct TaskStopAllOutcome {
     pub failed: Vec<StopAllFailure>,
 }
 
+/// Point-in-time engine counters exposed through `/metrics` and diagnostics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineMetricsSnapshot {
+    pub runs_started: u64,
+    pub runs_completed: u64,
+    pub runs_failed: u64,
+    pub runs_cancelled: u64,
+    pub tool_calls: u64,
+    pub model_errors: u64,
+    pub approvals_requested: u64,
+    pub approvals_approved: u64,
+    pub approvals_rejected: u64,
+    pub tokens_input: u64,
+    pub tokens_output: u64,
+    pub cost_micros: u64,
+    pub queue_depth: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskDetail {
     pub task: Task,
@@ -170,6 +188,10 @@ pub trait EngineApi: Send + Sync {
         Err(EngineError::Invalid(
             "stop all is not supported by this engine".to_owned(),
         ))
+    }
+    /// In-process engine counters for the metrics endpoint and diagnostics.
+    async fn metrics_snapshot(&self) -> EngineMetricsSnapshot {
+        EngineMetricsSnapshot::default()
     }
     async fn pause_task(&self, task_id: TaskId) -> Result<Task, EngineError>;
     async fn resume_task(&self, task_id: TaskId) -> Result<Task, EngineError>;

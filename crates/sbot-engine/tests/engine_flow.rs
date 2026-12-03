@@ -485,6 +485,44 @@ async fn tool_path_executes_and_records_receipt_action() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn engine_metrics_track_runs_tools_and_tokens() {
+    let provider = Arc::new(MockProvider::scripted(vec![
+        vec![
+            CompletionEvent::ToolCall(ToolCall {
+                id: "call-list".to_owned(),
+                name: "fs.list".to_owned(),
+                arguments: json!({ "path": "." }),
+            }),
+            CompletionEvent::Done,
+        ],
+        vec![
+            CompletionEvent::TextDelta("listed".to_owned()),
+            CompletionEvent::Usage(Usage {
+                input_tokens: 11,
+                output_tokens: 7,
+                ..Usage::default()
+            }),
+            CompletionEvent::Done,
+        ],
+    ]));
+    let harness = build_harness(provider, "mock").await;
+    let created = harness
+        .engine
+        .create_task(request("List files", "List files"))
+        .await
+        .expect("create");
+    wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+
+    let metrics = harness.engine.metrics_snapshot().await;
+    assert!(metrics.runs_started >= 1);
+    assert!(metrics.runs_completed >= 1);
+    assert!(metrics.tool_calls >= 1);
+    assert!(metrics.tokens_input >= 11);
+    assert!(metrics.tokens_output >= 7);
+    assert_eq!(metrics.queue_depth, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn approval_reject_waits_for_input_without_cancelling_or_executing() {
     let provider = Arc::new(MockProvider::scripted(vec![vec![
         CompletionEvent::ToolCall(shell_call("call-shell", "echo hi")),

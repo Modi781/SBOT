@@ -142,6 +142,114 @@ pub(crate) async fn render(state: &ServerState) -> Result<String, sbot_store::St
     );
     let _ = writeln!(out, "# TYPE sbot_cost_micros_total counter");
     let _ = writeln!(out, "sbot_cost_micros_total {cost_micros}");
+
+    let metrics = state.engine.metrics_snapshot().await;
+    let _ = writeln!(
+        out,
+        "# HELP sbot_engine_runs_total Worker runs started and finished."
+    );
+    let _ = writeln!(out, "# TYPE sbot_engine_runs_total counter");
+    let _ = writeln!(
+        out,
+        "sbot_engine_runs_total{{state=\"started\"}} {}",
+        metrics.runs_started
+    );
+    let _ = writeln!(
+        out,
+        "sbot_engine_runs_total{{state=\"completed\"}} {}",
+        metrics.runs_completed
+    );
+    let _ = writeln!(
+        out,
+        "sbot_engine_runs_total{{state=\"failed\"}} {}",
+        metrics.runs_failed
+    );
+    let _ = writeln!(
+        out,
+        "sbot_engine_runs_total{{state=\"cancelled\"}} {}",
+        metrics.runs_cancelled
+    );
+    let _ = writeln!(
+        out,
+        "# HELP sbot_engine_tool_calls_total Executed tool calls."
+    );
+    let _ = writeln!(out, "# TYPE sbot_engine_tool_calls_total counter");
+    let _ = writeln!(out, "sbot_engine_tool_calls_total {}", metrics.tool_calls);
+    let _ = writeln!(
+        out,
+        "# HELP sbot_engine_model_errors_total Model stream errors."
+    );
+    let _ = writeln!(out, "# TYPE sbot_engine_model_errors_total counter");
+    let _ = writeln!(
+        out,
+        "sbot_engine_model_errors_total {}",
+        metrics.model_errors
+    );
+    let _ = writeln!(
+        out,
+        "# HELP sbot_engine_approvals_requested_total Approvals requested."
+    );
+    let _ = writeln!(out, "# TYPE sbot_engine_approvals_requested_total counter");
+    let _ = writeln!(
+        out,
+        "sbot_engine_approvals_requested_total {}",
+        metrics.approvals_requested
+    );
+    let _ = writeln!(
+        out,
+        "# HELP sbot_engine_approvals_decided_total Approvals decided by outcome."
+    );
+    let _ = writeln!(out, "# TYPE sbot_engine_approvals_decided_total counter");
+    let _ = writeln!(
+        out,
+        "sbot_engine_approvals_decided_total{{decision=\"approved\"}} {}",
+        metrics.approvals_approved
+    );
+    let _ = writeln!(
+        out,
+        "sbot_engine_approvals_decided_total{{decision=\"rejected\"}} {}",
+        metrics.approvals_rejected
+    );
+    let _ = writeln!(
+        out,
+        "# HELP sbot_engine_tokens_total Model tokens by direction."
+    );
+    let _ = writeln!(out, "# TYPE sbot_engine_tokens_total counter");
+    let _ = writeln!(
+        out,
+        "sbot_engine_tokens_total{{direction=\"input\"}} {}",
+        metrics.tokens_input
+    );
+    let _ = writeln!(
+        out,
+        "sbot_engine_tokens_total{{direction=\"output\"}} {}",
+        metrics.tokens_output
+    );
+    let _ = writeln!(
+        out,
+        "# HELP sbot_engine_cost_micros_total Model and tool cost in micro-USD."
+    );
+    let _ = writeln!(out, "# TYPE sbot_engine_cost_micros_total counter");
+    let _ = writeln!(out, "sbot_engine_cost_micros_total {}", metrics.cost_micros);
+    let _ = writeln!(
+        out,
+        "# HELP sbot_engine_queue_depth Tasks waiting for a worker permit."
+    );
+    let _ = writeln!(out, "# TYPE sbot_engine_queue_depth gauge");
+    let _ = writeln!(out, "sbot_engine_queue_depth {}", metrics.queue_depth);
+    let finished = metrics.runs_completed.saturating_add(metrics.runs_failed);
+    let success_ratio = if finished == 0 {
+        0.0
+    } else {
+        metrics.runs_completed as f64 / finished as f64
+    };
+    let _ = writeln!(
+        out,
+        "# HELP sbot_engine_task_success_ratio Completed over completed+failed runs."
+    );
+    let _ = writeln!(out, "# TYPE sbot_engine_task_success_ratio gauge");
+    let _ = writeln!(out, "sbot_engine_task_success_ratio {success_ratio:.4}");
+
     Ok(out)
 }
 

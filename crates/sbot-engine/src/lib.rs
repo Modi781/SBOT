@@ -7,9 +7,9 @@ pub mod credentials;
 pub mod engine;
 
 pub use api::{
-    ApprovalOutcome, CreateTaskRequest, CreatedTask, EngineApi, EngineError, InboundEvent,
-    InboundOutcome, SecondCode, StopAllFailure, TaskDetail, TaskStopAllOutcome, UndoOutcome,
-    WatchdogSnapshot,
+    ApprovalOutcome, CreateTaskRequest, CreatedTask, EngineApi, EngineError, EngineMetricsSnapshot,
+    InboundEvent, InboundOutcome, SecondCode, StopAllFailure, TaskDetail, TaskStopAllOutcome,
+    UndoOutcome, WatchdogSnapshot,
 };
 pub use attention::{
     AttentionConfig, AttentionGate, Brief, DeliveryDecision, InboxGroupCount, InterruptionRequest,

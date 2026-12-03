@@ -1430,6 +1430,20 @@ async fn metrics_require_auth_and_expose_only_aggregates() {
         "sbot_workspace_runs_active",
         "sbot_watchdog_alerts_total",
         "sbot_cost_micros_total",
+        "sbot_engine_runs_total{state=\"started\"}",
+        "sbot_engine_runs_total{state=\"completed\"}",
+        "sbot_engine_runs_total{state=\"failed\"}",
+        "sbot_engine_runs_total{state=\"cancelled\"}",
+        "sbot_engine_tool_calls_total",
+        "sbot_engine_model_errors_total",
+        "sbot_engine_approvals_requested_total",
+        "sbot_engine_approvals_decided_total{decision=\"approved\"}",
+        "sbot_engine_approvals_decided_total{decision=\"rejected\"}",
+        "sbot_engine_tokens_total{direction=\"input\"}",
+        "sbot_engine_tokens_total{direction=\"output\"}",
+        "sbot_engine_cost_micros_total",
+        "sbot_engine_queue_depth",
+        "sbot_engine_task_success_ratio",
     ] {
         assert!(body.contains(metric), "missing metric {metric}");
     }
