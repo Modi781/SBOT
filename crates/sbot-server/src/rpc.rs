@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -249,6 +250,8 @@ fn required_capability(method: &str) -> Option<&'static str> {
         | methods::MEMORY_CONFLICTS
         | methods::MEMORY_EPISODES => Some("memory.read"),
         methods::SETTINGS_GET => Some("settings.read"),
+        methods::ONBOARDING_STATUS => Some("task.read"),
+        methods::ONBOARDING_START | methods::ONBOARDING_COMPLETE => Some("task.write"),
         _ => None,
     }
 }
@@ -282,6 +285,8 @@ fn requires_controller(method: &str) -> bool {
             | methods::DELEGATION_CREATE
             | methods::DELEGATION_REVOKE
             | methods::SETTINGS_UPDATE
+            | methods::ONBOARDING_START
+            | methods::ONBOARDING_COMPLETE
             | methods::PAIRING_CREATE
             | methods::PAIRING_CLAIM
             | methods::PAIRING_REVOKE
@@ -1840,6 +1845,26 @@ async fn handle(
                 .map_err(store_error)?;
             Ok(json!({}))
         }
+        methods::ONBOARDING_STATUS => {
+            let params: OnboardingStatusParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let status = onboarding_status_for(state, workspace_id).await?;
+            encode(OnboardingStatusResult { status })
+        }
+        methods::ONBOARDING_START => {
+            let params: OnboardingStartParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let record = onboarding_start_record(state, workspace_id).await?;
+            let status = onboarding_status_from(state, workspace_id, record).await?;
+            encode(OnboardingStatusResult { status })
+        }
+        methods::ONBOARDING_COMPLETE => {
+            let params: OnboardingCompleteParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let record = onboarding_complete_record(state, workspace_id).await?;
+            let status = onboarding_status_from(state, workspace_id, record).await?;
+            encode(OnboardingStatusResult { status })
+        }
         methods::SYNC_SUBSCRIBE => {
             let params: SyncSubscribeParams = parse_params(request)?;
             let _ = params.last_seq;
@@ -2474,6 +2499,270 @@ async fn resolve_workspace(
         .await
         .map(|workspace| workspace.id)
         .map_err(store_error)
+}
+
+/// Durable first-run progress stored under the workspace settings key
+/// `onboarding`. Timestamps are written once; later starts/completions keep the
+/// first values so elapsed time stays measurable.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct OnboardingRecord {
+    #[serde(default)]
+    started_at: Option<chrono::DateTime<Utc>>,
+    #[serde(default)]
+    completed_at: Option<chrono::DateTime<Utc>>,
+    #[serde(default)]
+    completed: bool,
+}
+
+async fn load_onboarding(
+    state: &ServerState,
+    workspace_id: WorkspaceId,
+) -> Result<OnboardingRecord, RpcError> {
+    let raw = state
+        .store
+        .get_setting(workspace_id, "onboarding")
+        .await
+        .map_err(store_error)?;
+    Ok(raw
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default())
+}
+
+async fn save_onboarding(
+    state: &ServerState,
+    workspace_id: WorkspaceId,
+    record: &OnboardingRecord,
+) -> Result<(), RpcError> {
+    let value = serde_json::to_value(record)
+        .map_err(|_| RpcError::new(app_codes::INTERNAL, "internal_error"))?;
+    state
+        .store
+        .set_setting(workspace_id, "onboarding", value)
+        .await
+        .map_err(store_error)
+}
+
+async fn onboarding_status_for(
+    state: &ServerState,
+    workspace_id: WorkspaceId,
+) -> Result<OnboardingStatus, RpcError> {
+    let record = load_onboarding(state, workspace_id).await?;
+    onboarding_status_from(state, workspace_id, record).await
+}
+
+async fn onboarding_status_from(
+    state: &ServerState,
+    workspace_id: WorkspaceId,
+    record: OnboardingRecord,
+) -> Result<OnboardingStatus, RpcError> {
+    let workspace = state
+        .store
+        .get_workspace(workspace_id)
+        .await
+        .map_err(store_error)?
+        .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "not_found"))?;
+    let channel_count = state
+        .store
+        .list_channels(workspace_id)
+        .await
+        .map_err(store_error)?
+        .len();
+    let paired_count = state
+        .authorizer
+        .pairing()
+        .clients()
+        .map_err(pairing_error)?
+        .iter()
+        .filter(|client| !client.revoked)
+        .count();
+    // Before completion this is live elapsed time; afterwards it freezes at
+    // the completion duration so the ≤10 minute acceptance stays measurable
+    // when the status is viewed later.
+    let elapsed_secs = record.started_at.map(|started_at| {
+        record
+            .completed_at
+            .unwrap_or_else(Utc::now)
+            .signed_duration_since(started_at)
+            .num_seconds()
+            .max(0) as u64
+    });
+
+    let mut steps = Vec::with_capacity(5);
+    steps.push(OnboardingStep {
+        id: "workspace".to_owned(),
+        title: "Workspace".to_owned(),
+        status: "done".to_owned(),
+        detail: format!("Workspace {} ({}) is ready.", workspace.name, workspace.id),
+        action: String::new(),
+        degraded: false,
+    });
+    steps.push(model_step(state.model_name.as_deref()));
+    steps.push(channel_step(channel_count));
+    steps.push(remote_step(paired_count, &state.public_endpoint, state.tls));
+    steps.push(complete_step(record.completed));
+
+    Ok(OnboardingStatus {
+        completed: record.completed,
+        started_at: record.started_at,
+        completed_at: record.completed_at,
+        elapsed_secs,
+        steps,
+    })
+}
+
+fn model_step(model_name: Option<&str>) -> OnboardingStep {
+    let model = model_name.map(str::trim).filter(|model| !model.is_empty());
+    match model {
+        None => OnboardingStep {
+            id: "model".to_owned(),
+            title: "Model".to_owned(),
+            status: "pending".to_owned(),
+            detail: "No model is configured.".to_owned(),
+            action: "Set `SBOT_MODEL` / `--model` / config model, or start `sbotd --mock` for offline use."
+                .to_owned(),
+            degraded: true,
+        },
+        Some(model) if model.to_ascii_lowercase().contains("mock") => OnboardingStep {
+            id: "model".to_owned(),
+            title: "Model".to_owned(),
+            status: "done".to_owned(),
+            detail: "Offline mock model".to_owned(),
+            action: String::new(),
+            degraded: true,
+        },
+        Some(model) => OnboardingStep {
+            id: "model".to_owned(),
+            title: "Model".to_owned(),
+            status: "done".to_owned(),
+            detail: model.to_owned(),
+            action: String::new(),
+            degraded: false,
+        },
+    }
+}
+
+fn channel_step(channel_count: usize) -> OnboardingStep {
+    if channel_count > 0 {
+        OnboardingStep {
+            id: "channel".to_owned(),
+            title: "Channel".to_owned(),
+            status: "done".to_owned(),
+            detail: if channel_count == 1 {
+                "1 channel is connected.".to_owned()
+            } else {
+                format!("{channel_count} channels are connected.")
+            },
+            action: String::new(),
+            degraded: false,
+        }
+    } else {
+        OnboardingStep {
+            id: "channel".to_owned(),
+            title: "Channel".to_owned(),
+            status: "optional".to_owned(),
+            detail: "CLI works without a channel.".to_owned(),
+            action: "Connect Feishu or email in Settings to receive inbound work.".to_owned(),
+            degraded: true,
+        }
+    }
+}
+
+fn remote_step(paired_count: usize, public_endpoint: &Option<String>, tls: bool) -> OnboardingStep {
+    let no_public_domain = public_endpoint.is_none() && !tls;
+    let mut step = if paired_count > 0 {
+        OnboardingStep {
+            id: "remote".to_owned(),
+            title: "Remote access".to_owned(),
+            status: "done".to_owned(),
+            detail: if paired_count == 1 {
+                "1 paired client is connected.".to_owned()
+            } else {
+                format!("{paired_count} paired clients are connected.")
+            },
+            action: String::new(),
+            degraded: false,
+        }
+    } else {
+        OnboardingStep {
+            id: "remote".to_owned(),
+            title: "Remote access".to_owned(),
+            status: "optional".to_owned(),
+            detail: "No paired devices yet.".to_owned(),
+            action: "Pair a phone from Devices, or keep using local/loopback control.".to_owned(),
+            degraded: true,
+        }
+    };
+    if no_public_domain {
+        step.detail.push_str(
+            " No public endpoint/domain is configured; local mode and Quick Tunnel demo remain available.",
+        );
+        step.degraded = true;
+    }
+    step
+}
+
+fn complete_step(completed: bool) -> OnboardingStep {
+    if completed {
+        OnboardingStep {
+            id: "complete".to_owned(),
+            title: "Finish setup".to_owned(),
+            status: "done".to_owned(),
+            detail: "Setup complete.".to_owned(),
+            action: String::new(),
+            degraded: false,
+        }
+    } else {
+        OnboardingStep {
+            id: "complete".to_owned(),
+            title: "Finish setup".to_owned(),
+            status: "optional".to_owned(),
+            detail: "Setup is not finished yet.".to_owned(),
+            action: "Finish setup after the required steps are ready.".to_owned(),
+            degraded: true,
+        }
+    }
+}
+
+async fn onboarding_start_record(
+    state: &ServerState,
+    workspace_id: WorkspaceId,
+) -> Result<OnboardingRecord, RpcError> {
+    let mut record = load_onboarding(state, workspace_id).await?;
+    if record.started_at.is_none() {
+        record.started_at = Some(Utc::now());
+        save_onboarding(state, workspace_id, &record).await?;
+    }
+    Ok(record)
+}
+
+async fn onboarding_complete_record(
+    state: &ServerState,
+    workspace_id: WorkspaceId,
+) -> Result<OnboardingRecord, RpcError> {
+    let mut record = load_onboarding(state, workspace_id).await?;
+    let status = onboarding_status_from(state, workspace_id, record.clone()).await?;
+    if status
+        .steps
+        .iter()
+        .any(|step| step.id == "model" && step.status == "pending")
+    {
+        return Err(
+            RpcError::new(app_codes::BAD_PARAMS, "model_not_configured").with_data(json!({
+                "action": "Set `SBOT_MODEL` / `--model` / config model, or start `sbotd --mock` for offline use.",
+            })),
+        );
+    }
+
+    let now = Utc::now();
+    if record.started_at.is_none() {
+        record.started_at = Some(now);
+    }
+    record.completed = true;
+    if record.completed_at.is_none() {
+        record.completed_at = Some(now);
+    }
+    save_onboarding(state, workspace_id, &record).await?;
+    Ok(record)
 }
 
 /// Record a control change on the event log so connected clients and
@@ -4154,5 +4443,122 @@ mod tests {
             store.get_approval(r3_id).await.unwrap().unwrap().state,
             ApprovalState::Pending
         );
+    }
+
+    async fn test_state_with_model(model: Option<&str>) -> Arc<ServerState> {
+        let store = Arc::new(sbot_store::Store::open_in_memory().unwrap());
+        store.get_or_create_default_workspace().await.unwrap();
+        let mut config =
+            crate::server::ServerConfig::new("127.0.0.1:8787".parse().unwrap(), "test-token");
+        config.model_name = model.map(str::to_owned);
+        Arc::new(ServerState::from_config(
+            store,
+            Arc::new(NoopEngine),
+            &config,
+        ))
+    }
+
+    fn onboarding_status(response: Response) -> OnboardingStatus {
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result: OnboardingStatusResult =
+            serde_json::from_value(response.result.expect("result")).expect("onboarding result");
+        result.status
+    }
+
+    fn step<'a>(status: &'a OnboardingStatus, id: &str) -> &'a OnboardingStep {
+        status
+            .steps
+            .iter()
+            .find(|step| step.id == id)
+            .unwrap_or_else(|| panic!("missing step {id}"))
+    }
+
+    #[tokio::test]
+    async fn onboarding_status_reports_actionable_degraded_paths() {
+        let state = test_state().await;
+        let local = AuthContext::local();
+        let status =
+            onboarding_status(call(&state, &local, methods::ONBOARDING_STATUS, json!({})).await);
+
+        assert!(!status.completed);
+        assert!(status.started_at.is_none());
+        assert!(status.completed_at.is_none());
+        assert!(status.elapsed_secs.is_none());
+
+        let workspace = step(&status, "workspace");
+        assert_eq!(workspace.status, "done");
+        assert!(!workspace.degraded);
+        assert!(workspace.detail.contains("Default"));
+        assert!(workspace.action.is_empty());
+
+        let model = step(&status, "model");
+        assert_eq!(model.status, "pending");
+        assert!(model.degraded);
+        assert!(model.action.contains("SBOT_MODEL"));
+        assert!(model.action.contains("--mock"));
+
+        let channel = step(&status, "channel");
+        assert_eq!(channel.status, "optional");
+        assert!(channel.degraded);
+        assert!(!channel.action.is_empty());
+
+        let remote = step(&status, "remote");
+        assert_eq!(remote.status, "optional");
+        assert!(remote.degraded);
+        assert!(remote.detail.contains("No public endpoint/domain"));
+        assert!(!remote.action.is_empty());
+
+        let complete = step(&status, "complete");
+        assert_eq!(complete.status, "optional");
+        assert!(complete.degraded);
+        assert!(complete.action.contains("Finish setup"));
+    }
+
+    #[tokio::test]
+    async fn onboarding_start_and_complete_are_idempotent_and_measured() {
+        // Without a configured model the completion gate is actionable.
+        let pending = test_state().await;
+        let local = AuthContext::local();
+        let error = call(&pending, &local, methods::ONBOARDING_COMPLETE, json!({}))
+            .await
+            .error
+            .expect("model is required to complete");
+        assert_eq!(error.code, app_codes::BAD_PARAMS);
+        assert_eq!(error.message, "model_not_configured");
+        assert!(
+            error
+                .data
+                .and_then(|data| data["action"].as_str().map(str::to_owned))
+                .is_some_and(|action| action.contains("--mock"))
+        );
+
+        // The offline mock model satisfies the required model step.
+        let state = test_state_with_model(Some("mock/echo")).await;
+        let started =
+            onboarding_status(call(&state, &local, methods::ONBOARDING_START, json!({})).await);
+        assert!(!started.completed);
+        assert!(started.started_at.is_some());
+        assert!(started.elapsed_secs.is_some());
+        assert_eq!(step(&started, "model").status, "done");
+        assert!(step(&started, "model").degraded);
+        assert_eq!(step(&started, "model").detail, "Offline mock model");
+
+        // Starting again is idempotent and keeps the original timestamp.
+        let restarted =
+            onboarding_status(call(&state, &local, methods::ONBOARDING_START, json!({})).await);
+        assert_eq!(restarted.started_at, started.started_at);
+
+        let completed =
+            onboarding_status(call(&state, &local, methods::ONBOARDING_COMPLETE, json!({})).await);
+        assert!(completed.completed);
+        assert!(completed.completed_at.is_some());
+        assert!(completed.elapsed_secs.is_some());
+        assert_eq!(step(&completed, "complete").status, "done");
+
+        // Re-completing keeps the first completion timestamp.
+        let recompleted =
+            onboarding_status(call(&state, &local, methods::ONBOARDING_COMPLETE, json!({})).await);
+        assert!(recompleted.completed);
+        assert_eq!(recompleted.completed_at, completed.completed_at);
     }
 }

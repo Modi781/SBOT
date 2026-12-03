@@ -661,6 +661,30 @@ impl SbotClient {
         self.call_unit(methods::SETTINGS_UPDATE, &params).await
     }
 
+    /// `onboarding.status`.
+    pub async fn onboarding_status(
+        &self,
+        params: OnboardingStatusParams,
+    ) -> Result<OnboardingStatusResult, ClientError> {
+        self.call(methods::ONBOARDING_STATUS, &params).await
+    }
+
+    /// `onboarding.start`. Idempotent: keeps the first start timestamp.
+    pub async fn onboarding_start(
+        &self,
+        params: OnboardingStartParams,
+    ) -> Result<OnboardingStatusResult, ClientError> {
+        self.call(methods::ONBOARDING_START, &params).await
+    }
+
+    /// `onboarding.complete`. Requires a configured model (real or mock).
+    pub async fn onboarding_complete(
+        &self,
+        params: OnboardingCompleteParams,
+    ) -> Result<OnboardingStatusResult, ClientError> {
+        self.call(methods::ONBOARDING_COMPLETE, &params).await
+    }
+
     /// `sync.since`.
     pub async fn sync_since(
         &self,

@@ -954,6 +954,55 @@ pub struct SettingsUpdateParams {
     pub settings: Value,
 }
 
+/// One row of the first-run onboarding checklist.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OnboardingStep {
+    /// Stable step id: `workspace`, `model`, `channel`, `remote` or `complete`.
+    pub id: String,
+    pub title: String,
+    /// `done`, `pending` or `optional`.
+    pub status: String,
+    pub detail: String,
+    /// Actionable next step; empty when nothing is required.
+    pub action: String,
+    /// Whether the step relies on a fallback (offline mock, local-only, no domain).
+    pub degraded: bool,
+}
+
+/// First-run onboarding state plus the live checklist.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OnboardingStatus {
+    pub completed: bool,
+    pub started_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+    /// Seconds since `started_at`, including after completion.
+    pub elapsed_secs: Option<u64>,
+    pub steps: Vec<OnboardingStep>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OnboardingStatusParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OnboardingStartParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OnboardingCompleteParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OnboardingStatusResult {
+    pub status: OnboardingStatus,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncSinceParams {
     #[serde(default)]

@@ -153,6 +153,9 @@ let state = {
   costs: null,
   watchdog: null,
   serverInfo: null,
+  onboarding: null,
+  onboardingStartRequested: false,
+  welcomeChecked: false,
 
   receiptDetail: null,
   undoFailures: {},
@@ -686,6 +689,7 @@ function parseRoute() {
   if (head === "devices") return { name: "devices", id: null, query };
   if (head === "watchdog") return { name: "watchdog", id: null, query };
   if (head === "settings") return { name: "settings", id: null, query };
+  if (head === "welcome") return { name: "welcome", id: null, query };
   return { name: "inbox", id: null, query };
 }
 
@@ -1253,6 +1257,9 @@ function renderCurrentScreen() {
       break;
     case "settings":
       nodes = renderSettingsScreen();
+      break;
+    case "welcome":
+      nodes = renderWelcomeScreen();
       break;
     default:
       nodes = renderInboxScreen();
@@ -5121,6 +5128,155 @@ function thresholdText(value) {
   return value === undefined || value === null ? "—" : String(value);
 }
 
+/* ------------------------------------------------------------- welcome */
+
+function renderWelcomeScreen() {
+  const nodes = [
+    screenHead(
+      "Welcome",
+      "Set up SBOT",
+      "Finish the required steps; channels and remote are optional.",
+      [],
+    ),
+    el("div", {
+      class: "small-note",
+      text: "About 10 minutes. A model is required; a channel and a paired device are optional.",
+    }),
+  ];
+  nodes.push(...screenAlerts());
+  if (loadingOrError(nodes, Boolean(state.onboarding))) return nodes;
+
+  const status = state.onboarding;
+  if (!status) {
+    nodes.push(
+      emptyBlock("No setup status", "First-run progress could not be read.", [
+        button("Retry", () => loadRoute({ quiet: true, forceRender: true })),
+      ]),
+    );
+    return nodes;
+  }
+
+  if (status.completed) {
+    nodes.push(renderWelcomeComplete(status));
+    return nodes;
+  }
+
+  const steps = Array.isArray(status.steps) ? status.steps : [];
+  const modelReady = steps.some((step) => step.id === "model" && step.status === "done");
+  nodes.push(
+    el(
+      "div",
+      { class: "kv-grid" },
+      kv("Started", status.started_at ? formatTimestamp(status.started_at) : "not started"),
+      kv(
+        "Elapsed",
+        status.elapsed_secs !== null && status.elapsed_secs !== undefined
+          ? formatDuration(status.elapsed_secs * 1000)
+          : "—",
+      ),
+    ),
+  );
+  for (const step of steps) nodes.push(renderWelcomeStep(step));
+  nodes.push(
+    el(
+      "div",
+      { class: "card-actions mt-3" },
+      button("Open Settings", () => navigate("#/settings")),
+      button("Open Devices", () => navigate("#/devices")),
+      button("Refresh", () => loadRoute({ quiet: true, forceRender: true }), { variant: "quiet" }),
+      button("Finish setup", (event) => finishWelcome(event.currentTarget), {
+        variant: "primary",
+        disabled: !modelReady,
+        title: modelReady ? "Mark first-run setup complete" : "Configure a model first",
+      }),
+    ),
+  );
+  return nodes;
+}
+
+function renderWelcomeStep(step) {
+  const stateName = String(step.status || "pending");
+  const badgeClass = stateName === "done" ? "badge-ok" : stateName === "pending" ? "badge-danger" : "";
+  const nodes = [
+    el(
+      "div",
+      { class: "card-head" },
+      el(
+        "div",
+        {},
+        el("div", { class: "card-title", text: step.title }),
+        el("div", { class: "card-sub", text: step.detail }),
+      ),
+      el("span", { class: "spacer" }),
+      badge(stateName.toUpperCase(), badgeClass),
+    ),
+  ];
+  if (step.action) nodes.push(el("div", { class: "mt-2", text: step.action }));
+  if (step.degraded) {
+    nodes.push(el("div", { class: "small-note mt-2", text: welcomeFallback(step) }));
+  }
+  return el("section", { class: "card" }, nodes);
+}
+
+function welcomeFallback(step) {
+  switch (step.id) {
+    case "model":
+      return "Offline fallback: start `sbotd --mock` to use the deterministic mock model without an API key.";
+    case "channel":
+      return "Fallback: the CLI works without a channel; connect Feishu or email later in Settings.";
+    case "remote":
+      return "Fallback: local/loopback control works without a public domain; the Quick Tunnel demo remains available.";
+    case "complete":
+      return "Fallback: setup can finish as soon as the required model step is ready.";
+    default:
+      return "A local/offline fallback is available for this step.";
+  }
+}
+
+function renderWelcomeComplete(status) {
+  const elapsed =
+    status.elapsed_secs !== null && status.elapsed_secs !== undefined
+      ? formatDuration(status.elapsed_secs * 1000)
+      : "—";
+  return el(
+    "section",
+    { class: "card" },
+    el(
+      "div",
+      { class: "card-head" },
+      el(
+        "div",
+        {},
+        el("div", { class: "card-title", text: "Setup complete" }),
+        el("div", { class: "card-sub", text: `Finished in ${elapsed}.` }),
+      ),
+      el("span", { class: "spacer" }),
+      badge("DONE", "badge-ok"),
+    ),
+    el(
+      "div",
+      { class: "card-actions mt-3" },
+      button("Go to inbox", () => navigate("#/inbox"), { variant: "primary" }),
+      button("Refresh", () => loadRoute({ quiet: true, forceRender: true }), { variant: "quiet" }),
+    ),
+  );
+}
+
+async function finishWelcome(btn) {
+  setBusy(btn, true);
+  try {
+    const result = await client.rpc("onboarding.complete", { workspace_id: state.workspaceId });
+    state.onboarding = result?.status || state.onboarding;
+    state.actionError = null;
+    announce("Setup complete.");
+    navigate("#/inbox");
+  } catch (error) {
+    reportError(error);
+  } finally {
+    setBusy(btn, false);
+  }
+}
+
 /* ------------------------------------------------------------- settings */
 
 function renderSettingsScreen() {
@@ -6134,6 +6290,9 @@ function resetSessionData() {
   state.costs = null;
   state.watchdog = null;
   state.serverInfo = null;
+  state.onboarding = null;
+  state.onboardingStartRequested = false;
+  state.welcomeChecked = false;
   state.watchdogAlerts = [];
   state.watchdogInterventions = [];
   state.receiptDetail = null;
@@ -6322,10 +6481,38 @@ function requireWorkspace() {
   }
 }
 
+function isDefaultInboxHash() {
+  const raw = location.hash.startsWith("#") ? location.hash.slice(1) : location.hash;
+  if (raw.startsWith("token=")) return false;
+  return raw === "" || raw === "/inbox" || raw.startsWith("/inbox?");
+}
+
 async function loadRoute(options = {}) {
   const quiet = options.quiet === true;
   const route = parseRoute();
   const previous = state.route;
+
+  // First-run wizard: only the default inbox entry redirects, and only once
+  // per session. Later navigation back to the inbox is always allowed.
+  if (!state.welcomeChecked && route.name === "inbox" && isDefaultInboxHash()) {
+    state.welcomeChecked = true;
+    try {
+      const result = await client.rpc("onboarding.status", { workspace_id: state.workspaceId });
+      state.onboarding = result?.status || null;
+      if (state.onboarding && !state.onboarding.completed) {
+        location.hash = "#/welcome";
+        return;
+      }
+    } catch (error) {
+      const info = extractInfo(error);
+      if (info.authRequired) {
+        handleAuthLost(info);
+        return;
+      }
+      // An older daemon or a transient failure must not block the inbox.
+    }
+  }
+
   state.route = route;
   if (route.name !== "approvals") state.focusedApprovalId = null;
   if (previous.name !== route.name || previous.id !== route.id) state.openSnooze = null;
@@ -6397,6 +6584,9 @@ async function loadForRoute(route) {
       break;
     case "settings":
       await loadSettings();
+      break;
+    case "welcome":
+      await loadWelcome();
       break;
     default:
       await loadInbox();
@@ -6583,6 +6773,29 @@ async function loadDevices() {
   state.devices = Array.isArray(result?.devices) ? result.devices : [];
   state.pairedClients = Array.isArray(result?.paired_clients) ? result.paired_clients : [];
   if (state.pairing && !state.pairingClaimed) schedulePairingPoll(2500);
+}
+
+async function loadWelcome() {
+  requireWorkspace();
+  const result = await client.rpc("onboarding.status", { workspace_id: state.workspaceId });
+  state.onboarding = result?.status || null;
+  if (!state.onboarding?.completed) kickOnboardingStart();
+}
+
+function kickOnboardingStart() {
+  if (state.onboardingStartRequested || state.onboarding?.completed) return;
+  state.onboardingStartRequested = true;
+  client
+    .rpc("onboarding.start", { workspace_id: state.workspaceId })
+    .then((result) => {
+      if (state.route.name === "welcome" && result?.status) {
+        state.onboarding = result.status;
+        scheduleRender();
+      }
+    })
+    .catch(() => {
+      // Starting is best effort; the checklist already renders without it.
+    });
 }
 
 async function loadSettings() {

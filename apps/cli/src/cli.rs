@@ -158,6 +158,13 @@ pub enum Command {
     /// Show server, sync and watchdog health.
     Status,
 
+    /// Show first-run setup progress; `--complete` marks setup finished.
+    Onboard {
+        /// Mark setup complete (requires a configured or mock model).
+        #[arg(long)]
+        complete: bool,
+    },
+
     /// Watchdog health and natural-language task diagnosis.
     Watchdog {
         #[command(subcommand)]
@@ -623,6 +630,16 @@ mod tests {
             Command::Run { memory, .. } => assert_eq!(memory, "read_only"),
             _ => panic!("expected run with memory"),
         }
+    }
+
+    #[test]
+    fn onboard_parses_status_and_complete_flags() {
+        let cli = Cli::try_parse_from(["sbot", "onboard"]).unwrap();
+        assert!(matches!(cli.command, Command::Onboard { complete: false }));
+
+        let cli = Cli::try_parse_from(["sbot", "onboard", "--complete", "--json"]).unwrap();
+        assert!(cli.json);
+        assert!(matches!(cli.command, Command::Onboard { complete: true }));
     }
 
     #[test]

@@ -248,6 +248,7 @@ async fn dispatch(ctx: Ctx, command: Command) -> anyhow::Result<()> {
         Command::Member { command } => cmd_member(&ctx, command).await,
         Command::Delegation { command } => cmd_delegation(&ctx, command).await,
         Command::Status => cmd_status(&ctx).await,
+        Command::Onboard { complete } => cmd_onboard(&ctx, complete).await,
         Command::Watchdog { command } => cmd_watchdog(&ctx, command).await,
         Command::Brief => cmd_brief(&ctx).await,
         Command::Diagnostics { command } => cmd_diagnostics(&ctx, command).await,
@@ -2766,6 +2767,69 @@ async fn cmd_status(ctx: &Ctx) -> anyhow::Result<()> {
 }
 
 const WATCHDOG_CONFIG_NOTE: &str = "Note: rule and grace changes are configuration-only in M1; edit config and restart the daemon (operator approval required).";
+
+async fn cmd_onboard(ctx: &Ctx, complete: bool) -> anyhow::Result<()> {
+    let result = if complete {
+        ctx.client
+            .onboarding_complete(OnboardingCompleteParams {
+                workspace_id: ctx.workspace,
+            })
+            .await
+    } else {
+        ctx.client
+            .onboarding_status(OnboardingStatusParams {
+                workspace_id: ctx.workspace,
+            })
+            .await
+    }
+    .ctx(&ctx.server)?;
+
+    if ctx.out.json {
+        return ctx.out.result(&result);
+    }
+
+    let status = result.status;
+    println!(
+        "Onboarding: {}",
+        if status.completed {
+            "complete"
+        } else {
+            "in progress"
+        }
+    );
+    println!(
+        "  started: {}  elapsed: {}",
+        status
+            .started_at
+            .map(render::format_timestamp)
+            .unwrap_or_else(|| "not started".to_owned()),
+        status
+            .elapsed_secs
+            .map(|secs| render::format_duration(secs.saturating_mul(1_000)))
+            .unwrap_or_else(|| "—".to_owned())
+    );
+    if let Some(completed_at) = status.completed_at {
+        println!("  completed: {}", render::format_timestamp(completed_at));
+    }
+    for step in &status.steps {
+        println!(
+            "  [{}] {} — {}",
+            step.status.to_ascii_uppercase(),
+            step.title,
+            step.detail
+        );
+        if !step.action.is_empty() {
+            println!("      action: {}", step.action);
+        }
+        if step.degraded {
+            println!("      fallback: offline/local path is available");
+        }
+    }
+    if !status.completed {
+        println!("Finish with `sbot onboard --complete` once the required steps are ready.");
+    }
+    Ok(())
+}
 
 async fn cmd_watchdog(ctx: &Ctx, command: WatchdogCommand) -> anyhow::Result<()> {
     match command {

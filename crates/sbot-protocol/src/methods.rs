@@ -95,6 +95,13 @@ pub const COST_SUMMARY: &str = "cost.summary";
 pub const SETTINGS_GET: &str = "settings.get";
 pub const SETTINGS_UPDATE: &str = "settings.update";
 
+/// Read the first-run onboarding checklist (workspace scoped).
+pub const ONBOARDING_STATUS: &str = "onboarding.status";
+/// Record the first-run start timestamp once (idempotent).
+pub const ONBOARDING_START: &str = "onboarding.start";
+/// Mark first-run onboarding complete once the required steps are ready.
+pub const ONBOARDING_COMPLETE: &str = "onboarding.complete";
+
 pub const SYNC_SUBSCRIBE: &str = "sync.subscribe";
 pub const SYNC_SINCE: &str = "sync.since";
 pub const SYNC_STATUS: &str = "sync.status";
