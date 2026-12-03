@@ -1,0 +1,542 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  INBOX_GROUPS,
+  applyEventsToState,
+  applyPushToState,
+  backoffDelay,
+  budgetStatus,
+  canBatchApprove,
+  countdownText,
+  countdownUrgency,
+  escapeHtml,
+  eventKindToPushMethod,
+  formatCost,
+  formatDuration,
+  formatJson,
+  formatRelativeTime,
+  formatRisk,
+  formatState,
+  groupNotifications,
+  isTerminalTaskState,
+  mergeTaskEvents,
+  normalizeCategory,
+  parseRpcError,
+  safeJsonParse,
+  sliceTimeline,
+  sortInboxByNeed,
+  taskActions,
+  truncate,
+} from "./logic.mjs";
+
+const NOW = 1_700_000_000_000;
+const nowIso = new Date(NOW).toISOString();
+const ago = (ms) => new Date(NOW - ms).toISOString();
+
+function notification(overrides) {
+  return {
+    id: "ntf_1",
+    category: "needs_input",
+    priority: "normal",
+    title: "Title",
+    body: "Body",
+    why: "Because",
+    state: "delivered",
+    created_at: nowIso,
+    ...overrides,
+  };
+}
+
+function emptyState() {
+  return {
+    tasks: [],
+    approvals: [],
+    notifications: [],
+    receiptsByTask: {},
+    eventsByTask: {},
+    deltas: {},
+    lastSeq: 0,
+    watchdogAlerts: [],
+  };
+}
+
+function event(seq, kind, payload, aggregateId = "task_1") {
+  return {
+    v: 1,
+    id: `evt_${seq}`,
+    workspace_id: "ws_1",
+    seq,
+    ts: nowIso,
+    kind,
+    aggregate_id: aggregateId,
+    payload,
+  };
+}
+
+test("groupNotifications fills all six groups in PRD order", () => {
+  const groups = groupNotifications([
+    notification({ id: "a", category: "completed" }),
+    notification({ id: "b", category: "needs_decision", priority: "high" }),
+  ]);
+  assert.deepEqual(
+    INBOX_GROUPS.map((group) => group.key),
+    ["needs_decision", "needs_input", "pending_approval", "silenced", "completed", "anomaly"],
+  );
+  assert.equal(groups.needs_decision.length, 1);
+  assert.equal(groups.completed.length, 1);
+  assert.equal(groups.anomaly.length, 0);
+});
+
+test("groupNotifications sorts by priority then recency and ignores unknown categories", () => {
+  const groups = groupNotifications([
+    notification({ id: "low", category: "needs_input", priority: "low", created_at: ago(1000) }),
+    notification({ id: "high-old", category: "needs_input", priority: "high", created_at: ago(60_000) }),
+    notification({ id: "high-new", category: "needs_input", priority: "high", created_at: ago(5000) }),
+    notification({ id: "bogus", category: "nonsense" }),
+    null,
+  ]);
+  assert.deepEqual(
+    groups.needs_input.map((item) => item.id),
+    ["high-new", "high-old", "low"],
+  );
+});
+
+test("normalizeCategory accepts camelCase and hyphenated categories", () => {
+  assert.equal(normalizeCategory("needs_decision"), "needs_decision");
+  assert.equal(normalizeCategory("needsDecision"), "needs_decision");
+  assert.equal(normalizeCategory("pending-approval"), "pending_approval");
+  assert.equal(normalizeCategory(" NeedsInput "), "needs_input");
+  assert.equal(normalizeCategory("unknown"), null);
+  assert.equal(normalizeCategory(null), null);
+});
+
+test("sortInboxByNeed puts decisions before approvals and completed work last", () => {
+  const sorted = sortInboxByNeed([
+    notification({ id: "completed", category: "completed" }),
+    notification({ id: "approval", category: "pending_approval" }),
+    notification({ id: "anomaly", category: "anomaly", priority: "high" }),
+    notification({ id: "input", category: "needs_input" }),
+    notification({ id: "decision", category: "needs_decision" }),
+    notification({ id: "silenced", category: "silenced" }),
+  ]);
+  assert.deepEqual(
+    sorted.map((item) => item.id),
+    ["decision", "input", "anomaly", "approval", "silenced", "completed"],
+  );
+});
+
+test("formatRelativeTime covers recent, future and invalid values", () => {
+  assert.equal(formatRelativeTime(ago(20_000), NOW), "just now");
+  assert.equal(formatRelativeTime(ago(5 * 60_000), NOW), "5m ago");
+  assert.equal(formatRelativeTime(ago(2 * 3_600_000), NOW), "2h ago");
+  assert.equal(formatRelativeTime(ago(3 * 86_400_000), NOW), "3d ago");
+  assert.equal(formatRelativeTime(new Date(NOW + 90_000).toISOString(), NOW), "in 1m");
+  assert.equal(formatRelativeTime("not-a-date", NOW), "—");
+  assert.match(formatRelativeTime(ago(30 * 86_400_000), NOW), /\w{3} \d{1,2}/);
+});
+
+test("formatRisk exposes text for every level and requires second code only for R3", () => {
+  for (const level of ["R0", "R1", "R2", "R3"]) {
+    const risk = formatRisk(level.toLowerCase());
+    assert.equal(risk.level, level);
+    assert.ok(risk.label.includes(level));
+    assert.equal(risk.requiresSecondCode, level === "R3");
+    assert.equal(risk.requiresApproval, level === "R2" || level === "R3");
+  }
+  const unknown = formatRisk("RX");
+  assert.equal(unknown.unknown, true);
+  assert.equal(unknown.tone, "danger");
+});
+
+test("countdownText formats seconds, minutes, hours and expiry", () => {
+  assert.equal(countdownText(new Date(NOW + 300_000).toISOString(), NOW), "5m 00s");
+  assert.equal(countdownText(new Date(NOW + 59_000).toISOString(), NOW), "59s");
+  assert.equal(countdownText(new Date(NOW + 7_200_000).toISOString(), NOW), "2h 00m");
+  assert.equal(countdownText(new Date(NOW - 1).toISOString(), NOW), "expired");
+  assert.equal(countdownText("nope", NOW), "—");
+});
+
+test("countdownUrgency turns red only during the final 60 seconds", () => {
+  const calm = countdownUrgency(new Date(NOW + 60_001).toISOString(), NOW);
+  assert.equal(calm.urgent, false);
+  assert.equal(calm.red, false);
+  const urgent = countdownUrgency(new Date(NOW + 60_000).toISOString(), NOW);
+  assert.equal(urgent.urgent, true);
+  assert.equal(urgent.red, true);
+  assert.equal(urgent.tone, "danger");
+  const expired = countdownUrgency(new Date(NOW).toISOString(), NOW);
+  assert.equal(expired.expired, true);
+  assert.equal(expired.urgent, false);
+  assert.equal(expired.red, false);
+});
+
+test("mergeTaskEvents dedupes by seq, sorts ascending and does not mutate inputs", () => {
+  const existing = [event(2, "run_delta", { delta: "b" }), event(1, "run_delta", { delta: "a" })];
+  const incoming = [event(2, "run_delta", { delta: "b2" }), event(3, "run_delta", { delta: "c" })];
+  const merged = mergeTaskEvents(existing, incoming, { cap: 1000 });
+  assert.deepEqual(
+    merged.map((item) => item.seq),
+    [1, 2, 3],
+  );
+  assert.equal(merged[1].payload.delta, "b2");
+  assert.equal(existing.length, 2);
+  assert.equal(incoming.length, 2);
+  assert.deepEqual(
+    existing.map((item) => item.seq),
+    [2, 1],
+  );
+});
+
+test("mergeTaskEvents dedupes by id when seq is absent and keeps newest cap", () => {
+  const noSeq = [
+    { id: "e1", ts: ago(1000), payload: { n: 1 } },
+    { id: "e1", ts: ago(1000), payload: { n: 2 } },
+  ];
+  const merged = mergeTaskEvents([], noSeq);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].payload.n, 2);
+
+  const capped = mergeTaskEvents([event(1), event(2)], [event(3), event(4)], { cap: 3 });
+  assert.deepEqual(
+    capped.map((item) => item.seq),
+    [2, 3, 4],
+  );
+});
+
+test("applyPushToState upserts tasks from task.updated and tracks lastSeq", () => {
+  const push = {
+    method: "task.updated",
+    params: {
+      seq: 7,
+      event: event(7, "task_created", {
+        task: { id: "task_1", title: "Research", state: "proposed" },
+      }),
+    },
+  };
+  const state = applyPushToState(emptyState(), push);
+  assert.equal(state.tasks.length, 1);
+  assert.equal(state.tasks[0].title, "Research");
+  assert.equal(state.lastSeq, 7);
+  assert.equal(state.eventsByTask.task_1.length, 1);
+
+  const updated = applyPushToState(state, {
+    method: "task.updated",
+    params: {
+      seq: 8,
+      event: event(8, "task_state_changed", { task: { id: "task_1", state: "running" } }),
+    },
+  });
+  assert.equal(updated.tasks[0].state, "running");
+  assert.equal(updated.tasks.length, 1);
+});
+
+test("applyPushToState patches task state from a state-changed payload", () => {
+  const initial = { ...emptyState(), tasks: [{ id: "task_1", title: "T", state: "running" }] };
+  const next = applyPushToState(initial, {
+    method: "task.updated",
+    params: {
+      seq: 2,
+      event: event(2, "task_state_changed", { from: "running", to: "done" }),
+    },
+  });
+  assert.equal(next.tasks[0].state, "done");
+});
+
+test("applyPushToState appends run deltas and dedupes their events", () => {
+  const push = {
+    method: "run.delta",
+    params: {
+      seq: 4,
+      event: event(4, "run_delta", { task_id: "task_1", delta: "hello " }),
+    },
+  };
+  const once = applyPushToState(emptyState(), push);
+  assert.equal(once.deltas.task_1, "hello ");
+  assert.equal(once.eventsByTask.task_1.length, 1);
+  const twice = applyPushToState(once, push);
+  assert.equal(twice.deltas.task_1, "hello hello ");
+  assert.equal(twice.eventsByTask.task_1.length, 1);
+});
+
+test("applyPushToState upserts approvals on requested and decided pushes", () => {
+  const approval = {
+    id: "apr_1",
+    task_id: "task_1",
+    risk: "R2",
+    state: "pending",
+    action: { tool: "email.send", arguments: {} },
+  };
+  const requested = applyPushToState(emptyState(), {
+    method: "approval.requested",
+    params: { seq: 3, approval },
+  });
+  assert.equal(requested.approvals.length, 1);
+
+  const decided = applyPushToState(requested, {
+    method: "approval.decided",
+    params: { seq: 4, approval: { ...approval, state: "approved" } },
+  });
+  assert.equal(decided.approvals.length, 1);
+  assert.equal(decided.approvals[0].state, "approved");
+});
+
+test("applyPushToState upserts receipts and notifications", () => {
+  const receipt = { id: "rcp_1", task_id: "task_1", actions: [], state: "available" };
+  const withReceipt = applyPushToState(emptyState(), {
+    method: "receipt.updated",
+    params: { seq: 9, receipt },
+  });
+  assert.equal(withReceipt.receiptsByTask.task_1.id, "rcp_1");
+
+  const notificationPush = {
+    method: "notification.updated",
+    params: {
+      seq: 10,
+      notification: notification({ id: "ntf_9", category: "needs_decision" }),
+    },
+  };
+  const withNotification = applyPushToState(withReceipt, notificationPush);
+  assert.equal(withNotification.notifications.length, 1);
+  const replaced = applyPushToState(withNotification, {
+    method: "notification.updated",
+    params: {
+      seq: 11,
+      notification: notification({ id: "ntf_9", category: "needs_decision", state: "read" }),
+    },
+  });
+  assert.equal(replaced.notifications.length, 1);
+  assert.equal(replaced.notifications[0].state, "read");
+});
+
+test("applyPushToState heartbeat never regresses lastSeq", () => {
+  const state = { ...emptyState(), lastSeq: 42 };
+  const advanced = applyPushToState(state, {
+    method: "heartbeat",
+    params: { latest_seq: 50 },
+  });
+  assert.equal(advanced.lastSeq, 50);
+  const stale = applyPushToState(advanced, {
+    method: "heartbeat",
+    params: { latest_seq: 10 },
+  });
+  assert.equal(stale.lastSeq, 50);
+});
+
+test("applyPushToState retains only the newest watchdog alerts", () => {
+  let state = emptyState();
+  for (let i = 1; i <= 55; i += 1) {
+    state = applyPushToState(state, {
+      method: "watchdog.alert",
+      params: { seq: i, alert: { message: `alert ${i}` } },
+    });
+  }
+  assert.equal(state.watchdogAlerts.length, 50);
+  assert.equal(state.watchdogAlerts.at(-1).message, "alert 55");
+  assert.equal(state.watchdogAlerts.at(-1).seq, 55);
+});
+
+test("applyEventsToState replays sync events through the same reducer", () => {
+  const events = [
+    event(1, "task_created", { task: { id: "task_1", title: "A", state: "proposed" } }),
+    event(2, "run_delta", { task_id: "task_1", delta: "chunk" }, "run_1"),
+    event(3, "approval_requested", {
+      approval: {
+        id: "apr_1",
+        task_id: "task_1",
+        risk: "R3",
+        state: "pending",
+        action: { tool: "shell.run" },
+      },
+    }),
+  ];
+  const state = applyEventsToState(emptyState(), events);
+  assert.equal(state.lastSeq, 3);
+  assert.equal(state.tasks.length, 1);
+  assert.equal(state.deltas.task_1, "chunk");
+  assert.equal(state.approvals.length, 1);
+  assert.equal(state.eventsByTask.task_1.length, 3);
+});
+
+test("eventKindToPushMethod mirrors the documented daemon mapping", () => {
+  assert.equal(eventKindToPushMethod("task_state_changed"), "task.updated");
+  assert.equal(eventKindToPushMethod("run_delta"), "run.delta");
+  assert.equal(eventKindToPushMethod("tool_call_finished"), "run.tool_call");
+  assert.equal(eventKindToPushMethod("approval_requested"), "approval.requested");
+  assert.equal(eventKindToPushMethod("receipt_updated"), "receipt.updated");
+  assert.equal(eventKindToPushMethod("memory_updated"), "event");
+});
+
+test("parseRpcError maps auth, policy and local-only failures", () => {
+  const expired = parseRpcError({ code: 40102, message: "token expired" });
+  assert.equal(expired.kind, "token_expired");
+  assert.equal(expired.authRequired, true);
+
+  const denied = parseRpcError({ code: 40301, message: "policy_denied" });
+  assert.equal(denied.kind, "policy_denied");
+  assert.equal(denied.localOnly, false);
+
+  const local = parseRpcError({ code: 40301, message: "local-only operation" });
+  assert.equal(local.kind, "local_only");
+  assert.equal(local.localOnly, true);
+  assert.match(local.message, /local desktop console/);
+
+  const raw = parseRpcError({ code: 50001, message: "boom", data: { why: "x" } });
+  assert.equal(raw.kind, "internal");
+  assert.equal(raw.retryable, true);
+  assert.deepEqual(raw.data, { why: "x" });
+});
+
+test("parseRpcError handles strings, null and malformed values", () => {
+  assert.equal(parseRpcError(null), null);
+  assert.equal(parseRpcError(undefined), null);
+  assert.equal(parseRpcError("network down").message, "network down");
+  const malformed = parseRpcError({ code: "nope", message: "" });
+  assert.equal(malformed.code, null);
+  assert.equal(malformed.message, "Request failed.");
+});
+
+test("canBatchApprove allows only pending R2 approvals", () => {
+  assert.equal(canBatchApprove({ risk: "R2", state: "pending" }), true);
+  assert.equal(canBatchApprove({ risk: "r2", state: "pending" }), true);
+  assert.equal(canBatchApprove({ risk: "R3", state: "pending" }), false);
+  assert.equal(canBatchApprove({ risk: "R1", state: "pending" }), false);
+  assert.equal(canBatchApprove({ risk: "R0", state: "pending" }), false);
+  assert.equal(canBatchApprove({ risk: "R2", state: "approved" }), false);
+  assert.equal(canBatchApprove(null), false);
+});
+
+test("budgetStatus reports used, remaining and overspend", () => {
+  assert.deepEqual(budgetStatus(2, 5), {
+    used: 2,
+    budget: 5,
+    remaining: 3,
+    exceeded: false,
+    tone: "calm",
+    text: "2/5",
+  });
+  assert.equal(budgetStatus(5, 5).tone, "warn");
+  const over = budgetStatus(6, 5);
+  assert.equal(over.exceeded, true);
+  assert.equal(over.tone, "danger");
+  assert.equal(over.remaining, 0);
+  assert.equal(budgetStatus("bad", "bad").text, "0/0");
+});
+
+test("formatCost and formatDuration are deterministic and compact", () => {
+  assert.equal(formatCost(0), "$0.00");
+  assert.equal(formatCost(1234), "$0.0012");
+  assert.equal(formatCost(150_000), "$0.150");
+  assert.equal(formatCost(1_240_000), "$1.24");
+  assert.equal(formatCost("bad"), "—");
+
+  assert.equal(formatDuration(250), "250ms");
+  assert.equal(formatDuration(1500), "1.5s");
+  assert.equal(formatDuration(65_000), "1m 5s");
+  assert.equal(formatDuration(3_720_000), "1h 2m");
+  assert.equal(formatDuration(null), "—");
+});
+
+test("formatState humanizes task and memory states", () => {
+  assert.equal(formatState("waiting_approval"), "Waiting approval");
+  assert.equal(formatState("co_drive"), "Co-drive");
+  assert.equal(formatState("archived"), "Archived");
+  assert.equal(formatState("custom_state"), "Custom State");
+  assert.equal(formatState(null), "Unknown");
+});
+
+test("text helpers truncate, escape and parse JSON safely", () => {
+  assert.equal(truncate("abcdef", 4), "abc…");
+  assert.equal(truncate("abc", 10), "abc");
+  assert.equal(escapeHtml('<b>&"\''), "&lt;b&gt;&amp;&quot;&#39;");
+  assert.deepEqual(safeJsonParse('{"a":1}'), { ok: true, value: { a: 1 }, error: null });
+  assert.equal(safeJsonParse("{bad").ok, false);
+  assert.equal(safeJsonParse("   ").error, "Empty input");
+  assert.equal(formatJson({ a: 1 }), '{\n  "a": 1\n}');
+});
+
+test("sliceTimeline returns the newest window and hidden count", () => {
+  const events = [1, 2, 3, 4, 5].map((seq) => event(seq, "run_delta", {}));
+  const sliced = sliceTimeline(events, 2);
+  assert.deepEqual(
+    sliced.visible.map((item) => item.seq),
+    [4, 5],
+  );
+  assert.equal(sliced.hidden, 3);
+  assert.equal(sliced.total, 5);
+  assert.deepEqual(sliceTimeline(null, 10), { visible: [], hidden: 0, total: 0 });
+});
+
+test("backoffDelay grows exponentially, respects max and jitter bounds", () => {
+  const flat = (attempt, random) =>
+    backoffDelay(attempt, { base: 1000, max: 15_000, jitter: 0.2, random: () => random });
+  assert.equal(flat(0, 0.5), 1000);
+  assert.equal(flat(1, 0.5), 2000);
+  assert.equal(flat(2, 0.5), 4000);
+  assert.equal(flat(10, 0.5), 15_000);
+  assert.equal(flat(0, 0), 800);
+  assert.equal(flat(0, 1), 1200);
+  assert.equal(flat(10, 1), 15_000);
+});
+
+test("taskActions mirrors allowed task transitions", () => {
+  assert.deepEqual(taskActions("running"), {
+    canPause: true,
+    canResume: false,
+    canStop: true,
+    canSend: true,
+  });
+  assert.equal(taskActions("paused").canResume, true);
+  assert.equal(taskActions("waiting_input").canResume, true);
+  assert.equal(taskActions("done").canStop, false);
+  assert.equal(taskActions("done").canSend, false);
+  assert.equal(isTerminalTaskState("failed"), true);
+  assert.equal(isTerminalTaskState("running"), false);
+});
+
+test("applyPushToState patches an approval decision from a partial push", () => {
+  const base = {
+    ...emptyState(),
+    approvals: [
+      {
+        id: "apr_1",
+        task_id: "task_1",
+        risk: "R3",
+        state: "pending",
+        action: { tool: "shell.run" },
+      },
+    ],
+  };
+  const next = applyPushToState(base, {
+    method: "approval.decided",
+    params: {
+      seq: 12,
+      event: {
+        ...event(12, "approval_decided", {
+          approval_id: "apr_1",
+          decision: { kind: "reject", reason: "not now" },
+          decided_by: "local",
+          second_confirmed: true,
+        }),
+        aggregate_id: "apr_1",
+      },
+    },
+  });
+  assert.equal(next.approvals[0].state, "rejected");
+  assert.deepEqual(next.approvals[0].decision, { kind: "reject", reason: "not now" });
+  assert.equal(next.approvals[0].decided_by, "local");
+  assert.equal(next.approvals[0].second_confirmed, true);
+});
+
+test("parseRpcError detects LocalOnly in data without a code", () => {
+  const info = parseRpcError({ message: "rejected", data: { kind: "LocalOnly" } });
+  assert.equal(info.localOnly, true);
+  assert.equal(info.kind, "local_only");
+});
+
+test("applyPushToState tolerates missing or malformed pushes", () => {
+  const state = emptyState();
+  assert.equal(applyPushToState(state, null).lastSeq, 0);
+  assert.equal(applyPushToState(undefined, { method: "heartbeat", params: {} }).lastSeq, 0);
+  assert.equal(applyPushToState(state, { method: 42 }).tasks.length, 0);
+});

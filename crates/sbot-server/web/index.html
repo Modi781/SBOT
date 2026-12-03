@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="referrer" content="no-referrer" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' ws: wss:; media-src 'none'"
+    />
+    <title>SBOT Cockpit</title>
+    <meta name="description" content="SBOT local and remote control console" />
+    <link rel="stylesheet" href="tokens.css" />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">Skip to content</a>
+
+    <div id="boot-screen" class="gate" role="status" aria-live="polite">
+      <div class="gate-card">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">SB</span>
+          <span class="brand-text">SBOT</span>
+        </div>
+        <h1 class="gate-title">Cockpit</h1>
+        <p class="gate-sub">Connecting to the SBOT daemon on this origin.</p>
+        <p class="loading mt-4">Establishing session</p>
+      </div>
+    </div>
+
+    <div id="gate" class="gate" hidden></div>
+
+    <div id="app" class="app-shell" hidden>
+      <header class="topbar">
+        <button
+          id="nav-toggle"
+          class="btn btn-ghost btn-icon nav-toggle"
+          type="button"
+          aria-label="Toggle navigation"
+          aria-expanded="false"
+          aria-controls="sidebar"
+        >
+          <span aria-hidden="true">≡</span>
+        </button>
+        <a class="brand" href="#/inbox" aria-label="SBOT inbox home">
+          <span class="brand-mark" aria-hidden="true">SB</span>
+          <span class="brand-text">SBOT</span>
+        </a>
+        <div class="workspace">
+          <span class="faint mono mono-label" aria-hidden="true">WS</span>
+          <span id="workspace-name" class="workspace-name truncate">Loading workspace</span>
+        </div>
+        <div class="topbar-right">
+          <span id="mode-chip" class="mode-chip" title="Session scope">LOCAL</span>
+          <span id="conn-chip" class="conn-chip is-connecting">
+            <span class="conn-dot" aria-hidden="true"></span>
+            <span id="conn-text">Connecting</span>
+          </span>
+          <button
+            id="inspector-toggle"
+            class="btn btn-ghost btn-sm inspector-toggle"
+            type="button"
+            aria-label="Open context inspector"
+            aria-controls="inspector"
+            aria-expanded="false"
+          >
+            Inspector
+          </button>
+          <button id="refresh-btn" class="btn btn-ghost btn-sm" type="button" aria-label="Refresh current screen">
+            Refresh
+          </button>
+        </div>
+      </header>
+
+      <aside id="sidebar" class="sidebar" aria-label="Primary navigation">
+        <nav aria-label="Sections">
+          <ul id="nav-list" class="nav-list"></ul>
+        </nav>
+        <div id="sidebar-footer" class="sidebar-footer">
+          <div id="sidebar-budget">Interruptions —</div>
+          <div id="sidebar-version">M1 · protocol 1</div>
+        </div>
+      </aside>
+      <div id="nav-overlay" class="nav-overlay" hidden></div>
+
+      <main id="main-content" class="main" tabindex="-1">
+        <div id="screen" class="main-inner"></div>
+      </main>
+
+      <aside id="inspector" class="inspector" aria-label="Context inspector">
+        <div class="inspector-head">
+          <span class="inspector-title">Context</span>
+          <span class="spacer"></span>
+          <button
+            id="inspector-close"
+            class="btn btn-ghost btn-icon inspector-close"
+            type="button"
+            aria-label="Close inspector"
+          >
+            <span aria-hidden="true">×</span>
+          </button>
+        </div>
+        <div id="inspector-body" class="inspector-body"></div>
+      </aside>
+      <div id="inspector-scrim" class="inspector-scrim" hidden></div>
+
+      <nav id="bottom-nav" class="bottom-nav" aria-label="Primary navigation"></nav>
+    </div>
+
+    <div
+      id="conn-banner"
+      class="conn-banner is-hidden"
+      role="status"
+      aria-live="polite"
+      aria-hidden="true"
+      inert
+    >
+      <span class="banner-dot" aria-hidden="true"></span>
+      <span id="conn-banner-text">Connecting</span>
+      <span class="spacer"></span>
+      <button id="conn-retry" class="btn btn-ghost btn-sm" type="button">Retry now</button>
+    </div>
+
+    <div id="modal-root"></div>
+    <div id="announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+
+    <noscript>
+      <div class="gate">
+        <div class="gate-card">
+          <h1 class="gate-title">JavaScript required</h1>
+          <p class="gate-sub">The SBOT web console is an interactive client. Enable JavaScript to continue.</p>
+        </div>
+      </div>
+    </noscript>
+
+    <script type="module" src="app.js"></script>
+  </body>
+</html>

@@ -1,0 +1,815 @@
+// Pure, DOM-free logic for the SBOT M1 web console.
+// Every function here is safe to run under Node's built-in test runner.
+
+export const INBOX_GROUPS = Object.freeze([
+  Object.freeze({ key: "needs_decision", label: "Needs decision" }),
+  Object.freeze({ key: "needs_input", label: "Needs input" }),
+  Object.freeze({ key: "pending_approval", label: "Pending approval" }),
+  Object.freeze({ key: "silenced", label: "Silenced" }),
+  Object.freeze({ key: "completed", label: "Completed" }),
+  Object.freeze({ key: "anomaly", label: "Anomaly" }),
+]);
+
+export const INBOX_GROUP_KEYS = Object.freeze(INBOX_GROUPS.map((group) => group.key));
+
+export const INBOX_GROUP_LABELS = Object.freeze(
+  Object.fromEntries(INBOX_GROUPS.map((group) => [group.key, group.label])),
+);
+
+export const PRIORITY_RANK = Object.freeze({
+  low: 0,
+  normal: 1,
+  high: 2,
+  urgent: 3,
+});
+
+const NEED_RANK = Object.freeze({
+  needs_decision: 0,
+  needs_input: 1,
+  anomaly: 2,
+  pending_approval: 3,
+  silenced: 4,
+  completed: 5,
+});
+
+const STATE_LABELS = Object.freeze({
+  proposed: "Proposed",
+  running: "Running",
+  paused: "Paused",
+  waiting_approval: "Waiting approval",
+  waiting_input: "Waiting input",
+  blocked: "Blocked",
+  done: "Done",
+  failed: "Failed",
+  cancelled: "Cancelled",
+  rejected: "Rejected",
+  starting: "Starting",
+  co_drive: "Co-drive",
+  completed: "Completed",
+  pending: "Pending",
+  approved: "Approved",
+  expired: "Expired",
+  revoked: "Revoked",
+  candidate: "Candidate",
+  active: "Active",
+  archived: "Archived",
+  superseded: "Superseded",
+  deleted: "Deleted",
+  not_reversible: "Not reversible",
+  available: "Undo available",
+  undone: "Undone",
+  queued: "Queued",
+  delivered: "Delivered",
+  read: "Read",
+  snoozed: "Snoozed",
+  dismissed: "Dismissed",
+  online: "Online",
+  offline: "Offline",
+});
+
+const RISK_TABLE = Object.freeze({
+  R0: Object.freeze({
+    level: "R0",
+    label: "R0 · read-only",
+    short: "R0",
+    description: "Read-only",
+    tone: "calm",
+    requiresApproval: false,
+    requiresSecondCode: false,
+  }),
+  R1: Object.freeze({
+    level: "R1",
+    label: "R1 · reversible local write",
+    short: "R1",
+    description: "Reversible local write",
+    tone: "calm",
+    requiresApproval: false,
+    requiresSecondCode: false,
+  }),
+  R2: Object.freeze({
+    level: "R2",
+    label: "R2 · external side effect",
+    short: "R2",
+    description: "External side effect",
+    tone: "warn",
+    requiresApproval: true,
+    requiresSecondCode: false,
+  }),
+  R3: Object.freeze({
+    level: "R3",
+    label: "R3 · destructive / credentials",
+    short: "R3",
+    description: "Destructive or credential access",
+    tone: "danger",
+    requiresApproval: true,
+    requiresSecondCode: true,
+  }),
+});
+
+const CODE_META = Object.freeze({
+  [-32700]: { kind: "parse_error", message: "The daemon returned malformed JSON." },
+  [-32600]: { kind: "invalid_request", message: "The request was rejected as invalid." },
+  [-32601]: { kind: "method_not_found", message: "This daemon does not implement that method." },
+  [-32602]: { kind: "invalid_params", message: "The request parameters were invalid." },
+  [-32603]: { kind: "internal", message: "The daemon hit an internal error." },
+  40001: { kind: "bad_params", message: "The request parameters were invalid." },
+  40101: {
+    kind: "unauthenticated",
+    message: "Session token missing or invalid. Enter a pairing token to continue.",
+    authRequired: true,
+  },
+  40102: {
+    kind: "token_expired",
+    message: "Session token expired. Enter a fresh pairing token to continue.",
+    authRequired: true,
+  },
+  40301: { kind: "policy_denied", message: "This action was denied by policy.", policyDenied: true },
+  40401: { kind: "not_found", message: "The requested object was not found." },
+  40901: { kind: "conflict", message: "The request conflicts with the current state." },
+  40902: { kind: "invalid_transition", message: "That state transition is not allowed." },
+  42901: { kind: "rate_limited", message: "Too many requests. Wait a moment and retry.", retryable: true },
+  50001: { kind: "internal", message: "The daemon reported an internal error.", retryable: true },
+});
+
+function isObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function asNumber(value) {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim() !== "") {
+    const n = Number(value);
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
+}
+
+function asString(value) {
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function toTime(value) {
+  if (value instanceof Date) {
+    const t = value.getTime();
+    return Number.isFinite(t) ? t : null;
+  }
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim() !== "") {
+    const t = Date.parse(value);
+    return Number.isFinite(t) ? t : null;
+  }
+  return null;
+}
+
+function compareNotifications(a, b) {
+  const ap = PRIORITY_RANK[String(a?.priority || "normal").toLowerCase()] ?? 1;
+  const bp = PRIORITY_RANK[String(b?.priority || "normal").toLowerCase()] ?? 1;
+  if (ap !== bp) return bp - ap;
+  const at = toTime(a?.created_at) ?? 0;
+  const bt = toTime(b?.created_at) ?? 0;
+  if (at !== bt) return bt - at;
+  return String(a?.id || "").localeCompare(String(b?.id || ""));
+}
+
+/** Convert camelCase / hyphenated notification categories to wire snake_case. */
+export function normalizeCategory(value) {
+  const raw = String(value ?? "").trim();
+  if (raw === "") return null;
+  const snake = raw
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/[\s-]+/g, "_")
+    .toLowerCase();
+  const aliases = {
+    needsdecision: "needs_decision",
+    needsinput: "needs_input",
+    pendingapproval: "pending_approval",
+    needs__decision: "needs_decision",
+  };
+  const normalized = aliases[snake] || snake;
+  return INBOX_GROUP_KEYS.includes(normalized) ? normalized : null;
+}
+
+/** Group notifications into the six PRD categories, sorted by priority then recency. */
+export function groupNotifications(notifications) {
+  const groups = Object.fromEntries(INBOX_GROUP_KEYS.map((key) => [key, []]));
+  if (!Array.isArray(notifications)) return groups;
+  for (const notification of notifications) {
+    const key = normalizeCategory(notification?.category);
+    if (key) groups[key].push(notification);
+  }
+  for (const key of INBOX_GROUP_KEYS) groups[key].sort(compareNotifications);
+  return groups;
+}
+
+/**
+ * Flatten notifications in "what needs you first" order.
+ * Unread decisions lead; anomalies interrupt; completed work sinks.
+ */
+export function sortInboxByNeed(notifications) {
+  if (!Array.isArray(notifications)) return [];
+  return notifications
+    .filter((notification) => normalizeCategory(notification?.category) !== null)
+    .slice()
+    .sort((a, b) => {
+      const ak = normalizeCategory(a.category);
+      const bk = normalizeCategory(b.category);
+      const ar = NEED_RANK[ak] ?? 99;
+      const br = NEED_RANK[bk] ?? 99;
+      if (ar !== br) return ar - br;
+      return compareNotifications(a, b);
+    });
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** Compact relative time such as "just now", "4m ago", "in 2h", "Nov 3". */
+export function formatRelativeTime(value, now = Date.now()) {
+  const t = toTime(value);
+  if (t === null) return "—";
+  const nowMs = toTime(now);
+  if (nowMs === null) return "—";
+  const diff = nowMs - t;
+  const future = diff < 0;
+  const abs = Math.abs(diff);
+
+  if (abs < 45_000) return future ? "in moments" : "just now";
+  if (abs < 60_000) return future ? "in <1m" : "1m ago";
+  if (abs < 3_600_000) {
+    const minutes = Math.floor(abs / 60_000);
+    return future ? `in ${minutes}m` : `${minutes}m ago`;
+  }
+  if (abs < 86_400_000) {
+    const hours = Math.floor(abs / 3_600_000);
+    return future ? `in ${hours}h` : `${hours}h ago`;
+  }
+  if (abs < 7 * 86_400_000) {
+    const days = Math.floor(abs / 86_400_000);
+    return future ? `in ${days}d` : `${days}d ago`;
+  }
+  const date = new Date(t);
+  const label = `${MONTHS[date.getMonth()]} ${date.getDate()}`;
+  return future ? `on ${label}` : label;
+}
+
+/** Local timestamp for dense, mono-spaced UI labels. */
+export function formatTimestamp(value) {
+  const t = toTime(value);
+  if (t === null) return "—";
+  const d = new Date(t);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(
+    d.getHours(),
+  )}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+/** Human risk descriptor; text is always present so colour is never the only signal. */
+export function formatRisk(risk) {
+  const key = String(risk ?? "").toUpperCase();
+  if (RISK_TABLE[key]) return { ...RISK_TABLE[key] };
+  return {
+    level: key || "?",
+    label: "Unrated risk · treat as high",
+    short: key || "?",
+    description: "Unrated risk",
+    tone: "danger",
+    requiresApproval: true,
+    requiresSecondCode: false,
+    unknown: true,
+  };
+}
+
+function remainingMs(expiresAt, now) {
+  const expires = toTime(expiresAt);
+  const nowMs = toTime(now);
+  if (expires === null || nowMs === null) return null;
+  return expires - nowMs;
+}
+
+/** Countdown text used by approval TTLs and receipt undo windows. */
+export function countdownText(expiresAt, now = Date.now()) {
+  const ms = remainingMs(expiresAt, now);
+  if (ms === null) return "—";
+  if (ms <= 0) return "expired";
+  const totalSeconds = Math.ceil(ms / 1000);
+  if (totalSeconds < 60) return `${totalSeconds}s`;
+  const totalMinutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  if (totalMinutes < 60) return `${totalMinutes}m ${String(seconds).padStart(2, "0")}s`;
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours < 48) return `${hours}h ${String(minutes).padStart(2, "0")}m`;
+  const days = Math.floor(hours / 24);
+  return `${days}d ${hours % 24}h`;
+}
+
+/** Red only during the final 60 seconds; expired is muted, not red. */
+export function countdownUrgency(expiresAt, now = Date.now()) {
+  const ms = remainingMs(expiresAt, now);
+  if (ms === null) {
+    return { remainingMs: null, expired: false, urgent: false, red: false, tone: "calm", text: "—" };
+  }
+  const expired = ms <= 0;
+  const urgent = !expired && ms <= 60_000;
+  return {
+    remainingMs: ms,
+    expired,
+    urgent,
+    red: urgent,
+    tone: urgent ? "danger" : expired ? "expired" : "calm",
+    text: countdownText(expiresAt, now),
+  };
+}
+
+function eventKey(event, fallback) {
+  const seq = asNumber(event?.seq);
+  if (seq !== null) return `s:${seq}`;
+  if (typeof event?.id === "string" && event.id !== "") return `i:${event.id}`;
+  return `a:${fallback}`;
+}
+
+/** Deduplicate by seq, sort ascending, and retain at most `cap` newest events. */
+export function mergeTaskEvents(existing, incoming, options = {}) {
+  const cap = Math.max(0, Math.trunc(asNumber(options.cap) ?? 1000));
+  const all = [];
+  if (Array.isArray(existing)) all.push(...existing);
+  if (Array.isArray(incoming)) all.push(...incoming);
+  else if (incoming && typeof incoming === "object") all.push(incoming);
+
+  const byKey = new Map();
+  let anonymous = 0;
+  for (const event of all) {
+    if (!isObject(event)) continue;
+    byKey.set(eventKey(event, anonymous++), event);
+  }
+
+  const merged = Array.from(byKey.values());
+  merged.sort((a, b) => {
+    const as = asNumber(a.seq);
+    const bs = asNumber(b.seq);
+    if (as !== null && bs !== null && as !== bs) return as - bs;
+    if (as !== null && bs === null) return -1;
+    if (as === null && bs !== null) return 1;
+    const at = toTime(a.ts) ?? 0;
+    const bt = toTime(b.ts) ?? 0;
+    if (at !== bt) return at - bt;
+    return String(a.id || "").localeCompare(String(b.id || ""));
+  });
+  if (merged.length > cap) merged.splice(0, merged.length - cap);
+  return merged;
+}
+
+function findEntity(params, envelope, key, predicate) {
+  const payload = isObject(envelope?.payload) ? envelope.payload : null;
+  const candidates = [
+    params?.[key],
+    isObject(params?.payload) ? params.payload[key] : null,
+    payload?.[key],
+    payload,
+    isObject(payload?.data) ? payload.data[key] : null,
+    isObject(params?.data) ? params.data[key] : null,
+    isObject(params?.data) ? params.data : null,
+  ];
+  for (const candidate of candidates) {
+    if (isObject(candidate) && predicate(candidate)) return candidate;
+  }
+  return null;
+}
+
+function looksLikeTask(value) {
+  return typeof value.id === "string" && (typeof value.title === "string" || typeof value.state === "string");
+}
+
+function looksLikeApproval(value) {
+  return (
+    typeof value.id === "string" &&
+    typeof value.task_id === "string" &&
+    (typeof value.risk === "string" || isObject(value.action))
+  );
+}
+
+function looksLikeReceipt(value) {
+  return typeof value.id === "string" && typeof value.task_id === "string";
+}
+
+function looksLikeNotification(value) {
+  return typeof value.id === "string" && typeof value.category === "string";
+}
+
+function upsertById(list, entity) {
+  const index = list.findIndex((item) => item?.id === entity.id);
+  if (index >= 0) list[index] = { ...list[index], ...entity };
+  else list.push(entity);
+}
+
+function upsertReceipt(receiptsByTask, receipt) {
+  const taskId = asString(receipt?.task_id);
+  if (!taskId) return;
+  const previous = isObject(receiptsByTask[taskId]) ? receiptsByTask[taskId] : null;
+  receiptsByTask[taskId] = previous ? { ...previous, ...receipt } : receipt;
+}
+
+function addEventToTask(next, taskId, event, cap) {
+  if (!taskId || !isObject(event)) return;
+  const existing = Array.isArray(next.eventsByTask[taskId]) ? next.eventsByTask[taskId] : [];
+  next.eventsByTask[taskId] = mergeTaskEvents(existing, [event], { cap });
+}
+
+function pickString(...values) {
+  for (const value of values) {
+    if (typeof value === "string" && value.length > 0) return value;
+  }
+  return null;
+}
+
+function payloadOf(envelope) {
+  return isObject(envelope?.payload) ? envelope.payload : {};
+}
+
+/** Apply one server push to an immutable-ish client state, returning a new state. */
+export function applyPushToState(state, push, options = {}) {
+  const cap = Math.max(0, Math.trunc(asNumber(options.cap) ?? 1000));
+  const base = isObject(state) ? state : {};
+  const next = {
+    ...base,
+    tasks: Array.isArray(base.tasks) ? base.tasks.slice() : [],
+    approvals: Array.isArray(base.approvals) ? base.approvals.slice() : [],
+    notifications: Array.isArray(base.notifications) ? base.notifications.slice() : [],
+    receiptsByTask: isObject(base.receiptsByTask) ? { ...base.receiptsByTask } : {},
+    eventsByTask: isObject(base.eventsByTask) ? { ...base.eventsByTask } : {},
+    deltas: isObject(base.deltas) ? { ...base.deltas } : {},
+    lastSeq: Math.max(0, Math.trunc(asNumber(base.lastSeq) ?? 0)),
+    watchdogAlerts: Array.isArray(base.watchdogAlerts) ? base.watchdogAlerts.slice() : [],
+  };
+
+  if (!isObject(push) || typeof push.method !== "string") return next;
+  const method = push.method;
+  const params = isObject(push.params) ? push.params : {};
+  const envelope = isObject(params.event) ? params.event : null;
+  const payload = payloadOf(envelope);
+
+  const seq = asNumber(params.seq) ?? asNumber(envelope?.seq);
+  if (seq !== null) next.lastSeq = Math.max(next.lastSeq, seq);
+
+  const aggregateId = asString(envelope?.aggregate_id) ?? asString(params.aggregate_id);
+  const taskId =
+    pickString(
+      params.task_id,
+      payload.task_id,
+      payload.taskId,
+      isObject(payload.task) ? payload.task.id : null,
+      aggregateId && aggregateId.startsWith("task_") ? aggregateId : null,
+    ) || null;
+
+  switch (method) {
+    case "heartbeat": {
+      const latest = asNumber(params.latest_seq);
+      if (latest !== null) next.lastSeq = Math.max(next.lastSeq, latest);
+      break;
+    }
+    case "task.updated": {
+      const task = findEntity(params, envelope, "task", looksLikeTask);
+      if (task) {
+        upsertById(next.tasks, task);
+      } else {
+        const to = pickString(payload.to, payload.state, params.state);
+        if (to && taskId) {
+          const index = next.tasks.findIndex((item) => item?.id === taskId);
+          if (index >= 0) next.tasks[index] = { ...next.tasks[index], state: to };
+        }
+      }
+      if (envelope) addEventToTask(next, taskId, envelope, cap);
+      break;
+    }
+    case "run.delta": {
+      if (envelope) addEventToTask(next, taskId, envelope, cap);
+      const delta = pickString(
+        payload.delta,
+        payload.text,
+        payload.content,
+        payload.chunk,
+        params.delta,
+        params.text,
+      );
+      if (delta && taskId) {
+        const merged = `${next.deltas[taskId] || ""}${delta}`;
+        next.deltas[taskId] = merged.length > 200_000 ? merged.slice(-200_000) : merged;
+      }
+      break;
+    }
+    case "run.tool_call": {
+      if (envelope) addEventToTask(next, taskId, envelope, cap);
+      break;
+    }
+    case "approval.requested":
+    case "approval.decided": {
+      const approval = findEntity(params, envelope, "approval", looksLikeApproval);
+      if (approval) {
+        upsertById(next.approvals, approval);
+      } else {
+        const approvalId =
+          asString(params.approval_id) ||
+          asString(payload.approval_id) ||
+          (aggregateId && aggregateId.startsWith("apr_") ? aggregateId : null);
+        if (approvalId) {
+          const index = next.approvals.findIndex((item) => item?.id === approvalId);
+          if (index >= 0) {
+            const patch = { ...next.approvals[index] };
+            const decision = isObject(payload.decision) ? payload.decision : null;
+            const decisionKind = decision?.kind || payload.decision_kind;
+            if (typeof payload.state === "string") patch.state = payload.state;
+            else if (decisionKind === "approve" || decisionKind === "modify_approve") {
+              patch.state = "approved";
+            } else if (decisionKind === "reject") {
+              patch.state = "rejected";
+            }
+            if (decision) patch.decision = decision;
+            if (payload.decided_at !== undefined) patch.decided_at = payload.decided_at;
+            if (payload.decided_by !== undefined) patch.decided_by = payload.decided_by;
+            if (payload.second_confirmed !== undefined) patch.second_confirmed = payload.second_confirmed;
+            next.approvals[index] = patch;
+          }
+        }
+      }
+      const task = findEntity(params, envelope, "task", looksLikeTask);
+      if (task) upsertById(next.tasks, task);
+      if (envelope) addEventToTask(next, taskId || approval?.task_id, envelope, cap);
+      break;
+    }
+    case "receipt.updated": {
+      const receipt = findEntity(params, envelope, "receipt", looksLikeReceipt);
+      if (receipt) upsertReceipt(next.receiptsByTask, receipt);
+      if (envelope) addEventToTask(next, taskId || receipt?.task_id, envelope, cap);
+      break;
+    }
+    case "notification.updated": {
+      const notification = findEntity(params, envelope, "notification", looksLikeNotification);
+      if (notification) upsertById(next.notifications, notification);
+      if (envelope) addEventToTask(next, taskId, envelope, cap);
+      break;
+    }
+    case "watchdog.alert": {
+      const alert = isObject(params.alert) ? params.alert : payload;
+      next.watchdogAlerts = [
+        ...next.watchdogAlerts,
+        { seq: seq ?? 0, ts: params.ts ?? envelope?.ts ?? null, ...alert },
+      ].slice(-50);
+      if (envelope) addEventToTask(next, taskId, envelope, cap);
+      break;
+    }
+    case "event":
+    default: {
+      if (envelope) addEventToTask(next, taskId || aggregateId, envelope, cap);
+      break;
+    }
+  }
+
+  return next;
+}
+
+const EVENT_PUSH_METHOD = Object.freeze({
+  task_created: "task.updated",
+  task_state_changed: "task.updated",
+  task_reported: "task.updated",
+  run_started: "run.delta",
+  run_state_changed: "run.delta",
+  run_delta: "run.delta",
+  tool_call_started: "run.tool_call",
+  tool_call_finished: "run.tool_call",
+  approval_requested: "approval.requested",
+  approval_decided: "approval.decided",
+  artifact_created: "artifact.created",
+  receipt_created: "receipt.updated",
+  receipt_updated: "receipt.updated",
+  notification_created: "notification.updated",
+  notification_updated: "notification.updated",
+  watchdog_alert: "watchdog.alert",
+});
+
+/** Mirror the daemon's documented event-kind → push-method mapping. */
+export function eventKindToPushMethod(kind) {
+  return EVENT_PUSH_METHOD[kind] || "event";
+}
+
+/** Replay a batch of raw event envelopes (sync.since) through the push reducer. */
+export function applyEventsToState(state, events, options = {}) {
+  let next = isObject(state) ? state : {};
+  if (!Array.isArray(events)) return next;
+  for (const event of events) {
+    if (!isObject(event)) continue;
+    next = applyPushToState(
+      next,
+      {
+        jsonrpc: "2.0",
+        method: eventKindToPushMethod(event.kind),
+        params: {
+          seq: event.seq,
+          kind: event.kind,
+          aggregate_id: event.aggregate_id,
+          ts: event.ts,
+          event,
+        },
+      },
+      options,
+    );
+  }
+  return next;
+}
+
+function stringifyData(data) {
+  if (data === undefined || data === null) return "";
+  if (typeof data === "string") return data;
+  try {
+    return JSON.stringify(data);
+  } catch {
+    return String(data);
+  }
+}
+
+/** Normalize JSON-RPC / app error shapes into UI-safe descriptors. */
+export function parseRpcError(error) {
+  if (error === null || error === undefined) return null;
+  if (typeof error === "string") {
+    return {
+      code: null,
+      kind: "unknown",
+      message: error || "Request failed.",
+      rawMessage: error,
+      localOnly: false,
+      authRequired: false,
+      policyDenied: false,
+      retryable: false,
+    };
+  }
+  if (!isObject(error)) {
+    return {
+      code: null,
+      kind: "unknown",
+      message: "Request failed.",
+      rawMessage: "",
+      localOnly: false,
+      authRequired: false,
+      policyDenied: false,
+      retryable: false,
+    };
+  }
+
+  const code = asNumber(error.code);
+  const rawMessage =
+    typeof error.message === "string" && error.message !== "" ? error.message : "Request failed.";
+  const dataText = stringifyData(error.data);
+  const meta = code !== null && CODE_META[code] ? CODE_META[code] : {};
+  const localOnly = /local[\s_-]*only/i.test(`${rawMessage} ${dataText}`);
+
+  if (localOnly) {
+    return {
+      code: code ?? 40301,
+      kind: "local_only",
+      message: "This action is available only from the local desktop console.",
+      rawMessage,
+      localOnly: true,
+      authRequired: false,
+      policyDenied: false,
+      retryable: false,
+    };
+  }
+
+  const authRequired = meta.authRequired === true || code === 40101 || code === 40102;
+  return {
+    code: code ?? null,
+    kind: meta.kind || "unknown",
+    message: meta.message || rawMessage,
+    rawMessage,
+    localOnly: false,
+    authRequired,
+    policyDenied: meta.policyDenied === true,
+    retryable: meta.retryable === true,
+    data: error.data,
+  };
+}
+
+/** Batch approval is intentionally limited to pending R2 cards; R3 is never batchable. */
+export function canBatchApprove(approval) {
+  return (
+    isObject(approval) &&
+    approval.state === "pending" &&
+    String(approval.risk ?? "").toUpperCase() === "R2"
+  );
+}
+
+/** Interruption budget status for the inbox header. */
+export function budgetStatus(used, budget) {
+  const u = Math.max(0, Math.trunc(asNumber(used) ?? 0));
+  const b = Math.max(0, Math.trunc(asNumber(budget) ?? 0));
+  const remaining = Math.max(0, b - u);
+  const exceeded = u > b;
+  const tone = exceeded ? "danger" : b > 0 && remaining === 0 ? "warn" : "calm";
+  return { used: u, budget: b, remaining, exceeded, tone, text: `${u}/${b}` };
+}
+
+export function formatCost(micros) {
+  const n = asNumber(micros);
+  if (n === null) return "—";
+  const dollars = n / 1_000_000;
+  if (dollars === 0) return "$0.00";
+  if (dollars < 0.01) return `$${dollars.toFixed(4)}`;
+  if (dollars < 1) return `$${dollars.toFixed(3)}`;
+  return `$${dollars.toFixed(2)}`;
+}
+
+export function formatDuration(ms) {
+  const n = asNumber(ms);
+  if (n === null) return "—";
+  if (n < 1000) return `${Math.round(n)}ms`;
+  if (n < 60_000) return `${(n / 1000).toFixed(n < 10_000 ? 1 : 0)}s`;
+  const minutes = Math.floor(n / 60_000);
+  const seconds = Math.round((n % 60_000) / 1000);
+  if (n < 3_600_000) return `${minutes}m ${seconds}s`;
+  const hours = Math.floor(n / 3_600_000);
+  return `${hours}h ${minutes % 60}m`;
+}
+
+export function formatState(state) {
+  const raw = String(state ?? "").trim();
+  if (raw === "") return "Unknown";
+  return STATE_LABELS[raw] || raw.replace(/_/g, " ").replace(/(^|\s)\S/g, (s) => s.toUpperCase());
+}
+
+export function truncate(value, maxLength = 48) {
+  const text = String(value ?? "");
+  const limit = Math.max(0, Math.trunc(asNumber(maxLength) ?? 48));
+  if (text.length <= limit) return text;
+  if (limit <= 1) return "…".slice(0, limit);
+  return `${text.slice(0, limit - 1)}…`;
+}
+
+/** Escape helper for any future templating; DOM code must still prefer textContent. */
+export function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+export function safeJsonParse(text) {
+  const raw = String(text ?? "");
+  if (raw.trim() === "") return { ok: false, error: "Empty input", value: null };
+  try {
+    return { ok: true, value: JSON.parse(raw), error: null };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : "Invalid JSON", value: null };
+  }
+}
+
+export function formatJson(value) {
+  if (value === undefined) return "null";
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
+/** Return the newest `visibleCount` events plus how many older entries remain. */
+export function sliceTimeline(events, visibleCount = 200) {
+  const list = Array.isArray(events) ? events : [];
+  const count = Math.max(0, Math.trunc(asNumber(visibleCount) ?? 200));
+  const take = Math.min(list.length, count);
+  return {
+    visible: list.slice(list.length - take),
+    hidden: list.length - take,
+    total: list.length,
+  };
+}
+
+/** Exponential reconnect backoff with bounded jitter (20-30s heartbeat tolerance). */
+export function backoffDelay(attempt, options = {}) {
+  const base = Math.max(1, asNumber(options.base) ?? 1000);
+  const max = Math.max(base, asNumber(options.max) ?? 15_000);
+  const jitter = Math.min(1, Math.max(0, asNumber(options.jitter) ?? 0.2));
+  const random = typeof options.random === "function" ? options.random : Math.random;
+  const n = Math.max(0, Math.trunc(asNumber(attempt) ?? 0));
+  const raw = Math.min(max, base * 2 ** Math.min(n, 10));
+  const spread = raw * jitter;
+  const value = raw - spread + random() * spread * 2;
+  return Math.round(Math.min(max, Math.max(base * 0.5, value)));
+}
+
+const TERMINAL_TASK_STATES = new Set(["done", "failed", "cancelled", "rejected"]);
+
+export function isTerminalTaskState(state) {
+  return TERMINAL_TASK_STATES.has(String(state ?? ""));
+}
+
+/** Which task controls are valid for a state (mirrors domain transitions). */
+export function taskActions(state) {
+  const s = String(state ?? "");
+  const terminal = TERMINAL_TASK_STATES.has(s);
+  return {
+    canPause: s === "running",
+    canResume: s === "paused" || s === "blocked" || s === "waiting_input",
+    canStop: !terminal,
+    canSend: !terminal,
+  };
+}
