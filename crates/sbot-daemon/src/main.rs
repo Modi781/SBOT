@@ -134,6 +134,21 @@ async fn main() -> Result<()> {
     );
     engine.start().await.context("starting engine")?;
 
+    // Timer and calendar-reminder schedulers are cheap local pollers. Their
+    // cancellation token is dropped (cancelled) when main exits.
+    let scheduler_cancel = CancellationToken::new();
+    let _timer_scheduler = sbot_daemon::spawn_timer_scheduler(
+        engine.clone(),
+        config.workspace_root.clone(),
+        scheduler_cancel.clone(),
+    );
+    let _calendar_scheduler = sbot_daemon::spawn_calendar_reminders(
+        engine.clone(),
+        config.workspace_root.clone(),
+        scheduler_cancel.clone(),
+    );
+    let _scheduler_shutdown = scheduler_cancel.drop_guard();
+
     let bind: SocketAddr = config
         .bind
         .parse()

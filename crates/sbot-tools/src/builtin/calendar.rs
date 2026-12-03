@@ -567,7 +567,6 @@ fn build_event(input: &EventInput) -> Result<CalendarEvent, ToolError> {
                 format!("event.alarm_minutes must be between 0 and {MAX_ALARM_MINUTES}"),
             ));
         }
-        Some(0) => None,
         other => other,
     };
     let uid = match input.uid.as_deref().map(str::trim) {
@@ -1254,7 +1253,7 @@ fn render_event(event: &CalendarEvent) -> Vec<String> {
     if let Some(location) = &event.location {
         lines.push(format!("LOCATION:{}", escape_text(location)));
     }
-    if let Some(minutes) = event.alarm_minutes.filter(|minutes| *minutes > 0) {
+    if let Some(minutes) = event.alarm_minutes {
         lines.push("BEGIN:VALARM".to_owned());
         lines.push("ACTION:DISPLAY".to_owned());
         lines.push(format!("DESCRIPTION:{}", escape_text(&event.summary)));
