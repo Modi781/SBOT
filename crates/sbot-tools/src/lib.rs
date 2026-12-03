@@ -18,6 +18,7 @@ pub mod error;
 pub mod mcp;
 pub mod path;
 pub mod registry;
+pub mod sandbox;
 pub mod tool;
 pub mod types;
 
@@ -38,5 +39,9 @@ pub use mcp::{
 };
 pub use path::{WorkspacePath, resolve_workspace_path};
 pub use registry::ToolRegistry;
+pub use sandbox::{
+    NetworkPolicy, Sandbox, SandboxLimitsMetadata, SandboxMetadata, SandboxPolicy, SandboxStatus,
+    default_read_roots, default_write_roots, seatbelt_profile, system_read_roots,
+};
 pub use tool::Tool;
 pub use types::{ToolHandle, ToolOutput, ToolStart};

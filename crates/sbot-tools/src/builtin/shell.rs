@@ -12,6 +12,7 @@
 //!   so trivial shell quoting does not hide a pattern.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::process::ExitStatus;
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,7 @@ use sbot_domain::RiskLevel;
 use super::{millis, parse_args, truncate_utf8};
 use crate::context::ToolContext;
 use crate::error::ToolError;
+use crate::sandbox::{Sandbox, SandboxMetadata};
 use crate::tool::Tool;
 use crate::types::{ToolOutput, ToolStart};
 
@@ -105,54 +107,44 @@ impl Tool for ShellExecTool {
             .map(Duration::from_millis)
             .unwrap_or(ctx.timeout)
             .min(ctx.timeout);
+        validate_env(&args.env)?;
 
-        #[cfg(windows)]
-        let mut command = {
-            let mut command = Command::new("cmd");
-            command.arg("/C");
-            command
-        };
-        #[cfg(not(windows))]
-        let mut command = {
-            let mut command = Command::new("sh");
-            command.arg("-c");
-            command
-        };
-
-        command
-            .arg(&args.command)
-            .current_dir(&ctx.workspace_root)
-            .env_clear()
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-
-        command.env(
-            "PATH",
-            std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()),
-        );
-        if let Some(home) = std::env::var_os("HOME") {
-            command.env("HOME", home);
+        let sandbox = Sandbox::build(ctx.sandbox.clone(), &ctx.workspace_root);
+        if let Some(err) = sandbox.policy_error() {
+            return Err(ToolError::invalid(
+                NAME,
+                format!("sandbox policy invalid: {err}"),
+            ));
         }
-        command.env(
-            "LANG",
-            std::env::var_os("LANG").unwrap_or_else(|| "C.UTF-8".into()),
-        );
-        for (key, value) in &args.env {
-            if key.is_empty() || key.contains('=') || key.contains('\0') || value.contains('\0') {
-                return Err(ToolError::invalid(
-                    NAME,
-                    format!("invalid environment entry: {key:?}"),
-                ));
-            }
-            command.env(key, value);
+        let mut sandbox_meta = sandbox.metadata();
+        let sandboxed = sandbox.enabled();
+
+        let mut command = build_command(&ctx, &args, &sandbox, sandboxed);
+        if sandboxed {
+            sandbox.configure_std(command.as_std_mut()).map_err(|err| {
+                ToolError::Internal(format!("{NAME}: sandbox setup failed: {err}"))
+            })?;
         }
 
         let started = Instant::now();
-        let mut child = command
-            .spawn()
-            .map_err(|err| ToolError::Spawn(format!("{NAME}: {err}")))?;
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(err)
+                if sandboxed
+                    && sandbox.uses_argv_wrapper()
+                    && err.kind() == std::io::ErrorKind::NotFound =>
+            {
+                // macOS sandbox-exec disappeared between detection and spawn.
+                // Fall back explicitly and record the reason in metadata.
+                sandbox_meta.mark_fallback(format!(
+                    "sandbox-exec could not be started ({err}); command ran without Seatbelt"
+                ));
+                build_command(&ctx, &args, &sandbox, false)
+                    .spawn()
+                    .map_err(|err| ToolError::Spawn(format!("{NAME}: {err}")))?
+            }
+            Err(err) => return Err(ToolError::Spawn(format!("{NAME}: {err}"))),
+        };
         let stdout_task = tokio::spawn(read_capped(child.stdout.take(), MAX_STREAM_BYTES));
         let stderr_task = tokio::spawn(read_capped(child.stderr.take(), MAX_STREAM_BYTES));
 
@@ -180,6 +172,7 @@ impl Tool for ShellExecTool {
                     stdout,
                     stderr,
                     started.elapsed(),
+                    sandbox_meta,
                 )))
             }
             WaitOutcome::TimedOut => {
@@ -216,6 +209,69 @@ enum WaitOutcome {
     TimedOut,
     Cancelled,
     Failed(std::io::Error),
+}
+
+fn validate_env(env: &BTreeMap<String, String>) -> Result<(), ToolError> {
+    for (key, value) in env {
+        if key.is_empty() || key.contains('=') || key.contains('\0') || value.contains('\0') {
+            return Err(ToolError::invalid(
+                NAME,
+                format!("invalid environment entry: {key:?}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Build the base `sh -c`/`cmd /C` invocation, optionally wrapped by the
+/// platform sandbox. The command string is always a single argv element.
+fn build_command(
+    ctx: &ToolContext,
+    args: &ShellArgs,
+    sandbox: &Sandbox,
+    with_sandbox: bool,
+) -> Command {
+    #[cfg(windows)]
+    let (program, argv) = (
+        OsString::from("cmd"),
+        vec![OsString::from("/C"), OsString::from(&args.command)],
+    );
+    #[cfg(not(windows))]
+    let (program, argv) = (
+        OsString::from("sh"),
+        vec![OsString::from("-c"), OsString::from(&args.command)],
+    );
+    let (program, argv) = if with_sandbox {
+        sandbox.wrap_invocation(program, argv)
+    } else {
+        (program, argv)
+    };
+
+    let mut command = Command::new(program);
+    command
+        .args(argv)
+        .current_dir(&ctx.workspace_root)
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    command.env(
+        "PATH",
+        std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()),
+    );
+    if let Some(home) = std::env::var_os("HOME") {
+        command.env("HOME", home);
+    }
+    command.env(
+        "LANG",
+        std::env::var_os("LANG").unwrap_or_else(|| "C.UTF-8".into()),
+    );
+    for (key, value) in &args.env {
+        command.env(key, value);
+    }
+    command
 }
 
 async fn join_output(task: tokio::task::JoinHandle<(Vec<u8>, bool)>) -> (Vec<u8>, bool) {
@@ -256,6 +312,7 @@ fn build_output(
     stdout: (Vec<u8>, bool),
     stderr: (Vec<u8>, bool),
     elapsed: Duration,
+    sandbox_meta: SandboxMetadata,
 ) -> ToolOutput {
     let exit_code = status.code();
     #[cfg(unix)]
@@ -322,6 +379,7 @@ fn build_output(
             "stderr_truncated": stderr.1,
             "truncated": truncated || stdout.1 || stderr.1,
             "duration_ms": millis(elapsed),
+            "sandbox": serde_json::to_value(&sandbox_meta).unwrap_or(Value::Null),
         }),
         affected: None,
         preview: None,

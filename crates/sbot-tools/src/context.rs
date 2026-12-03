@@ -7,6 +7,7 @@ use sbot_domain::{RunId, TaskId, WorkspaceId};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::ToolError;
+use crate::sandbox::SandboxPolicy;
 
 /// Default wall-clock budget for a single tool invocation.
 pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -28,6 +29,9 @@ pub struct ToolContext {
     pub network_allowlist: Vec<String>,
     /// When true, loopback/RFC1918/link-local hosts become reachable.
     pub allow_private_network: bool,
+    /// Process sandbox applied to child processes (currently `shell.exec`).
+    /// Defaults to [`SandboxPolicy::default`]; set `enabled = false` to opt out.
+    pub sandbox: SandboxPolicy,
 }
 
 impl ToolContext {
@@ -54,6 +58,7 @@ impl Default for ToolContext {
                 timeout: DEFAULT_TOOL_TIMEOUT,
                 network_allowlist: Vec::new(),
                 allow_private_network: false,
+                sandbox: SandboxPolicy::default(),
             })
     }
 }
@@ -69,6 +74,7 @@ pub struct ToolContextBuilder {
     timeout: Duration,
     network_allowlist: Vec<String>,
     allow_private_network: bool,
+    sandbox: SandboxPolicy,
 }
 
 impl ToolContextBuilder {
@@ -82,6 +88,7 @@ impl ToolContextBuilder {
             timeout: DEFAULT_TOOL_TIMEOUT,
             network_allowlist: Vec::new(),
             allow_private_network: false,
+            sandbox: SandboxPolicy::default(),
         }
     }
 
@@ -135,6 +142,18 @@ impl ToolContextBuilder {
         self
     }
 
+    /// Replace the process sandbox policy for child processes.
+    pub fn sandbox(mut self, sandbox: SandboxPolicy) -> Self {
+        self.sandbox = sandbox;
+        self
+    }
+
+    /// Enable or disable the process sandbox without replacing the policy.
+    pub fn sandbox_enabled(mut self, enabled: bool) -> Self {
+        self.sandbox.enabled = enabled;
+        self
+    }
+
     pub fn build(self) -> Result<ToolContext, ToolError> {
         let workspace_root = std::fs::canonicalize(&self.workspace_root)
             .map_err(|err| ToolError::io(self.workspace_root.display().to_string(), err))?;
@@ -158,6 +177,7 @@ impl ToolContextBuilder {
             timeout: self.timeout,
             network_allowlist: self.network_allowlist,
             allow_private_network: self.allow_private_network,
+            sandbox: self.sandbox,
         })
     }
 }

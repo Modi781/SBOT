@@ -24,5 +24,11 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 quick-xml = "0.42"
 lopdf = "0.47"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4.8"
+
 [dev-dependencies]
 tempfile = "3"
