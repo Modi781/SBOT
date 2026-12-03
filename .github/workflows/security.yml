@@ -52,3 +52,27 @@ jobs:
         with:
           command: check
           arguments: --all-features
+
+  sbom:
+    name: sbom
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Generate CycloneDX SBOM
+        run: ./scripts/sbom.sh
+      - name: Validate SBOM
+        run: |
+          python3 -I -c '
+          import json
+          with open("sbom.cdx.json", "r", encoding="utf-8") as handle:
+              document = json.load(handle)
+          packages = document.get("components") or document.get("packages") or []
+          assert packages, "SBOM contains no packages"
+          print(f"SBOM packages: {len(packages)}")
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom-cyclonedx
+          path: sbom.cdx.json
+          if-no-files-found: error

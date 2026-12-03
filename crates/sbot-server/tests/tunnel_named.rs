@@ -57,9 +57,14 @@ fn nonexistent_binary() -> PathBuf {
 fn write_executable_script(path: &std::path::Path, body: &str) {
     use std::os::unix::fs::PermissionsExt;
 
-    std::fs::write(path, body).expect("write fake cloudflared");
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+    // Write beside the target and rename after the write handle is closed.
+    // Executing a file that another thread still has open for writing triggers
+    // ETXTBSY on Linux when a concurrent fork inherits the descriptor.
+    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+    std::fs::write(&temporary, body).expect("write fake cloudflared");
+    std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755))
         .expect("chmod fake cloudflared");
+    std::fs::rename(&temporary, path).expect("install fake cloudflared");
 }
 
 #[cfg(unix)]

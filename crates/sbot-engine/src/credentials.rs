@@ -516,11 +516,15 @@ fn bound_redaction(mut text: String) -> String {
     text
 }
 
+/// `key=value` markers; matching is ASCII case-insensitive.
+const EQUALS_MARKERS: &[&str] = &["token=", "password=", "secret=", "api_key=", "apikey="];
+
 fn redact_token_patterns(input: &str) -> String {
     if !input.contains("sk-")
         && !input.contains("ghp_")
         && !input.contains("AKIA")
         && !input.contains("-----BEGIN")
+        && !contains_equals_marker(input)
     {
         return input.to_owned();
     }
@@ -528,6 +532,14 @@ fn redact_token_patterns(input: &str) -> String {
     let mut output = String::with_capacity(input.len());
     let mut index = 0;
     while index < input.len() {
+        if let Some((marker_len, end)) = equals_marker_end(input, index) {
+            // Preserve the marker and redact only its value, so log and
+            // diagnostic text stays readable.
+            output.push_str(&input[index..index + marker_len]);
+            output.push_str(REDACTED_CREDENTIAL);
+            index = end;
+            continue;
+        }
         if let Some(end) = token_end(input, index) {
             output.push_str(REDACTED_CREDENTIAL);
             index = end;
@@ -541,6 +553,46 @@ fn redact_token_patterns(input: &str) -> String {
         index += character.len_utf8();
     }
     output
+}
+
+fn contains_equals_marker(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    EQUALS_MARKERS.iter().any(|marker| {
+        bytes
+            .windows(marker.len())
+            .any(|window| window.eq_ignore_ascii_case(marker.as_bytes()))
+    })
+}
+
+/// End of a `key=value` assignment: `(marker_len, value_end)` when `start`
+/// points at a case-insensitive marker with a non-empty value.
+fn equals_marker_end(input: &str, start: usize) -> Option<(usize, usize)> {
+    let rest = &input[start..];
+    for marker in EQUALS_MARKERS {
+        let Some(head) = rest.get(..marker.len()) else {
+            continue;
+        };
+        if !head.eq_ignore_ascii_case(marker) {
+            continue;
+        }
+        let value_start = start + marker.len();
+        let value = &input[value_start..];
+        let value_len = value
+            .bytes()
+            .take_while(|byte| {
+                !byte.is_ascii_whitespace()
+                    && !matches!(
+                        byte,
+                        b'"' | b'\'' | b',' | b';' | b'}' | b']' | b')' | b'&' | b'#'
+                    )
+            })
+            .count();
+        if value_len == 0 {
+            return None;
+        }
+        return Some((marker.len(), value_start + value_len));
+    }
+    None
 }
 
 fn token_end(input: &str, start: usize) -> Option<usize> {
@@ -656,6 +708,26 @@ mod tests {
         assert!(!redacted.contains("AKIAABCDEFGHIJKLMNOP"));
         assert!(!redacted.contains("MIIE"));
         assert!(redacted.contains(REDACTED_CREDENTIAL));
+    }
+
+    #[test]
+    fn redact_secrets_redacts_equals_assignments() {
+        let redacted = redact_secrets(
+            "next token=plain-token-value; access token=sk-abcdefghijklmnopqrstuvwxyz \
+             password=hunter2 secret=topsecret api_key=key-1234",
+            &[],
+        );
+        for leaked in [
+            "plain-token-value",
+            "sk-abcdefghijklmnopqrstuvwxyz",
+            "hunter2",
+            "topsecret",
+            "key-1234",
+        ] {
+            assert!(!redacted.contains(leaked), "leaked {leaked}: {redacted}");
+        }
+        assert!(redacted.contains("token=[REDACTED:cred]"));
+        assert!(redacted.contains("password=[REDACTED:cred]"));
     }
 
     #[test]

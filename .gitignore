@@ -7,3 +7,6 @@
 .sbot/
 node_modules/
 dist/
+
+# Generated SBOM artifact
+/sbom.cdx.json

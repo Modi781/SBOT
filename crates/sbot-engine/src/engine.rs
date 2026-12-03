@@ -1763,10 +1763,13 @@ impl Engine {
         if task.state.is_terminal() || run.state.is_terminal() {
             return;
         }
+        // Provider and tool errors can echo token-shaped values; durable
+        // failure details must not preserve them.
+        let reason = redact_secrets(reason, &[]);
         EngineMetrics::add(&self.metrics.runs_failed, 1);
         self.metrics.run_latency.record(elapsed_ms(run.started_at));
         let report = TaskReport {
-            summary: reason.to_owned(),
+            summary: reason.clone(),
             artifacts: Vec::new(),
             cost_micros: 0,
             duration_ms: elapsed_ms(run.started_at),
@@ -1778,7 +1781,7 @@ impl Engine {
         if let Err(err) = self
             .deps
             .store
-            .update_run_state(run.id, RunState::Failed, Some(reason))
+            .update_run_state(run.id, RunState::Failed, Some(&reason))
             .await
         {
             tracing::debug!(error = %err, "run already left running state");
@@ -1787,7 +1790,7 @@ impl Engine {
             let result = self
                 .deps
                 .store
-                .update_task_state(task.id, TaskState::Blocked, Some(reason))
+                .update_task_state(task.id, TaskState::Blocked, Some(&reason))
                 .await;
             if let Err(err) = result {
                 tracing::debug!(error = %err, "task already left running state");
@@ -1798,7 +1801,7 @@ impl Engine {
                 task.workspace_id,
                 NotificationCategory::Anomaly,
                 format!("Task blocked: {}", task.title),
-                reason,
+                reason.clone(),
                 format!("run {} failed", run.id),
                 json!({ "task_id": task.id, "run_id": run.id, "reason": reason }),
             )
@@ -3764,20 +3767,15 @@ struct CredentialInjection {
 }
 
 fn redact_with_secrets(text: &str, secrets: &[SecretString]) -> String {
-    if secrets.is_empty() {
-        text.to_owned()
-    } else {
-        redact_secrets(text, secrets)
-    }
+    // Always run pattern redaction: tool errors and provider failures can
+    // mention token-shaped values even when no credential handle was used.
+    redact_secrets(text, secrets)
 }
 
 fn redact_tool_result(
     result: Result<sbot_tools::ToolOutput, sbot_tools::ToolError>,
     secrets: &[SecretString],
 ) -> Result<sbot_tools::ToolOutput, sbot_tools::ToolError> {
-    if secrets.is_empty() {
-        return result;
-    }
     result.map(|mut output| {
         output.content = redact_secrets(&output.content, secrets);
         output.preview = output
