@@ -97,6 +97,7 @@ impl EngineApi for FakeEngine {
             state: TaskState::Running,
             mandate,
             policy_version: 1,
+            device_id: None,
             created_at: Utc::now(),
             ended_at: None,
         };
@@ -289,6 +290,14 @@ impl EngineApi for FakeEngine {
             &detail.approvals,
             detail.receipt.as_ref(),
         ))
+    }
+
+    async fn resume_device_tasks(
+        &self,
+        _device_id: sbot_domain::DeviceId,
+    ) -> Result<Vec<TaskId>, EngineError> {
+        self.record("resume_device_tasks");
+        Ok(Vec::new())
     }
 
     async fn policy_preview(
@@ -1092,6 +1101,36 @@ async fn secondary_methods_are_wired() {
     .await;
     assert_eq!(settings["result"]["settings"]["theme"], "dark");
 
+    let (status, _, registered) = rpc_call(
+        &harness,
+        rpc_body(
+            "device.register",
+            json!({"name": "builder", "platform": "linux", "capabilities": ["shell"]}),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let device_id = registered["result"]["device"]["id"]
+        .as_str()
+        .expect("device id")
+        .to_owned();
+    assert_eq!(registered["result"]["device"]["status"], "online");
+    let (status, _, heartbeat) = rpc_call(
+        &harness,
+        rpc_body(
+            "device.heartbeat",
+            json!({"device_id": device_id, "capabilities": ["shell", "fs"]}),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(heartbeat["result"]["resumed_tasks"].is_array());
+    assert!(harness.engine.called("resume_device_tasks"));
+
     let (_, _, devices) = rpc_call(
         &harness,
         rpc_body("device.list", json!({})),
@@ -1100,6 +1139,7 @@ async fn secondary_methods_are_wired() {
     )
     .await;
     assert!(devices["result"]["devices"].is_array());
+    assert_eq!(devices["result"]["devices"].as_array().unwrap().len(), 1);
     assert!(devices["result"]["paired_clients"].is_array());
 
     let (_, _, memory) = rpc_call(

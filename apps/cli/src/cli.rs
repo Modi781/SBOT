@@ -53,6 +53,9 @@ pub enum Command {
         /// `openai/gpt-4o`). Defaults to the configured worker model.
         #[arg(long)]
         model: Option<String>,
+        /// Execute on a registered device (blocks while it is offline).
+        #[arg(long)]
+        device: Option<String>,
         /// Do not follow the run; print the task id and exit.
         #[arg(long)]
         detach: bool,
@@ -351,6 +354,18 @@ pub enum ContextCommand {
 pub enum DeviceCommand {
     /// List devices and paired clients.
     List,
+    /// Register a local execution device.
+    Register {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        platform: String,
+        /// Declared capability (repeatable), e.g. `fs`, `shell`, `browser`.
+        #[arg(long = "capability")]
+        capabilities: Vec<String>,
+    },
+    /// Send a heartbeat for a registered device and resume its blocked tasks.
+    Heartbeat { device_id: String },
     /// Create a pairing session (QR/link + 6-digit code).
     Pair {
         #[arg(long, default_value = "quick")]
@@ -914,6 +929,43 @@ mod tests {
                 assert_eq!(reason.as_deref(), Some("revert bad edit"));
             }
             _ => panic!("expected memory rollback"),
+        }
+    }
+
+    #[test]
+    fn device_register_and_run_device_parse() {
+        let cli = Cli::try_parse_from([
+            "sbot",
+            "device",
+            "register",
+            "--name",
+            "builder",
+            "--platform",
+            "linux",
+            "--capability",
+            "shell",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Device {
+                command:
+                    DeviceCommand::Register {
+                        name,
+                        platform,
+                        capabilities,
+                    },
+            } => {
+                assert_eq!(name, "builder");
+                assert_eq!(platform, "linux");
+                assert_eq!(capabilities, vec!["shell"]);
+            }
+            _ => panic!("expected device register"),
+        }
+
+        let cli = Cli::try_parse_from(["sbot", "run", "work", "--device", "dev_1"]).unwrap();
+        match cli.command {
+            Command::Run { device, .. } => assert_eq!(device.as_deref(), Some("dev_1")),
+            _ => panic!("expected run with device"),
         }
     }
 

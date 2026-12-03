@@ -20,11 +20,11 @@ use tokio_util::sync::CancellationToken;
 
 use sbot_domain::{
     Approval, ApprovalDecision, ApprovalId, ApprovalState, Artifact, ArtifactId, AutonomyLevel,
-    Channel, ChannelId, ChannelKind, ContextPackState, EventEnvelope, EventKind, Mandate,
-    MemoryState, Notification, NotificationCategory, NotificationId, NotificationState, Receipt,
-    ReceiptAction, ReceiptId, RiskLevel, Run, RunId, RunState, Task, TaskId, TaskReport, TaskState,
-    Thread, ThreadId, Trigger, TriggerContent, TriggerDisposition, TriggerId, UndoState,
-    WorkspaceId, now, validate_text,
+    Channel, ChannelId, ChannelKind, ContextPackState, DeviceId, DeviceStatus, EventEnvelope,
+    EventKind, Mandate, MemoryState, Notification, NotificationCategory, NotificationId,
+    NotificationState, Receipt, ReceiptAction, ReceiptId, RiskLevel, Run, RunId, RunState, Task,
+    TaskId, TaskReport, TaskState, Thread, ThreadId, Trigger, TriggerContent, TriggerDisposition,
+    TriggerId, UndoState, WorkspaceId, now, validate_text,
 };
 use sbot_memory::MemoryPort;
 use sbot_model::{
@@ -1230,6 +1230,30 @@ impl Engine {
             }
         }
 
+        let (device_id, device_online) = match request.device {
+            Some(device_id) => {
+                let device = self
+                    .deps
+                    .store
+                    .get_device(device_id)
+                    .await
+                    .map_err(map_store_error)?
+                    .ok_or_else(|| EngineError::NotFound(format!("device {device_id}")))?;
+                if device.workspace_id != workspace_id {
+                    return Err(EngineError::Validation(format!(
+                        "device {device_id} belongs to another workspace"
+                    )));
+                }
+                if device.status == DeviceStatus::Revoked {
+                    return Err(EngineError::Validation(format!(
+                        "device {device_id} is revoked"
+                    )));
+                }
+                (Some(device_id), device.status == DeviceStatus::Online)
+            }
+            None => (None, true),
+        };
+
         let mut idempotency = self.idempotency.lock().await;
         let existing = request
             .idempotency_key
@@ -1276,6 +1300,7 @@ impl Engine {
                 notes: None,
             },
             policy_version: self.deps.policy.version(),
+            device_id,
             created_at,
             ended_at: None,
         };
@@ -1307,12 +1332,39 @@ impl Engine {
             .update_task_state(task.id, TaskState::Running, Some("task accepted"))
             .await
             .map_err(map_store_error)?;
-        let run = self
-            .deps
-            .store
-            .update_run_state(run.id, RunState::Running, Some("worker spawned"))
-            .await
-            .map_err(map_store_error)?;
+        let (task, run) = if device_online {
+            let run = self
+                .deps
+                .store
+                .update_run_state(run.id, RunState::Running, Some("worker spawned"))
+                .await
+                .map_err(map_store_error)?;
+            (task, run)
+        } else {
+            let task = self
+                .deps
+                .store
+                .update_task_state(task.id, TaskState::Blocked, Some("device offline"))
+                .await
+                .map_err(map_store_error)?;
+            let _ = self.create_notification(
+                workspace_id,
+                NotificationCategory::NeedsInput,
+                format!("Task waiting for device: {}", task.title),
+                "The selected device is offline. The task will resume after its next heartbeat.",
+                "device offline at task creation".to_owned(),
+                json!({ "task_id": task.id, "device_id": device_id }),
+            )
+            .await;
+            self.audit(
+                workspace_id,
+                "task_blocked_device",
+                task.id.to_string(),
+                json!({ "task_id": task.id, "device_id": device_id }),
+            )
+            .await;
+            (task, run)
+        };
 
         let receipt = Receipt {
             id: ReceiptId::new(),
@@ -1339,11 +1391,19 @@ impl Engine {
             workspace_id,
             "task_created",
             task.id.to_string(),
-            json!({ "task_id": task.id, "run_id": run.id, "title": task.title }),
+            json!({
+                "task_id": task.id,
+                "run_id": run.id,
+                "title": task.title,
+                "device_id": device_id,
+                "device_online": device_online,
+            }),
         )
         .await;
         self.register_thread_task(&task).await;
-        self.spawn_worker(task.id, run.id, None).await;
+        if device_online {
+            self.spawn_worker(task.id, run.id, None).await;
+        }
         Ok(CreatedTask { task, run })
     }
 
@@ -2843,6 +2903,12 @@ impl Engine {
             let mut state = self.watchdog_state.lock().await;
             state.last_tick_at = Some(now);
         }
+        if let Err(err) = self
+            .check_device_health(now - chrono::Duration::seconds(90))
+            .await
+        {
+            tracing::warn!(error = %err, "device health check failed");
+        }
         let controls: Vec<(TaskId, Arc<RunControl>)> = self
             .controls
             .lock()
@@ -3379,6 +3445,151 @@ fn redact_tool_result(
     })
 }
 
+impl Engine {
+    /// Mark stale online devices offline and block their non-terminal tasks.
+    ///
+    /// Returns the devices that were newly marked offline. Safe to call from
+    /// the watchdog loop: already-offline devices are not selected twice.
+    pub async fn check_device_health(
+        &self,
+        cutoff: DateTime<Utc>,
+    ) -> Result<Vec<DeviceId>, EngineError> {
+        let due = self
+            .deps
+            .store
+            .list_devices_due_offline(cutoff)
+            .await
+            .map_err(map_store_error)?;
+        let mut offline = Vec::new();
+        for device in due {
+            self.deps
+                .store
+                .update_device_status(device.id, DeviceStatus::Offline)
+                .await
+                .map_err(map_store_error)?;
+            offline.push(device.id);
+            let tasks = self
+                .deps
+                .store
+                .list_tasks_for_device(device.id, true)
+                .await
+                .map_err(map_store_error)?;
+            for task in tasks {
+                if task.state == TaskState::Blocked || task.state.is_terminal() {
+                    continue;
+                }
+                if let Some(control) = self.controls.lock().await.remove(&task.id) {
+                    control.cancel.cancel();
+                }
+                for run in self
+                    .deps
+                    .store
+                    .list_runs(task.id)
+                    .await
+                    .map_err(map_store_error)?
+                {
+                    if !run.state.is_terminal() {
+                        let _ = self
+                            .deps
+                            .store
+                            .update_run_state(run.id, RunState::Cancelled, Some("device offline"))
+                            .await;
+                    }
+                }
+                let task = if task.state == TaskState::WaitingApproval {
+                    self.ensure_task_state(task.id, TaskState::WaitingInput)
+                        .await?
+                } else {
+                    task
+                };
+                let task = self.ensure_task_state(task.id, TaskState::Running).await?;
+                let task = self.ensure_task_state(task.id, TaskState::Blocked).await?;
+                let _ = self
+                    .create_notification(
+                        task.workspace_id,
+                        NotificationCategory::Anomaly,
+                        format!("Device offline: {}", device.name),
+                        "The task is blocked until the device sends a heartbeat.",
+                        "device offline".to_owned(),
+                        json!({ "task_id": task.id, "device_id": device.id }),
+                    )
+                    .await;
+                self.audit(
+                    task.workspace_id,
+                    "device_offline_blocked_task",
+                    task.id.to_string(),
+                    json!({ "task_id": task.id, "device_id": device.id }),
+                )
+                .await;
+            }
+        }
+        Ok(offline)
+    }
+
+    /// Resume blocked tasks bound to a device after it comes back online.
+    ///
+    /// Each task gets a fresh run; repeated heartbeats find no blocked task and
+    /// return an empty list, so the operation is idempotent.
+    pub async fn resume_device_tasks(
+        &self,
+        device_id: DeviceId,
+    ) -> Result<Vec<TaskId>, EngineError> {
+        let tasks = self
+            .deps
+            .store
+            .list_tasks_for_device(device_id, true)
+            .await
+            .map_err(map_store_error)?;
+        let mut resumed = Vec::new();
+        for task in tasks {
+            if task.state != TaskState::Blocked {
+                continue;
+            }
+            let previous_model = self
+                .deps
+                .store
+                .list_runs(task.id)
+                .await
+                .map_err(map_store_error)?
+                .last()
+                .and_then(|run| run.model.clone());
+            let model = previous_model.or_else(|| self.default_run_model());
+            let created_at = now();
+            let run = self
+                .deps
+                .store
+                .create_run(Run {
+                    id: RunId::new(),
+                    task_id: task.id,
+                    state: RunState::Starting,
+                    model,
+                    started_at: created_at,
+                    ended_at: None,
+                    report: None,
+                })
+                .await
+                .map_err(map_store_error)?;
+            let run = self
+                .deps
+                .store
+                .update_run_state(run.id, RunState::Running, Some("device reconnected"))
+                .await
+                .map_err(map_store_error)?;
+            let task = self.ensure_task_state(task.id, TaskState::Running).await?;
+            self.audit(
+                task.workspace_id,
+                "task_resumed_device",
+                task.id.to_string(),
+                json!({ "task_id": task.id, "run_id": run.id, "device_id": device_id }),
+            )
+            .await;
+            self.spawn_worker(task.id, run.id, None).await;
+            resumed.push(task.id);
+        }
+        Ok(resumed)
+    }
+}
+
 #[async_trait]
 impl EngineApi for Engine {
     async fn create_task(&self, request: CreateTaskRequest) -> Result<CreatedTask, EngineError> {
@@ -3480,6 +3691,10 @@ impl EngineApi for Engine {
             &detail.approvals,
             detail.receipt.as_ref(),
         ))
+    }
+
+    async fn resume_device_tasks(&self, device_id: DeviceId) -> Result<Vec<TaskId>, EngineError> {
+        Engine::resume_device_tasks(self, device_id).await
     }
 
     async fn policy_overview(&self) -> crate::api::PolicyOverview {
@@ -3619,6 +3834,7 @@ impl EngineApi for Engine {
             thread_id: None,
             title,
             state: TaskState::Proposed,
+            device_id: original.device_id,
             mandate: Mandate {
                 goal: original.mandate.goal.clone(),
                 scope: original.mandate.scope.clone(),
@@ -3867,6 +4083,7 @@ impl EngineApi for Engine {
                 thread_id: Some(thread.id),
                 context_pack_id: None,
                 model: None,
+                device: None,
             })
             .await?;
         Ok(InboundOutcome {
@@ -4613,6 +4830,7 @@ mod recovery_tests {
             state: TaskState::Proposed,
             mandate: Mandate::for_task("finish the interrupted work", "test"),
             policy_version: 1,
+            device_id: None,
             created_at,
             ended_at: None,
         };

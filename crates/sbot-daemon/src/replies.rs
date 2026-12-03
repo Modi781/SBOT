@@ -562,6 +562,7 @@ mod tests {
             state: TaskState::Proposed,
             mandate: Mandate::for_task("summarize the budget", "user"),
             policy_version: 1,
+            device_id: None,
             created_at: now,
             ended_at: None,
         };

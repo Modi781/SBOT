@@ -48,6 +48,8 @@ pub const INBOX_SUMMARY: &str = "inbox.summary";
 pub const BRIEF_GET: &str = "brief.get";
 
 pub const DEVICE_LIST: &str = "device.list";
+pub const DEVICE_REGISTER: &str = "device.register";
+pub const DEVICE_HEARTBEAT: &str = "device.heartbeat";
 pub const DEVICE_REVOKE: &str = "device.revoke";
 
 pub const MEMORY_LIST: &str = "memory.list";

@@ -14,10 +14,10 @@ use tempfile::TempDir;
 
 use sbot_domain::{
     Approval, ApprovalDecision, ApprovalState, AutonomyLevel, ContextPack, ContextPackId,
-    ContextPackState, ContextSource, ContextSourceKind, EventKind, Mandate, Memory, MemoryId,
-    MemoryKind, MemoryScope, MemorySource, MemoryState, MemoryTier, Notification,
-    NotificationCategory, RiskLevel, Run, RunId, RunState, Sensitivity, Task, TaskId, TaskState,
-    UndoState, Workspace, WorkspaceId,
+    ContextPackState, ContextSource, ContextSourceKind, Device, DeviceId, DeviceStatus, EventKind,
+    Mandate, Memory, MemoryId, MemoryKind, MemoryScope, MemorySource, MemoryState, MemoryTier,
+    Notification, NotificationCategory, RiskLevel, Run, RunId, RunState, Sensitivity, Task, TaskId,
+    TaskState, UndoState, Workspace, WorkspaceId,
 };
 use sbot_engine::{CreateTaskRequest, Engine, EngineApi, EngineConfig, EngineDeps};
 use sbot_memory::{MemoryPort, MemoryService, MemorySettings, StoreMemoryRepository};
@@ -140,6 +140,7 @@ fn request(title: &str, input: &str) -> CreateTaskRequest {
         thread_id: None,
         context_pack_id: None,
         model: None,
+        device: None,
     }
 }
 
@@ -655,6 +656,74 @@ async fn policy_overview_counts_hits_and_preview_is_side_effect_free() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_device_blocks_then_heartbeat_resumes_the_task() {
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::TextDelta("ran on device".to_owned()),
+        CompletionEvent::Done,
+    ]]));
+    let harness = build_harness(provider, "mock").await;
+    let now = Utc::now();
+    let device = Device {
+        id: DeviceId::new(),
+        workspace_id: harness.workspace,
+        name: "builder".to_owned(),
+        platform: "linux".to_owned(),
+        public_key: String::new(),
+        capabilities: vec!["shell".to_owned()],
+        status: DeviceStatus::Offline,
+        last_seen_at: Some(now),
+    };
+    harness
+        .store
+        .register_device(device.clone())
+        .await
+        .expect("register device");
+
+    let mut create = request("Device task", "Device task");
+    create.device = Some(device.id);
+    let created = harness.engine.create_task(create).await.expect("create");
+    assert_eq!(created.task.state, TaskState::Blocked);
+    assert_eq!(created.task.device_id, Some(device.id));
+    let runs = harness
+        .store
+        .list_runs(created.task.id)
+        .await
+        .expect("runs");
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].state, RunState::Starting);
+
+    harness
+        .store
+        .touch_device(device.id, DeviceStatus::Online, Utc::now(), None)
+        .await
+        .expect("heartbeat");
+    let resumed = harness
+        .engine
+        .resume_device_tasks(device.id)
+        .await
+        .expect("resume");
+    assert_eq!(resumed, vec![created.task.id]);
+    wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+
+    let runs = harness
+        .store
+        .list_runs(created.task.id)
+        .await
+        .expect("runs");
+    assert_eq!(runs.len(), 2, "resume must append a fresh run");
+    assert!(runs.iter().any(|run| run.state == RunState::Completed));
+    // A second heartbeat is a no-op.
+    assert!(
+        harness
+            .engine
+            .resume_device_tasks(device.id)
+            .await
+            .expect("idempotent resume")
+            .is_empty()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn engine_metrics_track_runs_tools_and_tokens() {
     let provider = Arc::new(MockProvider::scripted(vec![
         vec![
@@ -994,6 +1063,7 @@ async fn stop_all_stops_running_tasks_skips_terminal_and_is_idempotent() {
         state: TaskState::Done,
         mandate: Mandate::for_task("already done", "tester"),
         policy_version: 1,
+        device_id: None,
         created_at: ended_at,
         ended_at: Some(ended_at),
     };

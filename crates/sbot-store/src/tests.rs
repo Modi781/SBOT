@@ -51,6 +51,7 @@ fn task(workspace_id: WorkspaceId, thread_id: Option<sbot_domain::ThreadId>) -> 
         state: TaskState::Proposed,
         mandate: Mandate::for_task("investigate the incident", "user"),
         policy_version: 1,
+        device_id: None,
         created_at: now_ms(),
         ended_at: None,
     }
@@ -323,7 +324,10 @@ async fn migration_0006_adds_supersede_columns_to_existing_db() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 6);
+    assert!(
+        version >= 6,
+        "expected at least migration 0006, got {version}"
+    );
     drop(store);
 }
 
@@ -1689,8 +1693,8 @@ async fn receipt_and_device_lifecycle() {
     let store = Store::open_in_memory().unwrap();
     let (workspace, _channel, thread) = seed(&store).await;
     let task = task(workspace.id, Some(thread.id));
-    let run = run(task.id);
-    let (task, _run) = store.create_task_with_run(task, run).await.unwrap();
+    let initial_run = run(task.id);
+    let (task, _run) = store.create_task_with_run(task, initial_run).await.unwrap();
 
     let receipt = Receipt {
         id: sbot_domain::ReceiptId::new(),
@@ -1750,6 +1754,47 @@ async fn receipt_and_device_lifecycle() {
         .unwrap();
     assert_eq!(online.status, DeviceStatus::Online);
     assert_eq!(store.list_devices(workspace.id).await.unwrap().len(), 1);
+
+    assert_eq!(
+        store
+            .get_device(device.id)
+            .await
+            .unwrap()
+            .expect("device")
+            .id,
+        device.id
+    );
+    let touched = store
+        .touch_device(
+            device.id,
+            DeviceStatus::Online,
+            now_ms(),
+            Some(vec!["shell".to_owned()]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(touched.capabilities, vec!["shell".to_owned()]);
+    assert!(touched.last_seen_at.is_some());
+    let due = store
+        .list_devices_due_offline(now_ms() + chrono::Duration::seconds(5))
+        .await
+        .unwrap();
+    assert!(due.iter().any(|candidate| candidate.id == device.id));
+
+    let bound = Task {
+        id: sbot_domain::TaskId::new(),
+        device_id: Some(device.id),
+        ..task.clone()
+    };
+    let bound_run = run(bound.id);
+    store
+        .create_task_with_run(bound.clone(), bound_run)
+        .await
+        .unwrap();
+    let for_device = store.list_tasks_for_device(device.id, true).await.unwrap();
+    assert_eq!(for_device.len(), 1);
+    assert_eq!(for_device[0].id, bound.id);
+    assert_eq!(for_device[0].device_id, Some(device.id));
 }
 
 #[tokio::test]

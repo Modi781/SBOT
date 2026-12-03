@@ -440,6 +440,33 @@ pub struct DeviceListResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceRegisterParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    pub name: String,
+    pub platform: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceHeartbeatParams {
+    pub device_id: sbot_domain::DeviceId,
+    #[serde(default)]
+    pub capabilities: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceResult {
+    pub device: sbot_domain::Device,
+    /// Tasks resumed by this heartbeat (empty on ordinary heartbeats).
+    #[serde(default)]
+    pub resumed_tasks: Vec<sbot_domain::TaskId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairedClient {
     pub sid: String,
     pub name: String,
@@ -1146,6 +1173,23 @@ mod tests {
         let decoded: PolicyGetResult =
             serde_json::from_str(&serde_json::to_string(&rules).unwrap()).unwrap();
         assert_eq!(decoded.rules[0].hits, 4);
+    }
+
+    #[test]
+    fn device_register_and_heartbeat_round_trip() {
+        let params: DeviceRegisterParams = serde_json::from_str(
+            r#"{"name":"builder","platform":"linux","capabilities":["shell","fs"]}"#,
+        )
+        .unwrap();
+        assert_eq!(params.name, "builder");
+        assert_eq!(params.capabilities.len(), 2);
+
+        let device_id = sbot_domain::DeviceId::new();
+        let heartbeat: DeviceHeartbeatParams =
+            serde_json::from_str(&format!(r#"{{"device_id":"{device_id}"}}"#)).unwrap();
+        assert_eq!(heartbeat.device_id, device_id);
+        let encoded = serde_json::to_value(&heartbeat).unwrap();
+        assert_eq!(encoded["device_id"], device_id.to_string());
     }
 
     #[test]

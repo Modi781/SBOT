@@ -4,7 +4,7 @@ use chrono::{DateTime, Duration, NaiveTime, Utc};
 use rusqlite::{Connection, params};
 use sbot_domain::{
     Device, DeviceId, DeviceStatus, EventKind, Notification, NotificationId, NotificationState,
-    OutboxEntry, OutboxId, Receipt, ReceiptAction, TaskId, UndoState, WorkspaceId, now,
+    OutboxEntry, OutboxId, Receipt, ReceiptAction, Task, TaskId, UndoState, WorkspaceId, now,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -603,6 +603,115 @@ impl Store {
                 codec::to_value(&updated, "device")?,
             )?;
             Ok(updated)
+        })
+        .await
+    }
+
+    /// Fetch one device by id.
+    pub async fn get_device(&self, id: DeviceId) -> Result<Option<Device>, StoreError> {
+        self.with_read(|conn| {
+            codec::query_opt(
+                conn,
+                &format!("SELECT {DEVICE_COLUMNS} FROM devices WHERE id = ?1"),
+                params![id.as_str()],
+                rows::device,
+            )
+        })
+        .await
+    }
+
+    /// Refresh a device's liveness and optionally its capabilities.
+    ///
+    /// Emits `device_status_changed` only when the status actually changes, so
+    /// frequent heartbeats do not spam the event log.
+    pub async fn touch_device(
+        &self,
+        id: DeviceId,
+        status: DeviceStatus,
+        last_seen_at: DateTime<Utc>,
+        capabilities: Option<Vec<String>>,
+    ) -> Result<Device, StoreError> {
+        let last_seen_at = codec::truncate(last_seen_at);
+        self.with_write(|conn| {
+            let device = fetch_device(conn, id)?;
+            let capabilities = capabilities.unwrap_or_else(|| device.capabilities.clone());
+            let capabilities_json = codec::to_json(&capabilities, "device.capabilities")?;
+            conn.execute(
+                "UPDATE devices
+                 SET status = ?2, last_seen_at = ?3, capabilities_json = ?4
+                 WHERE id = ?1",
+                params![
+                    id.as_str(),
+                    codec::wire(&status)?,
+                    codec::millis(last_seen_at),
+                    capabilities_json,
+                ],
+            )?;
+            let updated = Device {
+                status,
+                last_seen_at: Some(last_seen_at),
+                capabilities,
+                ..device
+            };
+            if updated.status != device.status {
+                append_event_tx(
+                    conn,
+                    updated.workspace_id,
+                    EventKind::DeviceStatusChanged,
+                    updated.id.as_str(),
+                    codec::to_value(&updated, "device")?,
+                )?;
+            }
+            Ok(updated)
+        })
+        .await
+    }
+
+    /// Devices still marked online whose last heartbeat is older than `cutoff`.
+    pub async fn list_devices_due_offline(
+        &self,
+        cutoff: DateTime<Utc>,
+    ) -> Result<Vec<Device>, StoreError> {
+        self.with_read(|conn| {
+            codec::query_vec(
+                conn,
+                &format!(
+                    "SELECT {DEVICE_COLUMNS} FROM devices
+                     WHERE status = 'online'
+                       AND (last_seen_at IS NULL OR last_seen_at < ?1)
+                     ORDER BY id ASC"
+                ),
+                params![codec::millis(cutoff)],
+                rows::device,
+            )
+        })
+        .await
+    }
+
+    /// Tasks bound to a device, optionally only non-terminal ones.
+    pub async fn list_tasks_for_device(
+        &self,
+        id: DeviceId,
+        non_terminal_only: bool,
+    ) -> Result<Vec<Task>, StoreError> {
+        self.with_read(|conn| {
+            let filter = if non_terminal_only {
+                " AND state NOT IN ('done', 'failed', 'cancelled', 'rejected')"
+            } else {
+                ""
+            };
+            codec::query_vec(
+                conn,
+                &format!(
+                    "SELECT id, workspace_id, thread_id, title, state, mandate_json,
+                            policy_version, device_id, created_at, ended_at
+                     FROM tasks
+                     WHERE device_id = ?1{filter}
+                     ORDER BY created_at ASC, id ASC"
+                ),
+                params![id.as_str()],
+                rows::task,
+            )
         })
         .await
     }

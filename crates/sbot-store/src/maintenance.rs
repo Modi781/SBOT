@@ -48,8 +48,8 @@ pub struct ProjectionRebuildReport {
     pub repaired_runs: u64,
 }
 
-const TASK_COLUMNS: &str =
-    "id, workspace_id, thread_id, title, state, mandate_json, policy_version, created_at, ended_at";
+const TASK_COLUMNS: &str = "id, workspace_id, thread_id, title, state, mandate_json, \
+                            policy_version, device_id, created_at, ended_at";
 const RUN_COLUMNS: &str = "id, task_id, state, model, started_at, ended_at, report_json";
 
 #[derive(Debug, Deserialize)]
@@ -463,8 +463,8 @@ fn repair_task(conn: &Connection, projected: &ProjectedTask) -> Result<bool, Sto
             conn.execute(
                 "INSERT INTO tasks
                      (id, workspace_id, thread_id, title, state, mandate_json,
-                      policy_version, created_at, ended_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                      policy_version, device_id, created_at, ended_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     expected.id.as_str(),
                     expected.workspace_id.as_str(),
@@ -473,6 +473,7 @@ fn repair_task(conn: &Connection, projected: &ProjectedTask) -> Result<bool, Sto
                     codec::wire(&expected.state)?,
                     mandate_json,
                     codec::to_i64(expected.policy_version, "task.policy_version")?,
+                    expected.device_id.map(|id| id.as_str()),
                     codec::millis(expected.created_at),
                     codec::opt_millis(ended_at),
                 ],
@@ -490,6 +491,7 @@ fn repair_task(conn: &Connection, projected: &ProjectedTask) -> Result<bool, Sto
                 && current.title == expected.title
                 && current.mandate == expected.mandate
                 && current.policy_version == expected.policy_version
+                && current.device_id == expected.device_id
                 && current.created_at == expected.created_at
                 && current.workspace_id == expected.workspace_id
                 && ended_consistent;
@@ -505,7 +507,8 @@ fn repair_task(conn: &Connection, projected: &ProjectedTask) -> Result<bool, Sto
             conn.execute(
                 "UPDATE tasks
                  SET workspace_id = ?2, thread_id = ?3, title = ?4, state = ?5,
-                     mandate_json = ?6, policy_version = ?7, created_at = ?8, ended_at = ?9
+                     mandate_json = ?6, policy_version = ?7, device_id = ?8,
+                     created_at = ?9, ended_at = ?10
                  WHERE id = ?1",
                 params![
                     expected.id.as_str(),
@@ -515,6 +518,7 @@ fn repair_task(conn: &Connection, projected: &ProjectedTask) -> Result<bool, Sto
                     codec::wire(&expected.state)?,
                     mandate_json,
                     codec::to_i64(expected.policy_version, "task.policy_version")?,
+                    expected.device_id.map(|id| id.as_str()),
                     codec::millis(expected.created_at),
                     codec::opt_millis(ended_at),
                 ],

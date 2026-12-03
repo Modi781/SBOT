@@ -189,8 +189,21 @@ async fn dispatch(ctx: Ctx, command: Command) -> anyhow::Result<()> {
             autonomy,
             risk_ceiling,
             model,
+            device,
             detach,
-        } => cmd_run(&ctx, prompt, title, autonomy, risk_ceiling, model, detach).await,
+        } => {
+            cmd_run(
+                &ctx,
+                prompt,
+                title,
+                autonomy,
+                risk_ceiling,
+                model,
+                device,
+                detach,
+            )
+            .await
+        }
         Command::Task { command } => cmd_task(&ctx, command).await,
         Command::StopAll => cmd_stop_all(&ctx).await,
         Command::Approve {
@@ -240,10 +253,19 @@ async fn cmd_run(
     autonomy: String,
     risk_ceiling: String,
     model: Option<String>,
+    device: Option<String>,
     detach: bool,
 ) -> anyhow::Result<()> {
     let autonomy = parse_autonomy(&autonomy)?;
     let risk = parse_risk(&risk_ceiling)?;
+    let device = match device {
+        Some(value) => Some(
+            value
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid device id `{value}`"))?,
+        ),
+        None => None,
+    };
     let title = match title {
         Some(title) if !title.trim().is_empty() => title,
         _ => render::default_title(&prompt),
@@ -253,12 +275,12 @@ async fn cmd_run(
         workspace_id: ctx.workspace,
         title,
         input: prompt,
-        device: None,
         autonomy: Some(autonomy),
         risk_ceiling: Some(risk),
         idempotency_key: Some(new_idempotency_key()),
         context_pack_id: None,
         model,
+        device,
     };
     let created = ctx.client.create_task(params).await.ctx(&ctx.server)?;
 
@@ -1940,6 +1962,54 @@ async fn cmd_device(ctx: &Ctx, command: DeviceCommand) -> anyhow::Result<()> {
                     if client.revoked { "  [revoked]" } else { "" }
                 );
             }
+            Ok(())
+        }
+        DeviceCommand::Register {
+            name,
+            platform,
+            capabilities,
+        } => {
+            let result = ctx
+                .client
+                .register_device(DeviceRegisterParams {
+                    workspace_id: ctx.workspace,
+                    name,
+                    platform,
+                    capabilities,
+                    public_key: None,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Registered device {} ({}, {})",
+                result.device.id, result.device.name, result.device.platform
+            );
+            Ok(())
+        }
+        DeviceCommand::Heartbeat { device_id } => {
+            let device_id = device_id
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid device id `{device_id}`"))?;
+            let result = ctx
+                .client
+                .heartbeat_device(DeviceHeartbeatParams {
+                    device_id,
+                    capabilities: None,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Device {} is {}; resumed {} task(s)",
+                result.device.id,
+                wire_label(&result.device.status),
+                result.resumed_tasks.len()
+            );
             Ok(())
         }
         DeviceCommand::Pair { mode, endpoint } => {

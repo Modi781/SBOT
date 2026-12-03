@@ -605,6 +605,7 @@ mod tests {
             state: TaskState::Done,
             mandate: Mandate::for_task("trace", "user"),
             policy_version: 1,
+            device_id: None,
             created_at: base(),
             ended_at: Some(base() + Duration::seconds(10)),
         }

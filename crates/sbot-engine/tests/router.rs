@@ -594,6 +594,7 @@ async fn explicit_create_task_does_not_call_router() {
             thread_id: Some(thread.id),
             context_pack_id: None,
             model: None,
+            device: None,
         })
         .await
         .expect("create");

@@ -154,6 +154,7 @@ impl SyntheticGroup {
             state: TaskState::Proposed,
             mandate: Mandate::for_task("exercise event replay", "xtask"),
             policy_version: 1,
+            device_id: None,
             created_at,
             ended_at: None,
         };

@@ -136,6 +136,7 @@ fn approval_outcome(id: ApprovalId, decision: &ApprovalDecision) -> ApprovalOutc
             state: TaskState::Running,
             mandate: Mandate::for_task("test", "test"),
             policy_version: 1,
+            device_id: None,
             created_at: now,
             ended_at: None,
         },
@@ -399,6 +400,7 @@ async fn seed_approval(store: &Store, risk: RiskLevel) -> ApprovalId {
         state: TaskState::WaitingApproval,
         mandate: Mandate::for_task("needs approval", "user"),
         policy_version: 1,
+        device_id: None,
         created_at: now,
         ended_at: None,
     };

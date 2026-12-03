@@ -318,6 +318,7 @@ fn request(title: &str, input: &str) -> CreateTaskRequest {
         thread_id: None,
         context_pack_id: None,
         model: None,
+        device: None,
     }
 }
 

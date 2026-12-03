@@ -39,6 +39,10 @@ pub struct CreateTaskRequest {
     /// worker model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Bind the task to a registered device. Offline devices block the task
+    /// until a heartbeat resumes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<sbot_domain::DeviceId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,6 +318,16 @@ pub trait EngineApi: Send + Sync {
         let _ = task_id;
         Err(EngineError::Invalid(
             "task trace is not supported by this engine".to_owned(),
+        ))
+    }
+    /// Resume blocked tasks bound to a device after a heartbeat.
+    async fn resume_device_tasks(
+        &self,
+        device_id: sbot_domain::DeviceId,
+    ) -> Result<Vec<TaskId>, EngineError> {
+        let _ = device_id;
+        Err(EngineError::Invalid(
+            "device resume is not supported by this engine".to_owned(),
         ))
     }
     /// Effective policy rules and their in-process hit counts.

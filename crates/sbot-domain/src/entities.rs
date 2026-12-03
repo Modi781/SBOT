@@ -205,6 +205,9 @@ pub struct Task {
     pub state: TaskState,
     pub mandate: Mandate,
     pub policy_version: u64,
+    /// Device this task is bound to, when it must execute on one machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<DeviceId>,
     pub created_at: DateTime<Utc>,
     pub ended_at: Option<DateTime<Utc>>,
 }
@@ -839,6 +842,7 @@ mod tests {
             state: TaskState::Proposed,
             mandate: Mandate::for_task("research", "user"),
             policy_version: 1,
+            device_id: None,
             created_at: crate::now(),
             ended_at: None,
         };

@@ -217,6 +217,22 @@ impl SbotClient {
         self.call(methods::TASK_GET, &params).await
     }
 
+    /// `device.register`.
+    pub async fn register_device(
+        &self,
+        params: DeviceRegisterParams,
+    ) -> Result<DeviceResult, ClientError> {
+        self.call(methods::DEVICE_REGISTER, &params).await
+    }
+
+    /// `device.heartbeat`.
+    pub async fn heartbeat_device(
+        &self,
+        params: DeviceHeartbeatParams,
+    ) -> Result<DeviceResult, ClientError> {
+        self.call(methods::DEVICE_HEARTBEAT, &params).await
+    }
+
     /// `task.trace`.
     pub async fn task_trace(
         &self,

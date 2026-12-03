@@ -43,6 +43,7 @@
 - Watchdog：真实运行观测（最后工具开始时间、模型错误、队列积压、磁盘/内存）、Notify→Prompt→Restart→Terminate 分级、重启冷却与长任务宽限、异常通知/审计，见 [ADR-0019](../adr/0019-watchdog-hardening.md)。
 - 注意力：收件箱/打断预算/DND/摘要之外，新增每日/每周简报调度（本地时间可配）、通知入库与飞书/邮件 Outbox 投递、按日期幂等。
 - 安全：输入来源标签（trusted:user/untrusted:web/untrusted:im/tool:output）、非用户目标不进入 system prompt、回复脱敏、R2/R3/策略拒绝/诊断包一致的安全验收套件，见 [ADR-0020](../adr/0020-input-provenance-and-security-acceptance.md)。
+- 设备：`device.register/heartbeat`、任务绑定设备（迁移 0007）、离线建任务/运行中离线阻断并通知、心跳恢复新 Run 续跑、watchdog 90s 心跳阈值、CLI `device register/heartbeat` 与 `run --device`。
 - 记忆：工作区/语义/core、候选审核、核心晋升、冲突评分与 supersede/validity、版本历史/回滚、`.sbotmem` 导入导出、上下文包 v0、FTS + 离线向量/质量切换/BM25 回退。
 - 信道：CLI、飞书长连接 + Webhook + 卡片审批 + 线程回复、通用 HMAC Webhook、IMAP 轮询（规则/只读/回复头/草稿）、SMTP。
 - 客户端/远程：CLI、Web 控制台（收件箱/任务/审批/回执/记忆/设备/设置/策略规则与模拟/上下文包/诊断/一键停止全部）、配对/TLS/Quick + Named Tunnel、WebSocket 同步、成员与审批委托、单控制端角色/只读观察者/控制权接管。
@@ -243,7 +244,7 @@ S0 决策冻结
 - [ ] **M1-D5 沙箱加固**：macOS Seatbelt、Linux Landlock+seccomp+namespaces、Windows AppContainer/Job Object；网络/文件白名单；CPU/内存/磁盘/进程/时长限制。
 - [ ] **M1-D6 凭据代理**：`cred://provider/name` 句柄；策略/审批校验后从 Keychain 注入；支持 OAuth 刷新与短期令牌；使用记录审计；日志自动脱敏。
 - [x] **M1-D7 补偿元数据**：副作用工具声明 `reversible`、影响范围、`compensator`；执行前记录参数摘要与 Diff/预览；执行后写回执事件。
-- [ ] **M1-D8 设备离线与恢复**：设备离线任务 `Blocked`；重连继续；幂等；用户提示；设备健康纳入状态栏。
+- [x] **M1-D8 设备离线与恢复**：设备离线任务 `Blocked`；重连继续；幂等；用户提示；设备健康纳入状态栏。实现：`tasks.device_id`（迁移 0007）、`device.register`/`device.heartbeat` RPC、`touch_device`/离线查询/按设备列任务；离线建任务直接 `Blocked` 并通知，watchdog 以 90s 心跳阈值标记离线并取消当前 Run、阻断任务，心跳恢复时新建 Run 续跑（幂等）；CLI `device register/heartbeat`、`run --device`；设备页/状态数据可用。
 - [ ] **M1-D9 工具测试**：长任务、取消、超时、幂等、沙箱逃逸用例、网络白名单、凭据不落日志。
 
 ### 3.5 M1-E 信道接入

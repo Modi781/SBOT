@@ -17,9 +17,9 @@ use url::Url;
 
 use sbot_domain::{
     ApprovalDelegation, ApprovalId, ContextPack, ContextPackId, ContextPackState, ContextSource,
-    ContextSourceKind, DelegationId, DelegationScope, DelegationState, DeviceStatus, DomainError,
-    MemberStatus, Memory, MemoryId, MemoryKind, MemoryScope, MemorySource, MemoryState, MemoryTier,
-    Sensitivity, TaskId, WorkspaceId, WorkspaceMember,
+    ContextSourceKind, DelegationId, DelegationScope, DelegationState, Device, DeviceStatus,
+    DomainError, MemberStatus, Memory, MemoryId, MemoryKind, MemoryScope, MemorySource,
+    MemoryState, MemoryTier, Sensitivity, TaskId, WorkspaceId, WorkspaceMember,
 };
 use sbot_engine::{
     AttentionGate, CreateTaskRequest, EngineError, TaskDetail, build_brief, group_inbox,
@@ -150,6 +150,8 @@ fn requires_controller(method: &str) -> bool {
             | methods::PAIRING_CREATE
             | methods::PAIRING_CLAIM
             | methods::PAIRING_REVOKE
+            | methods::DEVICE_REGISTER
+            | methods::DEVICE_HEARTBEAT
             | methods::DEVICE_REVOKE
             | methods::TASK_EXPORT
             | methods::DIAGNOSTICS_EXPORT
@@ -214,6 +216,12 @@ async fn handle(
         methods::TASK_CREATE => {
             let params: TaskCreateParams = parse_params(request)?;
             let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let device = params
+                .device
+                .as_deref()
+                .map(|value| value.parse::<sbot_domain::DeviceId>())
+                .transpose()
+                .map_err(|_| RpcError::new(app_codes::BAD_PARAMS, "invalid_device_id"))?;
             let created = state
                 .engine
                 .create_task(CreateTaskRequest {
@@ -230,6 +238,7 @@ async fn handle(
                     thread_id: None,
                     context_pack_id: params.context_pack_id,
                     model: params.model,
+                    device,
                 })
                 .await
                 .map_err(engine_error)?;
@@ -689,6 +698,65 @@ async fn handle(
             encode(DeviceListResult {
                 devices,
                 paired_clients,
+            })
+        }
+        methods::DEVICE_REGISTER => {
+            let params: DeviceRegisterParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let name = params.name.trim();
+            let platform = params.platform.trim();
+            if name.is_empty() || platform.is_empty() {
+                return Err(RpcError::new(app_codes::BAD_PARAMS, "invalid_device"));
+            }
+            let capabilities: Vec<String> = params
+                .capabilities
+                .into_iter()
+                .map(|capability| capability.trim().to_owned())
+                .filter(|capability| !capability.is_empty())
+                .collect();
+            if capabilities.iter().any(|capability| capability.len() > 64) {
+                return Err(RpcError::new(app_codes::BAD_PARAMS, "invalid_capability"));
+            }
+            let now = Utc::now();
+            let device = state
+                .store
+                .register_device(Device {
+                    id: sbot_domain::DeviceId::new(),
+                    workspace_id,
+                    name: name.to_owned(),
+                    platform: platform.to_owned(),
+                    public_key: params.public_key.unwrap_or_default(),
+                    capabilities,
+                    status: DeviceStatus::Online,
+                    last_seen_at: Some(now),
+                })
+                .await
+                .map_err(store_error)?;
+            encode(DeviceResult {
+                device,
+                resumed_tasks: Vec::new(),
+            })
+        }
+        methods::DEVICE_HEARTBEAT => {
+            let params: DeviceHeartbeatParams = parse_params(request)?;
+            let device = state
+                .store
+                .touch_device(
+                    params.device_id,
+                    DeviceStatus::Online,
+                    Utc::now(),
+                    params.capabilities,
+                )
+                .await
+                .map_err(store_error)?;
+            let resumed_tasks = state
+                .engine
+                .resume_device_tasks(params.device_id)
+                .await
+                .map_err(engine_error)?;
+            encode(DeviceResult {
+                device,
+                resumed_tasks,
             })
         }
         methods::DEVICE_REVOKE => {
@@ -2278,6 +2346,7 @@ mod tests {
             state,
             mandate: Mandate::for_task("Seed goal", "tester"),
             policy_version: 1,
+            device_id: None,
             created_at,
             ended_at: Some(created_at),
         };
@@ -2921,6 +2990,7 @@ mod tests {
             state: TaskState::WaitingApproval,
             mandate: Mandate::for_task("approve the action", "tester"),
             policy_version: 1,
+            device_id: None,
             created_at,
             ended_at: None,
         };
