@@ -1842,6 +1842,37 @@ async fn cmd_memory(ctx: &Ctx, command: MemoryCommand) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        MemoryCommand::Conflicts { memory_id } => {
+            let memory_id = parse_memory_id(&memory_id)?;
+            let result = ctx
+                .client
+                .memory_conflicts(MemoryConflictsParams {
+                    workspace_id: None,
+                    memory_id,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            if result.conflicts.is_empty() {
+                println!("No significant conflicts.");
+                return Ok(());
+            }
+            for conflict in &result.conflicts {
+                let memory = &conflict.memory;
+                println!(
+                    "{:.2}  [{}]  {}/{}  {}",
+                    conflict.score,
+                    memory.state.as_str(),
+                    memory.tier.as_str(),
+                    memory.kind.as_str(),
+                    memory.title
+                );
+                println!("  {}  {}", memory.id, memory.content);
+            }
+            Ok(())
+        }
         MemoryCommand::Promote { memory_id } => {
             let memory_id = parse_memory_id(&memory_id)?;
             let result = ctx

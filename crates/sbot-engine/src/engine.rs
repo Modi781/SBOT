@@ -87,6 +87,9 @@ pub struct EngineConfig {
     pub approval_ttl_r2: Duration,
     pub approval_ttl_r3: Duration,
     pub worker_model: Option<String>,
+    /// Opt-in model (role or `provider/model`) for background semantic-memory
+    /// extraction at task completion. `None` keeps the deterministic rules.
+    pub memory_extraction_model: Option<String>,
     pub autonomy: AutonomyLevel,
     pub risk_ceiling: RiskLevel,
     pub memory_budget_tokens: usize,
@@ -113,6 +116,7 @@ impl Default for EngineConfig {
             approval_ttl_r2: Duration::from_secs(30 * 60),
             approval_ttl_r3: Duration::from_secs(10 * 60),
             worker_model: None,
+            memory_extraction_model: None,
             autonomy: AutonomyLevel::L2,
             risk_ceiling: RiskLevel::R2,
             memory_budget_tokens: 6_000,
@@ -1909,14 +1913,43 @@ impl Engine {
 
         if task.memory_mode.allows_extraction() {
             let text = format!("{answer}\n{input}");
-            for candidate in self
-                .deps
-                .memory
-                .extract_candidates(&text, &task.id.to_string())
+            let source_ref = task.id.to_string();
+            let fallback = self.deps.memory.extract_candidates(&text, &source_ref);
+            match self
+                .config
+                .memory_extraction_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
             {
-                let memory = candidate.into_memory(task.workspace_id, MemoryState::Candidate);
-                if let Err(err) = self.deps.memory.remember(memory).await {
-                    tracing::debug!(error = %err, "memory candidate not persisted");
+                // The task is already `Done`; extraction is a background
+                // maintenance call and must not delay completion.
+                Some(model) => {
+                    let gateway = Arc::clone(&self.deps.gateway);
+                    let memory = Arc::clone(&self.deps.memory);
+                    let model = model.to_owned();
+                    let workspace_id = task.workspace_id;
+                    tokio::spawn(async move {
+                        crate::memory_extract::extract_with_model(
+                            gateway,
+                            memory,
+                            model,
+                            workspace_id,
+                            source_ref,
+                            text,
+                            fallback,
+                        )
+                        .await;
+                    });
+                }
+                None => {
+                    for candidate in fallback {
+                        let memory =
+                            candidate.into_memory(task.workspace_id, MemoryState::Candidate);
+                        if let Err(err) = self.deps.memory.remember(memory).await {
+                            tracing::debug!(error = %err, "memory candidate not persisted");
+                        }
+                    }
                 }
             }
         }

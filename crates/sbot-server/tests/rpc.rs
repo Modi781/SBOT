@@ -14,9 +14,9 @@ use tower::ServiceExt;
 
 use sbot_domain::{
     ActionRequest, Approval, ApprovalDecision, ApprovalId, ApprovalState, AutonomyLevel,
-    ContextPack, ContextPackId, ContextPackState, Mandate, Notification, NotificationCategory,
-    NotificationId, NotificationState, Priority, RiskLevel, Run, RunState, Task, TaskId, TaskState,
-    UndoState, Workspace, WorkspaceId,
+    ContextPack, ContextPackId, ContextPackState, Mandate, MemoryId, Notification,
+    NotificationCategory, NotificationId, NotificationState, Priority, RiskLevel, Run, RunState,
+    Task, TaskId, TaskState, UndoState, Workspace, WorkspaceId,
 };
 use sbot_engine::{
     ApprovalOutcome, CreateTaskRequest, CreatedTask, EngineApi, EngineError, InboundEvent,
@@ -1251,6 +1251,85 @@ async fn memory_episodes_search_and_chain_use_task_history() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(chain["result"]["episodes"][0]["task_id"], task_id);
     assert_eq!(chain["result"]["runs"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn memory_conflicts_returns_significant_conflicts_for_remote_readers() {
+    let harness = harness().await;
+    let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 5060)));
+    let (_, _, first) = rpc_call(
+        &harness,
+        rpc_body(
+            "memory.create",
+            json!({"title": "Deploy target", "content": "Deploy target is staging"}),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    let first_id = first["result"]["memory"]["id"].as_str().unwrap().to_owned();
+    let (_, _, second) = rpc_call(
+        &harness,
+        rpc_body(
+            "memory.create",
+            json!({"title": "Deploy target", "content": "Deploy target is production"}),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    let second_id = second["result"]["memory"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // A remote viewer with memory.read may inspect conflicts.
+    let workspace = harness
+        .store
+        .get_or_create_default_workspace()
+        .await
+        .unwrap()
+        .id;
+    let token = paired_capability_for(&harness, 5061, workspace).await;
+    let (status, _, conflicts) = rpc_call(
+        &harness,
+        rpc_body("memory.conflicts", json!({"memory_id": first_id})),
+        Some(&token),
+        Some(remote_addr(5062)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(conflicts["error"].is_null());
+    let rows = conflicts["result"]["conflicts"]
+        .as_array()
+        .expect("conflicts array");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["memory"]["id"], second_id);
+    assert!(rows[0]["score"].as_f64().unwrap() >= 0.5);
+
+    // A token bound to another workspace is denied before the handler runs.
+    let other = create_second_workspace(&harness, "Other").await;
+    let other_token = paired_capability_for(&harness, 5063, other.id).await;
+    let (_, _, denied) = rpc_call(
+        &harness,
+        rpc_body("memory.conflicts", json!({"memory_id": first_id})),
+        Some(&other_token),
+        Some(remote_addr(5064)),
+    )
+    .await;
+    assert_eq!(denied["error"]["code"], 40301);
+    assert_eq!(denied["error"]["message"], "workspace_scope_denied");
+
+    // Unknown ids report not_found instead of leaking existence.
+    let missing_id = MemoryId::new();
+    let (_, _, missing) = rpc_call(
+        &harness,
+        rpc_body("memory.conflicts", json!({"memory_id": missing_id})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(missing["error"]["code"], 40401);
 }
 
 #[tokio::test]

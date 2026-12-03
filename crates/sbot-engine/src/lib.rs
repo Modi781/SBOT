@@ -6,6 +6,7 @@ pub mod budget;
 mod context;
 pub mod credentials;
 pub mod engine;
+pub mod memory_extract;
 pub mod trace;
 
 pub use api::{

@@ -244,6 +244,7 @@ fn required_capability(method: &str) -> Option<&'static str> {
         methods::MEMORY_LIST
         | methods::MEMORY_SEARCH
         | methods::MEMORY_VERSIONS
+        | methods::MEMORY_CONFLICTS
         | methods::MEMORY_EPISODES => Some("memory.read"),
         methods::SETTINGS_GET => Some("settings.read"),
         _ => None,
@@ -1244,6 +1245,24 @@ async fn handle(
             encode(MemoryVersionsResult {
                 versions: versions.into_iter().map(memory_version).collect(),
             })
+        }
+        methods::MEMORY_CONFLICTS => {
+            let params: MemoryConflictsParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let memory = state
+                .store
+                .get_memory(params.memory_id)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "not_found"))?;
+            if memory.workspace_id != workspace_id {
+                return Err(RpcError::new(app_codes::NOT_FOUND, "not_found"));
+            }
+            let conflicts = memory_service(state)
+                .conflicts_for(params.memory_id)
+                .await
+                .map_err(memory_error)?;
+            encode(MemoryConflictsResult { conflicts })
         }
         methods::MEMORY_PROMOTE => {
             let params: MemoryPromoteParams = parse_params(request)?;

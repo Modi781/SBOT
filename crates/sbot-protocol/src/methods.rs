@@ -67,6 +67,8 @@ pub const MEMORY_DELETE: &str = "memory.delete";
 pub const MEMORY_CREATE: &str = "memory.create";
 /// List a memory's immutable version history (`memory.read`).
 pub const MEMORY_VERSIONS: &str = "memory.versions";
+/// Significant incoming conflicts for one memory (`memory.read`).
+pub const MEMORY_CONFLICTS: &str = "memory.conflicts";
 /// Local-only: explicit user-confirmed promotion to core memory.
 pub const MEMORY_PROMOTE: &str = "memory.promote";
 /// Local-only: restore a historical snapshot as a new version.

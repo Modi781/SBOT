@@ -692,6 +692,18 @@ pub struct MemoryVersionsResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryConflictsParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    pub memory_id: sbot_domain::MemoryId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryConflictsResult {
+    pub conflicts: Vec<sbot_domain::MemoryConflict>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryPromoteParams {
     pub memory_id: sbot_domain::MemoryId,
     /// Actor recorded in the version history; defaults to the local user.

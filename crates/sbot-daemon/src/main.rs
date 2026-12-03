@@ -94,6 +94,10 @@ async fn main() -> Result<()> {
         } else {
             Some(model.model.clone())
         },
+        memory_extraction_model: std::env::var("SBOT_MEMORY_EXTRACTION_MODEL")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty()),
         autonomy: AutonomyLevel::L2,
         risk_ceiling: RiskLevel::R2,
         memory_budget_tokens: 6_000,

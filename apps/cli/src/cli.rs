@@ -299,6 +299,8 @@ pub enum MemoryCommand {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+    /// Show significant incoming conflicts for a memory.
+    Conflicts { memory_id: String },
     /// Promote a memory to core (requires a source reference).
     Promote { memory_id: String },
     /// Approve or reject a candidate memory.
@@ -949,6 +951,11 @@ mod tests {
                 assert_eq!(limit, 50);
             }
             _ => panic!("expected memory versions"),
+        }
+
+        match memory_command(&["sbot", "memory", "conflicts", "mem_1"]) {
+            MemoryCommand::Conflicts { memory_id } => assert_eq!(memory_id, "mem_1"),
+            _ => panic!("expected memory conflicts"),
         }
 
         match memory_command(&["sbot", "memory", "promote", "mem_1"]) {

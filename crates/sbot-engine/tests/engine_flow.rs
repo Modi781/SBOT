@@ -179,6 +179,28 @@ async fn wait_task_state(store: &Store, task_id: TaskId, target: TaskState) -> T
     }
 }
 
+/// Extraction may be asynchronous, so poll for the candidate it persists.
+async fn wait_memory_candidate(store: &Store, workspace: WorkspaceId, needle: &str) -> Memory {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let candidates = store
+            .list_memories(workspace, Some(MemoryState::Candidate))
+            .await
+            .expect("candidates");
+        if let Some(candidate) = candidates
+            .into_iter()
+            .find(|memory| memory.content.contains(needle))
+        {
+            return candidate;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for a candidate containing {needle}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 async fn wait_notifications(
     store: &Store,
     workspace: WorkspaceId,
@@ -2508,4 +2530,78 @@ async fn repeated_model_errors_raise_an_infrastructure_alert() {
 
     gate.notify_one();
     wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_extraction_persists_model_candidates() {
+    let provider = Arc::new(MockProvider::scripted(vec![
+        vec![
+            CompletionEvent::TextDelta("done".to_owned()),
+            CompletionEvent::Done,
+        ],
+        vec![
+            CompletionEvent::TextDelta(
+                r#"[{"title":"Deploy region","content":"The deploy region is eu-west-1.","kind":"fact","confidence":0.9}]"#
+                    .to_owned(),
+            ),
+            CompletionEvent::Done,
+        ],
+    ]));
+    let harness = build_harness_with(provider, "mock", |config| {
+        config.memory_extraction_model = Some("mock/test".to_owned());
+    })
+    .await;
+
+    let created = harness
+        .engine
+        .create_task(request("Deploy", "The deploy region is eu-west-1."))
+        .await
+        .expect("create");
+    let task = wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+
+    let candidate = wait_memory_candidate(&harness.store, task.workspace_id, "eu-west-1").await;
+    assert_eq!(candidate.state, MemoryState::Candidate);
+    assert_eq!(candidate.kind, MemoryKind::Fact);
+    assert_eq!(candidate.source.as_str(), "native");
+    let expected_ref = task.id.to_string();
+    assert_eq!(candidate.source_ref.as_deref(), Some(expected_ref.as_str()));
+    assert!((candidate.confidence - 0.9).abs() < 0.01);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_extraction_falls_back_to_rule_based_on_invalid_json() {
+    let provider = Arc::new(MockProvider::scripted(vec![
+        vec![
+            CompletionEvent::TextDelta("done".to_owned()),
+            CompletionEvent::Done,
+        ],
+        vec![
+            CompletionEvent::TextDelta("not json".to_owned()),
+            CompletionEvent::Done,
+        ],
+    ]));
+    let harness = build_harness_with(provider, "mock", |config| {
+        config.memory_extraction_model = Some("mock/test".to_owned());
+    })
+    .await;
+
+    let created = harness
+        .engine
+        .create_task(request(
+            "Launch date",
+            "Remember the launch date is Friday.",
+        ))
+        .await
+        .expect("create");
+    let task = wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+
+    let candidate = wait_memory_candidate(
+        &harness.store,
+        task.workspace_id,
+        "Remember the launch date is Friday",
+    )
+    .await;
+    assert_eq!(candidate.state, MemoryState::Candidate);
+    let expected_ref = task.id.to_string();
+    assert_eq!(candidate.source_ref.as_deref(), Some(expected_ref.as_str()));
 }

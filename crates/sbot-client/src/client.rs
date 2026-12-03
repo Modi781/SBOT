@@ -541,6 +541,14 @@ impl SbotClient {
         self.call(methods::MEMORY_VERSIONS, &params).await
     }
 
+    /// `memory.conflicts` (requires `memory.read`).
+    pub async fn memory_conflicts(
+        &self,
+        params: MemoryConflictsParams,
+    ) -> Result<MemoryConflictsResult, ClientError> {
+        self.call(methods::MEMORY_CONFLICTS, &params).await
+    }
+
     /// `memory.promote` (local-only).
     pub async fn promote_memory(
         &self,

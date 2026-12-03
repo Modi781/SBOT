@@ -492,8 +492,20 @@ impl<R: MemoryRepository> MemoryService<R> {
         &self,
         candidate_id: MemoryId,
     ) -> Result<Vec<MemoryConflict>, MemoryError> {
-        let candidate = self.existing_memory(candidate_id).await?;
-        self.significant_conflicts(&candidate).await
+        self.conflicts_for(candidate_id).await
+    }
+
+    /// Read-only conflict inspection for an existing memory.
+    ///
+    /// Returns the same significant conflicts the review/promote path would
+    /// supersede or report as unresolved. Unlike promotion this never mutates
+    /// either side, so the console can show conflicts before a user decides.
+    pub async fn conflicts_for(
+        &self,
+        memory_id: MemoryId,
+    ) -> Result<Vec<MemoryConflict>, MemoryError> {
+        let memory = self.existing_memory(memory_id).await?;
+        self.significant_conflicts(&memory).await
     }
 
     /// Explicit user-confirmed promotion to core memory.
@@ -960,7 +972,12 @@ fn infer_kind(sentence: &str) -> MemoryKind {
     }
 }
 
-fn redact_secrets(text: &str) -> String {
+/// Replace content from a well-known secret marker onwards with `[REDACTED]`.
+///
+/// Used by candidate extraction to reject anything that looks like a
+/// credential. Callers compare the result with the input and skip changed text
+/// instead of persisting a partially redacted memory.
+pub fn redact_secrets(text: &str) -> String {
     let mut out = text.to_owned();
     for marker in ["sk-", "ghp_", "AKIA", "-----BEGIN", "password=", "token="] {
         if let Some(index) = out.find(marker) {
@@ -1218,5 +1235,49 @@ mod tests {
                 "User prefers vegetarian meals"
             ) < CONFLICT_THRESHOLD
         );
+    }
+
+    #[tokio::test]
+    async fn conflicts_for_reports_overlapping_memories_until_deleted() {
+        let store = Arc::new(sbot_store::Store::open_in_memory().expect("store"));
+        let workspace = store
+            .get_or_create_default_workspace()
+            .await
+            .expect("workspace")
+            .id;
+        let service = MemoryService::new(
+            Arc::new(StoreMemoryRepository::new(Arc::clone(&store))),
+            MemorySettings::default(),
+        );
+
+        let mut first = memory(workspace, MemoryTier::Semantic, "Deploy target is staging");
+        first.title = "Deploy target".to_owned();
+        let first = service.remember(first).await.expect("first memory");
+        let mut second = memory(
+            workspace,
+            MemoryTier::Semantic,
+            "Deploy target is production",
+        );
+        second.title = "Deploy target".to_owned();
+        let second = service.remember(second).await.expect("second memory");
+
+        let conflicts = service.conflicts_for(first.id).await.expect("conflicts");
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].memory.id, second.id);
+        assert!(conflicts[0].score >= CONFLICT_THRESHOLD);
+
+        // A hard delete removes the row, so it can no longer conflict.
+        service.forget(second.id).await.expect("forget");
+        assert!(
+            service
+                .conflicts_for(first.id)
+                .await
+                .expect("conflicts")
+                .is_empty()
+        );
+        assert!(matches!(
+            service.conflicts_for(second.id).await,
+            Err(MemoryError::NotFound(_))
+        ));
     }
 }

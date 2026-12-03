@@ -4113,6 +4113,15 @@ function renderMemoryCard(memory) {
     ),
   );
   actions.append(button("Versions", () => openMemoryVersions(memory), { size: "sm", variant: "ghost" }));
+  if (memory.state === "active" || memory.state === "candidate") {
+    actions.append(
+      button("Conflicts", () => openMemoryConflicts(memory), {
+        size: "sm",
+        variant: "ghost",
+        title: "Inspect active or candidate memories that conflict with this one",
+      }),
+    );
+  }
   if (memory.state === "candidate") {
     actions.append(
       memoryReviewButton(memory, true, card),
@@ -4304,6 +4313,85 @@ function openMemoryVersions(memory) {
   }
 
   load();
+}
+
+function openMemoryConflicts(memory) {
+  const dialog = openModal({
+    title: "Conflicts",
+    subtitle: memory.title || memory.id,
+    wide: true,
+    body: loadingBlock("Loading conflicts"),
+    foot: [button("Close", () => closeModal(), { variant: "quiet" })],
+  });
+  const token = dialog.token;
+
+  async function load() {
+    replaceModalBody(loadingBlock("Loading conflicts"));
+    try {
+      const result = await client.rpc("memory.conflicts", { memory_id: memory.id });
+      if (token !== modalToken) return;
+      const conflicts = Array.isArray(result?.conflicts) ? result.conflicts : [];
+      if (!conflicts.length) {
+        replaceModalBody(
+          emptyBlock("No significant conflicts", "No active memory crosses the conflict threshold."),
+        );
+        return;
+      }
+      replaceModalBody(
+        el(
+          "div",
+          {},
+          el("div", {
+            class: "small-note",
+            text: "Promotion supersedes non-core conflicts; core or pinned conflicts stay unresolved and require a user decision.",
+          }),
+          el(
+            "div",
+            { class: "version-list mt-3", role: "list" },
+            conflicts.map((conflict) => renderMemoryConflictRow(conflict)),
+          ),
+        ),
+      );
+    } catch (error) {
+      if (token !== modalToken) return;
+      const info = extractInfo(error);
+      if (info.authRequired) {
+        closeModal();
+        handleAuthLost(info);
+        return;
+      }
+      replaceModalBody(errorBlock(info, load));
+    }
+  }
+
+  load();
+}
+
+function renderMemoryConflictRow(conflict) {
+  const other = conflict?.memory || {};
+  const score = Number(conflict?.score);
+  const content = String(other.content || "");
+  const preview = content.length > 400 ? `${content.slice(0, 400)}…` : content;
+  return el(
+    "div",
+    { class: "version-row", role: "listitem" },
+    el(
+      "div",
+      { class: "version-head" },
+      el("span", { class: "version-title", text: other.title || other.id || "Unknown memory" }),
+      el("span", { class: "spacer" }),
+      badge(Number.isFinite(score) ? score.toFixed(2) : "—", "mono", "Conflict score"),
+      stateBadge(other.state),
+      badge(formatState(other.tier), "mono"),
+    ),
+    el(
+      "div",
+      { class: "version-meta" },
+      chip("id", other.id || "—"),
+      chip("kind", formatState(other.kind)),
+    ),
+    preview ? el("div", { class: "memory-content mt-2", text: preview }) : null,
+  );
 }
 
 function renderMemoryVersionRow(memory, version) {
