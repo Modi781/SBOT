@@ -1,3 +1,247 @@
-fn main() {
-    println!("sbotd placeholder");
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use clap::Parser;
+use tracing_subscriber::EnvFilter;
+
+use sbot_domain::{AutonomyLevel, RiskLevel};
+use sbot_engine::attention::AttentionConfig;
+use sbot_engine::{Engine, EngineConfig, EngineDeps};
+use sbot_memory::{MemoryPort, MemorySettings, StoreMemoryRepository, StoreMemoryService};
+use sbot_policy::PolicyEngine;
+use sbot_server::{Server, ServerConfig, TlsSettings, TunnelManager};
+use sbot_store::Store;
+use sbot_tools::ToolRegistry;
+use sbot_watchdog::WatchdogConfig;
+
+#[derive(Debug, Parser)]
+#[command(name = "sbotd", version, about = "SBOT resident agent daemon")]
+struct Args {
+    /// TOML config file (also SBOT_CONFIG).
+    #[arg(long, env = "SBOT_CONFIG")]
+    config: Option<PathBuf>,
+    /// Listen address, e.g. 127.0.0.1:8787.
+    #[arg(long)]
+    bind: Option<String>,
+    /// Data directory for SQLite, token and backups.
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+    /// Directory tools are allowed to read/write.
+    #[arg(long)]
+    workspace_root: Option<PathBuf>,
+    /// Model reference provider/model (overrides config).
+    #[arg(long)]
+    model: Option<String>,
+    /// Force the offline deterministic mock provider.
+    #[arg(long)]
+    mock: bool,
+    /// Enable TLS with a self-signed certificate (or configured cert/key).
+    #[arg(long)]
+    tls: bool,
+    /// Start a Cloudflare Quick Tunnel after binding.
+    #[arg(long)]
+    tunnel: bool,
+    /// Enable debug logging.
+    #[arg(long)]
+    verbose: bool,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+    let mut config = match &args.config {
+        Some(path) => sbot_daemon::DaemonConfig::load(path)
+            .with_context(|| format!("loading config {}", path.display()))?,
+        None => {
+            let mut config = sbot_daemon::DaemonConfig::default();
+            config.apply_env();
+            config.normalize();
+            config
+        }
+    };
+    apply_overrides(&mut config, &args);
+    init_tracing(&config, args.verbose);
+
+    let local_token = config
+        .ensure_data_dir()
+        .context("preparing data directory and local token")?;
+    let store = Arc::new(
+        Store::open(config.database_path())
+            .with_context(|| format!("opening {}", config.database_path().display()))?,
+    );
+
+    let model = if args.mock {
+        sbot_daemon::mock_bootstrap()
+    } else {
+        sbot_daemon::build_gateway(&config.model).context("building model gateway")?
+    };
+    tracing::info!(
+        model = %model.model,
+        offline_mock = model.mock,
+        "model gateway ready"
+    );
+
+    let tools = Arc::new(ToolRegistry::builtin());
+    let policy =
+        Arc::new(PolicyEngine::from_default_toml().context("loading embedded default policy")?);
+    let memory: Arc<dyn MemoryPort> = Arc::new(StoreMemoryService::new(
+        Arc::new(StoreMemoryRepository::new(store.clone())),
+        MemorySettings::default(),
+    ));
+
+    let attention = AttentionConfig {
+        budget_per_day: config.attention.interruption_budget_per_day,
+        dnd_start: config.attention.dnd_start.clone(),
+        dnd_end: config.attention.dnd_end.clone(),
+        utc_offset_minutes: chrono::Local::now().offset().local_minus_utc() / 60,
+        snooze_hours: config.attention.snooze_hours.clone(),
+    };
+
+    let engine_config = EngineConfig {
+        workspace_root: config.workspace_root.clone(),
+        concurrency: config.engine.concurrency,
+        max_steps: config.engine.max_steps,
+        run_timeout: std::time::Duration::from_secs(config.engine.run_timeout_secs),
+        approval_ttl_r2: std::time::Duration::from_secs(config.engine.approval_ttl_r2_secs),
+        approval_ttl_r3: std::time::Duration::from_secs(config.engine.approval_ttl_r3_secs),
+        worker_model: if model.mock {
+            None
+        } else {
+            Some(model.model.clone())
+        },
+        autonomy: AutonomyLevel::L2,
+        risk_ceiling: RiskLevel::R2,
+        memory_budget_tokens: 6_000,
+        undo_window: std::time::Duration::from_secs(24 * 60 * 60),
+        attention: attention.clone(),
+        watchdog: WatchdogConfig::default(),
+    };
+    let engine = Engine::new(
+        EngineDeps {
+            store: store.clone(),
+            gateway: model.gateway.clone(),
+            tools,
+            policy,
+            memory,
+        },
+        engine_config,
+    );
+    engine.start().await.context("starting engine")?;
+
+    let bind: SocketAddr = config
+        .bind
+        .parse()
+        .with_context(|| format!("invalid bind address {}", config.bind))?;
+    let tls = if config.tls.enabled || args.tls {
+        Some(TlsSettings {
+            cert_path: config.tls.cert_path.clone(),
+            key_path: config.tls.key_path.clone(),
+            self_signed: config.tls.self_signed,
+        })
+    } else {
+        None
+    };
+
+    let mut server_config = ServerConfig {
+        bind,
+        local_token,
+        allow_loopback_without_token: false,
+        workspace_root: config.workspace_root.clone(),
+        model_name: Some(model.model.clone()),
+        tls,
+        public_endpoint: None,
+        attention,
+        started_at: Instant::now(),
+    };
+
+    // Keep the manager alive for the process lifetime so the child tunnel is
+    // not dropped while the daemon runs.
+    let mut tunnel = None;
+    if args.tunnel || config.tunnel.mode.eq_ignore_ascii_case("quick") {
+        let manager = match &config.tunnel.cloudflared_path {
+            Some(path) => TunnelManager::with_cloudflared_path(bind.port(), path),
+            None => TunnelManager::new(bind.port()),
+        };
+        match manager.start_quick().await {
+            Ok(status) => {
+                server_config.public_endpoint = status.url.clone();
+                tracing::info!(
+                    url = status.url.as_deref().unwrap_or("<pending>"),
+                    "Quick Tunnel started"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Quick Tunnel unavailable; continuing locally");
+            }
+        }
+        tunnel = Some(manager);
+    } else if config.tunnel.mode.eq_ignore_ascii_case("named") {
+        tracing::warn!(
+            "Named Tunnel requires cloudflared configuration; M1 daemon only starts Quick Tunnel automatically"
+        );
+    }
+    let _tunnel = tunnel;
+
+    let scheme = if server_config.tls.is_some() {
+        "https"
+    } else {
+        "http"
+    };
+    tracing::info!(
+        url = %format!("{scheme}://{bind}"),
+        token_file = %config.local_token_path().display(),
+        workspace = %config.workspace_root.display(),
+        "sbotd ready"
+    );
+    tracing::info!("open the console or run `sbot run \"...\"` from another shell");
+
+    Server::from_config(store, engine, server_config)
+        .run()
+        .await
+        .context("server stopped")
+}
+
+fn apply_overrides(config: &mut sbot_daemon::DaemonConfig, args: &Args) {
+    if let Some(bind) = &args.bind {
+        config.bind = bind.clone();
+    }
+    if let Some(data_dir) = &args.data_dir {
+        config.data_dir = data_dir.clone();
+    }
+    if let Some(root) = &args.workspace_root {
+        config.workspace_root = root.clone();
+    }
+    if let Some(model) = &args.model {
+        config.model.default_model = model.clone();
+    }
+    if args.mock {
+        config.model.default_model = "mock/echo".to_owned();
+        config.model.mock_if_missing = true;
+    }
+    if args.tls {
+        config.tls.enabled = true;
+    }
+    config.normalize();
+}
+
+fn init_tracing(config: &sbot_daemon::DaemonConfig, verbose: bool) {
+    let level = if verbose {
+        "debug".to_owned()
+    } else {
+        config.log.level.clone()
+    };
+    let filter = EnvFilter::try_from_default_env()
+        .or_else(|_| EnvFilter::try_new(&level))
+        .unwrap_or_else(|_| EnvFilter::new("info"));
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(true);
+    if config.log.json {
+        subscriber.json().init();
+    } else {
+        subscriber.init();
+    }
 }

@@ -1,0 +1,396 @@
+//! Daemon configuration: TOML file + environment overrides.
+//!
+//! Defaults are chosen so `sbotd` starts on a fresh machine without a config
+//! file: loopback bind, `~/.sbot` data dir, current directory as workspace and
+//! the mock model unless a provider key is configured.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DaemonConfig {
+    pub bind: String,
+    pub data_dir: PathBuf,
+    pub workspace_root: PathBuf,
+    pub log: LogConfig,
+    pub tls: TlsConfig,
+    pub tunnel: TunnelConfig,
+    pub model: ModelConfig,
+    pub engine: EngineConfig,
+    pub attention: AttentionConfig,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            bind: "127.0.0.1:8787".to_owned(),
+            data_dir: default_data_dir(),
+            workspace_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            log: LogConfig::default(),
+            tls: TlsConfig::default(),
+            tunnel: TunnelConfig::default(),
+            model: ModelConfig::default(),
+            engine: EngineConfig::default(),
+            attention: AttentionConfig::default(),
+        }
+    }
+}
+
+impl DaemonConfig {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let raw = fs::read_to_string(path.as_ref()).map_err(|source| ConfigError::Io {
+            path: path.as_ref().to_path_buf(),
+            source,
+        })?;
+        let mut config: Self = toml::from_str(&raw).map_err(ConfigError::Toml)?;
+        config.apply_env();
+        config.normalize();
+        Ok(config)
+    }
+
+    pub fn from_toml(raw: &str) -> Result<Self, ConfigError> {
+        let mut config: Self = toml::from_str(raw).map_err(ConfigError::Toml)?;
+        config.apply_env();
+        config.normalize();
+        Ok(config)
+    }
+
+    pub fn apply_env(&mut self) {
+        if let Ok(value) = std::env::var("SBOT_BIND") {
+            self.bind = value;
+        }
+        if let Ok(value) = std::env::var("SBOT_DATA_DIR") {
+            self.data_dir = PathBuf::from(value);
+        }
+        if let Ok(value) = std::env::var("SBOT_WORKSPACE_ROOT") {
+            self.workspace_root = PathBuf::from(value);
+        }
+        if let Ok(value) = std::env::var("SBOT_MODEL") {
+            self.model.default_model = value;
+        }
+        if let Ok(value) = std::env::var("SBOT_TUNNEL_MODE") {
+            self.tunnel.mode = value;
+        }
+        if let Ok(value) = std::env::var("SBOT_TLS").and_then(|v| {
+            v.parse::<bool>()
+                .map_err(|_| std::env::VarError::NotPresent)
+        }) {
+            self.tls.enabled = value;
+        }
+    }
+
+    pub fn normalize(&mut self) {
+        self.data_dir = expand_tilde(&self.data_dir);
+        self.workspace_root = expand_tilde(&self.workspace_root);
+        if self.data_dir.as_os_str().is_empty() {
+            self.data_dir = default_data_dir();
+        }
+        if self.bind.trim().is_empty() {
+            self.bind = "127.0.0.1:8787".to_owned();
+        }
+        if self.engine.concurrency == 0 {
+            self.engine.concurrency = 4;
+        }
+        if self.engine.max_steps == 0 {
+            self.engine.max_steps = 24;
+        }
+    }
+
+    pub fn database_path(&self) -> PathBuf {
+        self.data_dir.join("sbot.db")
+    }
+
+    pub fn local_token_path(&self) -> PathBuf {
+        self.data_dir.join("local.token")
+    }
+
+    /// Create the data directory and load or create the local admin token.
+    pub fn ensure_data_dir(&self) -> Result<String, ConfigError> {
+        fs::create_dir_all(&self.data_dir).map_err(|source| ConfigError::Io {
+            path: self.data_dir.clone(),
+            source,
+        })?;
+        let token_path = self.local_token_path();
+        if token_path.exists() {
+            let token = fs::read_to_string(&token_path).map_err(|source| ConfigError::Io {
+                path: token_path.clone(),
+                source,
+            })?;
+            let token = token.trim().to_owned();
+            if !token.is_empty() {
+                return Ok(token);
+            }
+        }
+        let token = generate_local_token();
+        fs::write(&token_path, &token).map_err(|source| ConfigError::Io {
+            path: token_path.clone(),
+            source,
+        })?;
+        restrict_permissions(&token_path).map_err(|source| ConfigError::Io {
+            path: token_path,
+            source,
+        })?;
+        Ok(token)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LogConfig {
+    pub level: String,
+    pub json: bool,
+}
+
+impl Default for LogConfig {
+    fn default() -> Self {
+        Self {
+            level: "info".to_owned(),
+            json: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TlsConfig {
+    pub enabled: bool,
+    pub cert_path: Option<PathBuf>,
+    pub key_path: Option<PathBuf>,
+    /// Generate a self-signed certificate when no paths are configured.
+    pub self_signed: bool,
+}
+
+impl Default for TlsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            cert_path: None,
+            key_path: None,
+            self_signed: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TunnelConfig {
+    /// off | quick | named
+    pub mode: String,
+    pub cloudflared_path: Option<PathBuf>,
+    pub hostname: Option<String>,
+    pub token_env: String,
+    pub auto_start: bool,
+}
+
+impl Default for TunnelConfig {
+    fn default() -> Self {
+        Self {
+            mode: "off".to_owned(),
+            cloudflared_path: None,
+            hostname: None,
+            token_env: "CLOUDFLARED_TOKEN".to_owned(),
+            auto_start: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelConfig {
+    pub default_model: String,
+    pub config_path: Option<PathBuf>,
+    /// Use the deterministic mock provider when no API key is present.
+    pub mock_if_missing: bool,
+    pub router_model: Option<String>,
+    pub worker_model: Option<String>,
+    pub utility_model: Option<String>,
+}
+
+impl Default for ModelConfig {
+    fn default() -> Self {
+        Self {
+            default_model: "mock/echo".to_owned(),
+            config_path: None,
+            mock_if_missing: true,
+            router_model: None,
+            worker_model: None,
+            utility_model: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EngineConfig {
+    pub concurrency: usize,
+    pub max_steps: usize,
+    pub task_timeout_secs: u64,
+    pub run_timeout_secs: u64,
+    pub approval_ttl_r2_secs: u64,
+    pub approval_ttl_r3_secs: u64,
+    pub watchdog_interval_secs: u64,
+    pub workspace_root: Option<PathBuf>,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            concurrency: 4,
+            max_steps: 24,
+            task_timeout_secs: 30 * 60,
+            run_timeout_secs: 10 * 60,
+            approval_ttl_r2_secs: 30 * 60,
+            approval_ttl_r3_secs: 10 * 60,
+            watchdog_interval_secs: 60,
+            workspace_root: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AttentionConfig {
+    pub interruption_budget_per_day: usize,
+    pub dnd_start: Option<String>,
+    pub dnd_end: Option<String>,
+    pub snooze_hours: Vec<u64>,
+}
+
+impl Default for AttentionConfig {
+    fn default() -> Self {
+        Self {
+            interruption_budget_per_day: 5,
+            dnd_start: None,
+            dnd_end: None,
+            snooze_hours: vec![1, 12, 24],
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("config io error at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("invalid config: {0}")]
+    Toml(#[from] toml::de::Error),
+}
+
+pub fn default_data_dir() -> PathBuf {
+    if let Ok(value) = std::env::var("SBOT_DATA_DIR") {
+        return PathBuf::from(value);
+    }
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".to_owned());
+    PathBuf::from(home).join(".sbot")
+}
+
+pub fn expand_tilde(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if raw == "~" {
+        return default_home();
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return default_home().join(rest);
+    }
+    path.to_path_buf()
+}
+
+fn default_home() -> PathBuf {
+    PathBuf::from(
+        std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_else(|_| ".".to_owned()),
+    )
+}
+
+fn generate_local_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::Rng::fill(&mut rand::rng(), &mut bytes);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+#[cfg(unix)]
+fn restrict_permissions(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = fs::metadata(path)?.permissions();
+    permissions.set_mode(0o600);
+    fs::set_permissions(path, permissions)
+}
+
+#[cfg(not(unix))]
+fn restrict_permissions(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_runnable() {
+        let config = DaemonConfig::default();
+        assert_eq!(config.bind, "127.0.0.1:8787");
+        assert_eq!(config.engine.concurrency, 4);
+        assert_eq!(config.attention.interruption_budget_per_day, 5);
+        assert!(config.model.default_model.contains('/'));
+    }
+
+    #[test]
+    fn toml_overrides_and_normalizes() {
+        let config = DaemonConfig::from_toml(
+            r#"
+            bind = "0.0.0.0:9000"
+            [engine]
+            concurrency = 8
+            max_steps = 12
+            [tunnel]
+            mode = "quick"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.bind, "0.0.0.0:9000");
+        assert_eq!(config.engine.concurrency, 8);
+        assert_eq!(config.engine.max_steps, 12);
+        assert_eq!(config.tunnel.mode, "quick");
+    }
+
+    #[test]
+    fn tilde_expands() {
+        let home = default_home();
+        assert_eq!(expand_tilde(Path::new("~/x")), home.join("x"));
+        assert_eq!(expand_tilde(Path::new("~")), home);
+    }
+
+    #[test]
+    fn creates_data_dir_and_persists_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = DaemonConfig {
+            data_dir: dir.path().join("data"),
+            ..Default::default()
+        };
+        let first = config.ensure_data_dir().unwrap();
+        let second = config.ensure_data_dir().unwrap();
+        assert_eq!(first, second);
+        assert!(config.local_token_path().exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(config.local_token_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+}
