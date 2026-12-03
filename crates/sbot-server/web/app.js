@@ -19,6 +19,7 @@ import {
   formatTimestamp,
   groupNotifications,
   groupReportCitations,
+  isTerminalTaskState,
   memoryVersionSummary,
   mergeTaskEvents,
   normalizeCategory,
