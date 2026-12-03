@@ -5,9 +5,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use sbot_domain::{
-    Approval, ApprovalDecision, ApprovalDelegation, Artifact, AutonomyLevel, ContextPack,
-    ContextPackId, ContextSource, DelegationId, DelegationScope, EventEnvelope, MemberRole,
-    Notification, Receipt, RiskLevel, Run, RunState, Task, TaskState, WorkspaceId, WorkspaceMember,
+    Approval, ApprovalDecision, ApprovalDelegation, Artifact, AutonomyLevel, ChannelKind,
+    ContextPack, ContextPackId, ContextSource, DelegationId, DelegationScope, EventEnvelope,
+    MemberRole, Memory, Notification, Receipt, RiskLevel, Run, RunState, Task, TaskState, Thread,
+    Trigger, Workspace, WorkspaceId, WorkspaceMember,
 };
 
 fn default_limit() -> usize {
@@ -20,6 +21,108 @@ pub struct WorkspaceListParams {}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceListResult {
     pub workspaces: Vec<sbot_domain::Workspace>,
+}
+
+/// Parameters for the local-only `workspace.purge` method.
+///
+/// `confirm_name` must exactly match the workspace name (case-sensitive). The
+/// workspace id alone is too easy to copy from a log or another client.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspacePurgeParams {
+    pub workspace_id: WorkspaceId,
+    pub confirm_name: String,
+}
+
+/// Counts of rows removed by `workspace.purge`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspacePurgeReport {
+    pub workspace_id: WorkspaceId,
+    pub name: String,
+    pub tasks: u64,
+    pub runs: u64,
+    pub approvals: u64,
+    pub artifacts: u64,
+    pub receipts: u64,
+    pub memories: u64,
+    pub context_packs: u64,
+    pub channels: u64,
+    pub devices: u64,
+    pub events: u64,
+    pub audit_entries: u64,
+    /// Fresh replacement workspace when the purged one was the last.
+    pub new_default_workspace: Option<WorkspaceId>,
+}
+
+/// Parameters for the local-only `workspace.export` method.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceExportParams {
+    pub workspace_id: WorkspaceId,
+    /// Destination file path. Its parent directory must already exist.
+    pub path: String,
+}
+
+/// Channel metadata included in a workspace manifest.
+///
+/// Deliberately excludes `config`, which may contain webhook secrets, SMTP
+/// passwords or API tokens.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceExportChannel {
+    pub id: sbot_domain::ChannelId,
+    pub kind: ChannelKind,
+    pub enabled: bool,
+    pub read_position: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Row counts for a workspace export manifest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceExportCounts {
+    pub tasks: u64,
+    pub runs: u64,
+    pub approvals: u64,
+    pub artifacts: u64,
+    pub receipts: u64,
+    pub memories: u64,
+    pub context_packs: u64,
+    pub channels: u64,
+    pub threads: u64,
+    pub triggers: u64,
+}
+
+/// Portable JSON manifest written by `workspace.export`.
+///
+/// This is an inspection and partial-migration artifact, not a restorable
+/// backup. It intentionally omits raw events, audit entries, channel
+/// configuration/secrets and memory vectors. The authoritative whole-database
+/// migration path remains `sbotd --backup-to` / `sbotd --restore-from`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceExportManifest {
+    pub format_version: u32,
+    pub exported_at: DateTime<Utc>,
+    pub workspace: Workspace,
+    /// The same value as `workspace.settings`, duplicated for convenience.
+    pub settings: Value,
+    pub channels: Vec<WorkspaceExportChannel>,
+    pub tasks: Vec<Task>,
+    pub runs: Vec<Run>,
+    pub approvals: Vec<Approval>,
+    pub artifacts: Vec<Artifact>,
+    pub receipts: Vec<Receipt>,
+    pub memories: Vec<Memory>,
+    pub context_packs: Vec<ContextPack>,
+    pub threads: Vec<Thread>,
+    pub triggers: Vec<Trigger>,
+    pub counts: WorkspaceExportCounts,
+    pub migration_note: String,
+}
+
+/// Result of `workspace.export`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceExportResult {
+    pub path: String,
+    pub bytes: u64,
+    pub generated_at: DateTime<Utc>,
+    pub counts: WorkspaceExportCounts,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2171,6 +2274,67 @@ mod tests {
         let decoded: TaskPurgeReport =
             serde_json::from_str(&serde_json::to_string(&report).unwrap()).unwrap();
         assert_eq!(decoded, report);
+    }
+
+    #[test]
+    fn workspace_purge_and_export_round_trip() {
+        let id = "ws_01J8Z9V6R6A0M2N4P6Q8S0T2V0";
+        let params: WorkspacePurgeParams = serde_json::from_str(&format!(
+            r#"{{"workspace_id": "{id}", "confirm_name": "Personal"}}"#
+        ))
+        .unwrap();
+        assert_eq!(params.workspace_id.to_string(), id);
+        assert_eq!(params.confirm_name, "Personal");
+
+        let report = WorkspacePurgeReport {
+            workspace_id: params.workspace_id,
+            name: params.confirm_name.clone(),
+            tasks: 1,
+            runs: 2,
+            approvals: 3,
+            artifacts: 4,
+            receipts: 5,
+            memories: 6,
+            context_packs: 7,
+            channels: 8,
+            devices: 9,
+            events: 10,
+            audit_entries: 11,
+            new_default_workspace: None,
+        };
+        let decoded: WorkspacePurgeReport =
+            serde_json::from_str(&serde_json::to_string(&report).unwrap()).unwrap();
+        assert_eq!(decoded, report);
+
+        let export: WorkspaceExportParams = serde_json::from_str(&format!(
+            r#"{{"workspace_id": "{id}", "path": "/tmp/ws.json"}}"#
+        ))
+        .unwrap();
+        assert_eq!(export.path, "/tmp/ws.json");
+
+        let counts = WorkspaceExportCounts {
+            tasks: 1,
+            runs: 2,
+            approvals: 3,
+            artifacts: 4,
+            receipts: 5,
+            memories: 6,
+            context_packs: 7,
+            channels: 8,
+            threads: 9,
+            triggers: 10,
+        };
+        let result = WorkspaceExportResult {
+            path: export.path,
+            bytes: 4096,
+            generated_at: Utc::now(),
+            counts,
+        };
+        let decoded: WorkspaceExportResult =
+            serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap();
+        assert_eq!(decoded.counts, counts);
+        assert_eq!(decoded.path, "/tmp/ws.json");
+        assert_eq!(decoded.bytes, 4096);
     }
 
     #[test]

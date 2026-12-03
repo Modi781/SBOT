@@ -156,6 +156,45 @@ async fn rpc_handler(State(state): State<RpcState>, headers: HeaderMap, body: By
                 "notifications": 6,
             }),
         ),
+        "workspace.export" => json_response(
+            id,
+            json!({
+                "path": "/tmp/ws.json",
+                "bytes": 2048,
+                "generated_at": "2026-12-04T00:00:00Z",
+                "counts": {
+                    "tasks": 1,
+                    "runs": 2,
+                    "approvals": 3,
+                    "artifacts": 4,
+                    "receipts": 5,
+                    "memories": 6,
+                    "context_packs": 7,
+                    "channels": 8,
+                    "threads": 9,
+                    "triggers": 10,
+                },
+            }),
+        ),
+        "workspace.purge" => json_response(
+            id,
+            json!({
+                "workspace_id": "ws_01J8Z9V6R6A0M2N4P6Q8S0T2V0",
+                "name": "Personal",
+                "tasks": 1,
+                "runs": 2,
+                "approvals": 3,
+                "artifacts": 4,
+                "receipts": 5,
+                "memories": 6,
+                "context_packs": 7,
+                "channels": 8,
+                "devices": 9,
+                "events": 10,
+                "audit_entries": 11,
+                "new_default_workspace": null,
+            }),
+        ),
         "test.fail" => error_response(
             id,
             40301,
@@ -342,6 +381,48 @@ async fn privacy_status_and_task_purge_parse_typed_results() {
     assert_eq!(requests[1].body["method"], "task.purge");
     assert_eq!(requests[1].body["params"]["task_id"], id);
     assert_eq!(requests[1].body["params"]["confirm"], true);
+}
+
+#[tokio::test]
+async fn workspace_export_and_purge_parse_typed_results() {
+    let state = RpcState::default();
+    let base_url = spawn_rpc_server(state.clone()).await;
+    let client = client_for(base_url);
+    let workspace_id: sbot_domain::WorkspaceId = "ws_01J8Z9V6R6A0M2N4P6Q8S0T2V0".parse().unwrap();
+
+    let export = client
+        .export_workspace(sbot_protocol::params::WorkspaceExportParams {
+            workspace_id,
+            path: "/tmp/ws.json".to_owned(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(export.path, "/tmp/ws.json");
+    assert_eq!(export.bytes, 2048);
+    assert_eq!(export.counts.tasks, 1);
+    assert_eq!(export.counts.triggers, 10);
+
+    let report = client
+        .purge_workspace(sbot_protocol::params::WorkspacePurgeParams {
+            workspace_id,
+            confirm_name: "Personal".to_owned(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.workspace_id, workspace_id);
+    assert_eq!(report.name, "Personal");
+    assert_eq!(report.audit_entries, 11);
+    assert_eq!(report.new_default_workspace, None);
+
+    let requests = state.requests.lock().unwrap();
+    assert_eq!(requests[0].body["method"], "workspace.export");
+    assert_eq!(
+        requests[0].body["params"]["workspace_id"],
+        workspace_id.to_string()
+    );
+    assert_eq!(requests[0].body["params"]["path"], "/tmp/ws.json");
+    assert_eq!(requests[1].body["method"], "workspace.purge");
+    assert_eq!(requests[1].body["params"]["confirm_name"], "Personal");
 }
 
 #[tokio::test]

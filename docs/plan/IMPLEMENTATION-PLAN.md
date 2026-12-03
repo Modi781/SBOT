@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.35 |
+| 版本 | v0.36 |
 | 日期 | 2026-12-04 |
-| 状态 | 实施中（本轮新增 48+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收/离线命令队列/性能门禁/混沌门禁/属性与覆盖率门禁/M2 健康中心/成本控制台；剩余见快照） |
+| 状态 | 实施中（本轮新增 49+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收/离线命令队列/性能门禁/混沌门禁/属性与覆盖率门禁/M2 健康中心/成本控制台/工作区导出与清除；剩余见快照） |
 | 基线 | [PRD v0.7](../product/PRD.md) · [技术架构 v0.6](../tech/ARCHITECTURE.md) · [记忆 v0.7](../tech/MEMORY.md) · [UI 架构 v0.2](../tech/UI-ARCHITECTURE.md) · [路线图 v0.6](ROADMAP.md) · [模型 Provider 规划 v0.1](../product/MODEL-PROVIDERS.md) · `design/preview` 44 张原型板 |
 | 用法 | 按依赖顺序推进；`[ ]` 即工作项，完成后勾选；不含时间估算，以验收门槛而非日期驱动 |
 
@@ -49,7 +49,8 @@
 - 混沌门禁：`df6584f` core-crash 恢复、设备离线/心跳恢复、模型 429 重试、模型 hang/run timeout、重复 inbound、真实 SQLite 锁与 `max_page_count` 磁盘满、事件 seq 有序无重测试；`docs/tech/CHAOS.md` 给出故障→测试矩阵（ADR-0042）。
 - 测试金字塔：`dc70511` 状态机/幂等/协议 proptest、覆盖率脚本与 CI job；关键路径实测 88.80% lines（domain 96.28/store 90.13/policy 97.22/model 84.88/protocol 95.17/engine 88.14），并修复 `ChannelKind::GitHub` 的 `github` vs `git_hub` wire 不一致（ADR-0043）。
 - M2 健康中心：`f138fdb` `health.status`（server/providers/channels/devices/watchdog/metrics/storage/pairing）与 `health.test`（真实模型 completion、通道配置、设备心跳、隧道、存储完整性，均 5s 有界、无秘密/完整错误体）；独立 `#/health` 控制台与 `openDiagnosis` 复用；协议自持 wire 类型，`sbot-protocol` 不依赖 engine；daemon 注入 `database_path`（ADR-0044）。
-- M2 成本控制台：本提交新增 task/workspace/model/tool/day 维度、UTC 日/月预算阈值与告警横幅、`cost.budget.get/set`、`cost.export`（CSV/JSON 本地产物、0600、审计）、Settings Cost 卡与五维表；项目维度留待 M2-G（ADR-0045）。
+- M2 成本控制台：`1c01b52` task/workspace/model/tool/day 维度、UTC 日/月预算阈值与告警横幅、`cost.budget.get/set`、`cost.export`（CSV/JSON 本地产物、0600、审计）、Settings Cost 卡与五维表；项目维度留待 M2-G（ADR-0045）。
+- M2 迁移/清除：本提交新增 `workspace.export` 可移植 JSON 清单（任务/run/审批/交付物/回执/记忆/上下文包/线程/触发器/信道非秘密字段，不含事件/审计/向量）与 `workspace.purge` 彻底清除（终态校验、事件触发器事务内重建、显式清理 context packs/audit/anchors、最后工作区自动重建 Default）；CLI/Web Danger Zone/隐私矩阵同步；整库迁移仍以 `sbotd --backup-to/--restore-from` 为准（ADR-0046）。
 - 运维：`03b33a8` 安装/服务/签名模板 + 安全 CI。
 
 **已落地（已勾选）**
@@ -537,7 +538,7 @@ S0 决策冻结
 
 - [x] **M2-M1 健康中心**：信道/设备/Provider 状态、连接测试、错误诊断。实现：`health.status` 聚合 server（uptime/TLS/tunnel/model）、`EngineApi::model_roles`、channels（仅 id/kind/显示名/enabled，绝不序列化 config）、devices（total/online/offline/stale/revoked + ≤50 行）、watchdog、metrics（计数器+时延直方图）、storage（`quick_check`/`foreign_key_check` + 注入的 `database_path` 大小）、pairing；`health.test` 支持 `model`（worker/default 真实 completion，`max_tokens=8`，5s 超时，错误脱敏截断）、`channel:<id>`（配置探测，不发消息）、`device:<id>`（状态/心跳年龄/能力）、`tunnel`、`storage`；model 探针需 task.write+controller，其余 task.read；独立 `#/health` 路由展示卡片、Probe 按钮、延迟/detail 与 watchdog 告警诊断入口；协议自持 `Health*` wire 类型、server 单向映射 engine 类型，`sbot-protocol` 保持只依赖 domain，见 [ADR-0044](../adr/0044-health-center.md)。
 - [x] **M2-M2 成本控制台**：任务/项目/工作区/模型维度；预算、告警、导出。实现：`Store::cost_since/cost_totals/cost_by_task/cost_by_day` 通过 `json_each(receipts.actions_json)` + `julianday` 聚合且严格按工作区隔离；`cost.summary` 增加 by_task/by_workspace/by_day（最近 30 天 UTC 补零）与 `budget` 状态；`cost.budget.get/set`（workspace settings `budget`，预算>0、告警 1..100，本地+controller，审计 `cost_budget_updated`）；`cost.export` 写 CSV 平表/JSON（父目录必须存在、原子写、0600、CSV 注入防护、审计 `cost_exported`）；Settings Cost 卡显示今日/本月百分比与超阈值横幅、五维 tab、预算编辑与导出；项目维度待 M2-G，见 [ADR-0045](../adr/0045-cost-console.md)。
-- [ ] **M2-M3 备份/恢复与数据导出**：工作区迁移、删除、彻底清除。
+- [x] **M2-M3 备份/恢复与数据导出**：工作区迁移、删除、彻底清除。实现：`workspace.export` 生成本地 0600 JSON 清单（format_version/workspace/settings/channels 非秘密字段/tasks/runs/approvals/artifacts/receipts/memories/context packs/threads/triggers/counts；不含事件、审计、向量），`workspace.purge` 本地+controller 精确名称确认后单事务清除（拒绝非终态任务；事务内 drop/recreate 事件删除触发器；显式删 context_packs/audit_log/audit_anchors；workspace 级联其余表；最后一个工作区删除后自动创建空 Default 并写 WorkspaceCreated），成功审计写入存活工作区；CLI `workspace export/purge` 与 Settings“Workspace data”导出/Danger Zone 接线；整库迁移继续以 `sbotd --backup-to/--restore-from`（含 pre-restore 副本）为准，见 [ADR-0046](../adr/0046-workspace-purge-and-export.md)。
 - [ ] **M2-M4 运维 UI**：原型 31；健康、成本、预算、Provider、导出、诊断。
 
 ### 4.14 M2-N 模板、引导与多语言
@@ -753,3 +754,4 @@ S0 决策冻结
 | v0.33 | 2026-12-04 | 测试金字塔：状态机/幂等/协议 proptest、关键路径覆盖率门禁（实测 88.80% lines/81.60% functions）与 CI coverage job；修复 `ChannelKind::GitHub` wire 分歧（ADR-0043）；全量 workspace 64 个 test result 绿；勾选项 90、未勾选 234，剩余集中在 H4/H12、O6/O7（流程/外部指标）、D5/L/P、N1/N3、全部 M2/M3 |
 | v0.34 | 2026-12-04 | 启动 M2：健康中心 `health.status`/`health.test` + `#/health` 控制台（状态聚合、模型/通道/设备/隧道/存储探针、诊断复用，ADR-0044）；协议保持不依赖 engine，daemon 注入数据库路径；全量 workspace 64 个 test result 绿、Web logic 53 测试；勾选项 91、未勾选 233，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与其余 M2/M3 |
 | v0.35 | 2026-12-04 | M2 成本控制台：task/workspace/model/tool/day 维度、UTC 日/月预算与告警横幅、`cost.budget.get/set`、CSV/JSON 导出与审计、Settings Cost 卡（ADR-0045）；全量 workspace 64 个 test result 绿、Web logic 55 测试；勾选项 92、未勾选 232，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-M3/M4 及其余 M2/M3 |
+| v0.36 | 2026-12-04 | M2 工作区导出/清除：可移植 JSON 清单（无事件/审计/向量/秘密）、精确名称确认的彻底清除（触发器事务内重建、最后工作区自动重建）、CLI/Web Danger Zone、隐私矩阵更新（ADR-0046）；全量 workspace 64 个 test result 绿、Web logic 58 测试；勾选项 93、未勾选 231，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-M4 及其余 M2/M3 |

@@ -42,6 +42,9 @@ import {
   taskActions,
   truncate,
   withoutOfflineCommand,
+  workspaceExportSummary,
+  workspacePurgeReady,
+  workspacePurgeSummary,
 } from "./logic.mjs";
 
 const TOKEN_KEY = "sbot.session.token";
@@ -161,6 +164,13 @@ let state = {
 
   settings: null,
   settingsErrors: {},
+  workspaceExportPath: "",
+  workspaceExportResult: null,
+  workspaceExportError: null,
+  purgeNameDraft: "",
+  purgeChecked: false,
+  purgeResult: null,
+  purgeError: null,
   policy: null,
   costs: null,
   costDimension: "task",
@@ -5936,6 +5946,235 @@ async function finishWelcome(btn) {
 
 /* ------------------------------------------------------------- settings */
 
+function renderWorkspaceDataSection() {
+  const section = el("section", { class: "settings-section" });
+  section.append(el("h2", { class: "settings-title", text: "Workspace data" }));
+  section.append(
+    el("div", {
+      class: "small-note",
+      text: "Export a portable JSON manifest for inspection or partial migration, or permanently delete this workspace and everything in it. Both actions are local-only.",
+    }),
+  );
+  const workspace = state.workspaces.find((item) => item.id === state.workspaceId) || null;
+  const workspaceName = workspace?.name || "";
+
+  const exportCard = el("div", { class: "card mt-2" });
+  exportCard.append(
+    el(
+      "div",
+      { class: "row gap" },
+      el("h3", { class: "settings-subtitle", text: "Export manifest" }),
+      el("span", { class: "spacer" }),
+      localOnlyTag(),
+    ),
+  );
+  exportCard.append(
+    el("div", {
+      class: "small-note",
+      text: "Includes the workspace record and settings, channels without configuration/secrets, up to 5000 tasks with runs, approvals, artifacts, receipts, memories without vectors, context packs, threads and triggers. Raw events, audit entries and channel secrets are excluded.",
+    }),
+  );
+  exportCard.append(
+    el("div", {
+      class: "small-note mt-1",
+      text: "This is not a restorable backup. For a full local migration use `sbotd --backup-to` and `sbotd --restore-from`.",
+    }),
+  );
+  const exportPath = inputField({
+    value: state.workspaceExportPath || "",
+    placeholder: "/home/you/sbot-workspace.json",
+    ariaLabel: "Workspace export path",
+    onInput: (event) => {
+      state.workspaceExportPath = event.currentTarget.value;
+    },
+  });
+  const exportMessage = el("div", { class: "small-note", role: "status" });
+  if (state.workspaceExportResult) {
+    exportMessage.textContent = workspaceExportSummary(state.workspaceExportResult);
+  } else if (state.workspaceExportError) {
+    exportMessage.textContent = state.workspaceExportError;
+    exportMessage.classList.add("field-error");
+  }
+  const exportSubmit = button("Export manifest", null, {
+    type: "submit",
+    variant: "primary",
+    size: "sm",
+  });
+  const exportForm = el(
+    "form",
+    { class: "form-grid mt-2", novalidate: true },
+    field("Path", exportPath, "The parent directory must already exist."),
+    el("div", { class: "form-actions span-all" }, exportSubmit, exportMessage),
+  );
+  exportForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (exportSubmit.disabled) return;
+    exportMessage.className = "small-note";
+    exportMessage.textContent = "";
+    state.workspaceExportError = null;
+    const path = String(exportPath.value || "").trim();
+    if (!path) {
+      exportMessage.textContent = "Enter a destination path.";
+      exportMessage.classList.add("field-error");
+      return;
+    }
+    setBusy(exportSubmit, true);
+    try {
+      const result = await client.rpc("workspace.export", {
+        workspace_id: state.workspaceId,
+        path,
+      });
+      state.workspaceExportResult = result || null;
+      state.workspaceExportError = null;
+      state.workspaceExportPath = result?.path || path;
+      state.actionNotice = `Workspace manifest written to ${result?.path || path}.`;
+      scheduleRender();
+    } catch (error) {
+      const info = extractInfo(error);
+      if (info.authRequired) {
+        handleAuthLost(info);
+        return;
+      }
+      state.workspaceExportError = info.localOnly
+        ? "Workspace export is available only from the local desktop console."
+        : info.message || "Could not write the workspace manifest.";
+      state.workspaceExportResult = null;
+      scheduleRender();
+    } finally {
+      setBusy(exportSubmit, false);
+    }
+  });
+  exportCard.append(exportForm);
+  section.append(exportCard);
+
+  const dangerCard = el("div", { class: "card mt-3" });
+  dangerCard.append(el("h3", { class: "settings-subtitle", text: "Danger zone" }));
+  dangerCard.append(
+    el("div", {
+      class: "demo-warning",
+      role: "alert",
+      text: `Purge workspace "${workspaceName || state.workspaceId || "?"}" permanently deletes its tasks, runs, approvals, artifacts, receipts, memories, context packs, channels, devices, settings, events and audit entries. Other workspaces are not affected. If this is the last workspace, a new empty default workspace is created.`,
+    }),
+  );
+  dangerCard.append(
+    el("div", {
+      class: "small-note mt-2",
+      text: "Running or paused tasks block the purge; stop every task first. The purge itself cannot be undone.",
+    }),
+  );
+  const nameConfirm = inputField({
+    value: state.purgeNameDraft || "",
+    placeholder: workspaceName || "workspace name",
+    ariaLabel: "Type the workspace name to confirm purge",
+    autocomplete: "off",
+    onInput: (event) => {
+      state.purgeNameDraft = event.currentTarget.value;
+      updatePurgeButton();
+    },
+  });
+  const checkbox = el("input", {
+    type: "checkbox",
+    checked: state.purgeChecked,
+    onChange: (event) => {
+      state.purgeChecked = event.currentTarget.checked;
+      updatePurgeButton();
+    },
+  });
+  const checkboxLabel = el(
+    "label",
+    { class: "checkbox mt-2" },
+    checkbox,
+    el("span", {
+      text: "I understand this permanently deletes this workspace's local data and audit entries.",
+    }),
+  );
+  const purgeMessage = el("div", { class: "small-note mt-2", role: "status" });
+  if (state.purgeResult) {
+    purgeMessage.textContent = workspacePurgeSummary(state.purgeResult);
+  } else if (state.purgeError) {
+    purgeMessage.textContent = state.purgeError;
+    purgeMessage.classList.add("field-error");
+  }
+  const purgeButton = button(
+    "Purge workspace",
+    async () => {
+      if (
+        !workspacePurgeReady(workspaceName, nameConfirm.value, checkbox.checked) ||
+        !state.workspaceId
+      ) {
+        return;
+      }
+      purgeMessage.className = "small-note mt-2";
+      purgeMessage.textContent = "";
+      state.purgeError = null;
+      setBusy(purgeButton, true);
+      try {
+        const result = await client.rpc("workspace.purge", {
+          workspace_id: state.workspaceId,
+          confirm_name: nameConfirm.value,
+        });
+        state.purgeResult = result || null;
+        state.purgeError = null;
+        state.purgeNameDraft = "";
+        state.purgeChecked = false;
+        state.workspaceExportPath = "";
+        state.workspaceExportResult = null;
+        state.workspaceExportError = null;
+        try {
+          const listed = await client.rpc("workspace.list", {});
+          state.workspaces = Array.isArray(listed?.workspaces) ? listed.workspaces : [];
+          state.workspaceId =
+            result?.new_default_workspace || state.workspaces[0]?.id || null;
+        } catch (error) {
+          const info = extractInfo(error);
+          if (info.authRequired) {
+            handleAuthLost(info);
+            return;
+          }
+        }
+        setNotice(`Workspace ${result?.name || ""} purged.`);
+        await loadRoute({ quiet: true });
+      } catch (error) {
+        const info = extractInfo(error);
+        if (info.authRequired) {
+          handleAuthLost(info);
+          return;
+        }
+        state.purgeError = info.localOnly
+          ? "Workspace purge is available only from the local desktop console."
+          : info.message || "Could not purge the workspace.";
+        scheduleRender();
+      } finally {
+        setBusy(purgeButton, false);
+      }
+    },
+    { variant: "danger", size: "sm", disabled: true },
+  );
+  function updatePurgeButton() {
+    purgeButton.disabled = !workspacePurgeReady(
+      workspaceName,
+      nameConfirm.value,
+      checkbox.checked,
+    );
+  }
+  updatePurgeButton();
+  dangerCard.append(
+    el(
+      "div",
+      { class: "form-grid mt-2" },
+      field(
+        "Type the workspace name",
+        nameConfirm,
+        "Must match exactly, including capitalization.",
+      ),
+      checkboxLabel,
+      el("div", { class: "form-actions span-all" }, purgeButton, purgeMessage),
+    ),
+  );
+  section.append(dangerCard);
+  return section;
+}
+
 function renderSettingsScreen() {
   const nodes = [
     screenHead("System", "Settings", "Local cockpit configuration, policy, cost and health.", []),
@@ -6130,6 +6369,7 @@ function renderSettingsScreen() {
   nodes.push(renderDiagnosticsExportCard());
   nodes.push(renderMetricsCard());
   nodes.push(renderSettingsEditor());
+  nodes.push(renderWorkspaceDataSection());
   return nodes;
 }
 

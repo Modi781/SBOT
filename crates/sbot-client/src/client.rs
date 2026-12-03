@@ -225,6 +225,22 @@ impl SbotClient {
         self.call(methods::WORKSPACE_LIST, &empty_params()).await
     }
 
+    /// `workspace.export` (local-only).
+    pub async fn export_workspace(
+        &self,
+        params: WorkspaceExportParams,
+    ) -> Result<WorkspaceExportResult, ClientError> {
+        self.call(methods::WORKSPACE_EXPORT, &params).await
+    }
+
+    /// `workspace.purge` (local-only, exact workspace-name confirmation).
+    pub async fn purge_workspace(
+        &self,
+        params: WorkspacePurgeParams,
+    ) -> Result<WorkspacePurgeReport, ClientError> {
+        self.call(methods::WORKSPACE_PURGE, &params).await
+    }
+
     /// `task.create`. Adds a ULID idempotency key when the params omit one.
     pub async fn create_task(
         &self,

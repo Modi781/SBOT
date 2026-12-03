@@ -2,6 +2,10 @@
 
 pub const WORKSPACE_LIST: &str = "workspace.list";
 pub const WORKSPACE_GET: &str = "workspace.get";
+/// Local-only: write a portable JSON manifest of one workspace.
+pub const WORKSPACE_EXPORT: &str = "workspace.export";
+/// Local-only: permanently delete one workspace and all of its data.
+pub const WORKSPACE_PURGE: &str = "workspace.purge";
 
 pub const TASK_CREATE: &str = "task.create";
 pub const TASK_SEND: &str = "task.send";

@@ -3455,6 +3455,270 @@ async fn purge_task_rejects_missing_and_non_terminal_tasks() {
 }
 
 #[tokio::test]
+async fn purge_workspace_deletes_all_owned_rows_and_keeps_other_workspaces() {
+    let store = Store::open_in_memory().unwrap();
+    let (target, target_channel, target_thread) = seed(&store).await;
+
+    let task = Task {
+        thread_id: Some(target_thread.id),
+        ..terminal_task(target.id)
+    };
+    let task_id = task.id;
+    let (task, task_run) = store
+        .create_task_with_run(task, run(task_id))
+        .await
+        .unwrap();
+    let _approval = store
+        .create_approval(approval(target.id, task.id, task_run.id))
+        .await
+        .unwrap();
+    let _artifact = store
+        .create_artifact(Artifact {
+            id: sbot_domain::ArtifactId::new(),
+            task_id: task.id,
+            kind: "report".to_owned(),
+            uri: "file:///tmp/workspace-report.md".to_owned(),
+            metadata: json!({"bytes": 2}),
+            created_at: now_ms(),
+        })
+        .await
+        .unwrap();
+    let _receipt = store
+        .upsert_receipt(Receipt {
+            id: sbot_domain::ReceiptId::new(),
+            workspace_id: target.id,
+            task_id: task.id,
+            actions: Vec::new(),
+            state: UndoState::NotReversible,
+            undo_expires_at: None,
+            undone_at: None,
+            created_at: now_ms(),
+        })
+        .await
+        .unwrap();
+    let _memory = store
+        .insert_memory(memory(
+            target.id,
+            "Workspace fact",
+            "must be deleted",
+            MemoryState::Active,
+            MemoryTier::Semantic,
+        ))
+        .await
+        .unwrap();
+    let pack = store
+        .create_context_pack(context_pack(target.id, "Workspace pack"))
+        .await
+        .unwrap();
+    let device = Device {
+        id: sbot_domain::DeviceId::new(),
+        workspace_id: target.id,
+        name: "phone".to_owned(),
+        platform: "android".to_owned(),
+        public_key: "pk".to_owned(),
+        capabilities: vec!["notify".to_owned()],
+        status: DeviceStatus::Offline,
+        last_seen_at: None,
+    };
+    store.register_device(device).await.unwrap();
+    let _notice = store
+        .create_notification(notification(
+            target.id,
+            "alice",
+            NotificationCategory::Completed,
+        ))
+        .await
+        .unwrap();
+
+    // Keep one retained audit row and one retention anchor.
+    store
+        .append_audit(
+            target.id,
+            "local",
+            "seed",
+            "workspace",
+            json!({"note": "old"}),
+        )
+        .await
+        .unwrap();
+    let pruned = store
+        .prune_audit_before(target.id, now_ms() + Duration::days(1))
+        .await
+        .unwrap();
+    assert_eq!(pruned.entries_pruned, 1);
+    assert!(store.audit_anchor(target.id).await.unwrap().is_some());
+    let _audit = store
+        .append_audit(
+            target.id,
+            "local",
+            "settings.update",
+            "workspace",
+            json!({"note": "kept until purge"}),
+        )
+        .await
+        .unwrap();
+    let target_events = store.latest_seq(target.id).await.unwrap();
+    assert!(target_events > 0);
+
+    // A second workspace with its own data must survive untouched.
+    let other = store.create_workspace(workspace()).await.unwrap();
+    let other_channel = store.ensure_channel(channel(other.id)).await.unwrap();
+    let other_task = terminal_task(other.id);
+    let other_task_id = other_task.id;
+    let (other_task, _other_run) = store
+        .create_task_with_run(other_task, run(other_task_id))
+        .await
+        .unwrap();
+    store
+        .append_audit(other.id, "local", "seed", "workspace", json!({}))
+        .await
+        .unwrap();
+    let other_events = store.latest_seq(other.id).await.unwrap();
+
+    let report = store.purge_workspace(target.id).await.unwrap();
+    assert_eq!(
+        report,
+        crate::WorkspacePurgeReport {
+            workspace_id: target.id,
+            name: "Test workspace".to_owned(),
+            tasks: 1,
+            runs: 1,
+            approvals: 1,
+            artifacts: 1,
+            receipts: 1,
+            memories: 1,
+            context_packs: 1,
+            channels: 1,
+            devices: 1,
+            events: target_events,
+            audit_entries: 1,
+            new_default_workspace: None,
+        }
+    );
+
+    // Every workspace-owned row is gone, including explicitly deleted tables.
+    assert!(store.get_workspace(target.id).await.unwrap().is_none());
+    assert!(store.list_channels(target.id).await.unwrap().is_empty());
+    assert!(store.list_threads(target.id).await.unwrap().is_empty());
+    assert!(
+        store
+            .list_tasks(target.id, None, 100)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .list_memories(target.id, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .list_context_packs(target.id, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(store.list_devices(target.id).await.unwrap().is_empty());
+    assert!(store.list_audit(target.id, 10).await.unwrap().is_empty());
+    assert!(store.audit_anchor(target.id).await.unwrap().is_none());
+    assert_eq!(store.latest_seq(target.id).await.unwrap(), 0);
+    assert!(store.get_context_pack(pack.id).await.unwrap().is_none());
+    assert!(
+        store
+            .get_channel(target_channel.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // The append-only trigger is back.
+    let trigger = store
+        .query_pragma_i64(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'trigger' AND name = 'events_immutable_delete'",
+        )
+        .await
+        .unwrap();
+    assert_eq!(trigger, 1);
+
+    // The other workspace keeps its data, events and audit chain.
+    assert_eq!(
+        store.get_workspace(other.id).await.unwrap(),
+        Some(other.clone())
+    );
+    assert_eq!(
+        store.list_channels(other.id).await.unwrap(),
+        vec![other_channel]
+    );
+    assert!(store.get_task(other_task.id).await.unwrap().is_some());
+    assert_eq!(store.latest_seq(other.id).await.unwrap(), other_events);
+    assert_eq!(store.list_audit(other.id, 10).await.unwrap().len(), 1);
+    assert!(store.verify_audit_chain(other.id).await.unwrap());
+}
+
+#[tokio::test]
+async fn purge_workspace_rejects_non_terminal_tasks_and_recreates_the_last_workspace() {
+    let store = Store::open_in_memory().unwrap();
+    let (only, _channel, _thread) = seed(&store).await;
+
+    let missing = WorkspaceId::new();
+    let error = store.purge_workspace(missing).await.unwrap_err();
+    assert!(matches!(
+        error,
+        StoreError::NotFound {
+            kind: "workspace",
+            ..
+        }
+    ));
+
+    let running = Task {
+        state: TaskState::Running,
+        ..task(only.id, None)
+    };
+    let running_id = running.id;
+    let (running, _run) = store
+        .create_task_with_run(running, run(running_id))
+        .await
+        .unwrap();
+    let error = store.purge_workspace(only.id).await.unwrap_err();
+    assert!(matches!(
+        error,
+        StoreError::Conflict(ref message) if message == "workspace has non-terminal tasks"
+    ));
+    assert!(store.get_workspace(only.id).await.unwrap().is_some());
+    assert!(store.get_task(running.id).await.unwrap().is_some());
+
+    store
+        .update_task_state(running.id, TaskState::Done, Some("finished"))
+        .await
+        .unwrap();
+    let report = store.purge_workspace(only.id).await.unwrap();
+    assert_eq!(report.tasks, 1);
+    assert_eq!(report.runs, 1);
+    let fresh = report
+        .new_default_workspace
+        .expect("the last workspace is recreated");
+    assert_ne!(fresh, only.id);
+
+    let workspaces = store.list_workspaces().await.unwrap();
+    assert_eq!(workspaces.len(), 1);
+    assert_eq!(workspaces[0].id, fresh);
+    assert_eq!(workspaces[0].name, "Default");
+    assert_eq!(workspaces[0].settings, json!({}));
+
+    let events = store.events_since(fresh, 0, 10).await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, EventKind::WorkspaceCreated);
+    assert_eq!(events[0].aggregate_id, fresh.as_str());
+    assert_eq!(store.latest_seq(fresh).await.unwrap(), 1);
+    assert!(store.list_tasks(fresh, None, 10).await.unwrap().is_empty());
+    assert!(store.list_channels(fresh).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn database_lock_returns_busy_error_then_recovers() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("chaos-lock.db");

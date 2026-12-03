@@ -36,6 +36,7 @@ pub(crate) fn status_from_days(data_retention_days: u64) -> PrivacyStatus {
         model_data_policy: MODEL_DATA_POLICY.to_owned(),
         export_targets: [
             "task.export",
+            "workspace.export",
             "memory.export",
             "audit.export",
             "diagnostics.export",
@@ -47,6 +48,7 @@ pub(crate) fn status_from_days(data_retention_days: u64) -> PrivacyStatus {
         delete_targets: [
             "memory.delete(hard)",
             "task.purge",
+            "workspace.purge",
             "audit.prune",
             "sbotd --restore-from",
         ]

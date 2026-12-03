@@ -131,6 +131,12 @@ pub enum Command {
     /// Workspace list.
     Workspaces,
 
+    /// Workspace export and permanent deletion.
+    Workspace {
+        #[command(subcommand)]
+        command: WorkspaceCommand,
+    },
+
     /// Memory commands.
     Memory {
         #[command(subcommand)]
@@ -228,6 +234,26 @@ pub enum TaskCommand {
     },
     /// Send a follow-up message to a task.
     Send { task_id: String, message: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorkspaceCommand {
+    /// Export a portable JSON manifest of one workspace (local only).
+    Export {
+        workspace_id: String,
+        /// Destination file path; its parent directory must already exist.
+        path: String,
+    },
+    /// Permanently delete a workspace and all of its data (local only).
+    Purge {
+        workspace_id: String,
+        /// Exact workspace name, matched case-sensitively.
+        #[arg(long)]
+        name: String,
+        /// Confirm the irreversible deletion. Required.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1291,6 +1317,52 @@ mod tests {
             }
             _ => panic!("expected task purge"),
         }
+    }
+
+    #[test]
+    fn workspace_purge_and_export_parse() {
+        let cli = Cli::try_parse_from([
+            "sbot",
+            "workspace",
+            "purge",
+            "ws_1",
+            "--name",
+            "Personal",
+            "--yes",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Workspace {
+                command:
+                    WorkspaceCommand::Purge {
+                        workspace_id,
+                        name,
+                        yes,
+                    },
+            } => {
+                assert_eq!(workspace_id, "ws_1");
+                assert_eq!(name, "Personal");
+                assert!(yes);
+            }
+            _ => panic!("expected workspace purge"),
+        }
+
+        let cli =
+            Cli::try_parse_from(["sbot", "workspace", "export", "ws_1", "/tmp/ws.json"]).unwrap();
+        match cli.command {
+            Command::Workspace {
+                command: WorkspaceCommand::Export { workspace_id, path },
+            } => {
+                assert_eq!(workspace_id, "ws_1");
+                assert_eq!(path, "/tmp/ws.json");
+            }
+            _ => panic!("expected workspace export"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["sbot", "workspace", "purge", "ws_1", "--yes"]).is_err(),
+            "--name is required"
+        );
     }
 
     #[test]

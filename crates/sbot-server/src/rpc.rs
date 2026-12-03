@@ -24,7 +24,7 @@ use sbot_domain::{
     DeviceStatus, DomainError, EmailDraft, EmailDraftId, EmailDraftState, MemberStatus, Memory,
     MemoryId, MemoryKind, MemoryScope, MemorySource, MemoryState, MemoryTier, Notification,
     NotificationCategory, NotificationId, NotificationState, Priority, RiskLevel, Sensitivity,
-    TaskId, WorkspaceId, WorkspaceMember,
+    TaskId, Workspace, WorkspaceId, WorkspaceMember,
 };
 use sbot_engine::{
     AttentionGate, CreateTaskRequest, EngineError, TaskDetail, build_brief, group_inbox,
@@ -305,6 +305,8 @@ fn requires_controller(method: &str) -> bool {
             | methods::EMAIL_DRAFT_CANCEL
             | methods::TASK_EXPORT
             | methods::TASK_PURGE
+            | methods::WORKSPACE_EXPORT
+            | methods::WORKSPACE_PURGE
             | methods::COST_BUDGET_SET
             | methods::COST_EXPORT
             | methods::DIAGNOSTICS_EXPORT
@@ -318,6 +320,8 @@ fn is_local_only(method: &str) -> bool {
         method,
         methods::TASK_EXPORT
             | methods::TASK_PURGE
+            | methods::WORKSPACE_EXPORT
+            | methods::WORKSPACE_PURGE
             | methods::APPROVAL_SECOND_CODE
             | methods::MEMBER_INVITE
             | methods::MEMBER_REVOKE
@@ -418,6 +422,136 @@ async fn handle(
                 workspaces.retain(|workspace| workspace.id == bound);
             }
             encode(WorkspaceListResult { workspaces })
+        }
+        methods::WORKSPACE_EXPORT => {
+            let params: WorkspaceExportParams = parse_params(request)?;
+            let workspace = state
+                .store
+                .get_workspace(params.workspace_id)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "not_found"))?;
+            let path = validate_export_path(&params.path)?;
+            let generated_at = Utc::now();
+            let manifest = build_workspace_manifest(state, workspace, generated_at).await?;
+            let bytes = serde_json::to_vec_pretty(&manifest)
+                .map_err(|_| RpcError::new(app_codes::INTERNAL, "internal_error"))?;
+            write_export_atomic(&path, &bytes).map_err(|error| {
+                tracing::warn!(kind = ?error.kind(), "workspace export write failed");
+                RpcError::new(app_codes::INTERNAL, "workspace_export_write_failed")
+            })?;
+            let path_text = path.to_string_lossy().into_owned();
+            if let Err(error) = state
+                .store
+                .append_audit(
+                    params.workspace_id,
+                    "local",
+                    "workspace_exported",
+                    &path_text,
+                    json!({"path": path_text, "bytes": bytes.len() as u64}),
+                )
+                .await
+            {
+                tracing::warn!(error = %error, "failed to record the workspace export audit entry");
+            }
+            encode(WorkspaceExportResult {
+                path: path_text,
+                bytes: bytes.len() as u64,
+                generated_at,
+                counts: manifest.counts,
+            })
+        }
+        methods::WORKSPACE_PURGE => {
+            let params: WorkspacePurgeParams = parse_params(request)?;
+            let workspace = state
+                .store
+                .get_workspace(params.workspace_id)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "not_found"))?;
+            // Exact, case-sensitive name match: an id alone is too easy to
+            // copy from logs, and trimming would hide accidental whitespace.
+            if params.confirm_name != workspace.name {
+                return Err(RpcError::new(
+                    app_codes::BAD_PARAMS,
+                    "confirmation_mismatch",
+                ));
+            }
+            let report = state
+                .store
+                .purge_workspace(params.workspace_id)
+                .await
+                .map_err(|error| match error {
+                    StoreError::Conflict(_) => {
+                        RpcError::new(app_codes::CONFLICT, "workspace_has_non_terminal_tasks")
+                            .with_data(json!({"hint": "stop every task in the workspace first"}))
+                    }
+                    other => store_error(other),
+                })?;
+
+            // The purged workspace's own audit chain is gone. Record the
+            // deletion in a surviving workspace: the fresh replacement when
+            // the purge emptied the database, otherwise the oldest survivor.
+            let audit_workspace = match report.new_default_workspace {
+                Some(workspace_id) => Some(workspace_id),
+                None => state
+                    .store
+                    .list_workspaces()
+                    .await
+                    .ok()
+                    .and_then(|workspaces| workspaces.first().map(|workspace| workspace.id)),
+            };
+            match audit_workspace {
+                Some(workspace_id) => {
+                    if let Err(error) = state
+                        .store
+                        .append_audit(
+                            workspace_id,
+                            "local",
+                            "workspace_purged",
+                            &params.workspace_id.to_string(),
+                            json!({
+                                "tasks": report.tasks,
+                                "runs": report.runs,
+                                "approvals": report.approvals,
+                                "artifacts": report.artifacts,
+                                "receipts": report.receipts,
+                                "memories": report.memories,
+                                "context_packs": report.context_packs,
+                                "channels": report.channels,
+                                "devices": report.devices,
+                                "events": report.events,
+                                "audit_entries": report.audit_entries,
+                            }),
+                        )
+                        .await
+                    {
+                        tracing::error!(error = %error, "failed to record the workspace purge audit entry");
+                    }
+                }
+                None => {
+                    tracing::warn!(
+                        workspace_id = %params.workspace_id,
+                        "workspace purge left no workspace for the audit entry"
+                    );
+                }
+            }
+            encode(WorkspacePurgeReport {
+                workspace_id: report.workspace_id,
+                name: report.name,
+                tasks: report.tasks,
+                runs: report.runs,
+                approvals: report.approvals,
+                artifacts: report.artifacts,
+                receipts: report.receipts,
+                memories: report.memories,
+                context_packs: report.context_packs,
+                channels: report.channels,
+                devices: report.devices,
+                events: report.events,
+                audit_entries: report.audit_entries,
+                new_default_workspace: report.new_default_workspace,
+            })
         }
         methods::TASK_CREATE => {
             let params: TaskCreateParams = parse_params(request)?;
@@ -2581,6 +2715,129 @@ fn render_task_json(
         .map_err(|_| RpcError::new(app_codes::INTERNAL, "internal_error"))
 }
 
+/// Upper bound for tasks listed in one workspace manifest. Runs, artifacts and
+/// receipts are exported for exactly those tasks.
+const WORKSPACE_EXPORT_TASK_LIMIT: usize = 5_000;
+
+/// Documented limitation embedded in every manifest.
+const WORKSPACE_EXPORT_NOTE: &str = "Portable inspection and partial-migration artifact. Raw events, audit entries, channel configuration/secrets and memory vectors are intentionally excluded. For a complete restorable snapshot use `sbotd --backup-to` and `sbotd --restore-from`.";
+
+/// Assemble the portable manifest for `workspace.export`.
+///
+/// Tasks are capped at [`WORKSPACE_EXPORT_TASK_LIMIT`]; child rows are exported
+/// for those tasks only. Channel `config` is never read into the manifest.
+async fn build_workspace_manifest(
+    state: &ServerState,
+    workspace: Workspace,
+    exported_at: chrono::DateTime<Utc>,
+) -> Result<WorkspaceExportManifest, RpcError> {
+    let workspace_id = workspace.id;
+    let tasks = state
+        .store
+        .list_tasks(workspace_id, None, WORKSPACE_EXPORT_TASK_LIMIT)
+        .await
+        .map_err(store_error)?;
+
+    let mut runs = Vec::new();
+    let mut artifacts = Vec::new();
+    let mut receipts = Vec::new();
+    for task in &tasks {
+        runs.extend(state.store.list_runs(task.id).await.map_err(store_error)?);
+        artifacts.extend(
+            state
+                .store
+                .list_artifacts(task.id)
+                .await
+                .map_err(store_error)?,
+        );
+        if let Some(receipt) = state
+            .store
+            .get_receipt(task.id)
+            .await
+            .map_err(store_error)?
+        {
+            receipts.push(receipt);
+        }
+    }
+
+    let approvals = state
+        .store
+        .list_approvals(workspace_id, None)
+        .await
+        .map_err(store_error)?;
+    let memories = state
+        .store
+        .list_memories(workspace_id, None)
+        .await
+        .map_err(store_error)?;
+    let context_packs = state
+        .store
+        .list_context_packs(workspace_id, None)
+        .await
+        .map_err(store_error)?;
+    let channels: Vec<WorkspaceExportChannel> = state
+        .store
+        .list_channels(workspace_id)
+        .await
+        .map_err(store_error)?
+        .into_iter()
+        .map(|channel| WorkspaceExportChannel {
+            id: channel.id,
+            kind: channel.kind,
+            enabled: channel.enabled,
+            read_position: channel.read_position,
+            created_at: channel.created_at,
+        })
+        .collect();
+    let threads = state
+        .store
+        .list_threads(workspace_id)
+        .await
+        .map_err(store_error)?;
+    let mut triggers = Vec::new();
+    for thread in &threads {
+        triggers.extend(
+            state
+                .store
+                .list_triggers(thread.id)
+                .await
+                .map_err(store_error)?,
+        );
+    }
+
+    let counts = WorkspaceExportCounts {
+        tasks: tasks.len() as u64,
+        runs: runs.len() as u64,
+        approvals: approvals.len() as u64,
+        artifacts: artifacts.len() as u64,
+        receipts: receipts.len() as u64,
+        memories: memories.len() as u64,
+        context_packs: context_packs.len() as u64,
+        channels: channels.len() as u64,
+        threads: threads.len() as u64,
+        triggers: triggers.len() as u64,
+    };
+
+    Ok(WorkspaceExportManifest {
+        format_version: 1,
+        exported_at,
+        settings: workspace.settings.clone(),
+        workspace,
+        channels,
+        tasks,
+        runs,
+        approvals,
+        artifacts,
+        receipts,
+        memories,
+        context_packs,
+        threads,
+        triggers,
+        counts,
+        migration_note: WORKSPACE_EXPORT_NOTE.to_owned(),
+    })
+}
+
 /// Build the cost summary shared by `cost.summary` and `cost.export`.
 ///
 /// Model/tool totals keep the historical bounded scan over the newest 500
@@ -3638,9 +3895,9 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use sbot_domain::{
-        ActionRequest, Approval, ApprovalId, ApprovalState, EventEnvelope, Mandate, Receipt,
-        ReceiptAction, ReceiptId, RiskLevel, Run as DomainRun, RunId, RunState, Task, TaskReport,
-        TaskState, UndoState,
+        ActionRequest, Approval, ApprovalId, ApprovalState, Channel, ChannelKind, EventEnvelope,
+        Mandate, Receipt, ReceiptAction, ReceiptId, RiskLevel, Run as DomainRun, RunId, RunState,
+        Task, TaskReport, TaskState, UndoState, Workspace,
     };
     use sbot_engine::{Engine, EngineConfig, EngineDeps};
     use sbot_memory::MemoryPort;
@@ -4642,6 +4899,221 @@ mod tests {
         )
         .await;
         assert_eq!(response.error.unwrap().code, app_codes::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn workspace_export_writes_a_portable_manifest_without_secrets_and_audits() {
+        let (state, store, dir) = engine_state().await;
+        let workspace = store.get_or_create_default_workspace().await.unwrap();
+        let task_id = seed_task(&store, workspace.id, TaskState::Done, "Export workspace").await;
+        store
+            .ensure_channel(Channel {
+                id: sbot_domain::ChannelId::new(),
+                workspace_id: workspace.id,
+                kind: ChannelKind::Webhook,
+                config: json!({"secret": "super-secret-value"}),
+                enabled: true,
+                read_position: Some("42".to_owned()),
+                created_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        store
+            .insert_memory(memory_fixture(workspace.id, MemoryState::Active, None))
+            .await
+            .unwrap();
+
+        let path = dir.path().join("workspace-export.json");
+        let response = call(
+            &state,
+            &remote_read_context(),
+            methods::WORKSPACE_EXPORT,
+            json!({"workspace_id": workspace.id, "path": path}),
+        )
+        .await;
+        let error = response.error.expect("workspace export is local-only");
+        assert_eq!(error.code, app_codes::POLICY_DENIED);
+        assert_eq!(error.message, "local_only");
+
+        let response = call(
+            &state,
+            &AuthContext::local(),
+            methods::WORKSPACE_EXPORT,
+            json!({"workspace_id": workspace.id, "path": path}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result = response.result.unwrap();
+        assert_eq!(result["path"], path.to_string_lossy().as_ref());
+        assert_eq!(result["counts"]["tasks"], 1);
+        assert_eq!(result["counts"]["runs"], 1);
+        assert_eq!(result["counts"]["receipts"], 1);
+        assert_eq!(result["counts"]["channels"], 1);
+        assert_eq!(result["counts"]["memories"], 1);
+        assert!(result["bytes"].as_u64().unwrap() > 0);
+
+        let content = std::fs::read_to_string(&path).expect("manifest");
+        assert!(!content.contains("super-secret-value"));
+        assert!(!content.contains("test-token"));
+        let manifest: Value = serde_json::from_str(&content).unwrap();
+        assert_eq!(manifest["format_version"], 1);
+        assert_eq!(manifest["workspace"]["id"], workspace.id.to_string());
+        assert_eq!(manifest["settings"], manifest["workspace"]["settings"]);
+        assert_eq!(manifest["tasks"].as_array().unwrap().len(), 1);
+        assert_eq!(manifest["tasks"][0]["id"], task_id.to_string());
+        assert_eq!(manifest["runs"].as_array().unwrap().len(), 1);
+        assert_eq!(manifest["channels"].as_array().unwrap().len(), 1);
+        assert!(manifest["channels"][0].get("config").is_none());
+        assert_eq!(manifest["channels"][0]["read_position"], "42");
+        assert_eq!(manifest["memories"].as_array().unwrap().len(), 1);
+        assert!(manifest.get("events").is_none());
+        assert!(manifest.get("audit_log").is_none());
+        assert!(
+            manifest["migration_note"]
+                .as_str()
+                .unwrap()
+                .contains("--backup-to")
+        );
+
+        let audit = store.list_audit(workspace.id, 20).await.unwrap();
+        let exported = audit
+            .iter()
+            .find(|entry| entry.action == "workspace_exported")
+            .expect("export audit entry");
+        assert_eq!(exported.target, path.to_string_lossy());
+        assert_eq!(exported.detail["bytes"], result["bytes"]);
+
+        let missing_parent = dir.path().join("missing").join("workspace.json");
+        let response = call(
+            &state,
+            &AuthContext::local(),
+            methods::WORKSPACE_EXPORT,
+            json!({"workspace_id": workspace.id, "path": missing_parent}),
+        )
+        .await;
+        let error = response.error.expect("parent must exist");
+        assert_eq!(error.code, app_codes::BAD_PARAMS);
+        assert_eq!(error.message, "invalid_path");
+    }
+
+    #[tokio::test]
+    async fn workspace_purge_requires_the_exact_name_is_local_only_and_audits_survivors() {
+        let (state, store, _dir) = engine_state().await;
+        let survivor = store.get_or_create_default_workspace().await.unwrap();
+        let target = store
+            .create_workspace(Workspace {
+                id: WorkspaceId::new(),
+                name: "Delete me".to_owned(),
+                settings: json!({"model": "test"}),
+                created_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        let done = seed_task(&store, target.id, TaskState::Done, "Done task").await;
+
+        let running = seed_task(&store, target.id, TaskState::Running, "Running task").await;
+
+        let response = call(
+            &state,
+            &AuthContext::local(),
+            methods::WORKSPACE_PURGE,
+            json!({"workspace_id": target.id, "confirm_name": "delete me"}),
+        )
+        .await;
+        let error = response.error.expect("case-sensitive name match");
+        assert_eq!(error.code, app_codes::BAD_PARAMS);
+        assert_eq!(error.message, "confirmation_mismatch");
+
+        let response = call(
+            &state,
+            &remote_task_context(),
+            methods::WORKSPACE_PURGE,
+            json!({"workspace_id": target.id, "confirm_name": target.name}),
+        )
+        .await;
+        let error = response.error.expect("remote purge is denied");
+        assert_eq!(error.code, app_codes::POLICY_DENIED);
+        assert_eq!(error.message, "local_only");
+
+        let response = call(
+            &state,
+            &AuthContext::local(),
+            methods::WORKSPACE_PURGE,
+            json!({"workspace_id": target.id, "confirm_name": target.name}),
+        )
+        .await;
+        let error = response.error.expect("non-terminal tasks block the purge");
+        assert_eq!(error.code, app_codes::CONFLICT);
+        assert_eq!(error.message, "workspace_has_non_terminal_tasks");
+        assert!(store.get_workspace(target.id).await.unwrap().is_some());
+
+        store
+            .update_task_state(running, TaskState::Done, Some("finished"))
+            .await
+            .unwrap();
+        let response = call(
+            &state,
+            &AuthContext::local(),
+            methods::WORKSPACE_PURGE,
+            json!({"workspace_id": target.id, "confirm_name": target.name}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let report = response.result.unwrap();
+        assert_eq!(report["workspace_id"], target.id.to_string());
+        assert_eq!(report["name"], "Delete me");
+        assert_eq!(report["tasks"], 2);
+        assert!(report["runs"].as_u64().unwrap() >= 2);
+        assert!(report["new_default_workspace"].is_null());
+        assert!(store.get_workspace(target.id).await.unwrap().is_none());
+        assert!(store.get_task(done).await.unwrap().is_none());
+
+        let audit = store.list_audit(survivor.id, 20).await.unwrap();
+        let purged = audit
+            .iter()
+            .find(|entry| entry.action == "workspace_purged")
+            .expect("purge audit entry survives in another workspace");
+        assert_eq!(purged.target, target.id.to_string());
+        assert_eq!(purged.detail["tasks"], 2);
+        assert!(purged.detail.get("name").is_none());
+        assert!(purged.detail.get("settings").is_none());
+    }
+
+    #[tokio::test]
+    async fn workspace_purge_recreates_the_last_workspace() {
+        let (state, store, _dir) = engine_state().await;
+        let only = store.get_or_create_default_workspace().await.unwrap();
+        seed_task(&store, only.id, TaskState::Done, "Only task").await;
+
+        let response = call(
+            &state,
+            &AuthContext::local(),
+            methods::WORKSPACE_PURGE,
+            json!({"workspace_id": only.id, "confirm_name": only.name}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let report = response.result.unwrap();
+        let fresh = report["new_default_workspace"]
+            .as_str()
+            .expect("replacement workspace")
+            .to_owned();
+        assert_ne!(fresh, only.id.to_string());
+
+        let workspaces = store.list_workspaces().await.unwrap();
+        assert_eq!(workspaces.len(), 1);
+        assert_eq!(workspaces[0].id.to_string(), fresh);
+        assert_eq!(workspaces[0].name, "Default");
+        assert!(store.get_workspace(only.id).await.unwrap().is_none());
+
+        let audit = store.list_audit(workspaces[0].id, 20).await.unwrap();
+        let purged = audit
+            .iter()
+            .find(|entry| entry.action == "workspace_purged")
+            .expect("purge audit entry");
+        assert_eq!(purged.target, only.id.to_string());
+        let events = store.events_since(workspaces[0].id, 0, 10).await.unwrap();
+        assert_eq!(events[0].kind, sbot_domain::EventKind::WorkspaceCreated);
     }
 
     #[tokio::test]

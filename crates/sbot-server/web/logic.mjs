@@ -1093,6 +1093,66 @@ export function diagnosticsConfirmOptions() {
   };
 }
 
+/**
+ * Purge stays disabled until the operator types the exact workspace name
+ * (case-sensitive) and checks the second confirmation box.
+ */
+export function workspacePurgeReady(workspaceName, typedName, confirmed) {
+  if (confirmed !== true) return false;
+  const expected = typeof workspaceName === "string" ? workspaceName : "";
+  return expected.length > 0 && typedName === expected;
+}
+
+function countLabel(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : 0;
+}
+
+/** Counts-only summary of a `workspace.purge` report for the Settings UI. */
+export function workspacePurgeSummary(report) {
+  const counts = [
+    ["tasks", countLabel(report?.tasks)],
+    ["runs", countLabel(report?.runs)],
+    ["approvals", countLabel(report?.approvals)],
+    ["artifacts", countLabel(report?.artifacts)],
+    ["receipts", countLabel(report?.receipts)],
+    ["memories", countLabel(report?.memories)],
+    ["context packs", countLabel(report?.context_packs)],
+    ["channels", countLabel(report?.channels)],
+    ["devices", countLabel(report?.devices)],
+    ["events", countLabel(report?.events)],
+    ["audit entries", countLabel(report?.audit_entries)],
+  ]
+    .filter(([, value]) => value > 0)
+    .map(([label, value]) => `${value} ${label}`);
+  const name = String(report?.name || "workspace");
+  const detail = counts.length ? counts.join(", ") : "nothing to delete";
+  const fresh = report?.new_default_workspace
+    ? ` A new empty default workspace ${report.new_default_workspace} was created.`
+    : "";
+  return `Purged ${name}: ${detail}.${fresh}`;
+}
+
+/** Counts-only summary of a `workspace.export` result for the Settings UI. */
+export function workspaceExportSummary(result) {
+  const counts = [
+    ["tasks", countLabel(result?.counts?.tasks)],
+    ["runs", countLabel(result?.counts?.runs)],
+    ["approvals", countLabel(result?.counts?.approvals)],
+    ["artifacts", countLabel(result?.counts?.artifacts)],
+    ["receipts", countLabel(result?.counts?.receipts)],
+    ["memories", countLabel(result?.counts?.memories)],
+    ["context packs", countLabel(result?.counts?.context_packs)],
+    ["channels", countLabel(result?.counts?.channels)],
+    ["threads", countLabel(result?.counts?.threads)],
+    ["triggers", countLabel(result?.counts?.triggers)],
+  ]
+    .filter(([, value]) => value > 0)
+    .map(([label, value]) => `${value} ${label}`);
+  const detail = counts.length ? counts.join(", ") : "no rows";
+  return `Wrote ${countLabel(result?.bytes)} bytes to ${result?.path || "the export path"}: ${detail}.`;
+}
+
 /** Human-readable byte count for storage health facts. */
 export function formatBytes(value) {
   const n = asNumber(value);

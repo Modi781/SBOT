@@ -63,7 +63,7 @@ pub use conflicts::{CONFLICT_THRESHOLD, conflict_score};
 pub use costs::{CostDayTotal, CostTaskBucket, CostTotals};
 pub use memories::MemoryVersion;
 pub use ops::{AUDIT_QUERY_LIMIT_MAX, OutboxCancelOutcome, redact_audit_detail};
-pub use purge::TaskPurgeReport;
+pub use purge::{TaskPurgeReport, WorkspacePurgeReport};
 pub use sbot_domain::MemoryConflict;
 pub use vectors::{VectorRecord, decode_embedding, encode_embedding};
 

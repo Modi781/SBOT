@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 use crate::cli::{
     AuditCommand, Cli, Command, ContextCommand, DelegationCommand, DeviceCommand,
     DiagnosticsCommand, EmailCommand, InboxCommand, MemberCommand, MemoryCommand, ReceiptCommand,
-    TaskCommand, WatchdogCommand,
+    TaskCommand, WatchdogCommand, WorkspaceCommand,
 };
 use crate::render::RenderedEvent;
 
@@ -113,6 +113,7 @@ fn needs_default_workspace(command: &Command) -> bool {
     !matches!(
         command,
         Command::Workspaces
+            | Command::Workspace { .. }
             | Command::Diagnostics { .. }
             | Command::Watchdog { .. }
             | Command::Device {
@@ -243,6 +244,7 @@ async fn dispatch(ctx: Ctx, command: Command) -> anyhow::Result<()> {
         Command::Receipt { command } => cmd_receipt(&ctx, command).await,
         Command::Context { command } => cmd_context(&ctx, command).await,
         Command::Workspaces => cmd_workspaces(&ctx).await,
+        Command::Workspace { command } => cmd_workspace(&ctx, command).await,
         Command::Memory { command } => cmd_memory(&ctx, command).await,
         Command::Device { command } => cmd_device(&ctx, command).await,
         Command::Member { command } => cmd_member(&ctx, command).await,
@@ -1635,6 +1637,89 @@ async fn cmd_workspaces(ctx: &Ctx) -> anyhow::Result<()> {
         println!("{:<28} {}", workspace.id, workspace.name);
     }
     Ok(())
+}
+
+async fn cmd_workspace(ctx: &Ctx, command: WorkspaceCommand) -> anyhow::Result<()> {
+    match command {
+        WorkspaceCommand::Export { workspace_id, path } => {
+            let workspace_id = parse_workspace(&workspace_id)?;
+            let result = ctx
+                .client
+                .export_workspace(WorkspaceExportParams { workspace_id, path })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Exported workspace {} to {} ({} bytes).",
+                workspace_id, result.path, result.bytes
+            );
+            let counts = result.counts;
+            println!(
+                "{} tasks, {} runs, {} approvals, {} artifacts, {} receipts, {} memories, {} context packs, {} channels, {} threads, {} triggers.",
+                counts.tasks,
+                counts.runs,
+                counts.approvals,
+                counts.artifacts,
+                counts.receipts,
+                counts.memories,
+                counts.context_packs,
+                counts.channels,
+                counts.threads,
+                counts.triggers
+            );
+            println!(
+                "This manifest is for inspection or partial migration; use `sbotd --backup-to/--restore-from` for a restorable snapshot."
+            );
+            Ok(())
+        }
+        WorkspaceCommand::Purge {
+            workspace_id,
+            name,
+            yes,
+        } => {
+            let workspace_id = parse_workspace(&workspace_id)?;
+            if !yes {
+                bail!(
+                    "refusing to purge workspace {workspace_id} without --yes; this permanently deletes the workspace's tasks, memories, channels, settings and audit data"
+                );
+            }
+            let report = ctx
+                .client
+                .purge_workspace(WorkspacePurgeParams {
+                    workspace_id,
+                    confirm_name: name,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&report);
+            }
+            println!(
+                "Purged workspace {} ({}): {} tasks, {} runs, {} approvals, {} artifacts, {} receipts, {} memories, {} context packs, {} channels, {} devices, {} events, {} audit entries.",
+                report.workspace_id,
+                report.name,
+                report.tasks,
+                report.runs,
+                report.approvals,
+                report.artifacts,
+                report.receipts,
+                report.memories,
+                report.context_packs,
+                report.channels,
+                report.devices,
+                report.events,
+                report.audit_entries
+            );
+            if let Some(fresh) = report.new_default_workspace {
+                println!(
+                    "That was the last workspace; a new empty default workspace {fresh} was created."
+                );
+            }
+            Ok(())
+        }
+    }
 }
 
 async fn cmd_memory(ctx: &Ctx, command: MemoryCommand) -> anyhow::Result<()> {

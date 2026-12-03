@@ -49,6 +49,9 @@ import {
   truncate,
   validateContextSourceDraft,
   withoutOfflineCommand,
+  workspaceExportSummary,
+  workspacePurgeReady,
+  workspacePurgeSummary,
 } from "./logic.mjs";
 
 const NOW = 1_700_000_000_000;
@@ -1048,4 +1051,66 @@ test("withoutOfflineCommand removes one id and preserves the rest", () => {
   assert.equal(queue.length, 3);
   assert.deepEqual(withoutOfflineCommand(queue, "missing"), queue);
   assert.deepEqual(withoutOfflineCommand(null, "a"), []);
+});
+
+test("workspacePurgeReady requires the exact case-sensitive name and a checked box", () => {
+  assert.equal(workspacePurgeReady("Personal", "Personal", true), true);
+  assert.equal(workspacePurgeReady("Personal", "personal", true), false);
+  assert.equal(workspacePurgeReady("Personal", "Personal ", true), false);
+  assert.equal(workspacePurgeReady("Personal", "Personal", false), false);
+  assert.equal(workspacePurgeReady("Personal", "Personal", undefined), false);
+  assert.equal(workspacePurgeReady("", "", true), false);
+  assert.equal(workspacePurgeReady(null, "", true), false);
+});
+
+test("workspacePurgeSummary reports counts only and names the replacement workspace", () => {
+  const text = workspacePurgeSummary({
+    workspace_id: "ws_1",
+    name: "Personal",
+    tasks: 2,
+    runs: 2,
+    approvals: 0,
+    artifacts: 1,
+    receipts: 1,
+    memories: 3,
+    context_packs: 0,
+    channels: 1,
+    devices: 0,
+    events: 9,
+    audit_entries: 4,
+    new_default_workspace: "ws_2",
+  });
+  assert.match(text, /^Purged Personal: /);
+  assert.match(text, /2 tasks/);
+  assert.match(text, /3 memories/);
+  assert.match(text, /4 audit entries/);
+  assert.match(text, /empty default workspace ws_2/);
+  assert.doesNotMatch(text, /0 approvals/);
+
+  const empty = workspacePurgeSummary({ name: "Blank" });
+  assert.equal(empty, "Purged Blank: nothing to delete.");
+});
+
+test("workspaceExportSummary reports bytes and non-zero counts", () => {
+  const text = workspaceExportSummary({
+    path: "/tmp/ws.json",
+    bytes: 2048,
+    counts: {
+      tasks: 1,
+      runs: 2,
+      approvals: 0,
+      artifacts: 0,
+      receipts: 1,
+      memories: 0,
+      context_packs: 0,
+      channels: 1,
+      threads: 0,
+      triggers: 3,
+    },
+  });
+  assert.equal(
+    text,
+    "Wrote 2048 bytes to /tmp/ws.json: 1 tasks, 2 runs, 1 receipts, 1 channels, 3 triggers.",
+  );
+  assert.equal(workspaceExportSummary(null), "Wrote 0 bytes to the export path: no rows.");
 });
