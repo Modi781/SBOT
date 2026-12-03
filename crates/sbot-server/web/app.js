@@ -2609,6 +2609,14 @@ function renderApprovalCard(approval, options = {}) {
   card.append(header);
 
   if (action.impact) card.append(el("div", { class: "approval-impact", text: action.impact }));
+  card.append(
+    action.reversible && action.compensator
+      ? el("div", { class: "small-note mt-2", text: `Undo: ${action.compensator} within the undo window.` })
+      : el("div", {
+          class: "small-note mt-2",
+          text: "No automatic undo for this action; manual repair may be required.",
+        }),
+  );
   if (action.preview) card.append(el("div", { class: "preview-box", text: action.preview }));
 
   const ttl = el(

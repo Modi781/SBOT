@@ -138,6 +138,34 @@ impl ToolRegistry {
         self.get(name).map_or(RiskLevel::R2, |tool| tool.risk(args))
     }
 
+    /// Implemented compensator for a mutating tool, if any. Unknown tools and
+    /// tools without undo support return `None`.
+    pub fn compensator(&self, name: &str) -> Option<&'static str> {
+        match name {
+            "fs.write" | "docx.write" | "xlsx.write" | "pptx.write" | "pdf.write"
+            | "calendar.write" | "calendar.delete" | "browser.screenshot"
+            | "screenshot.capture" => Some("fs.restore"),
+            _ => None,
+        }
+    }
+
+    /// Whether `name` is the compensation tool itself. Compensation calls are
+    /// already covered by the receipt that produced them.
+    pub fn is_compensator(&self, name: &str) -> bool {
+        name == "fs.restore"
+    }
+
+    /// Mutating R1 tools without an implemented compensator. These are
+    /// escalated to R2 so approval shows that no automatic undo exists.
+    /// `browser.navigate` is deliberately absent: its effect is transient and
+    /// not persisted.
+    pub fn requires_compensation(&self, name: &str) -> bool {
+        matches!(
+            name,
+            "clipboard.write" | "git.add" | "timer.create" | "timer.cancel"
+        )
+    }
+
     /// Execute `name` under `ctx`.
     ///
     /// The registry enforces the context timeout and races the invocation
@@ -215,4 +243,63 @@ fn openai_definition_json(tool: &dyn Tool) -> Value {
 
 pub(crate) fn duration_millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compensable_tools_map_to_fs_restore() {
+        let registry = ToolRegistry::builtin();
+        for name in [
+            "fs.write",
+            "docx.write",
+            "xlsx.write",
+            "pptx.write",
+            "pdf.write",
+            "calendar.write",
+            "calendar.delete",
+            "browser.screenshot",
+            "screenshot.capture",
+        ] {
+            assert_eq!(registry.compensator(name), Some("fs.restore"), "{name}");
+        }
+    }
+
+    #[test]
+    fn read_only_and_unknown_tools_have_no_compensator() {
+        let registry = ToolRegistry::builtin();
+        for name in [
+            "fs.read",
+            "fs.list",
+            "fs.restore",
+            "browser.navigate",
+            "shell.exec",
+            "timer.create",
+            "does.not.exist",
+        ] {
+            assert_eq!(registry.compensator(name), None, "{name}");
+        }
+        assert!(registry.is_compensator("fs.restore"));
+        assert!(!registry.is_compensator("fs.write"));
+    }
+
+    #[test]
+    fn mutating_tools_without_compensation_require_compensation() {
+        let registry = ToolRegistry::builtin();
+        for name in ["clipboard.write", "git.add", "timer.create", "timer.cancel"] {
+            assert!(registry.requires_compensation(name), "{name}");
+            assert_eq!(registry.compensator(name), None, "{name}");
+        }
+        for name in [
+            "fs.write",
+            "browser.navigate",
+            "fs.read",
+            "fs.restore",
+            "does.not.exist",
+        ] {
+            assert!(!registry.requires_compensation(name), "{name}");
+        }
+    }
 }

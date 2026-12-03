@@ -13,11 +13,11 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use sbot_domain::{
-    Approval, ApprovalDecision, ApprovalState, AutonomyLevel, ContextPack, ContextPackId,
-    ContextPackState, ContextSource, ContextSourceKind, Device, DeviceId, DeviceStatus, EventKind,
-    Mandate, Memory, MemoryId, MemoryKind, MemoryScope, MemorySource, MemoryState, MemoryTier,
-    Notification, NotificationCategory, RiskLevel, Run, RunId, RunState, Sensitivity, Task, TaskId,
-    TaskState, UndoState, Workspace, WorkspaceId,
+    Approval, ApprovalDecision, ApprovalState, Artifact, ArtifactId, AutonomyLevel, ContextPack,
+    ContextPackId, ContextPackState, ContextSource, ContextSourceKind, Device, DeviceId,
+    DeviceStatus, EventKind, Mandate, Memory, MemoryId, MemoryKind, MemoryScope, MemorySource,
+    MemoryState, MemoryTier, Notification, NotificationCategory, Receipt, ReceiptAction, RiskLevel,
+    Run, RunId, RunState, Sensitivity, Task, TaskId, TaskState, UndoState, Workspace, WorkspaceId,
 };
 use sbot_engine::{CreateTaskRequest, Engine, EngineApi, EngineConfig, EngineDeps};
 use sbot_memory::{MemoryPort, MemoryService, MemorySettings, StoreMemoryRepository};
@@ -1961,6 +1961,131 @@ async fn undo_receipt_restores_written_file() {
     assert!(outcome.failures.is_empty());
     assert_eq!(outcome.receipt.state, UndoState::Undone);
     assert!(!written.exists(), "undo must remove the created file");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn irreversible_r1_tool_is_escalated_to_approval() {
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::ToolCall(ToolCall {
+            id: "call-clipboard".to_owned(),
+            name: "clipboard.write".to_owned(),
+            arguments: json!({ "text": "hello" }),
+        }),
+        CompletionEvent::Done,
+    ]]));
+    let harness = build_harness(provider, "mock").await;
+
+    let created = harness
+        .engine
+        .create_task(request("Clipboard", "Copy"))
+        .await
+        .expect("create");
+    let approval = wait_pending_approval(&harness.engine, created.task.id).await;
+
+    assert_eq!(approval.risk, RiskLevel::R2);
+    assert_eq!(approval.action.tool, "clipboard.write");
+    assert!(!approval.action.reversible);
+    assert!(approval.action.compensator.is_none());
+    assert!(
+        approval.action.impact.contains("manual repair"),
+        "impact: {}",
+        approval.action.impact
+    );
+
+    // Approval happens before execution; reject so nothing is written and no
+    // pending approval is left behind.
+    harness
+        .engine
+        .respond_approval(
+            approval.id,
+            ApprovalDecision::Reject {
+                reason: Some("test rejects irreversible action".to_owned()),
+            },
+            Some("tester".to_owned()),
+            None,
+        )
+        .await
+        .expect("reject");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_failure_notifies_and_keeps_failed_state() {
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::TextDelta("done".to_owned()),
+        CompletionEvent::Done,
+    ]]));
+    let harness = build_harness(provider, "mock").await;
+
+    let created = harness
+        .engine
+        .create_task(request("Undo failure", "Undo failure"))
+        .await
+        .expect("create");
+    wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+
+    let detail = harness
+        .engine
+        .task_detail(created.task.id)
+        .await
+        .expect("detail");
+    let receipt = detail.receipt.expect("receipt");
+    std::fs::create_dir_all(harness._dir.path().join(".sbot").join("undo")).expect("undo dir");
+    harness
+        .store
+        .upsert_receipt(Receipt {
+            actions: vec![ReceiptAction {
+                tool: "fs.write".to_owned(),
+                summary: "write notes.txt".to_owned(),
+                arguments_digest: "digest".to_owned(),
+                affected: Some("notes.txt".to_owned()),
+                preview: None,
+                result: None,
+                cost_micros: 0,
+                duration_ms: 0,
+                reversible: true,
+                compensated: false,
+                at: Utc::now(),
+            }],
+            state: UndoState::Available,
+            undo_expires_at: Some(Utc::now() + chrono::Duration::minutes(10)),
+            ..receipt
+        })
+        .await
+        .expect("receipt");
+    harness
+        .store
+        .create_artifact(Artifact {
+            id: ArtifactId::new(),
+            task_id: created.task.id,
+            kind: "undo".to_owned(),
+            uri: ".sbot/undo/missing.bak".to_owned(),
+            metadata: json!({ "action_index": 0 }),
+            created_at: Utc::now(),
+        })
+        .await
+        .expect("artifact");
+
+    let outcome = harness
+        .engine
+        .undo_receipt(created.task.id, None)
+        .await
+        .expect("undo");
+    assert!(!outcome.failures.is_empty(), "undo must report failures");
+    assert_eq!(outcome.receipt.state, UndoState::Failed);
+
+    let notifications = harness
+        .store
+        .list_notifications(harness.workspace, false)
+        .await
+        .expect("notifications");
+    assert!(
+        notifications.iter().any(|notification| {
+            notification.category == NotificationCategory::Anomaly
+                && notification.title.contains("Undo failed")
+                && notification.payload["task_id"] == json!(created.task.id)
+        }),
+        "notifications: {notifications:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

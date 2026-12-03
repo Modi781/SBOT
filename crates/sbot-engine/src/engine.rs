@@ -2212,6 +2212,17 @@ impl Engine {
                 }
 
                 let tool_risk = self.deps.tools.risk(&call.name, &args);
+                // M1-G4: irreversible local mutations without an implemented
+                // compensator are never silently R1; escalate them to R2 so
+                // the approval flow runs and the card can flag manual repair.
+                let tool_risk = if tool_risk == RiskLevel::R1
+                    && self.deps.tools.requires_compensation(&call.name)
+                    && self.deps.tools.compensator(&call.name).is_none()
+                {
+                    RiskLevel::R2
+                } else {
+                    tool_risk
+                };
                 // Any credential handle forces R3: approval plus the one-time
                 // second confirmation, regardless of the tool's own risk.
                 let risk = if credential_handles.is_empty() {
@@ -2802,6 +2813,13 @@ impl Engine {
                 credential_handles.join(", ")
             )
         };
+        let compensator = self.deps.tools.compensator(&call.name);
+        let reversible = compensator.is_some();
+        let impact = if let Some(compensator) = compensator {
+            format!("{impact}; undo available via {compensator} within the undo window")
+        } else {
+            format!("{impact}; no automatic compensation, manual repair may be required")
+        };
         let preview = serde_json::to_string_pretty(args).ok().map(|rendered| {
             if credential_handles.is_empty() {
                 rendered
@@ -2822,8 +2840,8 @@ impl Engine {
                 summary: summarize_call(&call.name, args),
                 impact,
                 preview,
-                reversible: call.name == "fs.write",
-                compensator: (call.name == "fs.write").then(|| "fs.restore".to_owned()),
+                reversible,
+                compensator: compensator.map(str::to_owned),
                 idempotency_key: ulid::Ulid::new().to_string(),
             },
             risk,
@@ -3528,6 +3546,32 @@ impl Engine {
             .set_receipt_undo(task.id, state, Some(at))
             .await
             .map_err(map_store_error)?;
+        // M1-G4: a failed undo is never silent; the inbox alert points the
+        // user at the manual repair path while the receipt keeps its state.
+        if state == UndoState::Failed {
+            let notification = self
+                .create_notification(
+                    task.workspace_id,
+                    NotificationCategory::Anomaly,
+                    format!("Undo failed for {}", task.title),
+                    format!(
+                        "{} compensator step(s) failed; manual repair is required: {}",
+                        failures.len(),
+                        failures.join("; ")
+                    ),
+                    "receipt undo failed",
+                    json!({
+                        "task_id": task.id,
+                        "receipt_id": receipt.id,
+                        "failures": &failures,
+                        "state": state,
+                    }),
+                )
+                .await;
+            if let Err(err) = notification {
+                tracing::warn!(error = %err, task_id = %task.id, "undo failure notification failed");
+            }
+        }
         self.audit(
             task.workspace_id,
             "receipt_undo",

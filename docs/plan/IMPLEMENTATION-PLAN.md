@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.12 |
+| 版本 | v0.13 |
 | 日期 | 2026-12-03 |
-| 状态 | 实施中（本轮新增 25+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回；剩余见快照） |
+| 状态 | 实施中（本轮新增 26+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理；剩余见快照） |
 | 基线 | [PRD v0.7](../product/PRD.md) · [技术架构 v0.6](../tech/ARCHITECTURE.md) · [记忆 v0.7](../tech/MEMORY.md) · [UI 架构 v0.2](../tech/UI-ARCHITECTURE.md) · [路线图 v0.6](ROADMAP.md) · [模型 Provider 规划 v0.1](../product/MODEL-PROVIDERS.md) · `design/preview` 44 张原型板 |
 | 用法 | 按依赖顺序推进；`[ ]` 即工作项，完成后勾选；不含时间估算，以验收门槛而非日期驱动 |
 
@@ -29,7 +29,8 @@
 - 设备/本机协议/信道：`bb64db3` 设备注册/绑定/离线恢复与能力路由、`b99830e` Unix Socket JSON-RPC + CLI 客户端、`c106991` 邮件草稿审批发送。
 - 记忆续作：`c2553e8` 情节记忆检索/链式召回、`30b4d93` 按任务记忆模式；`61f5b14` 上下文预算五区与 `read_object` 溢出续读（ADR-0024）。
 - 安全/远程：`16db982` 能力令牌工作区绑定、风险上限（默认 R2）、过期必须重新配对（`reauth_required`）与对象 id 跨工作区校验（ADR-0025）。
-- 记忆续作：本提交补齐 Trigger/Thread/Task/Run/Artifact/Approval/Memory 稳定 ID、按引用图逐跳召回（默认深度 2、上限 3、100 节点）与提示词关联 ID 注入（ADR-0026）。
+- 记忆续作：`46ff0e1` Trigger/Thread/Task/Run/Artifact/Approval/Memory 稳定 ID、按引用图逐跳召回（默认深度 2、上限 3、100 节点）与提示词关联 ID 注入（ADR-0026）。
+- 回执/撤销：本提交补齐审批补偿方案展示、无补偿 R1 工具升级 R2 审批、撤销失败告警与手工修复入口（ADR-0027）。
 - 运维：`03b33a8` 安装/服务/签名模板 + 安全 CI。
 
 **已落地（已勾选）**
@@ -44,6 +45,7 @@
 - 模型：`ModelProvider` trait、四协议适配器（OpenAI Chat/Responses、Anthropic、Gemini）、P0 五家预设 + P1 七家配置预设（OpenRouter/Ollama/Qwen/Moonshot/GLM/SiliconFlow/Volcengine）、单任务模型覆盖（`task.create.model` / `sbot run --model`，precedence：任务 > worker 角色 > default）、重试 + 抖动、fallback 链、每 Provider 并发与熔断、Mock 契约测试、能力目录、模型网关测试与配置文档。
 - 工具：fs/shell/http、MCP（stdio/HTTP-SSE）、DOCX/XLSX/PPTX/PDF、日历/定时器、Git、浏览器 CDP、剪贴板、截图、PTY；补偿元数据/回执。
 - 引擎：Run 循环、任务时间/Token/成本/工具调用预算、审批生命周期、策略优先级/L0–L4/R0–R3、能力令牌、收据/撤销、Router Eval + 线程直通、注意力预算/DND/摘要。
+- 不可逆动作：审批 `action` 携带 `reversible`/`compensator` 与影响说明；`clipboard.write`/`git.add`/`timer.create`/`timer.cancel` 等无补偿 R1 工具升级 R2 审批；撤销失败写审计并创建 Anomaly 通知，Web 回执保留手工修复入口，见 [ADR-0027](../adr/0027-irreversible-actions.md)。
 - Watchdog：真实运行观测（最后工具开始时间、模型错误、队列积压、磁盘/内存）、Notify→Prompt→Restart→Terminate 分级、重启冷却与长任务宽限、异常通知/审计，见 [ADR-0019](../adr/0019-watchdog-hardening.md)。
 - 注意力：收件箱/打断预算/DND/摘要之外，新增每日/每周简报调度（本地时间可配）、通知入库与飞书/邮件 Outbox 投递、按日期幂等。
 - 安全：输入来源标签（trusted:user/untrusted:web/untrusted:im/tool:output）、非用户目标不进入 system prompt、回复脱敏、R2/R3/策略拒绝/诊断包一致的安全验收套件，见 [ADR-0020](../adr/0020-input-provenance-and-security-acceptance.md)。
@@ -281,7 +283,7 @@ S0 决策冻结
 - [x] **M1-G1 执行记录**：工具执行前后记录参数摘要、影响对象、Diff/预览、结果、成本、耗时；统一事件结构。
 - [x] **M1-G2 回执投影**：每任务只追加回执：目标、来源、步骤、工具调用、文件/邮件/日程变更、审批、成本、耗时；可按任务/时间导出（项目维度 M2）。
 - [ ] **M1-G3 补偿器**：文件写入、邮件草稿/发送、日程创建优先；补偿幂等；撤销窗口默认 24h；撤销本身写审计。
-- [ ] **M1-G4 不可逆动作**：审批时展示补偿方案；无补偿方案提高风险等级；撤销失败告警并提供手工修复入口，不静默失败。
+- [x] **M1-G4 不可逆动作**：审批时展示补偿方案；无补偿方案提高风险等级；撤销失败告警并提供手工修复入口，不静默失败。实现：`ToolRegistry::compensator` 统一补偿映射（fs/document/calendar/screenshot → `fs.restore`）；`clipboard.write`/`git.add`/`timer.create`/`timer.cancel` 等无补偿 R1 工具在引擎内升级 R2 审批；审批 `ActionRequest` 派生 `reversible`/`compensator` 并在 impact 标注“可撤销/需手工修复”，Web 审批卡展示；撤销失败状态 `Failed` 时创建 Anomaly 通知并保留 `receipt_undo` 审计与手工修复入口，见 [ADR-0027](../adr/0027-irreversible-actions.md)。
 - [x] **M1-G5 回执 UI**：原型 15 / 21；可撤销列表、剩余窗口、撤销全部、不可逆说明、执行步骤、审计与导出。
 - [x] **M1-G6 回执验收**：任一任务可回答“做了什么、依据什么、花了多少”；可逆动作撤销后无残留；撤销失败可追踪。
 
@@ -707,3 +709,4 @@ S0 决策冻结
 | v0.10 | 2026-12-03 | 补齐上下文预算五区（fixed/task/recent/recall/reference）、Inline & Spill、全文上限与 `next_offset` 续读游标、R0 `read_object` 按需续读；core 记忆固定区、组装失败回退不阻塞（ADR-0024）；全量 workspace 测试绿；勾选项 68、未勾选 256，剩余集中在 H12、K3/K6 残余、桌面/移动接线、M1 Span 与 N/O 门禁、全部 M2/M3 |
 | v0.11 | 2026-12-03 | 补齐能力令牌工作区绑定与风险上限（默认 R2）、dispatch 级跨工作区拒绝与对象 id 归属校验、无参方法按绑定工作区过滤、审批 approve/modify 风险上限、过期令牌 `reauth_required`（ADR-0025）；全量 workspace 测试绿；勾选项 69、未勾选 255，剩余集中在 H 系列余项、K3、桌面/移动接线、M1 Span 与 N/O 门禁、全部 M2/M3 |
 | v0.12 | 2026-12-03 | 补齐 Trigger/Thread/Task/Run/Artifact/Approval/Memory 稳定 ID、多跳引用图链式召回（默认深度 2/上限 3/100 节点/truncated）、上下文关联 ID 注入、`memory.episodes --depth` 与图结果（ADR-0026）；全量 workspace 测试绿；勾选项 70、未勾选 254，剩余集中在 H 系列余项、K3、桌面/移动接线、M1 Span 与 N/O 门禁、全部 M2/M3 |
+| v0.13 | 2026-12-03 | 补齐审批补偿方案展示、无补偿 R1 工具升级 R2、撤销失败 Anomaly 告警与手工修复入口（ADR-0027）；全量 workspace 测试绿；勾选项 71、未勾选 253，剩余集中在 H3/H4/H9/H12、G3、K3、桌面/移动接线、M1 Span 与 N/O 门禁、全部 M2/M3 |
