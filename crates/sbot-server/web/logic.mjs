@@ -1490,3 +1490,143 @@ export function opsWatchdogAlerts(watchdog, limit = 3) {
       runId: asString(alert?.run_id),
     }));
 }
+
+/* ---------------------------------------------------------- context graph */
+
+/**
+ * Canonical display order and labels for chained-recall node kinds. The order
+ * is also the tie-break order used by `groupGraphNodes`, so the graph renders
+ * the same way for the same input on every client.
+ */
+export const GRAPH_NODE_KINDS = Object.freeze([
+  Object.freeze({ kind: "task", label: "Task" }),
+  Object.freeze({ kind: "run", label: "Run" }),
+  Object.freeze({ kind: "thread", label: "Thread" }),
+  Object.freeze({ kind: "trigger", label: "Trigger" }),
+  Object.freeze({ kind: "artifact", label: "Artifact" }),
+  Object.freeze({ kind: "approval", label: "Approval" }),
+  Object.freeze({ kind: "memory", label: "Memory" }),
+]);
+
+const GRAPH_KIND_RANK = Object.freeze(
+  Object.fromEntries(GRAPH_NODE_KINDS.map((entry, index) => [entry.kind, index])),
+);
+
+function compareText(a, b) {
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
+}
+
+function graphKindRank(kind) {
+  return Object.prototype.hasOwnProperty.call(GRAPH_KIND_RANK, kind)
+    ? GRAPH_KIND_RANK[kind]
+    : GRAPH_NODE_KINDS.length;
+}
+
+function normalizeGraphNode(node) {
+  if (!node || typeof node !== "object" || Array.isArray(node)) return null;
+  const id = asString(node.id)?.trim();
+  const kind = asString(node.kind)?.trim().toLowerCase();
+  if (!id || !kind) return null;
+  const depth = asNumber(node.depth);
+  if (depth === null || !Number.isInteger(depth) || depth < 0) return null;
+  const title = asString(node.title)?.trim() || null;
+  return { id, kind, title, depth };
+}
+
+function compareGraphNodes(a, b) {
+  const rankDiff = graphKindRank(a.kind) - graphKindRank(b.kind);
+  if (rankDiff !== 0) return rankDiff;
+  const kindDiff = compareText(a.kind, b.kind);
+  if (kindDiff !== 0) return kindDiff;
+  return compareText(a.id, b.id);
+}
+
+/** Human label for a graph node kind, falling back to the raw kind. */
+export function graphKindLabel(kind) {
+  const key = asString(kind)?.trim().toLowerCase();
+  if (!key) return "Node";
+  const found = GRAPH_NODE_KINDS.find((entry) => entry.kind === key);
+  return found ? found.label : key;
+}
+
+/** Preferred display label: title when present, otherwise the stable id. */
+export function graphNodeLabel(node) {
+  if (!node || typeof node !== "object" || Array.isArray(node)) return "";
+  const title = asString(node.title)?.trim();
+  if (title) return title;
+  return asString(node.id)?.trim() || "";
+}
+
+/**
+ * Validate and group chain nodes by depth.
+ *
+ * Malformed nodes (missing id/kind, non-integer or negative depth) are dropped,
+ * duplicate ids keep their first occurrence, and each depth's nodes are ordered
+ * by canonical kind then id. `countsByKind` only contains kinds that are
+ * present, in canonical order followed by unknown kinds alphabetically.
+ */
+export function groupGraphNodes(nodes) {
+  const source = Array.isArray(nodes) ? nodes : [];
+  const byId = new Map();
+  for (const raw of source) {
+    const node = normalizeGraphNode(raw);
+    if (!node || byId.has(node.id)) continue;
+    byId.set(node.id, node);
+  }
+  const sorted = [...byId.values()].sort(compareGraphNodes);
+  const byDepth = new Map();
+  const countsByKind = new Map();
+  for (const node of sorted) {
+    if (!byDepth.has(node.depth)) byDepth.set(node.depth, []);
+    byDepth.get(node.depth).push(node);
+    countsByKind.set(node.kind, (countsByKind.get(node.kind) || 0) + 1);
+  }
+  const depths = [...byDepth.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([depth, group]) => ({ depth, nodes: group }));
+  const orderedCounts = {};
+  for (const entry of GRAPH_NODE_KINDS) {
+    if (countsByKind.has(entry.kind)) orderedCounts[entry.kind] = countsByKind.get(entry.kind);
+  }
+  const unknownKinds = [...countsByKind.keys()]
+    .filter((kind) => !Object.prototype.hasOwnProperty.call(GRAPH_KIND_RANK, kind))
+    .sort(compareText);
+  for (const kind of unknownKinds) {
+    Object.defineProperty(orderedCounts, kind, {
+      value: countsByKind.get(kind),
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  }
+  return { depths, countsByKind: orderedCounts };
+}
+
+/**
+ * Validate and dedupe chain edges. Edges missing `from`, `to` or `relation`
+ * are dropped; duplicates are collapsed by (from, to, relation). The result is
+ * sorted by from, relation, then to so the table is stable.
+ */
+export function graphEdges(edges) {
+  const source = Array.isArray(edges) ? edges : [];
+  const seen = new Set();
+  const result = [];
+  for (const raw of source) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const from = asString(raw.from)?.trim();
+    const to = asString(raw.to)?.trim();
+    const relation = asString(raw.relation)?.trim();
+    if (!from || !to || !relation) continue;
+    const key = `${from}\u0000${to}\u0000${relation}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push({ from, to, relation });
+  }
+  return result.sort(
+    (a, b) =>
+      compareText(a.from, b.from) ||
+      compareText(a.relation, b.relation) ||
+      compareText(a.to, b.to),
+  );
+}

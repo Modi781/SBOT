@@ -32,6 +32,10 @@ import {
   formatRelativeTime,
   formatRisk,
   formatState,
+  graphEdges,
+  graphKindLabel,
+  graphNodeLabel,
+  groupGraphNodes,
   groupNotifications,
   groupReportCitations,
   healthStatusView,
@@ -1256,4 +1260,108 @@ test("opsWatchdogAlerts returns the newest alerts first with fallbacks", () => {
   ]);
   assert.deepEqual(opsWatchdogAlerts({ alerts }, 0), []);
   assert.deepEqual(opsWatchdogAlerts(null), []);
+});
+
+test("groupGraphNodes groups present depths in order and applies canonical kind order", () => {
+  const grouped = groupGraphNodes([
+    { id: "memory:mem_2", kind: "memory", title: "Deploy target", depth: 1 },
+    { id: "artifact:art_1", kind: "artifact", title: "build.log", depth: 2 },
+    { id: "task:task_root", kind: "task", title: "Deploy", depth: 0 },
+    { id: "run:run_2", kind: "run", title: null, depth: 1 },
+    { id: "run:run_1", kind: "run", title: "gpt", depth: 1 },
+  ]);
+  assert.deepEqual(
+    grouped.depths.map((group) => group.depth),
+    [0, 1, 2],
+  );
+  assert.deepEqual(
+    grouped.depths.map((group) => group.nodes.map((node) => node.id)),
+    [
+      ["task:task_root"],
+      ["run:run_1", "run:run_2", "memory:mem_2"],
+      ["artifact:art_1"],
+    ],
+  );
+  assert.deepEqual(grouped.countsByKind, { task: 1, run: 2, artifact: 1, memory: 1 });
+  assert.equal(grouped.depths[1].nodes[1].title, null);
+});
+
+test("groupGraphNodes drops malformed nodes, dedupes ids and keeps unknown kinds last", () => {
+  const grouped = groupGraphNodes([
+    { id: " task:task_1 ", kind: " TASK ", title: " Root ", depth: "0" },
+    { id: "task:task_1", kind: "task", title: "Duplicate", depth: 0 },
+    { id: "zeta:z_1", kind: "zeta", depth: 0 },
+    { id: "alpha:a_1", kind: "alpha", depth: 0 },
+    { id: "run:run_1", kind: "run", depth: 1.5 },
+    { id: "run:run_2", kind: "run", depth: -1 },
+    { id: "run:run_3", kind: "run", depth: "nope" },
+    { id: "run:run_4", kind: "run" },
+    { id: "", kind: "run", depth: 0 },
+    { id: "run:run_5", kind: "", depth: 0 },
+    null,
+    42,
+    ["task:task_2", "task", 0],
+    {},
+  ]);
+  assert.deepEqual(grouped.depths, [
+    {
+      depth: 0,
+      nodes: [
+        { id: "task:task_1", kind: "task", title: "Root", depth: 0 },
+        { id: "alpha:a_1", kind: "alpha", title: null, depth: 0 },
+        { id: "zeta:z_1", kind: "zeta", title: null, depth: 0 },
+      ],
+    },
+  ]);
+  assert.deepEqual(grouped.countsByKind, { task: 1, alpha: 1, zeta: 1 });
+  assert.deepEqual(groupGraphNodes(null), { depths: [], countsByKind: {} });
+  assert.deepEqual(groupGraphNodes("nope"), { depths: [], countsByKind: {} });
+});
+
+test("graphEdges filters malformed edges, dedupes triples and sorts deterministically", () => {
+  const edges = graphEdges([
+    { from: " task:task_1 ", to: " run:run_2 ", relation: " has_run " },
+    { from: "task:task_1", to: "run:run_1", relation: "has_run" },
+    { from: "task:task_1", to: "run:run_1", relation: "has_run" },
+    { from: "", to: "run:run_1", relation: "has_run" },
+    { from: "task:task_1", to: "run:run_1" },
+    { from: "task:task_1", to: "run:run_1", relation: "" },
+    { from: "run:run_1", to: "memory:mem_1", relation: "derived_memory" },
+    null,
+    "nope",
+    [],
+  ]);
+  assert.deepEqual(edges, [
+    { from: "run:run_1", to: "memory:mem_1", relation: "derived_memory" },
+    { from: "task:task_1", to: "run:run_1", relation: "has_run" },
+    { from: "task:task_1", to: "run:run_2", relation: "has_run" },
+  ]);
+  assert.deepEqual(graphEdges(null), []);
+  assert.deepEqual(graphEdges([]), []);
+});
+
+test("graphNodeLabel prefers a trimmed title and falls back to the id", () => {
+  assert.equal(graphNodeLabel({ id: "task:task_1", title: "  Deploy  " }), "Deploy");
+  assert.equal(graphNodeLabel({ id: "task:task_1", title: "   " }), "task:task_1");
+  assert.equal(graphNodeLabel({ id: " run:run_1 " }), "run:run_1");
+  assert.equal(graphNodeLabel(null), "");
+  assert.equal(graphNodeLabel("nope"), "");
+});
+
+test("graphKindLabel labels known kinds and degrades unknown or empty kinds", () => {
+  assert.equal(graphKindLabel("task"), "Task");
+  assert.equal(graphKindLabel(" APPROVAL "), "Approval");
+  assert.equal(graphKindLabel("custom"), "custom");
+  assert.equal(graphKindLabel(""), "Node");
+  assert.equal(graphKindLabel(null), "Node");
+});
+
+test("groupGraphNodes keeps prototype-like unknown kinds as own count keys", () => {
+  const grouped = groupGraphNodes([
+    { id: "__proto__:p_1", kind: "__proto__", depth: 0 },
+    { id: "constructor:c_1", kind: "constructor", depth: 0 },
+  ]);
+  assert.deepEqual(Object.keys(grouped.countsByKind), ["__proto__", "constructor"]);
+  assert.equal(Object.getOwnPropertyDescriptor(grouped.countsByKind, "__proto__").value, 1);
+  assert.equal(grouped.countsByKind.constructor, 1);
 });

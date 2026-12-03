@@ -27,6 +27,10 @@ import {
   formatRisk,
   formatState,
   formatTimestamp,
+  graphEdges,
+  graphKindLabel,
+  graphNodeLabel,
+  groupGraphNodes,
   groupNotifications,
   groupReportCitations,
   healthStatusView,
@@ -61,6 +65,9 @@ const RPC_TIMEOUT_MS = 15_000;
 const MAX_TIMELINE = 1000;
 const TIMELINE_PAGE = 200;
 const DELTA_FLUSH_MS = 16;
+const CONTEXT_GRAPH_DEPTH = 2;
+const CONTEXT_GRAPH_LIMIT = 10;
+const CONTEXT_GRAPH_SOURCE_KINDS = new Set(["artifact", "memory", "approval"]);
 
 const NAV_ITEMS = [
   { key: "inbox", label: "Inbox", glyph: "In", href: "#/inbox" },
@@ -2380,6 +2387,7 @@ function renderTaskScreen(taskId) {
     nodes.push(renderTaskArtifacts(detail.artifacts));
   }
   if (isCurrent) nodes.push(renderTaskFeedback(task, detail.feedback));
+  if (isCurrent) nodes.push(renderContextGraphCard(task));
   if (isCurrent) nodes.push(renderTaskReport(detail));
   nodes.push(renderTimeline(taskId, detail));
   nodes.push(renderMessageForm(task));
@@ -2680,6 +2688,306 @@ async function updateFeedbackState(item, nextState, btn) {
     setBusy(btn, false);
     reportError(error);
   }
+}
+
+function renderContextGraphCard(task) {
+  return el(
+    "section",
+    { class: "card mt-3" },
+    el(
+      "div",
+      { class: "row" },
+      el("h2", { class: "section-title", text: "Context graph" }),
+      badge("read-only", "mono"),
+    ),
+    el("p", {
+      class: "card-sub",
+      text: "Chained recall around this task: runs, thread, triggers, artifacts, approvals and derived memories, with stable reference IDs.",
+    }),
+    el(
+      "div",
+      { class: "card-actions mt-2" },
+      button("Open context graph", () => openContextGraph(task), {
+        size: "sm",
+        title: `Project the reference graph at depth ${CONTEXT_GRAPH_DEPTH}`,
+      }),
+    ),
+  );
+}
+
+function openContextGraph(task) {
+  const dialog = openModal({
+    title: "Context graph",
+    subtitle: task.title || task.id,
+    wide: true,
+    body: loadingBlock("Projecting context graph"),
+    foot: [
+      button("Refresh", () => load(), { size: "sm", variant: "quiet" }),
+      button("Close", () => closeModal(), { variant: "quiet" }),
+    ],
+  });
+  const token = dialog.token;
+
+  async function load() {
+    replaceModalBody(loadingBlock("Projecting context graph"));
+    try {
+      const result = await client.rpc("memory.episodes", {
+        task_id: task.id,
+        depth: CONTEXT_GRAPH_DEPTH,
+        limit: CONTEXT_GRAPH_LIMIT,
+      });
+      if (token !== modalToken) return;
+      replaceModalBody(renderContextGraph(result, task));
+    } catch (error) {
+      if (token !== modalToken) return;
+      const info = extractInfo(error);
+      if (info.authRequired) {
+        closeModal();
+        handleAuthLost(info);
+        return;
+      }
+      replaceModalBody(errorBlock(info, load));
+    }
+  }
+
+  load();
+}
+
+function renderContextGraph(result, task) {
+  const grouped = groupGraphNodes(result?.nodes);
+  const edges = graphEdges(result?.edges);
+  const nodeCount = grouped.depths.reduce((total, group) => total + group.nodes.length, 0);
+  const truncated = result?.truncated === true;
+  if (nodeCount === 0 && edges.length === 0) {
+    return el(
+      "div",
+      {},
+      emptyBlock(
+        "No reference graph yet",
+        "This task has no reachable runs, thread, triggers, artifacts, approvals or derived memories. The graph appears after the task produces references.",
+      ),
+      el("div", {
+        class: "small-note mt-3",
+        text: `Read-only projection from memory.episodes (depth ${CONTEXT_GRAPH_DEPTH}, limit ${CONTEXT_GRAPH_LIMIT}).`,
+      }),
+    );
+  }
+  const deepestDepth = grouped.depths.length ? grouped.depths[grouped.depths.length - 1].depth : 0;
+  const counts = Object.entries(grouped.countsByKind).map(([kind, count]) =>
+    el(
+      "span",
+      { class: "chip" },
+      el("span", { class: "chip-label", text: graphKindLabel(kind) }),
+      el("span", { text: String(count) }),
+    ),
+  );
+  return el(
+    "div",
+    { class: "context-graph-view" },
+    el(
+      "div",
+      { class: "context-graph-summary" },
+      badge(`${nodeCount} node${nodeCount === 1 ? "" : "s"}`, "mono"),
+      badge(`${edges.length} edge${edges.length === 1 ? "" : "s"}`, "mono"),
+      badge(
+        `depth ${CONTEXT_GRAPH_DEPTH}`,
+        "mono",
+        `Deepest node returned: ${deepestDepth}`,
+      ),
+      badge(truncated ? "truncated" : "complete", truncated ? "badge-warn" : "badge-ok"),
+    ),
+    counts.length ? el("div", { class: "chips mt-2" }, counts) : null,
+    grouped.depths.length
+      ? el(
+          "div",
+          {
+            class: "context-graph",
+            role: "group",
+            "aria-label": "Context graph nodes grouped by depth",
+          },
+          grouped.depths.map((group) => renderContextGraphDepth(group, task)),
+        )
+      : el("div", {
+          class: "small-note mt-3",
+          text: "The response contained no valid graph nodes.",
+        }),
+    renderContextGraphEdges(edges),
+    renderContextGraphSourceTrace(grouped),
+    el("div", {
+      class: "small-note mt-3",
+      text: `Read-only projection from memory.episodes (depth ${CONTEXT_GRAPH_DEPTH}, limit ${CONTEXT_GRAPH_LIMIT}). Stable kind:id values can be pasted into recall; nothing here mutates the task.`,
+    }),
+  );
+}
+
+function renderContextGraphDepth(group, task) {
+  return el(
+    "div",
+    { class: "context-graph-depth", role: "listitem" },
+    el(
+      "div",
+      { class: "context-graph-depth-head" },
+      el("span", { class: "context-graph-depth-label", text: `Depth ${group.depth}` }),
+      badge(String(group.nodes.length), "mono"),
+    ),
+    el(
+      "div",
+      {
+        class: "context-graph-nodes",
+        role: "list",
+        "aria-label": `Depth ${group.depth} nodes`,
+      },
+      group.nodes.map((node) => renderContextGraphNode(node, task)),
+    ),
+  );
+}
+
+function renderContextGraphNode(node, task) {
+  const kindClass = contextGraphKindClass(node.kind);
+  const label = graphNodeLabel(node) || node.id;
+  const isTask = node.kind === "task";
+  const targetId = isTask ? contextGraphNodeTargetId(node.id) : "";
+  const titleNode = isTask
+    ? el("a", {
+        class: "context-graph-node-title context-graph-node-link",
+        href: taskHref(targetId),
+        text: truncate(label, 72),
+        title: label,
+      })
+    : el("span", {
+        class: ["context-graph-node-title", node.title ? null : "context-graph-node-title--id"]
+          .filter(Boolean)
+          .join(" "),
+        text: truncate(label, 72),
+        title: label,
+      });
+  return el(
+    "div",
+    {
+      class: ["context-graph-node", `context-graph-node--${kindClass}`].join(" "),
+      role: "listitem",
+    },
+    el(
+      "div",
+      { class: "context-graph-node-head" },
+      badge(graphKindLabel(node.kind), `context-graph-kind kind-${kindClass}`),
+      isTask && targetId === task?.id ? badge("root", "mono") : null,
+    ),
+    titleNode,
+    el("code", { class: "context-graph-node-id mono", text: node.id, title: node.id }),
+  );
+}
+
+function renderContextGraphEdges(edges) {
+  const section = el(
+    "section",
+    { class: "context-graph-section" },
+    el("h3", { class: "context-graph-heading", text: "Edges" }),
+  );
+  if (!edges.length) {
+    section.append(el("div", { class: "small-note", text: "No directed edges between graph nodes." }));
+    return section;
+  }
+  section.append(
+    el(
+      "div",
+      { class: "table-wrap" },
+      el(
+        "table",
+        { class: "data-table context-graph-edge-table" },
+        el(
+          "thead",
+          {},
+          el(
+            "tr",
+            {},
+            el("th", { text: "From" }),
+            el("th", { text: "Relation" }),
+            el("th", { text: "To" }),
+          ),
+        ),
+        el(
+          "tbody",
+          {},
+          edges.map((edge) =>
+            el(
+              "tr",
+              {},
+              el("td", {}, contextGraphEdgeId(edge.from)),
+              el(
+                "td",
+                { class: "context-graph-edge-relation" },
+                el("span", { class: "context-graph-arrow", "aria-hidden": "true", text: "→" }),
+                badge(edge.relation, "mono"),
+              ),
+              el("td", {}, contextGraphEdgeId(edge.to)),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+  return section;
+}
+
+function contextGraphEdgeId(id) {
+  return el("span", {
+    class: "context-graph-edge-id mono",
+    text: truncate(id, 48),
+    title: id,
+  });
+}
+
+function renderContextGraphSourceTrace(grouped) {
+  const nodes = grouped.depths.reduce((all, group) => all.concat(group.nodes), []).filter((node) =>
+    CONTEXT_GRAPH_SOURCE_KINDS.has(node.kind),
+  );
+  if (!nodes.length) return null;
+  return el(
+    "section",
+    { class: "context-graph-section" },
+    el("h3", { class: "context-graph-heading", text: "Source trace" }),
+    el("div", {
+      class: "small-note",
+      text: "Artifacts, memories and approvals referenced by this graph. IDs are stable and can be fed back into recall.",
+    }),
+    el(
+      "div",
+      { class: "context-graph-sources mt-2", role: "list" },
+      nodes.map((node) =>
+        el(
+          "div",
+          { class: "context-graph-source", role: "listitem" },
+          badge(
+            graphKindLabel(node.kind),
+            `context-graph-kind kind-${contextGraphKindClass(node.kind)}`,
+          ),
+          el("span", {
+            class: "context-graph-source-title",
+            text: truncate(graphNodeLabel(node) || node.id, 80),
+            title: graphNodeLabel(node) || node.id,
+          }),
+          // The memory screen has no focus deep link yet, so source nodes stay
+          // plain text; ids remain selectable for search and recall.
+          el("code", { class: "context-graph-node-id mono", text: node.id, title: node.id }),
+        ),
+      ),
+    ),
+  );
+}
+
+function contextGraphKindClass(kind) {
+  const value = String(kind ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-");
+  return value || "unknown";
+}
+
+function contextGraphNodeTargetId(id) {
+  const text = String(id ?? "");
+  const index = text.indexOf(":");
+  return index >= 0 ? text.slice(index + 1) : text;
 }
 
 function renderTaskArtifacts(artifacts) {
