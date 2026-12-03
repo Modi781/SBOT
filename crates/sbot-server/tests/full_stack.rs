@@ -15,12 +15,17 @@ use axum::body::{Body, to_bytes};
 use axum::extract::ConnectInfo;
 use axum::http::{Request as HttpRequest, StatusCode, header};
 use futures_util::{SinkExt, StreamExt};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use tokio_tungstenite::{
+    Connector, MaybeTlsStream, WebSocketStream, connect_async, connect_async_tls_with_config,
+};
 use tower::ServiceExt;
 
 use sbot_engine::{Engine, EngineApi, EngineConfig, EngineDeps};
@@ -28,7 +33,7 @@ use sbot_memory::{MemoryPort, MemorySettings, StoreMemoryRepository, StoreMemory
 use sbot_model::{Capabilities, CompletionEvent, Gateway, MockProvider, ModelSpec, Role, ToolCall};
 use sbot_policy::PolicyEngine;
 use sbot_protocol::app_codes;
-use sbot_server::{Server, ServerConfig};
+use sbot_server::{Server, ServerConfig, TlsSettings};
 use sbot_store::Store;
 use sbot_tools::ToolRegistry;
 
@@ -37,6 +42,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 struct Stack {
     app: Router,
+    /// Unconsumed listener for tests that need to run the real HTTPS/WSS
+    /// server. Most tests drive `app` directly through `oneshot`.
+    server: Option<Server>,
     /// Keeps the engine (and its background loops) alive for the test.
     _engine: Arc<Engine>,
     /// Keeps the database alive for the test.
@@ -73,6 +81,15 @@ fn shell_call(id: &str, command: &str) -> ToolCall {
 }
 
 async fn build_stack(scripts: Vec<Vec<CompletionEvent>>) -> Stack {
+    let mut config = ServerConfig::new(SocketAddr::from(([127, 0, 0, 1], 8787)), TOKEN);
+    config.model_name = Some("mock/test".to_owned());
+    build_stack_with_config(scripts, config).await
+}
+
+async fn build_stack_with_config(
+    scripts: Vec<Vec<CompletionEvent>>,
+    config: ServerConfig,
+) -> Stack {
     let dir = TempDir::new().expect("temp workspace");
     let store = Arc::new(Store::open_in_memory().expect("in-memory store"));
 
@@ -104,14 +121,13 @@ async fn build_stack(scripts: Vec<Vec<CompletionEvent>>) -> Stack {
     );
     engine.start().await.expect("engine start");
 
-    let mut config = ServerConfig::new(SocketAddr::from(([127, 0, 0, 1], 8787)), TOKEN);
-    config.model_name = Some("mock/test".to_owned());
     let engine_api: Arc<dyn EngineApi> = engine.clone();
     let server = Server::from_config(Arc::clone(&store), engine_api, config);
     let app = server.build_router();
 
     Stack {
         app,
+        server: Some(server),
         _engine: engine,
         _store: store,
         _dir: dir,
@@ -621,4 +637,207 @@ async fn websocket_roundtrip_and_auth() {
     );
 
     server.abort();
+}
+
+/// Test-only certificate verifier for the server's in-memory self-signed
+/// certificate. Signature checks still use the ring provider; only the chain
+/// and hostname validation are skipped.
+#[derive(Debug)]
+struct AcceptAnyServerCert(Arc<CryptoProvider>);
+
+impl ServerCertVerifier for AcceptAnyServerCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// rustls client config that trusts the test server's self-signed certificate.
+fn wss_client_config() -> rustls::ClientConfig {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .expect("rustls default protocol versions")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert(provider)))
+        .with_no_client_auth()
+}
+
+/// Fetch `/health` over HTTPS, retrying until the TLS listener accepts
+/// connections. Reqwest accepts the in-memory self-signed certificate.
+async fn wait_https_health(port: u16) -> Value {
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("https test client");
+    let url = format!("https://127.0.0.1:{port}/health");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match client.get(&url).send().await {
+            Ok(response) if response.status() == StatusCode::OK => {
+                return response.json::<Value>().await.expect("health json");
+            }
+            Ok(response) => panic!("HTTPS /health returned {}", response.status()),
+            Err(error) => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "TLS server never became ready: {error}"
+                );
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_https_and_wss_roundtrip() {
+    // Reserve an ephemeral port, then release it for the TLS listener. This
+    // mirrors how the daemon binds a configured port.
+    let port = {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral test port");
+        listener
+            .local_addr()
+            .expect("ephemeral test address")
+            .port()
+    };
+
+    let mut config = ServerConfig::new(SocketAddr::from(([127, 0, 0, 1], port)), TOKEN);
+    config.model_name = Some("mock/test".to_owned());
+    config.tls = Some(TlsSettings {
+        cert_path: None,
+        key_path: None,
+        self_signed: true,
+    });
+
+    let mut stack = build_stack_with_config(Vec::new(), config).await;
+    let server = stack.server.take().expect("unconsumed server handle");
+    let server_task = tokio::spawn(async move { server.run().await });
+
+    let health = wait_https_health(port).await;
+    assert_eq!(health["ok"], true, "health response: {health}");
+    assert!(
+        health["protocol_version"].is_number(),
+        "health response is missing protocol_version: {health}"
+    );
+
+    let wss_url = format!("wss://127.0.0.1:{port}/ws?token={TOKEN}");
+    let (mut socket, handshake) = tokio::time::timeout(
+        Duration::from_secs(5),
+        connect_async_tls_with_config(
+            wss_url,
+            None,
+            false,
+            Some(Connector::Rustls(Arc::new(wss_client_config()))),
+        ),
+    )
+    .await
+    .expect("WSS connect timed out")
+    .expect("WSS handshake with the self-signed certificate");
+    assert_eq!(handshake.status().as_u16(), 101);
+
+    socket
+        .send(WsMessage::Text(
+            json!({
+                "jsonrpc": "2.0",
+                "id": "wss-hb",
+                "method": "heartbeat",
+                "params": {},
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send WSS heartbeat");
+    let heartbeat = ws_response(&mut socket, "wss-hb").await;
+    assert!(
+        heartbeat["result"]["latest_seq"].is_number(),
+        "WSS heartbeat result is missing latest_seq: {heartbeat}"
+    );
+
+    socket
+        .send(WsMessage::Text(
+            json!({
+                "jsonrpc": "2.0",
+                "id": "wss-info",
+                "method": "server.info",
+                "params": {},
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send WSS server.info");
+    let info = ws_response(&mut socket, "wss-info").await;
+    assert_eq!(
+        info["result"]["tls"], true,
+        "server.info must report TLS on a WSS connection: {info}"
+    );
+    socket.close(None).await.ok();
+    drop(socket);
+
+    let bad = tokio::time::timeout(
+        Duration::from_secs(5),
+        connect_async_tls_with_config(
+            format!("wss://127.0.0.1:{port}/ws?token=wrong"),
+            None,
+            false,
+            Some(Connector::Rustls(Arc::new(wss_client_config()))),
+        ),
+    )
+    .await
+    .expect("bad-token WSS handshake timed out");
+    match bad {
+        Ok(_) => panic!("bad token unexpectedly opened a WSS connection"),
+        Err(WsError::Http(response)) => assert_eq!(
+            response.status().as_u16(),
+            401,
+            "bad token must be rejected during the WSS handshake"
+        ),
+        Err(other) => panic!("expected HTTP 401 for a bad WSS token, got {other:?}"),
+    }
+
+    server_task.abort();
+    let _ = server_task.await;
 }

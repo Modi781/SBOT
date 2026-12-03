@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.28 |
+| 版本 | v0.29 |
 | 日期 | 2026-12-04 |
-| 状态 | 实施中（本轮新增 41+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线；剩余见快照） |
+| 状态 | 实施中（本轮新增 42+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收；剩余见快照） |
 | 基线 | [PRD v0.7](../product/PRD.md) · [技术架构 v0.6](../tech/ARCHITECTURE.md) · [记忆 v0.7](../tech/MEMORY.md) · [UI 架构 v0.2](../tech/UI-ARCHITECTURE.md) · [路线图 v0.6](ROADMAP.md) · [模型 Provider 规划 v0.1](../product/MODEL-PROVIDERS.md) · `design/preview` 44 张原型板 |
 | 用法 | 按依赖顺序推进；`[ ]` 即工作项，完成后勾选；不含时间估算，以验收门槛而非日期驱动 |
 
@@ -42,7 +42,8 @@
 - 远程：`4b6128b` Quick Tunnel 的 `demo_only`/note、`server.info.tunnel_mode`、Settings 仅演示横幅、真实 WebSocket 往返/鉴权测试与无 SSE 路由断言（ADR-0036）。
 - Named Tunnel：`7d8cf49` 健康探测（URL 派生/覆盖、阈值）、异常退出/健康失败自动重启（指数退避、次数上限）、`restarts/last_restart_at/last_error/healthy` 状态与 stop 取消监督器（ADR-0037）；`24482df` token 存储（env→Keychain→0600 文件、原子写）、轮换/吊销、一次性 `--tunnel-rotate-from/--tunnel-revoke/--tunnel-status/--tunnel-setup` 与 DNS/配置/后续步骤提示（ADR-0038）。
 - 安全评审：`7fb5a8e` `docs/security/THREAT-MODEL.md`（资产/边界/17 类威胁/授权矩阵/残余风险/E2EE 预研）、`docs/security/README.md`、`red_team` 注入/脱敏测试、`key=value` 脱敏修复与 `scripts/sbom.sh` + CI SBOM 工件；修复 fake cloudflared 的 Linux ETXTBSY 测试竞态。
-- 隐私：本提交新增 `privacy.status` + Settings 隐私区（本地优先/遥测关闭/保留期/模型数据策略/导出删除清单）、诊断包二次确认与脱敏说明、`task.purge` 本地硬删除（事件/投影/通知，审计链保留）、CLI/client 接线与 `docs/security/PRIVACY.md`；修复 tools fake backend 的 ETXTBSY 竞态。
+- 隐私：`71855e1` `privacy.status` + Settings 隐私区（本地优先/遥测关闭/保留期/模型数据策略/导出删除清单）、诊断包二次确认与脱敏说明、`task.purge` 本地硬删除（事件/投影/通知，审计链保留）、CLI/client 接线与 `docs/security/PRIVACY.md`；修复 tools fake backend 的 ETXTBSY 竞态。
+- 传输安全：本提交补齐自签名 HTTPS/WSS 端到端测试（health、WSS heartbeat/server.info、错误 token 401）、RPC 120/min 限流第 121 次 429 测试与重放/会话轮换验收矩阵（ADR-0039；E2EE 留 M2）。
 - 运维：`03b33a8` 安装/服务/签名模板 + 安全 CI。
 
 **已落地（已勾选）**
@@ -67,7 +68,7 @@
 - 记忆：工作区/语义/core、候选审核、核心晋升、确定性/可选模型化异步抽取、冲突评分与 supersede/validity、`memory.conflicts` RPC/CLI/Web 展示、版本历史/回滚、`.sbotmem` 导入导出、上下文包 v0、FTS + 离线向量/质量切换/BM25 回退、情节记忆检索与多跳链式召回（稳定 ID/引用图/深度上限）及引擎注入、按任务记忆模式（inherit/read_only/off/ephemeral）。
 - 上下文预算：五区（fixed/task/recent/recall/reference）固定顺序与占比、core 记忆固定区、Inline & Spill（`.sbot/context/<sha256>.txt`，0600 原子写）、全文上限 + `next_offset` 续读游标、R0 `read_object` 按字符偏移续读（hex id 校验 + canonicalize 防逃逸），组装失败回退不阻塞，见 [ADR-0024](../adr/0024-context-budget-and-spill.md)。
 - 信道：CLI、飞书长连接 + Webhook + 卡片审批 + 线程回复、通用 HMAC Webhook、IMAP 轮询（规则/只读/回复头）、SMTP、邮件草稿审批工作流（`email.draft.*`，审批后经 Outbox 发送）。
-- 客户端/远程：CLI、Web 控制台（收件箱/任务/审批/回执/记忆/设备/设置/策略规则与模拟/上下文包/诊断/一键停止全部/Watchdog/欢迎向导）、配对/TLS/Quick + Named Tunnel、WebSocket 同步（真实往返/鉴权测试，无 SSE 路由）、成员与审批委托、单控制端角色/只读观察者/控制权接管；Quick Tunnel 标记 `demo_only` 并在 `server.info`/Settings 明示“仅演示、无 SLA”。
+- 客户端/远程：CLI、Web 控制台（收件箱/任务/审批/回执/记忆/设备/设置/策略规则与模拟/上下文包/诊断/一键停止全部/Watchdog/欢迎向导）、配对/TLS/Quick + Named Tunnel、WebSocket 同步（真实往返/鉴权测试，无 SSE 路由；HTTPS/WSS 自签名端到端、错误 token 401、120/min RPC 限流 429）、成员与审批委托、单控制端角色/只读观察者/控制权接管；Quick Tunnel 标记 `demo_only` 并在 `server.info`/Settings 明示“仅演示、无 SLA”。
 - 令牌约束：配对会话/令牌绑定工作区与风险上限（默认 R2）；`dispatch` 注入/拒绝跨工作区请求，按对象 id 反查工作区，`task.create` 与 approve/modify 审批强制风险上限；过期令牌返回 `40102 reauth_required`，不静默刷新，见 [ADR-0025](../adr/0025-capability-token-scope.md)。
 - 运维：Prometheus `/metrics`、脱敏诊断包、systemd/launchd/Windows 服务模板；磁盘/日志保留期清理（context 溢出、undo 备份、日志、备份、临时文件；启动 + 每日，`SBOT_CLEANUP_DAYS`/`--clean`/`--clean-dry-run`）；`scripts/resource-budget.sh` release 门禁实测冷启动 63ms、空闲 RSS 16.8MB（预算 2s/80MB），见 [ADR-0034](../adr/0034-resource-budgets-and-cleanup.md)。
 
@@ -75,7 +76,7 @@
 
 - M1-D5 Windows AppContainer/Job Object 隔离；Linux/macOS 已接入但域名级网络白名单不可表达。
 - M1-H4 真实 `jieba` + `sqlite-vec` 索引（当前 FTS5 + 离线向量回退）；M1-H12 真实 e5/Qwen 权重/ANN/黄金集。
-- M1-K5/K7 远程传输/离线验收残余（TLS/WSS、RPC 限流、同步重连）。
+- M1-K7 离线命令队列与重连按序提交残余（心跳/指数退避/`sync.since`/服务端事件为准已落地）。
 - M1-L 桌面驾驶舱（GPUI/NSH）；M1-P 已建 ui-core/ui-kit 基础，控制台/桌面/移动接线、AppShell 响应式与 P5 复用审计仍待做；M1 桌面目前由浏览器控制台承担（ADR-0002）。
 - M1-N1/N3 安装器/签名实跑；M1-O1/O2/O3/O6/O7 测试金字塔、混沌、性能、内测与发布门禁。
 
@@ -344,7 +345,7 @@ S0 决策冻结
 - [ ] **M1-K2 局域网直连（M2）**：同 Wi-Fi mDNS/直连 WS；延迟展示；Web 本地 TLS 证书方案；M1 不纳入验收。
 - [x] **M1-K3 Cloudflare Named Tunnel**：接入向导、域名路由、开机自启、健康检查、异常重启、token Keychain、轮换/吊销。实现：健康检查（`health_url` 覆盖或 `https://hostname/health`、间隔/连续失败阈值）、异常退出/健康失败自动重启（指数退避、`max_restarts`、token 不泄漏）、状态 `restarts/last_restart_at/last_error/healthy`、`stop` 取消监督器（ADR-0037）；token 解析 env→OS Keychain（Linux `secret-tool`/macOS `security`，缺失回退）→0600 原子文件，`rotate_named_token` 强制用新 token 重启且不受旧 env 影响，`revoke_named_token` 停止并删除 token；一次性 `--tunnel-setup`（hostname 校验、可选 token、config snippet、DNS CNAME 提示、下一步）、`--tunnel-rotate-from`、`--tunnel-revoke`、`--tunnel-status`；开机自启由 N2 systemd/launchd/Windows 服务模板覆盖，DNS 路由由 Cloudflare 控制台/token 管理并在向导中提示（ADR-0038）。
 - [x] **M1-K4 Quick Tunnel**：演示模式；随机 URL、无 SLA、无 SSE、WebSocket 实测；产品内明确标注“仅演示”。实现：`TunnelStatus`/`NamedTunnelStatus` 新增 `demo_only` + `note`，Quick 所有状态路径固定 `demo_only=true` 与 `QUICK_TUNNEL_DEMO_NOTE`（随机 URL、无 SLA/uptime），Named 为 false；`ServerConfig/State` 与 `server.info` 暴露 `tunnel_mode`/`tunnel_demo_only`（cloudflared 启动失败也如实标注），Settings 显示仅演示横幅；`full_stack` 用 `tokio-tungstenite` 真实 `axum::serve` 测 heartbeat/server.info、错误 token 握手 401，并断言 `/events` 404（无 SSE），见 [ADR-0036](../adr/0036-quick-tunnel-guardrails.md)。
-- [ ] **M1-K5 TLS 会话与令牌完整化**：HTTPS/WSS、短期能力令牌、限流与重放防护、会话轮换；E2EE（X25519 + HKDF + ChaCha20-Poly1305）在 M2 实现。
+- [x] **M1-K5 TLS 会话与令牌完整化**：HTTPS/WSS、短期能力令牌、限流与重放防护、会话轮换；E2EE（X25519 + HKDF + ChaCha20-Poly1305）在 M2 实现。实现：`full_stack::tls_https_and_wss_roundtrip` 以自签名 rustls 启动真实 listener，HTTPS `/health`、WSS heartbeat/`server.info(tls=true)`、错误 token 握手 401；`rpc_rate_limit_returns_429` 验证 120 次成功后第 121 次返回 429/`rate_limited`；能力令牌 15 分钟 TTL、过期 `40102 reauth_required`、吊销/重新配对轮换沿用 K6 测试；Webhook 签名时间戳+一次性 nonce 重放窗口沿用既有测试；RPC 变更以 TLS+短期令牌+服务端状态机+幂等键防重，ADR 说明不引入通用 nonce 的原因；E2EE 留在 M2，见 [ADR-0039](../adr/0039-transport-security-acceptance.md)。
 - [x] **M1-K6 能力令牌**：工作区、动作、风险上限、TTL；M1 刷新需重新配对/账号认证；R3 使用独立 6 位确认码；吊销会话与一键停止全部任务。实现：动作能力 + TTL、R3 独立 6 位确认码、会话吊销、`task.stop_all` 已有；新增配对会话/令牌 `workspace_id` + `max_risk`（默认 R2，`pairing.create` 可指定且校验工作区存在），`dispatch` 注入/拒绝跨工作区请求并按 `task_id`/`approval_id`/`memory_id`/`device_id`/`context_pack_id`/`draft_id` 反查归属，无参方法只返回绑定工作区；`task.create` 按有效风险、approve/modify 审批按审批风险强制上限（reject 不受限），批量逐项跳过；过期令牌返回 `40102 reauth_required`，刷新即重新配对，见 [ADR-0025](../adr/0025-capability-token-scope.md)。
 - [ ] **M1-K7 同步与离线**：心跳 20–30s；指数退避；`sync.since`；命令队列；重连按序提交；幂等防重复；冲突以服务端事件为准。
 - [x] **M1-K8 单控制端**：默认单控制端；只读观察者可选；控制权切换提示。实现：`ClientRole::{Controller,Viewer}`、首个配对为 Controller/后续为 Viewer、`control.status`/`control.take_over`、5 分钟无活动可接管并降级旧控制端、Viewer 只读方法白名单与 40350 `not_controller`、本地令牌始终为 Controller；配对/RPC 矩阵测试。
@@ -739,3 +740,4 @@ S0 决策冻结
 | v0.26 | 2026-12-04 | 补齐 Named Tunnel token 生命周期（env→Keychain→0600 文件、轮换/吊销）、一次性 setup/rotate/revoke/status 与 DNS/配置提示（ADR-0038）；全量 workspace 58 个 test result 绿；勾选项 83、未勾选 241，剩余集中在 H4/H12、K5/K7、O 门禁、桌面/移动接线、全部 M2/M3 |
 | v0.27 | 2026-12-04 | 安全评审：威胁模型 + E2EE 预研、工具输出注入/通道注入/密钥脱敏红队测试、`key=value` 脱敏修复、SBOM 脚本与 CI 工件（ADR/文档）；修复 fake cloudflared ETXTBSY 测试竞态；全量 workspace 59 个 test result 绿；勾选项 84、未勾选 240，剩余集中在 H4/H12、K5/K7、O1/O2/O3/O5、桌面/移动接线、全部 M2/M3 |
 | v0.28 | 2026-12-04 | 隐私基线：`privacy.status` + Settings 隐私区、诊断导出确认、`task.purge` 本地硬删除（审计保留）、`docs/security/PRIVACY.md`、CLI/client 接线；修复 tools fake backend ETXTBSY 竞态；全量 workspace 59 个 test result 绿；勾选项 85、未勾选 239，剩余集中在 H4/H12、K5/K7、O1/O2/O3、桌面/移动接线、全部 M2/M3 |
+| v0.29 | 2026-12-04 | 传输安全验收：自签名 HTTPS/WSS 端到端、错误 token 401、RPC 120/min 限流 429、重放/会话轮换矩阵（ADR-0039）；全量 workspace 59 个 test result 绿；勾选项 86、未勾选 238，剩余集中在 H4/H12、K7、O1/O2/O3、桌面/移动接线、全部 M2/M3 |

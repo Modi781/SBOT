@@ -42,6 +42,11 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 async-trait = { workspace = true }
-# Wire-compatible with axum 0.8's own tokio-tungstenite; used by the WS test
-# only, as a real WebSocket client over loopback.
-tokio-tungstenite = { version = "0.29", features = ["connect"] }
+# Wire-compatible with axum 0.8's own tokio-tungstenite; used by the WS/WSS
+# tests only, as a real WebSocket client over loopback.
+# `rustls-tls-webpki-roots` enables the rustls connector used by the WSS test
+# (which supplies its own verifier for the self-signed test certificate).
+tokio-tungstenite = { version = "0.29", features = [
+    "connect",
+    "rustls-tls-webpki-roots",
+] }

@@ -6,7 +6,7 @@
 | 日期 | 2026-12-04 |
 | 范围 | 本地守护进程、控制面 RPC/WebSocket、配对与远程控制、通道/Webhook 入口、工具与模型、隧道、审计与备份 |
 | 关联计划 | M1-O4；M2 E2EE 预研 |
-| 关联文档 | `docs/tech/ARCHITECTURE.md`、`docs/adr/0006-remote-control-m1.md`、`docs/adr/0020-input-provenance-and-security-acceptance.md`、`docs/adr/0025-capability-token-scope.md`、`docs/adr/0038-named-tunnel-token-lifecycle.md` |
+| 关联文档 | `docs/tech/ARCHITECTURE.md`、`docs/adr/0006-remote-control-m1.md`、`docs/adr/0020-input-provenance-and-security-acceptance.md`、`docs/adr/0025-capability-token-scope.md`、`docs/adr/0038-named-tunnel-token-lifecycle.md`、`docs/adr/0039-transport-security-acceptance.md` |
 | 验证入口 | `crates/sbot-server/tests/security_acceptance.rs`、`crates/sbot-engine/tests/red_team.rs`、`.github/workflows/security.yml`、`scripts/sbom.sh` |
 
 本文是 M1 的安全评审基线，不是合规认证。它把已实现的边界、已接受的残余风险和 M2
@@ -84,10 +84,10 @@
 | T10 | 恶意 MCP/工具 | MCP server 声明只读但执行破坏；工具描述/结果注入；未知工具被当安全 | 未标注风险默认 R2，`readOnlyHint` 才 R0，`destructiveHint` 为 R3；MCP 结果为 `untrusted: true` + `source: mcp:<name>`；stdio 只用 argv 不经过 shell；环境变量/HTTP header 不进日志；超时/重启上限；未知工具默认 R2 | `crates/sbot-tools/src/mcp/mod.rs`/`protocol.rs`/`tests.rs`；`crates/sbot-tools/src/registry.rs`；ADR-0007 |
 | T11 | 日志/诊断泄漏 | 错误、tracing、诊断包、审计导出包含令牌、任务标题/输入、记忆内容 | daemon 日志输出前脱敏 `token=/password=/secret=/api_key=/apikey=`、Bearer、`sk-`/`ghp_`/`AKIA`、PEM；诊断包只含聚合与白名单字段，写盘前扫描本地令牌，命中即失败关闭；审计导出递归遮盖秘密键；结构化日志默认不记录 prompt/工具参数/秘密 | `crates/sbot-daemon/src/logging.rs`、`crates/sbot-server/src/diagnostics.rs`、`crates/sbot-store/src/ops.rs`；`crates/sbot-server/tests/security_acceptance.rs` diagnostics 用例；ADR-0014、ADR-0018、ADR-0030 |
 | T12 | 供应链 | 依赖漏洞、恶意 crate、许可证不合规、锁文件漂移 | CI 固定 `Cargo.lock` 并运行 `cargo audit`、`cargo deny check`（advisories/licenses/bans/sources）、gitleaks；SBOM 生成并上传；来源只允许 crates.io、禁止 wildcard/git 依赖 | `.github/workflows/security.yml`、`deny.toml`、`scripts/sbom.sh`；`docs/security/README.md` |
-| T13 | DoS/队列洪水 | 公开 Webhook 或配对端点被高频调用；任务/通知/事件队列被灌满 | Webhook 每源 IP 60 次/分钟、256 KiB body 上限、JSON content-type 校验；配对 5 次尝试/会话；请求级限流；任务并发/步骤/超时/预算限制；看门狗检测 loop/积压/provider 错误；队列和保留策略清理 | `crates/sbot-server/src/webhooks.rs`、`crates/sbot-server/tests/webhooks.rs`、`crates/sbot-engine/src/budget.rs`、ADR-0015、ADR-0019、ADR-0034 |
+| T13 | DoS/队列洪水 | 公开 Webhook 或配对端点被高频调用；任务/通知/事件队列被灌满 | RPC/WS 每 token/IP 120 次/分钟；Webhook 每源 IP 60 次/分钟、256 KiB body 上限、JSON content-type 校验；配对 5 次尝试/会话；任务并发/步骤/超时/预算限制；看门狗检测 loop/积压/provider 错误；队列和保留策略清理 | `crates/sbot-server/src/server.rs` 的 `RateLimiter`、`crates/sbot-server/tests/rpc.rs::rpc_rate_limit_returns_429`、`crates/sbot-server/tests/webhooks.rs::webhook_rate_limits_per_source_ip`、`crates/sbot-engine/src/budget.rs`、ADR-0015、ADR-0019、ADR-0034、ADR-0039 |
 | T14 | 备份/恢复滥用 | 攻击者替换数据库备份，恢复后注入任务/审批/审计状态 | 备份/恢复仅本地 CLI；恢复必须 `--force`；恢复前生成 `pre-restore-<id>` 副本；恢复后审计链验证可发现不一致；备份目录权限依赖 OS 用户隔离；隧道 token 与本地令牌不在数据库内 | `crates/sbot-daemon/src/maintenance.rs`、`crates/sbot-daemon/src/cli.rs`、`crates/sbot-store/src/ops.rs::verify_audit_chain`；ADR-0017 |
 | T15 | 隧道 token 窃取 | token 出现在 argv、日志、状态、诊断、进程列表或截图 | 仅从环境变量/OS Keychain/0600 文件解析；`RedactedToken` 固定输出 `[redacted]`；状态/错误/诊断不含 token；轮换先停止再用显式 token 启动；吊销删除 Keychain 与文件；≤8 KiB 上限 | `crates/sbot-server/src/tunnel_token.rs`、`crates/sbot-server/tests/tunnel_named.rs::token_is_redacted_from_debug_status_and_errors`、`rotate_saves_new_token_and_restarts_with_it`、`revoke_stops_tunnel_and_deletes_the_token`；ADR-0037、ADR-0038 |
-| T16 | 传输层降级/中间人 | 本地或隧道链路被窃听；使用自签名证书时客户端不校验 | 支持显式 cert/key 或内存自签名证书；WSS 复用同一 TLS server；远程必须配对，抓到明文 HTTP 也没有有效能力令牌；生产 Named Tunnel 由 Cloudflare 提供受信证书。自签名证书的客户端信任配置列为残余风险 | `crates/sbot-server/src/server.rs` TLS 测试、`crates/sbot-server/tests/full_stack.rs` WebSocket 用例；ADR-0006 |
+| T16 | 传输层降级/中间人 | 本地或隧道链路被窃听；使用自签名证书时客户端不校验 | 支持显式 cert/key 或内存自签名证书；WSS 复用同一 TLS server；远程必须配对，抓到明文 HTTP 也没有有效能力令牌；生产 Named Tunnel 由 Cloudflare 提供受信证书。自签名证书的客户端信任配置列为残余风险 | `crates/sbot-server/src/server.rs` TLS 测试、`crates/sbot-server/tests/full_stack.rs::tls_https_and_wss_roundtrip`、`websocket_roundtrip_and_auth`；ADR-0006、ADR-0039 |
 | T17 | 审计链篡改/删除 | 攻击者修改历史审批或执行记录 | 审计条目 `prev_hash` + `hash` 形成链；`audit.verify` 重算并校验保留锚点；审计导出遮盖秘密键；保留策略以锚点续链 | `crates/sbot-store/src/ops.rs` 审计链测试；`crates/sbot-server/tests/rpc.rs` `audit.verify` 用例；ADR-0018 |
 
 ## 5. 授权矩阵
@@ -252,12 +252,24 @@ M1 不实现 E2EE，也不对外宣称端到端加密。M1 的安全承诺是：
 | 凭据句柄、审批前不解析、回执/事件/通知脱敏 | `crates/sbot-engine/tests/credentials.rs` |
 | 工作区绑定、风险上限、过期重配对、Viewer/Controller | `crates/sbot-server/tests/rpc.rs` |
 | Webhook 验签、时间窗、nonce、限速、体积、R3 卡片二次码 | `crates/sbot-server/tests/webhooks.rs` |
-| TLS 自签名配置、WSS 端到端 | `crates/sbot-server/src/server.rs` 的 `tls_tests`、`crates/sbot-server/tests/full_stack.rs` |
+| TLS 自签名配置、HTTPS/WSS 往返 | `crates/sbot-server/src/server.rs` 的 `tls_tests`、`crates/sbot-server/tests/full_stack.rs::tls_https_and_wss_roundtrip` |
 | 隧道 token 脱敏、轮换、吊销 | `crates/sbot-server/tests/tunnel_named.rs` |
 | 路径穿越/符号链接 | `crates/sbot-tools/src/path.rs` 单元测试 |
 | MCP 风险默认与结果标注 | `crates/sbot-tools/src/mcp/tests.rs`、`crates/sbot-tools/src/mcp/protocol.rs` |
 | 审计链与导出脱敏 | `crates/sbot-store/src/tests.rs`、`crates/sbot-store/src/ops.rs` |
 | 依赖/密钥/SBOM 门禁 | `.github/workflows/security.yml`、`deny.toml`、`scripts/sbom.sh` |
+
+### 9.1 传输安全验收矩阵（M1-K5）
+
+| 验收项 | 测试/代码 |
+|---|---|
+| HTTPS `/health` 200 + JSON ok；WSS 握手与 `server.info.tls = true`；错误 token 握手 401 | `crates/sbot-server/tests/full_stack.rs::tls_https_and_wss_roundtrip` |
+| RPC/WS 每 token/IP 120 次/分钟，第 121 次 429 + `42901 rate_limited` | `crates/sbot-server/tests/rpc.rs::rpc_rate_limit_returns_429` |
+| 能力令牌 15 分钟 TTL，过期 `40102 reauth_required`，重新配对恢复 | `crates/sbot-server/tests/rpc.rs::expired_paired_token_requires_repairing` |
+| 会话吊销立即失效 | `crates/sbot-server/src/pairing.rs::tests::revoke_invalidates_tokens` |
+| Webhook 每 IP 60 次/分钟；时间戳窗口；nonce 一次性 | `crates/sbot-server/tests/webhooks.rs::webhook_rate_limits_per_source_ip`、`generic_webhook_rejects_stale_timestamp`、`generic_webhook_rejects_replayed_nonce` |
+
+完整决策与理由见 [ADR-0039](../adr/0039-transport-security-acceptance.md)。
 
 ## 10. 变更与评审要求
 
