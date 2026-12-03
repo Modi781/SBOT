@@ -116,14 +116,119 @@ ZCode 的远程控制是把桌面窗口临时开放给手机浏览器；SBOT 从
 
 ---
 
+## 本地运行（当前实现）
+
+> 当前代码已实现 M1 的 **本地 Core + 浏览器控制台 + CLI** 主链路：事件存储、编排/执行循环、
+> 工具运行时、策略/审批、回执/撤销、记忆召回、注意力预算、Watchdog、配对与远程令牌。
+> 桌面 GPUI 壳与 NSH 原生壳按 [ADR-0002](docs/adr/0002-web-console-first.md) 后移；Web 控制台
+> 同时覆盖桌面宽屏与手机浏览器。
+
+### 1. 构建
+
+```bash
+cargo build --release
+```
+
+需要 Rust stable（2024 edition）。产物为 `target/release/sbotd` 与 `target/release/sbot`。
+
+### 2. 离线启动（无需模型 Key）
+
+```bash
+./target/release/sbotd \
+  --data-dir ~/.sbot \
+  --workspace-root ~/sbot-workspace \
+  --bind 127.0.0.1:8787 \
+  --mock
+```
+
+- 首次启动会在数据目录生成 `sbot.db` 与权限为 `0600` 的 `local.token`。
+- 离线模式使用确定性的 `mock/echo` Provider，可完整演示任务、审批、回执与 Web 事件流。
+- 打开 <http://127.0.0.1:8787>；本地浏览器通过 `/api/session` 自动取得本地令牌。
+
+### 3. 接入真实模型
+
+```bash
+cp config/providers.example.toml ~/.sbot/providers.toml
+export OPENCODE_API_KEY=...        # 或 DEEPSEEK_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY
+./target/release/sbotd \
+  --workspace-root ~/sbot-workspace \
+  --model opencode-go/deepseek-v4.1-flash
+```
+
+Daemon 配置示例见 [`config/sbot.example.toml`](config/sbot.example.toml)，
+Provider 能力目录与四协议说明见 [`docs/product/MODEL-PROVIDERS.md`](docs/product/MODEL-PROVIDERS.md)。
+没有可用 Key 时默认回退到 mock；设置 `mock_if_missing = false` 可关闭回退。
+
+### 4. CLI
+
+```bash
+./target/release/sbot run "整理今天的邮件并起草回复"
+./target/release/sbot task list
+./target/release/sbot task get <task_id>
+./target/release/sbot approve                 # 列出待审批
+./target/release/sbot approve <approval_id> --approve   # R3 需 --second-code
+./target/release/sbot inbox summary
+./target/release/sbot receipt get <task_id>
+./target/release/sbot receipt undo <task_id>
+./target/release/sbot memory list
+./target/release/sbot status
+```
+
+CLI 按 `--token` / `SBOT_TOKEN` → `$SBOT_DATA_DIR/local.token` → `~/.sbot/local.token` 顺序取令牌；
+所有列表/详情命令支持 `--json`。
+
+### 5. 远程 Web 与配对
+
+```bash
+./target/release/sbotd --workspace-root ~/sbot-workspace --tunnel
+```
+
+- 启动日志给出 `https://*.trycloudflare.com` 地址；Quick Tunnel 仅用于演示。
+- 桌面设置页/`pairing.create` 生成 5 分钟有效的 6 位配对码；手机浏览器打开地址输入配对码，
+  获得 15 分钟能力令牌。
+- 未配对设备访问 `/rpc` 返回 401；远程不能修改策略、设置、设备或配对（返回 40301）。
+- M1 为 TLS 1.3 + 配对令牌，E2EE 与 Named Tunnel 自动管理在 M2；Cloudflare 边缘可见内容。
+
+### 6. 测试与质量门禁
+
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
+(cd crates/sbot-server/web && node --test logic.test.mjs)
+```
+
+### 已实现 / 后续
+
+| 能力 | 状态 |
+|---|---|
+| Domain 状态机、ULID、事件信封 | ✅ |
+| SQLite 事件日志、投影、FTS 记忆、审计哈希链 | ✅ |
+| OpenAI Chat / Anthropic Messages / Mock Provider | ✅（Gemini/Responses 适配器待 M2） |
+| fs / shell / http 工具、风险分级、取消、撤销备份 | ✅（OS 级沙箱待加固） |
+| 策略 deny>ask>allow、L0–L4、R3 二次确认、能力令牌 | ✅ |
+| Trigger→Eval→Task→Run→Tool→Report、并发、暂停/停止 | ✅ |
+| 审批、回执/撤销、注意力预算、每日简报 | ✅ |
+| 记忆召回/候选/删除不再召回 | ✅（向量检索待 M2） |
+| 浏览器控制台（收件箱/任务/审批/回执/记忆/设备/设置） | ✅ |
+| 配对、本地/远程认证、WebSocket 同步、Quick Tunnel | ✅ |
+| Watchdog 无进展/循环检测与分级干预 | ✅ |
+| GPUI/NSH 桌面壳、原生移动端、E2EE、云端常驻 | ⏳ M2 |
+
+已知限制：shell 目前是进程级约束而非 OS 沙箱；HTTP 私有地址防护只覆盖 IP 字面量与
+localhost 名称；Quick Tunnel 无 SLA；mock Provider 不调用真实模型。安全与范围决策见
+[`docs/adr/`](docs/adr/)。
+
+---
+
 ## 当前状态
 
-- 本文档为 **v0.7 设计稿**，用于技术选型与产品评审，尚未进入编码。
-- UI 采用共享组件层：跨端界面在 NSH 中一次编写，桌面经 `nsh-platform-gpui` 复用；GPUI 原生仅限桌面壳与经基准/ADR 批准的例外。详见 [UI 架构](docs/tech/UI-ARCHITECTURE.md)。
+- 设计文档为 **v0.7**；仓库已落地 M1 本地主链路（Core、SQLite、工具、策略/审批、回执/撤销、记忆、注意力、Watchdog、Web 控制台、CLI、配对），运行方式见上文“本地运行”。
+- M1 UI 先交付浏览器控制台（桌面/手机同一实现）；GPUI 桌面壳与 NSH 原生壳在 M2，复用同一 JSON-RPC 契约与设计令牌，详见 [ADR-0002](docs/adr/0002-web-console-first.md) 与 [UI 架构](docs/tech/UI-ARCHITECTURE.md)。
 - 远程控制 M1 使用 **Cloudflare Tunnel**（Named 日常 / Quick 演示）+ TLS 1.3 + 配对令牌；局域网直连、自托管 Relay 与 E2EE 在 M2 提供；详见 [PRD 8.6](docs/product/PRD.md#86-cloudflare-tunnel-接入默认远程传输)。
 - M1 移动端为**手机浏览器 Web**（与 ZCode 远程控制形态一致），不要求安装 App/PWA；推送、语音、生物识别在 M2。
 - 本版新增行动回执与撤销、注意力收件箱，并把项目空间、监控中心、接管共驾等纳入 P1；判断依据见 [PRD 15.4](docs/product/PRD.md#154-产品增强决策记录)。
-- 模型 Provider 层已完成目标定义：首批 OpenCode Go、DeepSeek 官方、OpenAI、Anthropic、Google Gemini，详见[模型 Provider 规划](docs/product/MODEL-PROVIDERS.md)。
+- 模型 Provider 层已实现 OpenAI Chat、Anthropic Messages 与 Mock 适配器（OpenCode Go / DeepSeek / OpenAI / Anthropic 预设）；Gemini native 与 OpenAI Responses 在 M2 补齐，详见[模型 Provider 规划](docs/product/MODEL-PROVIDERS.md) 与 [ADR-0003](docs/adr/0003-model-gateway-mvp.md)。
 - DeepSeek 官方原型 `dsh-superagent-prototype` 为研究代码（MIT，非生产可用），本项目借鉴其领域模型与调度思想，不复用其 TypeScript 实现。
 - GPUI Kit `0.12.x`、NSH `0.7.x` 均为 Apache-2.0，仍在快速演进，需锁定版本并做升级评估。
 

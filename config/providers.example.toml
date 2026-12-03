@@ -1,0 +1,98 @@
+# Model Gateway configuration (point sbotd at it with model.config_path).
+# Keys are read from the environment; never put real keys in this file.
+
+default_model = "opencode-go/deepseek-v4.1-flash"
+
+[[providers]]
+id = "opencode-go"
+protocol = "openai_chat"
+base_url = "https://opencode.ai/inference/openai/v1"
+auth = "bearer"
+api_key_env = "OPENCODE_API_KEY"
+timeout_secs = 120
+
+[[providers.models]]
+id = "deepseek-v4.1-flash"
+display_name = "DeepSeek V4.1 Flash"
+context_window = 1000000
+max_output_tokens = 128000
+[providers.models.capabilities]
+streaming = true
+tool_calls = true
+parallel_tool_calls = false
+vision = true
+reasoning = true
+json_mode = true
+embeddings = false
+
+[[providers.models]]
+id = "deepseek-v4.1"
+display_name = "DeepSeek V4.1"
+context_window = 1000000
+max_output_tokens = 128000
+[providers.models.capabilities]
+streaming = true
+tool_calls = true
+parallel_tool_calls = false
+vision = true
+reasoning = true
+json_mode = true
+embeddings = false
+
+[[providers]]
+id = "deepseek"
+protocol = "openai_chat"
+base_url = "https://api.deepseek.com"
+auth = "bearer"
+api_key_env = "DEEPSEEK_API_KEY"
+timeout_secs = 120
+
+[[providers.models]]
+id = "deepseek-chat"
+display_name = "DeepSeek Chat"
+context_window = 128000
+max_output_tokens = 8192
+[providers.models.capabilities]
+streaming = true
+tool_calls = true
+json_mode = true
+
+[[providers]]
+id = "openai"
+protocol = "openai_chat"
+base_url = "https://api.openai.com/v1"
+auth = "bearer"
+api_key_env = "OPENAI_API_KEY"
+timeout_secs = 120
+
+[[providers.models]]
+id = "gpt-4.1"
+display_name = "GPT-4.1"
+context_window = 1000000
+max_output_tokens = 32768
+[providers.models.capabilities]
+streaming = true
+tool_calls = true
+parallel_tool_calls = true
+vision = true
+json_mode = true
+
+[[providers]]
+id = "anthropic"
+protocol = "anthropic"
+base_url = "https://api.anthropic.com"
+auth = "x_api_key"
+api_key_env = "ANTHROPIC_API_KEY"
+timeout_secs = 120
+
+[[providers.models]]
+id = "claude-sonnet-4-5"
+display_name = "Claude Sonnet 4.5"
+context_window = 200000
+max_output_tokens = 8192
+[providers.models.capabilities]
+streaming = true
+tool_calls = true
+parallel_tool_calls = true
+vision = true
+reasoning = true

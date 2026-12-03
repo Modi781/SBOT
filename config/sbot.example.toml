@@ -1,0 +1,54 @@
+# Example sbotd configuration.
+# Copy to ~/.sbot/config.toml or pass with `sbotd --config <path>`.
+# Every field has a default; this file documents the M1 surface.
+
+bind = "127.0.0.1:8787"
+data_dir = "~/.sbot"
+workspace_root = "~/sbot-workspace"
+
+[log]
+level = "info"
+json = false
+
+[tls]
+# Cloudflare Quick/Named Tunnel terminates TLS at the edge. Enable this for
+# direct LAN access; a self-signed certificate is generated when no paths are
+# configured.
+enabled = false
+self_signed = true
+# cert_path = "/path/to/cert.pem"
+# key_path = "/path/to/key.pem"
+
+[tunnel]
+# off | quick | named (named requires a preconfigured cloudflared tunnel)
+mode = "off"
+auto_start = false
+token_env = "CLOUDFLARED_TOKEN"
+# hostname = "sbot.example.com"
+# cloudflared_path = "/usr/local/bin/cloudflared"
+
+[model]
+# provider/model; `mock/echo` is the offline deterministic provider.
+default_model = "mock/echo"
+# Optional GatewayConfig TOML with [[providers]] and model catalogs.
+# config_path = "~/.sbot/providers.toml"
+mock_if_missing = true
+# router_model = "opencode-go/deepseek-v4.1-flash"
+# worker_model = "opencode-go/deepseek-v4.1"
+# utility_model = "opencode-go/deepseek-v4.1-flash"
+
+[engine]
+concurrency = 4
+max_steps = 24
+task_timeout_secs = 1800
+run_timeout_secs = 600
+approval_ttl_r2_secs = 1800
+approval_ttl_r3_secs = 600
+watchdog_interval_secs = 60
+# workspace_root = "~/sbot-workspace"
+
+[attention]
+interruption_budget_per_day = 5
+dnd_start = "22:00"
+dnd_end = "08:00"
+snooze_hours = [1, 12, 24]
