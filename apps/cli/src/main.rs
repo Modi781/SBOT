@@ -195,6 +195,7 @@ async fn dispatch(ctx: Ctx, command: Command) -> anyhow::Result<()> {
             model,
             device,
             capabilities,
+            memory,
             detach,
         } => {
             cmd_run(
@@ -207,6 +208,7 @@ async fn dispatch(ctx: Ctx, command: Command) -> anyhow::Result<()> {
                     model,
                     device,
                     capabilities,
+                    memory,
                 },
                 detach,
             )
@@ -259,6 +261,7 @@ struct RunOverrides {
     model: Option<String>,
     device: Option<String>,
     capabilities: Vec<String>,
+    memory: String,
 }
 
 async fn cmd_run(
@@ -274,9 +277,17 @@ async fn cmd_run(
         model,
         device,
         capabilities,
+        memory,
     } = overrides;
     let autonomy = parse_autonomy(&autonomy)?;
     let risk = parse_risk(&risk_ceiling)?;
+    let memory_mode = match memory.trim().to_ascii_lowercase().as_str() {
+        "inherit" => sbot_domain::MemorySessionMode::Inherit,
+        "read_only" | "readonly" => sbot_domain::MemorySessionMode::ReadOnly,
+        "off" => sbot_domain::MemorySessionMode::Off,
+        "ephemeral" => sbot_domain::MemorySessionMode::Ephemeral,
+        other => bail!("invalid memory mode `{other}`"),
+    };
     let device = match device {
         Some(value) => Some(
             value
@@ -301,6 +312,7 @@ async fn cmd_run(
         model,
         device,
         required_capabilities: capabilities,
+        memory_mode: Some(memory_mode),
     };
     let created = ctx.client.create_task(params).await.ctx(&ctx.server)?;
 

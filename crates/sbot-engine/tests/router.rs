@@ -596,6 +596,7 @@ async fn explicit_create_task_does_not_call_router() {
             model: None,
             device: None,
             required_capabilities: Vec::new(),
+            memory_mode: None,
         })
         .await
         .expect("create");

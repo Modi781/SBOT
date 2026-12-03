@@ -477,6 +477,7 @@ mod tests {
             mandate: Mandate::for_task(title, "test"),
             policy_version: 1,
             device_id: None,
+            memory_mode: Default::default(),
             created_at: chrono::Utc::now(),
             ended_at: None,
         };

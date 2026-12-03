@@ -606,6 +606,7 @@ mod tests {
             mandate: Mandate::for_task("trace", "user"),
             policy_version: 1,
             device_id: None,
+            memory_mode: Default::default(),
             created_at: base(),
             ended_at: Some(base() + Duration::seconds(10)),
         }

@@ -44,7 +44,7 @@
 - 注意力：收件箱/打断预算/DND/摘要之外，新增每日/每周简报调度（本地时间可配）、通知入库与飞书/邮件 Outbox 投递、按日期幂等。
 - 安全：输入来源标签（trusted:user/untrusted:web/untrusted:im/tool:output）、非用户目标不进入 system prompt、回复脱敏、R2/R3/策略拒绝/诊断包一致的安全验收套件，见 [ADR-0020](../adr/0020-input-provenance-and-security-acceptance.md)。
 - 设备/本机协议：`sbotd` 默认 Unix Socket JSON-RPC（0600、本地令牌、复用同一 dispatch）、`sbot --unix-socket` 客户端；`device.register/heartbeat`、任务绑定设备（迁移 0007）、按 `required_capabilities` 路由、离线建任务/运行中离线阻断并通知、心跳恢复新 Run 续跑、watchdog 90s 心跳阈值、CLI `device register/heartbeat` 与 `run --device/--capability`。
-- 记忆：工作区/语义/core、候选审核、核心晋升、冲突评分与 supersede/validity、版本历史/回滚、`.sbotmem` 导入导出、上下文包 v0、FTS + 离线向量/质量切换/BM25 回退、情节记忆检索/一跳链式召回与引擎注入。
+- 记忆：工作区/语义/core、候选审核、核心晋升、冲突评分与 supersede/validity、版本历史/回滚、`.sbotmem` 导入导出、上下文包 v0、FTS + 离线向量/质量切换/BM25 回退、情节记忆检索/一跳链式召回与引擎注入、按任务记忆模式（inherit/read_only/off/ephemeral）。
 - 信道：CLI、飞书长连接 + Webhook + 卡片审批 + 线程回复、通用 HMAC Webhook、IMAP 轮询（规则/只读/回复头）、SMTP、邮件草稿审批工作流（`email.draft.*`，审批后经 Outbox 发送）。
 - 客户端/远程：CLI、Web 控制台（收件箱/任务/审批/回执/记忆/设备/设置/策略规则与模拟/上下文包/诊断/一键停止全部）、配对/TLS/Quick + Named Tunnel、WebSocket 同步、成员与审批委托、单控制端角色/只读观察者/控制权接管。
 - 运维：Prometheus `/metrics`、脱敏诊断包、systemd/launchd/Windows 服务模板。
@@ -53,7 +53,7 @@
 
 - M1-D5 Windows AppContainer/Job Object 隔离；Linux/macOS 已接入但域名级网络白名单不可表达。
 - M1-D1 独立 `sbotd` 执行进程/Unix Socket 协议与设备离线恢复。
-- M1-H5/H11/H12 上下文预算分区/read_object、会话模式 RPC/UI、真实 e5/Qwen 权重/ANN/黄金集；当前为离线 hash 回退 + 暴力余弦。
+- M1-H5/H12 上下文预算分区/read_object、真实 e5/Qwen 权重/ANN/黄金集；当前为离线 hash 回退 + 暴力余弦。
 - M1-K3 Named Tunnel 自动安装/轮换；M1-K6 令牌绑定工作区/风险上限与刷新语义。
 - M1-L 桌面驾驶舱（GPUI/NSH）；M1-P 已建 ui-core/ui-kit 基础，控制台/桌面/移动接线、AppShell 响应式与 P5 复用审计仍待做；M1 桌面目前由浏览器控制台承担（ADR-0002）。
 - M1-M1/M2 OpenTelemetry Span（指标已落地）；M1-N1/N3/N5/N6 安装器/签名实跑/首次配置/资源预算；M1-O 混沌、性能与发布门禁。
@@ -292,7 +292,7 @@ S0 决策冻结
 - [x] **M1-H8 记忆 UI**：原型 03；记忆列表、来源、置信度、编辑/删除、上下文包管理、引用追溯；候选审核入口与核心晋升 diff。
 - [ ] **M1-H9 记忆验收**：跨任务引用先前结论；删除后不再召回；上下文包引用可追溯；候选审核与核心晋升可操作。
 - [x] **M1-H10 候选审核与核心晋升**：候选列表、批量审核、冲突/来源展示；核心记忆晋升需用户确认；旧版本与 diff 可回滚；冲突检测。
-- [ ] **M1-H11 归档、清空与会话模式**：归档/恢复、硬删除确认、`.sbotmem` 导入导出与 dry-run；会话模式 `inherit/read_only/off/ephemeral` 与“使用记忆/记住这次对话”开关。
+- [x] **M1-H11 归档、清空与会话模式**：归档/恢复、硬删除确认、`.sbotmem` 导入导出与 dry-run；会话模式 `inherit/read_only/off/ephemeral` 与“使用记忆/记住这次对话”开关。实现：归档/恢复、硬删除、`.sbotmem` 导入导出/dry-run 已有；新增 `tasks.memory_mode`（迁移 0009）与 `MemorySessionMode`，引擎在召回与抽取两个检查点执行模式，重试继承；协议/CLI `--memory`/Web 创建表单选择，见 [ADR-0023](../adr/0023-memory-session-modes.md)。
 - [ ] **M1-H12 质量等级与模型管理**：`low/high` 等级、模型下载/校验、后台重嵌入、原子切换与回滚；BM25 回退；黄金集验收。
 
 > 记忆子系统按 [MEMORY.md](../tech/MEMORY.md) 落地：核心记忆是语义记忆的 `core` tier；本地多语言向量默认开启，质量等级 `low`（默认 `multilingual-e5-small`）/`high`（`Qwen3-Embedding-0.6B`），M1 末用黄金集校准模型与阈值；可关闭并回退 BM25。只作为 Core 内部库，不做 MCP/ACP 对外接入。
@@ -698,4 +698,4 @@ S0 决策冻结
 | v0.6 | 2026-12-03 | 更新实施状态：勾选 46 项已有代码/测试证据的 M0/M1 工作项；新增实施快照与验证基线；明确 Outbox worker、Windows 沙箱、独立 sbotd、真实向量权重、桌面壳、混沌/性能门禁仍待补齐 |
 | v0.7 | 2026-12-03 | 补齐 Outbox worker、崩溃恢复/备份、审计保留、P1 预设、单任务模型覆盖、重试/降级/熔断、飞书卡片审批与线程回复、邮件规则/回复头/草稿、停止全部、单控制端、打包/安全 CI；新增 ADR-0016–0019 |
 | v0.8 | 2026-12-03 | 补齐记忆冲突/supersede、引擎指标、`task.trace`、策略命中/模拟、Watchdog 真实观测与动作阶梯、ui-core/ui-kit 基础、每日/每周简报、输入来源标签与安全验收；新增 ADR-0019/0020；勾选项增至 62，剩余集中在桌面/移动接线、D1/D8、H 系列、M1 Span/N-O 门禁 |
-| v0.9 | 2026-12-03 | 补齐设备注册/心跳/离线恢复与按能力路由（迁移 0007）、本机 Unix Socket JSON-RPC 与 CLI 客户端（D1/D8）、邮件草稿审批发送工作流（迁移 0008、ADR-0021）、情节记忆检索/链式召回（ADR-0022）；全量 42 套件绿；勾选项 66，剩余集中在 H5/H11/H12、K3/K6 残余、桌面/移动接线、M1 Span 与 N/O 门禁、全部 M2/M3 |
+| v0.9 | 2026-12-03 | 补齐设备注册/心跳/离线恢复与按能力路由（迁移 0007）、本机 Unix Socket JSON-RPC 与 CLI 客户端（D1/D8）、邮件草稿审批发送工作流（迁移 0008、ADR-0021）、情节记忆检索/链式召回（ADR-0022）、按任务记忆模式（ADR-0023）；全量 42 套件绿；勾选项 67，剩余集中在 H5/H12、K3/K6 残余、桌面/移动接线、M1 Span 与 N/O 门禁、全部 M2/M3 |

@@ -45,6 +45,9 @@ pub struct TaskCreateParams {
     /// Required device capabilities for capability-based routing.
     #[serde(default)]
     pub required_capabilities: Vec<String>,
+    /// Per-task memory mode: inherit/read_only/off/ephemeral.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mode: Option<sbot_domain::MemorySessionMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1215,6 +1218,18 @@ mod tests {
         assert_eq!(decoded.task_id, task_id);
         assert_eq!(decoded.runs[0].steps[0].tool.as_deref(), Some("fs.list"));
         assert_eq!(decoded.totals.tool_calls, 1);
+    }
+
+    #[test]
+    fn task_create_params_round_trip_memory_mode() {
+        let params: TaskCreateParams =
+            serde_json::from_str(r#"{"title":"t","input":"i","memory_mode":"read_only"}"#).unwrap();
+        assert_eq!(
+            params.memory_mode,
+            Some(sbot_domain::MemorySessionMode::ReadOnly)
+        );
+        let encoded = serde_json::to_value(&params).unwrap();
+        assert_eq!(encoded["memory_mode"], "read_only");
     }
 
     #[test]

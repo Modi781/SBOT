@@ -98,6 +98,7 @@ impl EngineApi for FakeEngine {
             mandate,
             policy_version: 1,
             device_id: None,
+            memory_mode: Default::default(),
             created_at: Utc::now(),
             ended_at: None,
         };

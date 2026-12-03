@@ -250,6 +250,7 @@ async fn handle(
                     model: params.model,
                     device,
                     required_capabilities: params.required_capabilities,
+                    memory_mode: params.memory_mode,
                 })
                 .await
                 .map_err(engine_error)?;
@@ -2598,6 +2599,7 @@ mod tests {
             mandate: Mandate::for_task("Seed goal", "tester"),
             policy_version: 1,
             device_id: None,
+            memory_mode: Default::default(),
             created_at,
             ended_at: Some(created_at),
         };
@@ -3242,6 +3244,7 @@ mod tests {
             mandate: Mandate::for_task("approve the action", "tester"),
             policy_version: 1,
             device_id: None,
+            memory_mode: Default::default(),
             created_at,
             ended_at: None,
         };

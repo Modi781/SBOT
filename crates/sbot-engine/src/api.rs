@@ -47,6 +47,9 @@ pub struct CreateTaskRequest {
     /// to the first online device that declares every capability.
     #[serde(default)]
     pub required_capabilities: Vec<String>,
+    /// Per-task memory policy. Absent inherits workspace behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mode: Option<sbot_domain::MemorySessionMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

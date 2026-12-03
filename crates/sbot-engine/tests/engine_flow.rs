@@ -142,6 +142,7 @@ fn request(title: &str, input: &str) -> CreateTaskRequest {
         model: None,
         device: None,
         required_capabilities: Vec::new(),
+        memory_mode: None,
     }
 }
 
@@ -1145,6 +1146,7 @@ async fn stop_all_stops_running_tasks_skips_terminal_and_is_idempotent() {
         mandate: Mandate::for_task("already done", "tester"),
         policy_version: 1,
         device_id: None,
+        memory_mode: Default::default(),
         created_at: ended_at,
         ended_at: Some(ended_at),
     };
@@ -1545,6 +1547,65 @@ async fn memory_injection_reaches_the_system_prompt() {
             .any(|message| message.role == ChatRole::System
                 && message.content_text().contains("PREFER-DARK-MODE"))),
         "recalled core memory must be injected into the system prompt"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_off_disables_recall_and_extraction() {
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::TextDelta("prefers tea and writes rust".to_owned()),
+        CompletionEvent::Done,
+    ]]));
+    let harness = build_harness(provider.clone(), "mock").await;
+    let at = Utc::now();
+    harness
+        .store
+        .insert_memory(Memory {
+            id: MemoryId::new(),
+            workspace_id: harness.workspace,
+            project_id: None,
+            scope: MemoryScope::Workspace,
+            scope_id: harness.workspace.to_string(),
+            tier: MemoryTier::Core,
+            kind: MemoryKind::Preference,
+            title: "theme".to_owned(),
+            content: "PREFER-DARK-MODE".to_owned(),
+            source: MemorySource::User,
+            source_ref: Some("test".to_owned()),
+            confidence: 0.9,
+            sensitivity: Sensitivity::Internal,
+            state: MemoryState::Active,
+            pinned: false,
+            superseded_by: None,
+            valid_from: Some(at),
+            valid_to: None,
+            created_at: at,
+            updated_at: at,
+        })
+        .await
+        .expect("memory");
+
+    let mut create = request("No memory", "Do not use memory");
+    create.memory_mode = Some(sbot_domain::MemorySessionMode::Off);
+    let created = harness.engine.create_task(create).await.expect("create");
+    wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+
+    let requests = provider.requests();
+    assert!(
+        !requests.iter().any(|request| request
+            .messages
+            .iter()
+            .any(|message| message.content_text().contains("PREFER-DARK-MODE"))),
+        "memory off must suppress recall injection"
+    );
+    assert!(
+        harness
+            .store
+            .list_memories(harness.workspace, Some(sbot_domain::MemoryState::Candidate))
+            .await
+            .expect("candidates")
+            .is_empty(),
+        "memory off must suppress extraction"
     );
 }
 

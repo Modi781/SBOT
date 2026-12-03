@@ -196,6 +196,40 @@ impl Mandate {
     }
 }
 
+/// How a task uses long-term memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MemorySessionMode {
+    /// Recall and extraction follow workspace defaults.
+    #[default]
+    Inherit,
+    /// Recall is allowed, but the task must not write or extract memories.
+    ReadOnly,
+    /// Neither recall nor extraction.
+    Off,
+    /// Recall and extraction stay scoped to this task; nothing is promoted.
+    Ephemeral,
+}
+
+impl MemorySessionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inherit => "inherit",
+            Self::ReadOnly => "read_only",
+            Self::Off => "off",
+            Self::Ephemeral => "ephemeral",
+        }
+    }
+
+    pub fn allows_recall(self) -> bool {
+        matches!(self, Self::Inherit | Self::ReadOnly)
+    }
+
+    pub fn allows_extraction(self) -> bool {
+        matches!(self, Self::Inherit)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Task {
     pub id: TaskId,
@@ -208,6 +242,9 @@ pub struct Task {
     /// Device this task is bound to, when it must execute on one machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_id: Option<DeviceId>,
+    /// Per-task memory policy (H11).
+    #[serde(default)]
+    pub memory_mode: MemorySessionMode,
     pub created_at: DateTime<Utc>,
     pub ended_at: Option<DateTime<Utc>>,
 }
@@ -883,6 +920,7 @@ mod tests {
             mandate: Mandate::for_task("research", "user"),
             policy_version: 1,
             device_id: None,
+            memory_mode: Default::default(),
             created_at: crate::now(),
             ended_at: None,
         };

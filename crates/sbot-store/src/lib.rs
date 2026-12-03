@@ -48,6 +48,7 @@ const MIGRATION_0005: &str = include_str!("../../../migrations/sqlite/0005_audit
 const MIGRATION_0006: &str = include_str!("../../../migrations/sqlite/0006_memory_supersede.sql");
 const MIGRATION_0007: &str = include_str!("../../../migrations/sqlite/0007_device_tasks.sql");
 const MIGRATION_0008: &str = include_str!("../../../migrations/sqlite/0008_email_drafts.sql");
+const MIGRATION_0009: &str = include_str!("../../../migrations/sqlite/0009_memory_mode.sql");
 
 /// Upper bound for embedding dimensions accepted by the store.
 ///
@@ -323,6 +324,7 @@ fn migrate(conn: &Connection) -> Result<(), StoreError> {
         (6, MIGRATION_0006),
         (7, MIGRATION_0007),
         (8, MIGRATION_0008),
+        (9, MIGRATION_0009),
     ] {
         let applied = conn
             .query_row(

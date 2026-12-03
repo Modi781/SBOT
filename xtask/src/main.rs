@@ -155,6 +155,7 @@ impl SyntheticGroup {
             mandate: Mandate::for_task("exercise event replay", "xtask"),
             policy_version: 1,
             device_id: None,
+            memory_mode: Default::default(),
             created_at,
             ended_at: None,
         };

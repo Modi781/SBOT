@@ -82,6 +82,7 @@ pub(crate) fn task(row: &Row<'_>) -> Result<Task, StoreError> {
     let mandate_json: String = row.get("mandate_json")?;
     let policy_version: i64 = row.get("policy_version")?;
     let device_id: Option<String> = row.get("device_id")?;
+    let memory_mode: String = row.get("memory_mode")?;
     Ok(Task {
         id: codec::parse_id(&id, "task")?,
         workspace_id: codec::parse_id(&workspace_id, "workspace")?,
@@ -91,6 +92,7 @@ pub(crate) fn task(row: &Row<'_>) -> Result<Task, StoreError> {
         mandate: codec::from_json(&mandate_json, "task.mandate")?,
         policy_version: codec::to_u64(policy_version, "task.policy_version")?,
         device_id: codec::parse_opt_id(device_id, "device")?,
+        memory_mode: codec::decode_wire(&memory_mode, "task.memory_mode")?,
         created_at: codec::time(row.get("created_at")?),
         ended_at: codec::opt_time(row.get("ended_at")?),
     })

@@ -1665,6 +1665,18 @@ function renderTaskCreatePanel() {
       }),
     ),
   );
+  const memory = el(
+    "select",
+    { class: "select", name: "memory_mode" },
+    [
+      ["inherit", "Use and update memory (default)"],
+      ["read_only", "Use memory, do not save"],
+      ["off", "No memory access"],
+      ["ephemeral", "This task only"],
+    ].map(([value, text]) =>
+      el("option", { value, text, selected: value === "inherit" }),
+    ),
+  );
   const requestedPack = state.route.query?.context_pack || "";
   const activePacks = state.contextPacks.filter((pack) => pack?.state === "active");
   const packSelect = el(
@@ -1710,6 +1722,7 @@ function renderTaskCreatePanel() {
     el("div", { class: "span-all" }, field("Goal / input", input)),
     field("Autonomy", autonomy, "L2 asks before acting; L4 runs unattended within policy."),
     field("Risk ceiling", risk, "R2/R3 actions still require approval."),
+    field("Memory", memory, "Choose whether this task reads or saves long-term memory."),
     el("div", { class: "span-all" }, packField),
     el("div", { class: "form-actions span-all" }, submit, formError),
   );
@@ -1731,6 +1744,7 @@ function renderTaskCreatePanel() {
         input: inputValue,
         autonomy: autonomy.value,
         risk_ceiling: risk.value,
+        memory_mode: memory.value,
         context_pack_id: packSelect.value || undefined,
       };
       const result = await client.rpc("task.create", params);

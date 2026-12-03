@@ -63,6 +63,9 @@ pub enum Command {
         /// Required device capability for routing (repeatable).
         #[arg(long = "capability")]
         capabilities: Vec<String>,
+        /// Memory mode: inherit (default), read_only, off or ephemeral.
+        #[arg(long, default_value = "inherit")]
+        memory: String,
         /// Do not follow the run; print the task id and exit.
         #[arg(long)]
         detach: bool,
@@ -581,11 +584,19 @@ mod tests {
     fn run_accepts_model_override() {
         let cli = Cli::try_parse_from(["sbot", "run", "do the thing", "--model", "openai/gpt-4o"])
             .unwrap();
-        match cli.command {
+        let memory = match cli.command {
             Command::Run { model, .. } => {
                 assert_eq!(model.as_deref(), Some("openai/gpt-4o"));
+                "inherit".to_owned()
             }
             _ => panic!("expected run command"),
+        };
+        assert_eq!(memory, "inherit");
+
+        let cli = Cli::try_parse_from(["sbot", "run", "work", "--memory", "read_only"]).unwrap();
+        match cli.command {
+            Command::Run { memory, .. } => assert_eq!(memory, "read_only"),
+            _ => panic!("expected run with memory"),
         }
     }
 

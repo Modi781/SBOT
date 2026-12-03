@@ -52,6 +52,7 @@ fn task(workspace_id: WorkspaceId, thread_id: Option<sbot_domain::ThreadId>) -> 
         mandate: Mandate::for_task("investigate the incident", "user"),
         policy_version: 1,
         device_id: None,
+        memory_mode: Default::default(),
         created_at: now_ms(),
         ended_at: None,
     }

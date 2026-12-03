@@ -1332,6 +1332,7 @@ impl Engine {
             },
             policy_version: self.deps.policy.version(),
             device_id,
+            memory_mode: request.memory_mode.unwrap_or_default(),
             created_at,
             ended_at: None,
         };
@@ -1899,15 +1900,17 @@ impl Engine {
         )
         .await?;
 
-        let text = format!("{answer}\n{input}");
-        for candidate in self
-            .deps
-            .memory
-            .extract_candidates(&text, &task.id.to_string())
-        {
-            let memory = candidate.into_memory(task.workspace_id, MemoryState::Candidate);
-            if let Err(err) = self.deps.memory.remember(memory).await {
-                tracing::debug!(error = %err, "memory candidate not persisted");
+        if task.memory_mode.allows_extraction() {
+            let text = format!("{answer}\n{input}");
+            for candidate in self
+                .deps
+                .memory
+                .extract_candidates(&text, &task.id.to_string())
+            {
+                let memory = candidate.into_memory(task.workspace_id, MemoryState::Candidate);
+                if let Err(err) = self.deps.memory.remember(memory).await {
+                    tracing::debug!(error = %err, "memory candidate not persisted");
+                }
             }
         }
 
@@ -1942,32 +1945,40 @@ impl Engine {
         }
 
         let input = followup.unwrap_or_else(|| task.mandate.goal.clone());
-        let recalled = tokio::time::timeout(
-            RECALL_TIMEOUT,
-            self.deps.memory.recall(
-                task.workspace_id,
-                &format!("{} {}", task.title, input),
-                self.config.memory_budget_tokens,
-            ),
-        )
-        .await
-        .ok()
-        .and_then(|result| result.injection_block());
+        let recalled = if task.memory_mode.allows_recall() {
+            tokio::time::timeout(
+                RECALL_TIMEOUT,
+                self.deps.memory.recall(
+                    task.workspace_id,
+                    &format!("{} {}", task.title, input),
+                    self.config.memory_budget_tokens,
+                ),
+            )
+            .await
+            .ok()
+            .and_then(|result| result.injection_block())
+        } else {
+            None
+        };
 
         let (pack_block, citations) = self.load_task_context(&task).await;
         // Episodic recall is advisory and bounded; failure never blocks a run.
-        let episodes = tokio::time::timeout(
-            RECALL_TIMEOUT,
-            sbot_memory::episodes::episode_context(
-                Arc::clone(&self.deps.store),
-                task.workspace_id,
-                &format!("{} {}", task.title, input),
-                5,
-            ),
-        )
-        .await
-        .ok()
-        .flatten();
+        let episodes = if task.memory_mode.allows_recall() {
+            tokio::time::timeout(
+                RECALL_TIMEOUT,
+                sbot_memory::episodes::episode_context(
+                    Arc::clone(&self.deps.store),
+                    task.workspace_id,
+                    &format!("{} {}", task.title, input),
+                    5,
+                ),
+            )
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
         let trust = self.task_trust(&task).await;
         let mut messages = vec![
             ChatMessage::system(self.system_prompt(
@@ -3886,6 +3897,7 @@ impl EngineApi for Engine {
             title,
             state: TaskState::Proposed,
             device_id: original.device_id,
+            memory_mode: original.memory_mode,
             mandate: Mandate {
                 goal: original.mandate.goal.clone(),
                 scope: original.mandate.scope.clone(),
@@ -4136,6 +4148,7 @@ impl EngineApi for Engine {
                 model: None,
                 device: None,
                 required_capabilities: Vec::new(),
+                memory_mode: None,
             })
             .await?;
         Ok(InboundOutcome {
@@ -4883,6 +4896,7 @@ mod recovery_tests {
             mandate: Mandate::for_task("finish the interrupted work", "test"),
             policy_version: 1,
             device_id: None,
+            memory_mode: Default::default(),
             created_at,
             ended_at: None,
         };
