@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.31 |
+| 版本 | v0.32 |
 | 日期 | 2026-12-04 |
-| 状态 | 实施中（本轮新增 44+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收/离线命令队列/性能门禁；剩余见快照） |
+| 状态 | 实施中（本轮新增 45+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收/离线命令队列/性能门禁/混沌门禁；剩余见快照） |
 | 基线 | [PRD v0.7](../product/PRD.md) · [技术架构 v0.6](../tech/ARCHITECTURE.md) · [记忆 v0.7](../tech/MEMORY.md) · [UI 架构 v0.2](../tech/UI-ARCHITECTURE.md) · [路线图 v0.6](ROADMAP.md) · [模型 Provider 规划 v0.1](../product/MODEL-PROVIDERS.md) · `design/preview` 44 张原型板 |
 | 用法 | 按依赖顺序推进；`[ ]` 即工作项，完成后勾选；不含时间估算，以验收门槛而非日期驱动 |
 
@@ -45,7 +45,8 @@
 - 隐私：`71855e1` `privacy.status` + Settings 隐私区（本地优先/遥测关闭/保留期/模型数据策略/导出删除清单）、诊断包二次确认与脱敏说明、`task.purge` 本地硬删除（事件/投影/通知，审计链保留）、CLI/client 接线与 `docs/security/PRIVACY.md`；修复 tools fake backend 的 ETXTBSY 竞态。
 - 传输安全：`d5294a5` 自签名 HTTPS/WSS 端到端测试（health、WSS heartbeat/server.info、错误 token 401）、RPC 120/min 限流第 121 次 429 测试与重放/会话轮换验收矩阵（ADR-0039；E2EE 留 M2）。
 - 离线同步：`752c1fa` Web 离线命令队列（安全白名单、FIFO 上限 50/localStorage 持久化、重连按序重放后 `sync.since`、404/409 以服务端状态为准、401/403/网络错误保留策略、排除审批/撤销/发信/建任务/retry/purge）与队列横幅（ADR-0040）。
-- 性能门禁：本提交新增 `xtask load-bench`（4 并发 run、1k 路由 ingest、审批 E2E）、Web 重连/1000 时间线测试、`scripts/perf-smoke.sh` 与 CI perf job；实测 release 4 runs 10.2ms、1000 triggers 242.8ms（≈247k/min）、approval 11.3ms、100k replay 251ms（ADR-0041）。
+- 性能门禁：`5947991` `xtask load-bench`（4 并发 run、1k 路由 ingest、审批 E2E）、Web 重连/1000 时间线测试、`scripts/perf-smoke.sh` 与 CI perf job；实测 release 4 runs 10.2ms、1000 triggers 242.8ms（≈247k/min）、approval 11.3ms、100k replay 251ms（ADR-0041）。
+- 混沌门禁：本提交新增 core-crash 恢复、设备离线/心跳恢复、模型 429 重试、模型 hang/run timeout、重复 inbound、真实 SQLite 锁与 `max_page_count` 磁盘满、事件 seq 有序无重测试；`docs/tech/CHAOS.md` 给出故障→测试矩阵（ADR-0042）。
 - 运维：`03b33a8` 安装/服务/签名模板 + 安全 CI。
 
 **已落地（已勾选）**
@@ -79,11 +80,11 @@
 - M1-D5 Windows AppContainer/Job Object 隔离；Linux/macOS 已接入但域名级网络白名单不可表达。
 - M1-H4 真实 `jieba` + `sqlite-vec` 索引（当前 FTS5 + 离线向量回退）；M1-H12 真实 e5/Qwen 权重/ANN/黄金集。
 - M1-L 桌面驾驶舱（GPUI/NSH）；M1-P 已建 ui-core/ui-kit 基础，控制台/桌面/移动接线、AppShell 响应式与 P5 复用审计仍待做；M1 桌面目前由浏览器控制台承担（ADR-0002）。
-- M1-N1/N3 安装器/签名实跑；M1-O1/O2/O6/O7 测试金字塔、混沌、内测与发布门禁。
+- M1-N1/N3 安装器/签名实跑；M1-O1/O6/O7 测试金字塔、内测与发布门禁。
 
 **验证基线（本轮结束）**
 
-- `cargo test --workspace` 全绿（59 个 test result，含 H5 预算/溢出/续读、H9 记忆验收、K3 tunnel、O4 red-team 新增测试）；`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check` clean。
+- `cargo test --workspace` 全绿（60 个 test result，含 H5 预算/溢出/续读、H9 记忆验收、K3 tunnel、O2 chaos、O4 red-team 新增测试）；`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check` clean。
 - 前端 `node --test` 39/39；GitHub Actions Ubuntu/macOS/Windows 三平台 fmt/clippy/test + Web node 测试全绿；security workflow（cargo-audit/gitleaks/cargo-deny）已配置。
 - `cargo run -p xtask -- replay-bench --events 100000`：release append p50 0.019ms/p95 0.039ms、100k 事件回放 251ms、投影重建 644ms；`xtask load-bench` release：4 并发 run 10.2ms、1000 inbound 242.8ms（≈247k/min）、审批 E2E 11.3ms（`scripts/perf-smoke.sh`，预算 10s/60s/5s）。
 - 运行时冒烟：mock `sbotd`、CLI 任务、任务导出、上下文包注入、记忆核心晋升/版本/回滚、成员/委托、Outbox 投递/死信、备份/恢复、审计导出/保留、`/metrics`、诊断包导出、未配对 401。
@@ -397,7 +398,7 @@ S0 决策冻结
 ### 3.15 M1-O 测试、内测与发布门槛
 
 - [ ] **M1-O1 测试金字塔**：单元 + 集成 + E2E；关键路径覆盖率 ≥70%；属性测试覆盖状态机与幂等；契约测试覆盖协议与 Provider。
-- [ ] **M1-O2 混沌与故障注入**：Core 崩溃、设备掉线、隧道断开、模型 429/超时、数据库锁、磁盘满、重复/乱序事件。
+- [x] **M1-O2 混沌与故障注入**：Core 崩溃、设备掉线、隧道断开、模型 429/超时、数据库锁、磁盘满、重复/乱序事件。实现：`crates/sbot-engine/tests/chaos.rs` 覆盖 core-crash 恢复（Cancelled+Anomaly+`recovery.interrupt` 审计、二次恢复 no-op）、设备离线 Blocked+心跳恢复新 Run、模型 429 至少两次尝试后 Done、模型 hang 300ms run timeout 后 Run Failed/Task Blocked 且 integrity ok、重复 inbound 只建一个任务；store 测试用真实第二连接 `BEGIN IMMEDIATE` 验证 busy/locked 后重试成功、`PRAGMA max_page_count` 验证 `DiskFull` 干净错误+已提交数据可读+integrity ok、`events_since` 严格 seq 有序无重；隧道断开沿用 `tunnel_named` 子进程退出/健康失败重启测试，磁盘压力信号沿用 watchdog `disk_low` 测试；矩阵见 [CHAOS.md](../tech/CHAOS.md) 与 [ADR-0042](../adr/0042-chaos-fault-injection.md)。
 - [x] **M1-O3 性能测试**：1000 条时间线、10 万事件、4 并发运行、1k triggers/min、远程重连 <2s、审批端到端 <5s。实现：`xtask load-bench` 使用真实 Engine + mock provider 测 4 并发 run、1000 inbound 路由 ingest（always-ignore router，`tasks_spawned=0`）、R2 审批 E2E，输出 count/elapsed/p50/max/throughput/budget/pass 并支持 `--enforce`；Web logic 测指数退避首延迟 <2s + 1000 事件时间线合并/上限；`scripts/perf-smoke.sh` 跑 `replay-bench --events 100000` + `load-bench --enforce`，CI 仅 main/workflow_dispatch 执行；release 实测 4 runs 10.2ms、1000 triggers 242.8ms（≈247k/min）、approval 11.3ms、100k replay 251ms，见 [PERFORMANCE.md](../tech/PERFORMANCE.md) 与 [ADR-0041](../adr/0041-performance-gates.md)。
 - [x] **M1-O4 安全评审与渗透**：威胁模型、TLS/配对令牌、提示词注入红队、越权、数据外泄、依赖审计、SBOM；E2EE 预研。实现：`docs/security/THREAT-MODEL.md`（资产/信任边界/17 类威胁与缓解/授权矩阵/残余风险/M2 E2EE 预研）与 `docs/security/README.md`（审计命令与残余风险策略）；`crates/sbot-engine/tests/red_team.rs` 覆盖工具输出注入不能自我授权、通道内容不能成为系统指令、工具/Provider 错误及审计/回执脱敏；统一 token 形状与 `key=value` 赋值脱敏并覆盖持久化失败原因；`scripts/sbom.sh` 优先 cargo-sbom/cargo-cyclonedx、缺失时回退 `cargo metadata --locked` 确定性清单，CI 新增 SBOM 校验与工件上传；TLS/配对/工作区绑定/风险上限/Webhook 重放/审计链复用既有验收测试。
 - [x] **M1-O5 隐私与合规基线**：本地优先、默认不上传文件内容、遥测匿名可关、诊断包确认、数据导出/删除。实现：`privacy.status`（本地优先、`telemetry=disabled` 且需 opt-in、`SBOT_CLEANUP_DAYS` 保留期、模型数据策略“仅任务所需输入/上下文/工具结果，无后台上传”、导出/删除清单）与 Settings 隐私区；诊断导出现在经 `confirmDialog` 勾选确认，帮助文本说明脱敏/本地/不上传；新增本地/controller-only `task.purge`（`--yes`/confirm 必填），事务内删除任务事件、投影、通知并重建 append-only 事件触发器，审计链保留，非终态任务拒绝；`docs/security/PRIVACY.md` 记录数据清单、出境边界、导出/删除矩阵、审计保留与 DSR 清单，见 [PRIVACY.md](../security/PRIVACY.md)。
@@ -744,3 +745,4 @@ S0 决策冻结
 | v0.29 | 2026-12-04 | 传输安全验收：自签名 HTTPS/WSS 端到端、错误 token 401、RPC 120/min 限流 429、重放/会话轮换矩阵（ADR-0039）；全量 workspace 59 个 test result 绿；勾选项 86、未勾选 238，剩余集中在 H4/H12、K7、O1/O2/O3、桌面/移动接线、全部 M2/M3 |
 | v0.30 | 2026-12-04 | 离线命令队列：安全白名单/FIFO 50/localStorage/重连顺序重放 + `sync.since`、404/409 服务端为准、审批/撤销/发信/建任务/retry 排除、队列横幅（ADR-0040）；Web logic 48 测试、全量 workspace 59 个 test result 绿；勾选项 87、未勾选 237，剩余集中在 H4/H12、O1/O2/O3、桌面/移动接线、N1/N3、全部 M2/M3 |
 | v0.31 | 2026-12-04 | 性能门禁：`xtask load-bench`（4 并发/1k ingest/审批 E2E）、Web 重连+1000 时间线测试、`scripts/perf-smoke.sh` 与 CI perf job；release 实测 10.2ms/242.8ms/11.3ms、100k replay 251ms（ADR-0041）；Web logic 51 测试、全量 workspace 59 个 test result 绿；勾选项 88、未勾选 236，剩余集中在 H4/H12、O1/O2/O6/O7、桌面/移动接线、N1/N3、全部 M2/M3 |
+| v0.32 | 2026-12-04 | 混沌门禁：core-crash 恢复、设备离线/心跳、模型 429/hang、重复 inbound、真实 SQLite 锁与磁盘满、事件有序无重；CHAOS 矩阵 + ADR-0042；全量 workspace 60 个 test result 绿；勾选项 89、未勾选 235，剩余集中在 H4/H12、O1/O6/O7、桌面/移动接线、N1/N3、全部 M2/M3 |

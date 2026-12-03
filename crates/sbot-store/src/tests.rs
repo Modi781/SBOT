@@ -3269,3 +3269,162 @@ async fn purge_task_rejects_missing_and_non_terminal_tasks() {
     // An audit-only workspace is untouched by a rejected purge.
     assert!(store.verify_audit_chain(workspace.id).await.unwrap());
 }
+
+#[tokio::test]
+async fn database_lock_returns_busy_error_then_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chaos-lock.db");
+    // Short busy timeout: production uses 5s, but a fault test must fail fast.
+    let store =
+        Store::open_with_busy_timeout(&path, std::time::Duration::from_millis(100)).unwrap();
+    let (workspace, _channel, _thread) = seed(&store).await;
+
+    let raw = Connection::open(&path).unwrap();
+    raw.busy_timeout(std::time::Duration::from_millis(50))
+        .unwrap();
+    raw.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    let error = store
+        .append_event(
+            workspace.id,
+            EventKind::WatchdogAlert,
+            "locked-writer",
+            json!({ "probe": true }),
+        )
+        .await
+        .unwrap_err();
+    match &error {
+        StoreError::Sqlite(rusqlite::Error::SqliteFailure(inner, _)) => assert!(
+            matches!(
+                inner.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            ),
+            "expected a busy/locked error, got {:?}",
+            inner.code
+        ),
+        other => panic!("expected a clean sqlite busy error, got {other:?}"),
+    }
+
+    // Releasing the lock must leave the store usable; no poisoned connection
+    // or half-applied transaction.
+    raw.execute_batch("ROLLBACK;").unwrap();
+    drop(raw);
+    let event = store
+        .append_event(
+            workspace.id,
+            EventKind::WatchdogAlert,
+            "locked-writer",
+            json!({ "probe": true, "retry": true }),
+        )
+        .await
+        .expect("retry after the lock is released");
+    assert!(event.seq > 1);
+    let report = store.integrity_check().await.expect("integrity");
+    assert!(report.ok, "{report:?}");
+}
+
+#[tokio::test]
+async fn sqlite_full_returns_clean_error_and_keeps_data_readable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chaos-full.db");
+    let store = Store::open(&path).unwrap();
+    let (workspace, _channel, _thread) = seed(&store).await;
+    let seeded_events = store.stats(workspace.id).await.unwrap().events;
+
+    // Cap the database just above its current size. `max_page_count` is
+    // per-connection, so this affects only the store connection.
+    let pages = store.query_pragma_i64("PRAGMA page_count").await.unwrap();
+    store
+        .execute_pragma(&format!("PRAGMA max_page_count = {}", pages + 4))
+        .await
+        .unwrap();
+
+    let payload = "x".repeat(8 * 1024);
+    let mut full_error = None;
+    let mut succeeded = 0_u64;
+    for index in 0..500 {
+        let result = store
+            .append_event(
+                workspace.id,
+                EventKind::RunDelta,
+                format!("full-{index}"),
+                json!({ "index": index, "blob": payload }),
+            )
+            .await;
+        match result {
+            Ok(_) => succeeded += 1,
+            Err(err) => {
+                full_error = Some(err);
+                break;
+            }
+        }
+    }
+    let error = full_error.expect("max_page_count must trigger SQLITE_FULL");
+    match &error {
+        StoreError::Sqlite(rusqlite::Error::SqliteFailure(inner, _)) => assert_eq!(
+            inner.code,
+            rusqlite::ErrorCode::DiskFull,
+            "expected SQLITE_FULL, got {:?}",
+            inner.code
+        ),
+        other => panic!("expected a clean storage error, got {other:?}"),
+    }
+
+    // The failed transaction rolled back: no panic, no corruption, prior rows
+    // still readable.
+    let report = store.integrity_check().await.expect("integrity");
+    assert!(report.ok, "{report:?}");
+    assert!(store.get_workspace(workspace.id).await.unwrap().is_some());
+    let stats = store.stats(workspace.id).await.unwrap();
+    assert_eq!(
+        stats.events,
+        seeded_events + succeeded,
+        "the failing write must roll back while earlier writes stay committed"
+    );
+    let events = store.events_since(workspace.id, 0, 500).await.unwrap();
+    assert_eq!(events.len() as u64, seeded_events + succeeded);
+}
+
+#[tokio::test]
+async fn events_since_is_ordered_and_duplicate_free() {
+    let store = Store::open_in_memory().unwrap();
+    let workspace = store.create_workspace(workspace()).await.unwrap();
+    let baseline = store
+        .events_since(workspace.id, 0, 100)
+        .await
+        .unwrap()
+        .len();
+
+    for index in 0..25_u64 {
+        store
+            .append_event(
+                workspace.id,
+                EventKind::RunDelta,
+                format!("agg-{index}"),
+                json!({ "index": index }),
+            )
+            .await
+            .unwrap();
+    }
+
+    let events = store.events_since(workspace.id, 0, 100).await.unwrap();
+    assert_eq!(events.len(), baseline + 25);
+    let mut previous = 0;
+    let mut ids = std::collections::HashSet::new();
+    for event in &events {
+        assert!(
+            event.seq > previous,
+            "seq must be strictly ascending: {previous} then {}",
+            event.seq
+        );
+        previous = event.seq;
+        assert!(ids.insert(event.id.to_string()), "duplicate event id");
+    }
+
+    // Resuming after a cursor returns each later event exactly once.
+    let cursor = events[baseline + 9].seq;
+    let later = store.events_since(workspace.id, cursor, 100).await.unwrap();
+    assert_eq!(later.len(), events.len() - (baseline + 10));
+    assert_eq!(later[0].seq, events[baseline + 10].seq);
+    assert!(later.iter().all(|event| event.seq > cursor));
+}

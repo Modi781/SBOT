@@ -168,8 +168,35 @@ impl Store {
         Self::from_connection(Connection::open_in_memory()?)
     }
 
+    /// Open a file-backed store with a caller-supplied busy timeout.
+    ///
+    /// Production code always uses the 5s timeout in [`Store::open`]; this
+    /// constructor lets fault-injection tests hold a real SQLite write lock
+    /// without waiting five seconds for the busy error.
+    #[cfg(test)]
+    pub(crate) fn open_with_busy_timeout(
+        path: impl AsRef<Path>,
+        busy_timeout: Duration,
+    ) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        Self::from_connection_with_timeout(Connection::open(path)?, busy_timeout)
+    }
+
     fn from_connection(conn: Connection) -> Result<Self, StoreError> {
-        conn.busy_timeout(Duration::from_secs(5))?;
+        Self::from_connection_with_timeout(conn, Duration::from_secs(5))
+    }
+
+    fn from_connection_with_timeout(
+        conn: Connection,
+        busy_timeout: Duration,
+    ) -> Result<Self, StoreError> {
+        conn.busy_timeout(busy_timeout)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -307,6 +334,24 @@ impl Store {
             codec::to_u64(seq, "event seq")
         })
         .await
+    }
+
+    /// Execute a PRAGMA or other schema-level statement on the store
+    /// connection. Test-only: production SQL stays inside the store methods.
+    #[cfg(test)]
+    pub(crate) async fn execute_pragma(&self, sql: &str) -> Result<(), StoreError> {
+        self.with_read(|conn| {
+            conn.execute_batch(sql)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Read a single-integer PRAGMA on the store connection. Test-only.
+    #[cfg(test)]
+    pub(crate) async fn query_pragma_i64(&self, sql: &str) -> Result<i64, StoreError> {
+        self.with_read(|conn| Ok(conn.query_row(sql, [], |row| row.get(0))?))
+            .await
     }
 }
 
