@@ -1344,7 +1344,8 @@ impl Engine {
         cost_micros: u64,
         input: &str,
         citations: &[String],
-    ) -> Result<(), EngineError> {        let report = TaskReport {
+    ) -> Result<(), EngineError> {
+        let report = TaskReport {
             summary: answer.to_owned(),
             artifacts: Vec::new(),
             cost_micros,
@@ -2811,10 +2812,7 @@ impl EngineApi for Engine {
         let original = self.get_task(task_id).await?;
         if !matches!(
             original.state,
-            TaskState::Failed
-                | TaskState::Cancelled
-                | TaskState::Rejected
-                | TaskState::Blocked
+            TaskState::Failed | TaskState::Cancelled | TaskState::Rejected | TaskState::Blocked
         ) {
             return Err(EngineError::InvalidState(format!(
                 "task {task_id} is {:?} and cannot be retried",
@@ -2825,10 +2823,7 @@ impl EngineApi for Engine {
         let created_at = now();
         let new_task_id = TaskId::new();
         let new_run_id = RunId::new();
-        let title = clip_chars(
-            &format!("Retry: {}", original.title),
-            MAX_RETRY_TITLE_CHARS,
-        );
+        let title = clip_chars(&format!("Retry: {}", original.title), MAX_RETRY_TITLE_CHARS);
         let task = Task {
             id: new_task_id,
             workspace_id: original.workspace_id,

@@ -591,9 +591,11 @@ async fn tool_call_budget_pauses_task_for_input() {
         NotificationCategory::NeedsInput,
     )
     .await;
-    assert!(notifications.iter().any(|notification| notification
-        .body
-        .contains("tool-call budget exhausted")));
+    assert!(
+        notifications
+            .iter()
+            .any(|notification| notification.body.contains("tool-call budget exhausted"))
+    );
     // The worker stopped before asking the model for another step.
     assert_eq!(provider.requests().len(), 1);
 }
@@ -637,7 +639,10 @@ async fn token_budget_uses_usage_events_and_waits_for_input() {
         .task_detail(created.task.id)
         .await
         .expect("detail");
-    assert_eq!(detail.runs.last().expect("run").state, RunState::WaitingInput);
+    assert_eq!(
+        detail.runs.last().expect("run").state,
+        RunState::WaitingInput
+    );
     assert!(
         detail
             .events
@@ -655,9 +660,11 @@ async fn token_budget_uses_usage_events_and_waits_for_input() {
         NotificationCategory::NeedsInput,
     )
     .await;
-    assert!(notifications.iter().any(|notification| notification
-        .body
-        .contains("token budget exhausted")));
+    assert!(
+        notifications
+            .iter()
+            .any(|notification| notification.body.contains("token budget exhausted"))
+    );
     assert_eq!(provider.requests().len(), 1);
 }
 
@@ -690,10 +697,7 @@ async fn retry_cancelled_task_creates_a_new_task_with_the_same_goal() {
     assert_eq!(retried.run.task_id, retried.task.id);
     assert_eq!(retried.task.title, "Retry: Slow task");
     assert_eq!(retried.task.mandate.goal, "Do the slow thing");
-    assert_eq!(
-        retried.task.mandate.autonomy,
-        created.task.mandate.autonomy
-    );
+    assert_eq!(retried.task.mandate.autonomy, created.task.mandate.autonomy);
     assert_eq!(
         retried.task.mandate.risk_ceiling,
         created.task.mandate.risk_ceiling

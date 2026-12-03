@@ -2248,7 +2248,10 @@ mod tests {
             parse_export_format("markdown").unwrap(),
             TaskExportFormat::Markdown
         );
-        assert_eq!(parse_export_format(" MD ").unwrap(), TaskExportFormat::Markdown);
+        assert_eq!(
+            parse_export_format(" MD ").unwrap(),
+            TaskExportFormat::Markdown
+        );
         assert_eq!(parse_export_format("Json").unwrap(), TaskExportFormat::Json);
         let error = parse_export_format("pdf").unwrap_err().to_string();
         assert!(error.contains("expected markdown or json"));

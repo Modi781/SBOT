@@ -1308,7 +1308,10 @@ fn render_task_markdown(detail: &TaskDetail) -> String {
     out
 }
 
-fn render_task_json(detail: &TaskDetail, generated_at: chrono::DateTime<Utc>) -> Result<Vec<u8>, RpcError> {
+fn render_task_json(
+    detail: &TaskDetail,
+    generated_at: chrono::DateTime<Utc>,
+) -> Result<Vec<u8>, RpcError> {
     let document = json!({
         "generated_at": generated_at,
         "task": &detail.task,
@@ -1583,8 +1586,14 @@ fn pairing_error(error: PairingError) -> RpcError {
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use sbot_domain::EventEnvelope;
+    use sbot_domain::{
+        EventEnvelope, Mandate, Receipt, ReceiptAction, ReceiptId, Run as DomainRun, RunId, Task,
+        TaskReport, TaskState, UndoState,
+    };
+    use sbot_engine::{Engine, EngineConfig, EngineDeps};
+    use sbot_memory::MemoryPort;
     use sbot_protocol::RequestId;
+    use tempfile::TempDir;
 
     struct NoopEngine;
 
@@ -1688,6 +1697,105 @@ mod tests {
             Arc::new(NoopEngine),
             &config,
         ))
+    }
+
+    /// Real engine over an in-memory store, used by retry/export tests.
+    async fn engine_state() -> (Arc<ServerState>, Arc<sbot_store::Store>, TempDir) {
+        let dir = TempDir::new().expect("tempdir");
+        let store = Arc::new(sbot_store::Store::open_in_memory().expect("store"));
+        store
+            .get_or_create_default_workspace()
+            .await
+            .expect("workspace");
+        let memory: Arc<dyn MemoryPort> = Arc::new(MemoryService::new(
+            Arc::new(StoreMemoryRepository::new(Arc::clone(&store))),
+            MemorySettings::default(),
+        ));
+        let engine = Engine::new(
+            EngineDeps {
+                store: Arc::clone(&store),
+                gateway: Arc::new(sbot_model::Gateway::empty()),
+                tools: Arc::new(sbot_tools::ToolRegistry::builtin()),
+                policy: Arc::new(sbot_policy::PolicyEngine::from_default_toml().expect("policy")),
+                memory,
+            },
+            EngineConfig {
+                workspace_root: dir.path().to_path_buf(),
+                ..Default::default()
+            },
+        );
+        let config =
+            crate::server::ServerConfig::new("127.0.0.1:8787".parse().unwrap(), "test-token");
+        let state = Arc::new(ServerState::from_config(
+            Arc::clone(&store),
+            engine,
+            &config,
+        ));
+        (state, store, dir)
+    }
+
+    async fn seed_task(
+        store: &sbot_store::Store,
+        workspace: WorkspaceId,
+        state: TaskState,
+        title: &str,
+    ) -> TaskId {
+        let created_at = Utc::now();
+        let task = Task {
+            id: TaskId::new(),
+            workspace_id: workspace,
+            thread_id: None,
+            title: title.to_owned(),
+            state,
+            mandate: Mandate::for_task("Seed goal", "tester"),
+            policy_version: 1,
+            created_at,
+            ended_at: Some(created_at),
+        };
+        let task_id = task.id;
+        let run = DomainRun {
+            id: RunId::new(),
+            task_id,
+            state: sbot_domain::RunState::Completed,
+            model: Some("mock/test".to_owned()),
+            started_at: created_at,
+            ended_at: Some(created_at),
+            report: Some(TaskReport {
+                summary: "Final report body".to_owned(),
+                artifacts: Vec::new(),
+                cost_micros: 123,
+                duration_ms: 45,
+                citations: Vec::new(),
+            }),
+        };
+        store
+            .create_task_with_run(task, run)
+            .await
+            .expect("task with run");
+        let receipt = Receipt {
+            id: ReceiptId::new(),
+            workspace_id: workspace,
+            task_id,
+            actions: vec![ReceiptAction {
+                tool: "fs.write".to_owned(),
+                summary: "wrote notes.txt".to_owned(),
+                arguments_digest: "digest".to_owned(),
+                affected: Some("notes.txt".to_owned()),
+                preview: None,
+                result: Some("ok".to_owned()),
+                cost_micros: 7,
+                duration_ms: 9,
+                reversible: true,
+                compensated: false,
+                at: created_at,
+            }],
+            state: UndoState::Available,
+            undo_expires_at: None,
+            undone_at: None,
+            created_at,
+        };
+        store.upsert_receipt(receipt).await.expect("receipt");
+        task_id
     }
 
     fn memory_fixture(
@@ -1905,5 +2013,147 @@ mod tests {
         )
         .await;
         assert_eq!(response.error.unwrap().code, app_codes::BAD_PARAMS);
+    }
+
+    fn remote_task_context() -> AuthContext {
+        AuthContext {
+            principal_id: "phone".to_owned(),
+            local: false,
+            sid: Some("sid_task".to_owned()),
+            capabilities: vec!["task.read".to_owned(), "task.write".to_owned()],
+            expires_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn task_export_renders_markdown_and_json_without_config_secrets() {
+        let (state, store, dir) = engine_state().await;
+        let workspace = store.get_or_create_default_workspace().await.unwrap().id;
+        let task_id = seed_task(&store, workspace, TaskState::Done, "Export me & | you").await;
+
+        let markdown_path = dir.path().join("task.md");
+        let response = call(
+            &state,
+            &AuthContext::local(),
+            methods::TASK_EXPORT,
+            json!({"task_id": task_id, "path": markdown_path}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result = response.result.unwrap();
+        assert_eq!(result["format"], "markdown");
+        let content = std::fs::read_to_string(&markdown_path).expect("markdown export");
+        assert!(content.contains("# Export me & \\| you"));
+        assert!(content.contains("done"));
+        assert!(content.contains("Final report body"));
+        assert!(content.contains("fs.write"));
+        assert!(content.contains("notes.txt"));
+        assert!(
+            !content.contains("test-token"),
+            "never export config secrets"
+        );
+        assert_eq!(content.len() as u64, result["bytes"].as_u64().unwrap());
+        assert!(result["generated_at"].as_str().is_some());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&markdown_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let json_path = dir.path().join("task.json");
+        let response = call(
+            &state,
+            &AuthContext::local(),
+            methods::TASK_EXPORT,
+            json!({"task_id": task_id, "path": json_path, "format": "json"}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result = response.result.unwrap();
+        assert_eq!(result["format"], "json");
+        let document: Value =
+            serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+        assert_eq!(document["task"]["title"], "Export me & | you");
+        assert_eq!(document["task"]["state"], "done");
+        assert_eq!(document["receipt"]["actions"][0]["tool"], "fs.write");
+        assert_eq!(document["receipt"]["actions"][0]["affected"], "notes.txt");
+        assert!(document["generated_at"].as_str().is_some());
+        assert!(!document.to_string().contains("test-token"));
+    }
+
+    #[tokio::test]
+    async fn task_export_is_local_only_and_validates_the_destination() {
+        let (state, store, dir) = engine_state().await;
+        let workspace = store.get_or_create_default_workspace().await.unwrap().id;
+        let task_id = seed_task(&store, workspace, TaskState::Done, "Remote guard").await;
+        let remote_path = dir.path().join("remote.md");
+
+        let response = call(
+            &state,
+            &remote_task_context(),
+            methods::TASK_EXPORT,
+            json!({"task_id": task_id, "path": remote_path}),
+        )
+        .await;
+        let error = response.error.expect("remote export is denied");
+        assert_eq!(error.code, app_codes::POLICY_DENIED);
+        assert_eq!(error.message, "local_only");
+        assert!(!remote_path.exists());
+
+        for path in [
+            String::new(),
+            ".".to_owned(),
+            "/definitely/not/a/real/parent/task.md".to_owned(),
+        ] {
+            let response = call(
+                &state,
+                &AuthContext::local(),
+                methods::TASK_EXPORT,
+                json!({"task_id": task_id, "path": path}),
+            )
+            .await;
+            let error = response.error.expect("invalid path is rejected");
+            assert_eq!(error.code, app_codes::BAD_PARAMS);
+            assert_eq!(error.message, "invalid_path");
+        }
+    }
+
+    #[tokio::test]
+    async fn task_retry_allows_remote_task_write_and_maps_invalid_states() {
+        let (state, store, _dir) = engine_state().await;
+        let workspace = store.get_or_create_default_workspace().await.unwrap().id;
+        let cancelled = seed_task(&store, workspace, TaskState::Cancelled, "Old task").await;
+
+        let response = call(
+            &state,
+            &remote_task_context(),
+            methods::TASK_RETRY,
+            json!({"task_id": cancelled}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result = response.result.unwrap();
+        let new_id = result["task"]["id"].as_str().expect("new task id");
+        assert_ne!(new_id, cancelled.to_string());
+        assert_eq!(result["task"]["title"], "Retry: Old task");
+        assert_eq!(result["task"]["mandate"]["goal"], "Seed goal");
+        assert_eq!(result["run"]["task_id"], new_id);
+
+        let done = seed_task(&store, workspace, TaskState::Done, "Already done").await;
+        let response = call(
+            &state,
+            &AuthContext::local(),
+            methods::TASK_RETRY,
+            json!({"task_id": done}),
+        )
+        .await;
+        let error = response.error.expect("done tasks cannot be retried");
+        assert_eq!(error.code, app_codes::INVALID_TRANSITION);
+        assert_eq!(error.message, "invalid_transition");
     }
 }

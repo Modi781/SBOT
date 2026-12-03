@@ -673,15 +673,15 @@ mod tests {
             _ => panic!("expected task retry"),
         }
 
-        let cli = Cli::try_parse_from(["sbot", "task", "export", "tsk_1", "/tmp/task.md"])
-            .unwrap();
+        let cli = Cli::try_parse_from(["sbot", "task", "export", "tsk_1", "/tmp/task.md"]).unwrap();
         match cli.command {
             Command::Task {
-                command: TaskCommand::Export {
-                    task_id,
-                    path,
-                    format,
-                },
+                command:
+                    TaskCommand::Export {
+                        task_id,
+                        path,
+                        format,
+                    },
             } => {
                 assert_eq!(task_id, "tsk_1");
                 assert_eq!(path, "/tmp/task.md");
