@@ -50,6 +50,8 @@ use crate::credentials::{
 
 /// Upper bound for task titles and inputs.
 const MAX_TEXT_CHARS: usize = 100_000;
+/// Retried task titles are clamped to this many characters.
+const MAX_RETRY_TITLE_CHARS: usize = 200;
 /// Tool results are truncated to this many bytes before they enter a receipt.
 const MAX_RESULT_BYTES: usize = 4 * 1024;
 /// Per-tool wall-clock budget.
@@ -84,6 +86,12 @@ pub struct EngineConfig {
     pub undo_window: Duration,
     pub attention: AttentionConfig,
     pub watchdog: WatchdogConfig,
+    /// Per-run input+output token ceiling. `None` disables the check.
+    pub max_tokens_per_task: Option<u64>,
+    /// Per-run model cost ceiling in micros. `None` disables the check.
+    pub max_cost_micros_per_task: Option<u64>,
+    /// Per-run executed tool-call ceiling. `None` disables the check.
+    pub max_tool_calls_per_task: Option<u32>,
 }
 
 impl Default for EngineConfig {
@@ -102,6 +110,9 @@ impl Default for EngineConfig {
             undo_window: Duration::from_secs(24 * 60 * 60),
             attention: AttentionConfig::default(),
             watchdog: WatchdogConfig::default(),
+            max_tokens_per_task: None,
+            max_cost_micros_per_task: None,
+            max_tool_calls_per_task: None,
         }
     }
 }
@@ -1225,6 +1236,106 @@ impl Engine {
         self.sync_thread_task(task).await;
     }
 
+    /// First per-run budget that has been exceeded, if any. Limits are
+    /// exclusive ceilings: exceeding means `used > limit`.
+    fn budget_exceeded(
+        &self,
+        tokens_used: u64,
+        usage_cost_micros: u64,
+        tool_calls: u32,
+    ) -> Option<BudgetExceeded> {
+        if let Some(limit) = self.config.max_tokens_per_task
+            && tokens_used > limit
+        {
+            return Some(BudgetExceeded {
+                limit: "token",
+                used: tokens_used,
+                ceiling: limit,
+            });
+        }
+        if let Some(limit) = self.config.max_cost_micros_per_task
+            && usage_cost_micros > limit
+        {
+            return Some(BudgetExceeded {
+                limit: "cost",
+                used: usage_cost_micros,
+                ceiling: limit,
+            });
+        }
+        if let Some(limit) = self.config.max_tool_calls_per_task
+            && tool_calls > limit
+        {
+            return Some(BudgetExceeded {
+                limit: "tool-call",
+                used: u64::from(tool_calls),
+                ceiling: u64::from(limit),
+            });
+        }
+        None
+    }
+
+    /// Pause the run for user input after a budget overrun. The task and run
+    /// stay resumable (`WaitingInput`); nothing is marked Done or Failed and the
+    /// receipt/context are left untouched.
+    async fn exhaust_budget(&self, task: &Task, run: &Run, exceeded: BudgetExceeded) {
+        let text = format!(
+            "{} budget exhausted ({}/{})",
+            exceeded.limit, exceeded.used, exceeded.ceiling
+        );
+        if let Err(err) = self
+            .record_delta(task, run, "budget_exhausted", &text)
+            .await
+        {
+            tracing::debug!(error = %err, run = %run.id, "budget delta not persisted");
+        }
+        self.audit(
+            task.workspace_id,
+            "budget_exhausted",
+            task.id.to_string(),
+            json!({
+                "task_id": task.id,
+                "run_id": run.id,
+                "limit": exceeded.limit,
+                "used": exceeded.used,
+                "limit_value": exceeded.ceiling,
+            }),
+        )
+        .await;
+
+        if let Err(err) = self.ensure_run_state(run.id, RunState::WaitingInput).await {
+            tracing::debug!(error = %err, run = %run.id, "run cannot wait for input");
+        }
+        if let Err(err) = self
+            .ensure_task_state(task.id, TaskState::WaitingInput)
+            .await
+        {
+            tracing::debug!(error = %err, task = %task.id, "task cannot wait for input");
+        }
+
+        let _ = self
+            .create_notification(
+                task.workspace_id,
+                NotificationCategory::NeedsInput,
+                format!("Input needed: {}", task.title),
+                format!(
+                    "{} budget exhausted; reply to continue with a fresh run",
+                    exceeded.limit
+                ),
+                format!(
+                    "run {} exceeded its {} budget ({}/{})",
+                    run.id, exceeded.limit, exceeded.used, exceeded.ceiling
+                ),
+                json!({
+                    "task_id": task.id,
+                    "run_id": run.id,
+                    "limit": exceeded.limit,
+                    "used": exceeded.used,
+                    "limit_value": exceeded.ceiling,
+                }),
+            )
+            .await;
+    }
+
     async fn finish_done(
         &self,
         task: &Task,
@@ -1233,8 +1344,7 @@ impl Engine {
         cost_micros: u64,
         input: &str,
         citations: &[String],
-    ) -> Result<(), EngineError> {
-        let report = TaskReport {
+    ) -> Result<(), EngineError> {        let report = TaskReport {
             summary: answer.to_owned(),
             artifacts: Vec::new(),
             cost_micros,
@@ -1336,6 +1446,11 @@ impl Engine {
         let deadline = tokio::time::Instant::now() + self.config.run_timeout;
         let model = self.model_name();
         let mut total_cost = 0u64;
+        // Per-run budget counters. A fresh worker (including a resumed run)
+        // starts from zero so every task-run attempt gets its own allowance.
+        let mut tokens_used = 0u64;
+        let mut usage_cost_micros = 0u64;
+        let mut tool_calls = 0u32;
         let mut action_index = self
             .deps
             .store
@@ -1376,6 +1491,11 @@ impl Engine {
                 .collect();
 
             let mut attempt = 0u32;
+            if let Some(exceeded) = self.budget_exceeded(tokens_used, usage_cost_micros, tool_calls)
+            {
+                self.exhaust_budget(&task, &run, exceeded).await;
+                return Ok(());
+            }
             let batch = loop {
                 match self
                     .stream_batch(&model, &messages, &tools, &control, &task, &run, deadline)
@@ -1399,12 +1519,19 @@ impl Engine {
             };
             control.touch();
 
-            total_cost = total_cost.saturating_add(
-                self.deps
-                    .gateway
-                    .usage_cost_micros(&model, &batch.usage)
-                    .unwrap_or(0),
-            );
+            let batch_cost = self
+                .deps
+                .gateway
+                .usage_cost_micros(&model, &batch.usage)
+                .unwrap_or(0);
+            total_cost = total_cost.saturating_add(batch_cost);
+            usage_cost_micros = usage_cost_micros.saturating_add(batch_cost);
+            tokens_used = tokens_used.saturating_add(batch.usage.total_tokens());
+            if let Some(exceeded) = self.budget_exceeded(tokens_used, usage_cost_micros, tool_calls)
+            {
+                self.exhaust_budget(&task, &run, exceeded).await;
+                return Ok(());
+            }
 
             if batch.calls.is_empty() {
                 let answer = if batch.text.trim().is_empty() {
@@ -1534,6 +1661,13 @@ impl Engine {
                             &mut total_cost,
                         )
                         .await?;
+                        tool_calls = tool_calls.saturating_add(1);
+                        if let Some(exceeded) =
+                            self.budget_exceeded(tokens_used, usage_cost_micros, tool_calls)
+                        {
+                            self.exhaust_budget(&task, &run, exceeded).await;
+                            return Ok(());
+                        }
                         if !injection.handles.is_empty() {
                             self.audit_credential_use(&task, &run, &call, &injection.handles)
                                 .await;
@@ -1563,6 +1697,13 @@ impl Engine {
                             &mut total_cost,
                         )
                         .await?;
+                        tool_calls = tool_calls.saturating_add(1);
+                        if let Some(exceeded) =
+                            self.budget_exceeded(tokens_used, usage_cost_micros, tool_calls)
+                        {
+                            self.exhaust_budget(&task, &run, exceeded).await;
+                            return Ok(());
+                        }
                         if !injection.handles.is_empty() {
                             self.audit_credential_use(&task, &run, &call, &injection.handles)
                                 .await;
@@ -2430,6 +2571,14 @@ struct StreamBatch {
     usage: Usage,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct BudgetExceeded {
+    /// Audit-safe label: `token`, `cost` or `tool-call`.
+    limit: &'static str,
+    used: u64,
+    ceiling: u64,
+}
+
 impl StreamBatch {
     fn merge_usage(&mut self, usage: &Usage) {
         self.usage.input_tokens = self.usage.input_tokens.saturating_add(usage.input_tokens);
@@ -2656,6 +2805,109 @@ impl EngineApi for Engine {
             let _ = self.ensure_run_state(run.id, RunState::Running).await;
         }
         Ok(task)
+    }
+
+    async fn retry_task(&self, task_id: TaskId) -> Result<CreatedTask, EngineError> {
+        let original = self.get_task(task_id).await?;
+        if !matches!(
+            original.state,
+            TaskState::Failed
+                | TaskState::Cancelled
+                | TaskState::Rejected
+                | TaskState::Blocked
+        ) {
+            return Err(EngineError::InvalidState(format!(
+                "task {task_id} is {:?} and cannot be retried",
+                original.state
+            )));
+        }
+
+        let created_at = now();
+        let new_task_id = TaskId::new();
+        let new_run_id = RunId::new();
+        let title = clip_chars(
+            &format!("Retry: {}", original.title),
+            MAX_RETRY_TITLE_CHARS,
+        );
+        let task = Task {
+            id: new_task_id,
+            workspace_id: original.workspace_id,
+            // No thread binding: a retry must not inject messages into the
+            // original conversation via direct-pass routing.
+            thread_id: None,
+            title,
+            state: TaskState::Proposed,
+            mandate: Mandate {
+                goal: original.mandate.goal.clone(),
+                scope: original.mandate.scope.clone(),
+                risk_ceiling: original.mandate.risk_ceiling,
+                autonomy: original.mandate.autonomy,
+                created_by: original.mandate.created_by.clone(),
+                source: "retry".to_owned(),
+                notes: None,
+            },
+            policy_version: self.deps.policy.version(),
+            created_at,
+            ended_at: None,
+        };
+        let run = Run {
+            id: new_run_id,
+            task_id: new_task_id,
+            state: RunState::Starting,
+            model: self.config.worker_model.clone(),
+            started_at: created_at,
+            ended_at: None,
+            report: None,
+        };
+        let (task, run) = self
+            .deps
+            .store
+            .create_task_with_run(task, run)
+            .await
+            .map_err(map_store_error)?;
+        let task = self
+            .deps
+            .store
+            .update_task_state(task.id, TaskState::Running, Some("retry accepted"))
+            .await
+            .map_err(map_store_error)?;
+        let run = self
+            .deps
+            .store
+            .update_run_state(run.id, RunState::Running, Some("worker spawned"))
+            .await
+            .map_err(map_store_error)?;
+
+        let receipt = Receipt {
+            id: ReceiptId::new(),
+            workspace_id: task.workspace_id,
+            task_id: task.id,
+            actions: Vec::new(),
+            state: UndoState::NotReversible,
+            undo_expires_at: None,
+            undone_at: None,
+            created_at,
+        };
+        self.deps
+            .store
+            .upsert_receipt(receipt)
+            .await
+            .map_err(map_store_error)?;
+
+        self.audit(
+            task.workspace_id,
+            "task_retried",
+            task.id.to_string(),
+            json!({
+                "old_task_id": original.id,
+                "task_id": task.id,
+                "run_id": run.id,
+                "title": task.title,
+            }),
+        )
+        .await;
+        self.spawn_worker(task.id, run.id, None).await;
+        Ok(CreatedTask { task, run })
     }
 
     #[allow(clippy::too_many_lines)]

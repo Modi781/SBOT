@@ -5,8 +5,9 @@
 //! before the store or engine is touched.
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::net::{IpAddr, SocketAddr};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -19,7 +20,9 @@ use sbot_domain::{
     ContextSourceKind, DeviceStatus, DomainError, Memory, MemoryId, MemoryKind, MemoryScope,
     MemorySource, MemoryState, MemoryTier, Sensitivity, TaskId, WorkspaceId,
 };
-use sbot_engine::{AttentionGate, CreateTaskRequest, EngineError, build_brief, group_inbox};
+use sbot_engine::{
+    AttentionGate, CreateTaskRequest, EngineError, TaskDetail, build_brief, group_inbox,
+};
 use sbot_memory::archive::{
     ArchiveError, ExportOptions, ImportMode, ImportOptions, MemoryArchiveService,
 };
@@ -59,10 +62,13 @@ fn authorize_method(context: &AuthContext, method: &str) -> Result<(), RpcError>
         methods::WORKSPACE_LIST | methods::TASK_LIST | methods::TASK_GET => {
             require(context, "task.read")
         }
-        methods::TASK_CREATE | methods::TASK_SEND | methods::TASK_PAUSE | methods::TASK_RESUME => {
-            require(context, "task.write")
-        }
+        methods::TASK_CREATE
+        | methods::TASK_SEND
+        | methods::TASK_PAUSE
+        | methods::TASK_RESUME
+        | methods::TASK_RETRY => require(context, "task.write"),
         methods::TASK_STOP => require(context, "task.stop"),
+        methods::TASK_EXPORT => local_only(context),
         methods::APPROVAL_LIST => require(context, "task.read"),
         methods::APPROVAL_RESPOND | methods::APPROVAL_BATCH_RESPOND => {
             require(context, "approval.respond")
@@ -189,6 +195,18 @@ async fn handle(
                 .map_err(engine_error)?;
             Ok(json!({ "task": task }))
         }
+        methods::TASK_RETRY => {
+            let params: TaskIdParams = parse_params(request)?;
+            let created = state
+                .engine
+                .retry_task(params.task_id)
+                .await
+                .map_err(engine_error)?;
+            encode(TaskCreateResult {
+                task: created.task,
+                run: created.run,
+            })
+        }
         methods::TASK_LIST => {
             let params: TaskListParams = parse_params(request)?;
             let workspace_id = resolve_workspace(state, params.workspace_id).await?;
@@ -213,6 +231,31 @@ async fn handle(
                 approvals: detail.approvals,
                 receipt: detail.receipt,
                 events: detail.events,
+            })
+        }
+        methods::TASK_EXPORT => {
+            let params: TaskExportParams = parse_params(request)?;
+            let detail = state
+                .engine
+                .task_detail(params.task_id)
+                .await
+                .map_err(engine_error)?;
+            let path = validate_export_path(&params.path)?;
+            let generated_at = Utc::now();
+            let format = params.format;
+            let bytes = match format {
+                TaskExportFormat::Markdown => render_task_markdown(&detail).into_bytes(),
+                TaskExportFormat::Json => render_task_json(&detail, generated_at)?,
+            };
+            write_export_atomic(&path, &bytes).map_err(|error| {
+                tracing::warn!(kind = ?error.kind(), "task export write failed");
+                RpcError::new(app_codes::INTERNAL, "task_export_write_failed")
+            })?;
+            encode(TaskExportResult {
+                path: path.to_string_lossy().into_owned(),
+                bytes: bytes.len() as u64,
+                format,
+                generated_at,
             })
         }
         methods::APPROVAL_LIST => {
@@ -1073,6 +1116,262 @@ fn validate_context_sources(sources: &[ContextSource]) -> Result<(), RpcError> {
         }
     }
     Ok(())
+}
+
+/// Maximum characters of an event payload rendered into the markdown timeline.
+const EVENT_SUMMARY_CHARS: usize = 500;
+
+/// Escape only the characters that would break the generated markdown.
+fn md_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\|"),
+            '\n' | '\r' => out.push(' '),
+            _ => out.push(character),
+        }
+    }
+    out
+}
+
+/// Wire (snake_case) label for an enum, avoiding `Debug` spellings.
+fn wire_label<T: serde::Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+fn payload_summary(payload: &Value) -> String {
+    let raw = serde_json::to_string(payload).unwrap_or_default();
+    if raw.chars().count() <= EVENT_SUMMARY_CHARS {
+        return raw;
+    }
+    let mut summary: String = raw.chars().take(EVENT_SUMMARY_CHARS - 3).collect();
+    summary.push_str("...");
+    summary
+}
+
+fn render_task_markdown(detail: &TaskDetail) -> String {
+    let task = &detail.task;
+    let mut out = String::new();
+    out.push_str(&format!("# {}\n\n", md_escape(&task.title)));
+    out.push_str("| Field | Value |\n| --- | --- |\n");
+    let rows = [
+        ("Task ID", task.id.to_string()),
+        ("Workspace", task.workspace_id.to_string()),
+        ("State", wire_label(&task.state)),
+        ("Source", task.mandate.source.clone()),
+        (
+            "Thread",
+            task.thread_id
+                .map_or_else(|| "-".to_owned(), |thread| thread.to_string()),
+        ),
+        ("Created", task.created_at.to_rfc3339()),
+        (
+            "Ended",
+            task.ended_at
+                .map_or_else(|| "-".to_owned(), |ended| ended.to_rfc3339()),
+        ),
+        ("Policy version", task.policy_version.to_string()),
+        ("Autonomy", task.mandate.autonomy.to_string()),
+        ("Risk ceiling", task.mandate.risk_ceiling.to_string()),
+    ];
+    for (field, value) in rows {
+        out.push_str(&format!("| {field} | {} |\n", md_escape(&value)));
+    }
+
+    out.push_str("\n## Mandate\n\n");
+    out.push_str(&format!("Goal: {}\n\n", md_escape(&task.mandate.goal)));
+    if !task.mandate.scope.is_empty() {
+        out.push_str(&format!(
+            "Scope: {}\n\n",
+            md_escape(&task.mandate.scope.join(", "))
+        ));
+    }
+    out.push_str(&format!(
+        "Created by: {}\n\n",
+        md_escape(&task.mandate.created_by)
+    ));
+    if let Some(notes) = &task.mandate.notes {
+        out.push_str(&format!("Notes: {}\n\n", md_escape(notes)));
+    }
+
+    out.push_str("## Report\n\n");
+    let report = detail.runs.iter().rev().find_map(|run| run.report.as_ref());
+    if let Some(report) = report {
+        out.push_str(&format!("{}\n\n", md_escape(&report.summary)));
+        out.push_str(&format!("- Cost: {} micros\n", report.cost_micros));
+        out.push_str(&format!("- Duration: {} ms\n", report.duration_ms));
+        if !report.citations.is_empty() {
+            out.push_str(&format!(
+                "- Citations: {}\n",
+                md_escape(&report.citations.join(", "))
+            ));
+        }
+        if !report.artifacts.is_empty() {
+            let ids: Vec<String> = report.artifacts.iter().map(ToString::to_string).collect();
+            out.push_str(&format!("- Artifacts: {}\n", ids.join(", ")));
+        }
+    } else {
+        out.push_str("No final report.\n");
+    }
+
+    out.push_str("\n## Runs\n\n");
+    out.push_str("| Run | State | Model | Started | Ended |\n| --- | --- | --- | --- | --- |\n");
+    for run in &detail.runs {
+        out.push_str(&format!(
+            "| {} | {} | {} | {} | {} |\n",
+            run.id,
+            wire_label(&run.state),
+            md_escape(run.model.as_deref().unwrap_or("-")),
+            run.started_at.to_rfc3339(),
+            run.ended_at
+                .map_or_else(|| "-".to_owned(), |ended| ended.to_rfc3339()),
+        ));
+    }
+
+    out.push_str("\n## Approvals\n\n");
+    if detail.approvals.is_empty() {
+        out.push_str("No approvals.\n");
+    } else {
+        out.push_str(
+            "| Risk | State | Decided by | Tool | Summary | Requested | Expires |\n\
+             | --- | --- | --- | --- | --- | --- | --- |\n",
+        );
+        for approval in &detail.approvals {
+            out.push_str(&format!(
+                "| {} | {} | {} | {} | {} | {} | {} |\n",
+                approval.risk,
+                wire_label(&approval.state),
+                md_escape(approval.decided_by.as_deref().unwrap_or("-")),
+                md_escape(&approval.action.tool),
+                md_escape(&approval.action.summary),
+                approval.requested_at.to_rfc3339(),
+                approval.expires_at.to_rfc3339(),
+            ));
+        }
+    }
+
+    out.push_str("\n## Receipt\n\n");
+    match &detail.receipt {
+        Some(receipt) => {
+            out.push_str(&format!("State: {}\n\n", wire_label(&receipt.state)));
+            if receipt.actions.is_empty() {
+                out.push_str("No receipt actions.\n");
+            } else {
+                out.push_str(
+                    "| Tool | Summary | Affected | Cost (micros) | Duration (ms) | Reversible |\n\
+                     | --- | --- | --- | --- | --- | --- |\n",
+                );
+                for action in &receipt.actions {
+                    out.push_str(&format!(
+                        "| {} | {} | {} | {} | {} | {} |\n",
+                        md_escape(&action.tool),
+                        md_escape(&action.summary),
+                        md_escape(action.affected.as_deref().unwrap_or("-")),
+                        action.cost_micros,
+                        action.duration_ms,
+                        action.reversible,
+                    ));
+                }
+            }
+        }
+        None => out.push_str("No receipt.\n"),
+    }
+
+    out.push_str("\n## Artifacts\n\n");
+    if detail.artifacts.is_empty() {
+        out.push_str("No artifacts.\n");
+    } else {
+        for artifact in &detail.artifacts {
+            out.push_str(&format!(
+                "- {}: {} ({})\n",
+                md_escape(&artifact.kind),
+                md_escape(&artifact.uri),
+                artifact.created_at.to_rfc3339(),
+            ));
+        }
+    }
+
+    out.push_str("\n## Timeline\n\n");
+    for event in &detail.events {
+        out.push_str(&format!(
+            "- {} seq={} {} {}\n",
+            event.ts.to_rfc3339(),
+            event.seq,
+            wire_label(&event.kind),
+            md_escape(&payload_summary(&event.payload)),
+        ));
+    }
+    out
+}
+
+fn render_task_json(detail: &TaskDetail, generated_at: chrono::DateTime<Utc>) -> Result<Vec<u8>, RpcError> {
+    let document = json!({
+        "generated_at": generated_at,
+        "task": &detail.task,
+        "runs": &detail.runs,
+        "artifacts": &detail.artifacts,
+        "approvals": &detail.approvals,
+        "receipt": &detail.receipt,
+        "events": &detail.events,
+    });
+    serde_json::to_vec_pretty(&document)
+        .map_err(|_| RpcError::new(app_codes::INTERNAL, "internal_error"))
+}
+
+fn invalid_export_path() -> RpcError {
+    RpcError::new(app_codes::BAD_PARAMS, "invalid_path")
+}
+
+/// The export target's parent must already exist and the target itself must
+/// not be a directory.
+fn validate_export_path(raw: &str) -> Result<PathBuf, RpcError> {
+    if raw.trim().is_empty() {
+        return Err(invalid_export_path());
+    }
+    let path = PathBuf::from(raw);
+    if path.file_name().is_none() || path.is_dir() {
+        return Err(invalid_export_path());
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    match std::fs::metadata(parent) {
+        Ok(metadata) if metadata.is_dir() => Ok(path),
+        _ => Err(invalid_export_path()),
+    }
+}
+
+/// Write through a sibling temporary file created with mode 0600 on Unix, then
+/// rename so readers never observe a partial export.
+fn write_export_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let temporary = parent.join(format!(".sbot-task-export-{}.tmp", ulid::Ulid::new()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let result = (|| {
+        let mut file = options.open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
 }
 
 fn parse_params<T: DeserializeOwned>(request: &Request) -> Result<T, RpcError> {

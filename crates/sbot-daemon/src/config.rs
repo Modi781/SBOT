@@ -235,6 +235,12 @@ pub struct EngineConfig {
     pub approval_ttl_r3_secs: u64,
     pub watchdog_interval_secs: u64,
     pub workspace_root: Option<PathBuf>,
+    /// Per-run token ceiling; unset disables the check.
+    pub max_tokens_per_task: Option<u64>,
+    /// Per-run model cost ceiling in micros; unset disables the check.
+    pub max_cost_micros_per_task: Option<u64>,
+    /// Per-run tool-call ceiling; unset disables the check.
+    pub max_tool_calls_per_task: Option<u32>,
 }
 
 impl Default for EngineConfig {
@@ -248,6 +254,9 @@ impl Default for EngineConfig {
             approval_ttl_r3_secs: 10 * 60,
             watchdog_interval_secs: 60,
             workspace_root: None,
+            max_tokens_per_task: None,
+            max_cost_micros_per_task: None,
+            max_tool_calls_per_task: None,
         }
     }
 }

@@ -232,6 +232,19 @@ impl SbotClient {
         self.call_unit(methods::TASK_RESUME, &params).await
     }
 
+    /// `task.retry`.
+    pub async fn retry_task(&self, params: TaskIdParams) -> Result<TaskCreateResult, ClientError> {
+        self.call(methods::TASK_RETRY, &params).await
+    }
+
+    /// `task.export` (local-only).
+    pub async fn export_task(
+        &self,
+        params: TaskExportParams,
+    ) -> Result<TaskExportResult, ClientError> {
+        self.call(methods::TASK_EXPORT, &params).await
+    }
+
     /// `approval.list`.
     pub async fn list_approvals(
         &self,

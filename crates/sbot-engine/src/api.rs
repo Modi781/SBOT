@@ -141,6 +141,14 @@ pub trait EngineApi: Send + Sync {
     async fn stop_task(&self, task_id: TaskId) -> Result<Task, EngineError>;
     async fn pause_task(&self, task_id: TaskId) -> Result<Task, EngineError>;
     async fn resume_task(&self, task_id: TaskId) -> Result<Task, EngineError>;
+    /// Create a fresh task/run from a failed, cancelled, rejected or blocked
+    /// task. Terminal-but-completed tasks cannot be retried.
+    async fn retry_task(&self, task_id: TaskId) -> Result<CreatedTask, EngineError> {
+        let _ = task_id;
+        Err(EngineError::InvalidState(
+            "retry is not supported by this engine".to_owned(),
+        ))
+    }
     async fn submit_inbound(&self, event: InboundEvent) -> Result<InboundOutcome, EngineError>;
     async fn respond_approval(
         &self,

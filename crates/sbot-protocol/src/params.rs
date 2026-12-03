@@ -85,6 +85,41 @@ pub struct TaskGetResult {
     pub events: Vec<EventEnvelope>,
 }
 
+/// Output format for `task.export`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskExportFormat {
+    #[default]
+    Markdown,
+    Json,
+}
+
+impl TaskExportFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Markdown => "markdown",
+            Self::Json => "json",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskExportParams {
+    pub task_id: sbot_domain::TaskId,
+    /// Destination file path. Its parent directory must already exist.
+    pub path: String,
+    #[serde(default)]
+    pub format: TaskExportFormat,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskExportResult {
+    pub path: String,
+    pub bytes: u64,
+    pub format: TaskExportFormat,
+    pub generated_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalListParams {
     #[serde(default)]
@@ -875,6 +910,38 @@ mod tests {
         assert_eq!(decoded.mode, "merge");
         assert_eq!(decoded.read, 2);
         assert_eq!(decoded.errors.len(), 1);
+    }
+
+    #[test]
+    fn task_export_params_default_to_markdown_and_round_trip() {
+        let id = "task_01J8Z9V6R6A0M2N4P6Q8S0T2V0";
+        let raw = format!(r#"{{"task_id": "{id}", "path": "/tmp/task.md"}}"#);
+        let params: TaskExportParams = serde_json::from_str(&raw).unwrap();
+        assert_eq!(params.format, TaskExportFormat::Markdown);
+        assert_eq!(params.path, "/tmp/task.md");
+
+        let json: TaskExportParams = serde_json::from_str(&format!(
+            r#"{{"task_id": "{id}", "path": "/tmp/task.json", "format": "json"}}"#
+        ))
+        .unwrap();
+        assert_eq!(json.format, TaskExportFormat::Json);
+        assert!(
+            serde_json::from_str::<TaskExportParams>(&format!(
+                r#"{{"task_id": "{id}", "path": "x", "format": "pdf"}}"#
+            ))
+            .is_err()
+        );
+
+        let result = TaskExportResult {
+            path: "/tmp/task.md".to_owned(),
+            bytes: 42,
+            format: TaskExportFormat::Markdown,
+            generated_at: Utc::now(),
+        };
+        let decoded: TaskExportResult =
+            serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap();
+        assert_eq!(decoded.format, TaskExportFormat::Markdown);
+        assert_eq!(decoded.bytes, 42);
     }
 
     #[test]

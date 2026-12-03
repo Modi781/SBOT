@@ -10,6 +10,10 @@ pub const TASK_PAUSE: &str = "task.pause";
 pub const TASK_RESUME: &str = "task.resume";
 pub const TASK_LIST: &str = "task.list";
 pub const TASK_GET: &str = "task.get";
+/// Create a fresh task/run from a failed, cancelled, rejected or blocked task.
+pub const TASK_RETRY: &str = "task.retry";
+/// Local-only: render a task's record to a file (markdown or JSON).
+pub const TASK_EXPORT: &str = "task.export";
 
 pub const APPROVAL_LIST: &str = "approval.list";
 pub const APPROVAL_RESPOND: &str = "approval.respond";

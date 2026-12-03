@@ -146,6 +146,17 @@ pub enum TaskCommand {
     Pause { task_id: String },
     /// Resume a paused task.
     Resume { task_id: String },
+    /// Retry a failed, cancelled, rejected or blocked task as a new task.
+    Retry { task_id: String },
+    /// Export a task record to a markdown or JSON file (local only).
+    Export {
+        task_id: String,
+        /// Destination file path; its parent directory must already exist.
+        path: String,
+        /// Output format: `markdown` (default) or `json`.
+        #[arg(long, default_value = "markdown")]
+        format: String,
+    },
     /// Send a follow-up message to a task.
     Send { task_id: String, message: String },
 }
@@ -649,6 +660,51 @@ mod tests {
                 assert_eq!(reason.as_deref(), Some("revert bad edit"));
             }
             _ => panic!("expected memory rollback"),
+        }
+    }
+
+    #[test]
+    fn task_retry_and_export_parse() {
+        let cli = Cli::try_parse_from(["sbot", "task", "retry", "tsk_1"]).unwrap();
+        match cli.command {
+            Command::Task {
+                command: TaskCommand::Retry { task_id },
+            } => assert_eq!(task_id, "tsk_1"),
+            _ => panic!("expected task retry"),
+        }
+
+        let cli = Cli::try_parse_from(["sbot", "task", "export", "tsk_1", "/tmp/task.md"])
+            .unwrap();
+        match cli.command {
+            Command::Task {
+                command: TaskCommand::Export {
+                    task_id,
+                    path,
+                    format,
+                },
+            } => {
+                assert_eq!(task_id, "tsk_1");
+                assert_eq!(path, "/tmp/task.md");
+                assert_eq!(format, "markdown");
+            }
+            _ => panic!("expected task export"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "sbot",
+            "task",
+            "export",
+            "tsk_1",
+            "/tmp/task.json",
+            "--format",
+            "json",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Task {
+                command: TaskCommand::Export { format, .. },
+            } => assert_eq!(format, "json"),
+            _ => panic!("expected task export"),
         }
     }
 

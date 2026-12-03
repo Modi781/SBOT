@@ -21,7 +21,7 @@ use sbot_engine::{CreateTaskRequest, Engine, EngineApi, EngineConfig, EngineDeps
 use sbot_memory::{MemoryPort, MemoryService, MemorySettings, StoreMemoryRepository};
 use sbot_model::{
     Capabilities, ChatRole, CompletionEvent, CompletionRequest, EmbeddingRequest, Gateway,
-    MockProvider, ModelError, ModelProvider, ModelSpec, ToolCall,
+    MockProvider, ModelError, ModelProvider, ModelSpec, ToolCall, Usage,
 };
 use sbot_policy::PolicyEngine;
 use sbot_store::Store;
@@ -54,6 +54,14 @@ struct Harness {
 }
 
 async fn build_harness(provider: Arc<dyn ModelProvider>, provider_id: &str) -> Harness {
+    build_harness_with(provider, provider_id, |_| {}).await
+}
+
+async fn build_harness_with(
+    provider: Arc<dyn ModelProvider>,
+    provider_id: &str,
+    configure: impl FnOnce(&mut EngineConfig),
+) -> Harness {
     let dir = TempDir::new().expect("tempdir");
     let store = Arc::new(Store::open_in_memory().expect("store"));
 
@@ -67,6 +75,12 @@ async fn build_harness(provider: Arc<dyn ModelProvider>, provider_id: &str) -> H
         MemorySettings::default(),
     ));
 
+    let mut config = EngineConfig {
+        workspace_root: dir.path().to_path_buf(),
+        worker_model: Some(format!("{provider_id}/test")),
+        ..Default::default()
+    };
+    configure(&mut config);
     let engine = Engine::new(
         EngineDeps {
             store: Arc::clone(&store),
@@ -75,11 +89,7 @@ async fn build_harness(provider: Arc<dyn ModelProvider>, provider_id: &str) -> H
             policy: Arc::new(PolicyEngine::from_default_toml().expect("policy")),
             memory,
         },
-        EngineConfig {
-            workspace_root: dir.path().to_path_buf(),
-            worker_model: Some(format!("{provider_id}/test")),
-            ..Default::default()
-        },
+        config,
     );
     engine.start().await.expect("start");
     let workspace = store
@@ -518,6 +528,243 @@ async fn stop_cancels_running_task_and_is_not_overwritten() {
         runs.iter().all(|run| run.state == RunState::Cancelled),
         "stop must cancel the active run"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_call_budget_pauses_task_for_input() {
+    let provider = Arc::new(MockProvider::scripted(vec![
+        vec![
+            CompletionEvent::ToolCall(ToolCall {
+                id: "call-a".to_owned(),
+                name: "fs.list".to_owned(),
+                arguments: json!({ "path": "." }),
+            }),
+            CompletionEvent::ToolCall(ToolCall {
+                id: "call-b".to_owned(),
+                name: "fs.list".to_owned(),
+                arguments: json!({ "path": "." }),
+            }),
+            CompletionEvent::Done,
+        ],
+        vec![
+            CompletionEvent::TextDelta("unreachable".to_owned()),
+            CompletionEvent::Done,
+        ],
+    ]));
+    let harness = build_harness_with(provider.clone(), "mock", |config| {
+        config.max_tool_calls_per_task = Some(1);
+    })
+    .await;
+
+    let created = harness
+        .engine
+        .create_task(request("Two tools", "Use two tools"))
+        .await
+        .expect("create");
+    let task = wait_task_state(&harness.store, created.task.id, TaskState::WaitingInput).await;
+    assert_eq!(task.state, TaskState::WaitingInput);
+
+    let detail = harness
+        .engine
+        .task_detail(created.task.id)
+        .await
+        .expect("detail");
+    let run = detail.runs.last().expect("run");
+    assert_eq!(run.state, RunState::WaitingInput);
+    assert!(
+        detail
+            .runs
+            .iter()
+            .all(|run| run.state != RunState::Completed),
+        "budget exhaustion must not complete the run"
+    );
+    assert!(
+        detail.events.iter().any(|event| {
+            event.kind == EventKind::RunDelta && event.payload["kind"] == "budget_exhausted"
+        }),
+        "a budget_exhausted delta must be recorded"
+    );
+
+    let notifications = wait_notifications(
+        &harness.store,
+        task.workspace_id,
+        NotificationCategory::NeedsInput,
+    )
+    .await;
+    assert!(notifications.iter().any(|notification| notification
+        .body
+        .contains("tool-call budget exhausted")));
+    // The worker stopped before asking the model for another step.
+    assert_eq!(provider.requests().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn token_budget_uses_usage_events_and_waits_for_input() {
+    let provider = Arc::new(MockProvider::scripted(vec![
+        vec![
+            CompletionEvent::Usage(Usage {
+                input_tokens: 10,
+                output_tokens: 20,
+                ..Default::default()
+            }),
+            CompletionEvent::ToolCall(ToolCall {
+                id: "call-list".to_owned(),
+                name: "fs.list".to_owned(),
+                arguments: json!({ "path": "." }),
+            }),
+            CompletionEvent::Done,
+        ],
+        vec![
+            CompletionEvent::TextDelta("unreachable".to_owned()),
+            CompletionEvent::Done,
+        ],
+    ]));
+    let harness = build_harness_with(provider.clone(), "mock", |config| {
+        config.max_tokens_per_task = Some(10);
+    })
+    .await;
+
+    let created = harness
+        .engine
+        .create_task(request("Token heavy", "Spend tokens"))
+        .await
+        .expect("create");
+    let task = wait_task_state(&harness.store, created.task.id, TaskState::WaitingInput).await;
+    assert_eq!(task.state, TaskState::WaitingInput);
+
+    let detail = harness
+        .engine
+        .task_detail(created.task.id)
+        .await
+        .expect("detail");
+    assert_eq!(detail.runs.last().expect("run").state, RunState::WaitingInput);
+    assert!(
+        detail
+            .events
+            .iter()
+            .any(|event| event.payload["kind"] == "budget_exhausted"
+                && event.payload["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("token budget exhausted"))),
+        "the delta must name the token budget without prompt text"
+    );
+
+    let notifications = wait_notifications(
+        &harness.store,
+        task.workspace_id,
+        NotificationCategory::NeedsInput,
+    )
+    .await;
+    assert!(notifications.iter().any(|notification| notification
+        .body
+        .contains("token budget exhausted")));
+    assert_eq!(provider.requests().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_cancelled_task_creates_a_new_task_with_the_same_goal() {
+    let provider: Arc<dyn ModelProvider> = Arc::new(SlowProvider {
+        delay: Duration::from_secs(5),
+    });
+    let harness = build_harness(provider, "slow").await;
+
+    let created = harness
+        .engine
+        .create_task(request("Slow task", "Do the slow thing"))
+        .await
+        .expect("create");
+    let stopped = harness
+        .engine
+        .stop_task(created.task.id)
+        .await
+        .expect("stop");
+    assert_eq!(stopped.state, TaskState::Cancelled);
+
+    let retried = harness
+        .engine
+        .retry_task(created.task.id)
+        .await
+        .expect("retry");
+    assert_ne!(retried.task.id, created.task.id);
+    assert_ne!(retried.run.id, created.run.id);
+    assert_eq!(retried.run.task_id, retried.task.id);
+    assert_eq!(retried.task.title, "Retry: Slow task");
+    assert_eq!(retried.task.mandate.goal, "Do the slow thing");
+    assert_eq!(
+        retried.task.mandate.autonomy,
+        created.task.mandate.autonomy
+    );
+    assert_eq!(
+        retried.task.mandate.risk_ceiling,
+        created.task.mandate.risk_ceiling
+    );
+    assert_eq!(
+        retried.task.mandate.created_by,
+        created.task.mandate.created_by
+    );
+    assert!(
+        retried.task.thread_id.is_none(),
+        "a retry must not inherit direct-pass routing"
+    );
+
+    // The original task is history and must not be mutated by the retry.
+    let original = harness
+        .store
+        .get_task(created.task.id)
+        .await
+        .expect("task")
+        .expect("exists");
+    assert_eq!(original.state, TaskState::Cancelled);
+    assert_eq!(original.title, "Slow task");
+    let original_runs = harness
+        .store
+        .list_runs(created.task.id)
+        .await
+        .expect("runs");
+    assert_eq!(original_runs.len(), 1);
+
+    let audit = harness
+        .store
+        .list_audit(harness.workspace, 100)
+        .await
+        .expect("audit");
+    assert!(audit.iter().any(|entry| entry.action == "task_retried"
+        && entry.detail["old_task_id"] == json!(created.task.id)
+        && entry.detail["task_id"] == json!(retried.task.id)));
+
+    let _ = harness.engine.stop_task(retried.task.id).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_done_task_is_rejected() {
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::TextDelta("done".to_owned()),
+        CompletionEvent::Done,
+    ]]));
+    let harness = build_harness(provider, "mock").await;
+
+    let created = harness
+        .engine
+        .create_task(request("Finished", "Finish"))
+        .await
+        .expect("create");
+    wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+
+    let error = harness
+        .engine
+        .retry_task(created.task.id)
+        .await
+        .expect_err("a done task cannot be retried");
+    assert!(
+        matches!(error, sbot_engine::EngineError::InvalidState(_)),
+        "expected InvalidState, got {error:?}"
+    );
+    let tasks = harness
+        .store
+        .list_tasks(harness.workspace, None, 100)
+        .await
+        .expect("tasks");
+    assert_eq!(tasks.len(), 1, "no new task may be created");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -339,6 +339,50 @@ async fn cmd_task(ctx: &Ctx, command: TaskCommand) -> anyhow::Result<()> {
         TaskCommand::Stop { task_id } => change_task(ctx, &task_id, TaskOp::Stop).await,
         TaskCommand::Pause { task_id } => change_task(ctx, &task_id, TaskOp::Pause).await,
         TaskCommand::Resume { task_id } => change_task(ctx, &task_id, TaskOp::Resume).await,
+        TaskCommand::Retry { task_id } => {
+            let task_id = parse_task_id(&task_id)?;
+            let created = ctx
+                .client
+                .retry_task(TaskIdParams { task_id })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&created);
+            }
+            println!(
+                "Created retry task {} (run {}) from {task_id}.",
+                created.task.id, created.run.id
+            );
+            println!("Follow with: sbot task attach {}", created.task.id);
+            Ok(())
+        }
+        TaskCommand::Export {
+            task_id,
+            path,
+            format,
+        } => {
+            let task_id = parse_task_id(&task_id)?;
+            let format = parse_export_format(&format)?;
+            let result = ctx
+                .client
+                .export_task(TaskExportParams {
+                    task_id,
+                    path,
+                    format,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Exported task {task_id} to {} ({} bytes, {}).",
+                result.path,
+                result.bytes,
+                result.format.as_str()
+            );
+            Ok(())
+        }
         TaskCommand::Send { task_id, message } => {
             let task_id = parse_task_id(&task_id)?;
             let params = TaskSendParams {
@@ -2033,6 +2077,14 @@ fn parse_task_state(raw: &str) -> anyhow::Result<TaskState> {
     })
 }
 
+fn parse_export_format(raw: &str) -> anyhow::Result<TaskExportFormat> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "markdown" | "md" => Ok(TaskExportFormat::Markdown),
+        "json" => Ok(TaskExportFormat::Json),
+        _ => bail!("invalid --format `{raw}`; expected markdown or json"),
+    }
+}
+
 fn parse_memory_state(raw: &str) -> anyhow::Result<MemoryState> {
     MemoryState::from_wire(&raw.trim().to_ascii_lowercase()).ok_or_else(|| {
         anyhow!(
@@ -2188,6 +2240,18 @@ mod tests {
         assert!(autonomy.contains("expected L0, L1, L2, L3 or L4"));
         let risk = parse_risk("R9").unwrap_err().to_string();
         assert!(risk.contains("expected R0, R1, R2 or R3"));
+    }
+
+    #[test]
+    fn export_format_parses_case_insensitively() {
+        assert_eq!(
+            parse_export_format("markdown").unwrap(),
+            TaskExportFormat::Markdown
+        );
+        assert_eq!(parse_export_format(" MD ").unwrap(), TaskExportFormat::Markdown);
+        assert_eq!(parse_export_format("Json").unwrap(), TaskExportFormat::Json);
+        let error = parse_export_format("pdf").unwrap_err().to_string();
+        assert!(error.contains("expected markdown or json"));
     }
 
     #[test]

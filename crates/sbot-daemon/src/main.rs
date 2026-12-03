@@ -121,6 +121,9 @@ async fn main() -> Result<()> {
         undo_window: std::time::Duration::from_secs(24 * 60 * 60),
         attention: attention.clone(),
         watchdog: WatchdogConfig::default(),
+        max_tokens_per_task: config.engine.max_tokens_per_task,
+        max_cost_micros_per_task: config.engine.max_cost_micros_per_task,
+        max_tool_calls_per_task: config.engine.max_tool_calls_per_task,
     };
     let engine = Engine::new(
         EngineDeps {
