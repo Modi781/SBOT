@@ -171,6 +171,8 @@ Provider 能力目录与四协议说明见 [`docs/product/MODEL-PROVIDERS.md`](d
 ./target/release/sbot receipt get <task_id>
 ./target/release/sbot receipt undo <task_id>
 ./target/release/sbot memory list
+./target/release/sbot memory export ~/sbot-backup.sbotmem
+./target/release/sbot memory import ~/sbot-backup.sbotmem --dry-run
 ./target/release/sbot status
 ```
 
@@ -189,7 +191,18 @@ CLI 按 `--token` / `SBOT_TOKEN` → `$SBOT_DATA_DIR/local.token` → `~/.sbot/l
 - 未配对设备访问 `/rpc` 返回 401；远程不能修改策略、设置、设备或配对（返回 40301）。
 - M1 为 TLS 1.3 + 配对令牌，E2EE 与 Named Tunnel 自动管理在 M2；Cloudflare 边缘可见内容。
 
-### 6. 测试与质量门禁
+### 6. 信道接入
+
+- **飞书（Webhook 入站）**：设置 `SBOT_FEISHU_VERIFICATION_TOKEN`，在飞书开放平台把事件订阅
+  指向 `/webhook/feishu`；支持 URL 校验、v2 文本消息、自身消息过滤，3 秒内调用
+  `engine.submit_inbound`。长连接订阅仍在后续（M2）。
+- **通用 Webhook**：设置 `SBOT_WEBHOOK_HMAC_SECRET`，向 `/webhook/generic` 发送
+  `x-sbot-timestamp` / `x-sbot-nonce` / `x-sbot-signature` 签名请求；内置 5 分钟重放窗口与来源限流。
+- **邮件**：`SBOT_SMTP_*` 用于发送；设置 `SBOT_IMAP_HOST/PORT/USERNAME/PASSWORD` 后 daemon
+  自动启动 IMAP 轮询（默认 INBOX，30s），按 Message-ID/References 归档线程、去重、标记已读。
+- 信道事件统一归一化为 Trigger，经 Router 筛选后创建任务；回复仍走原 Thread。
+
+### 7. 测试与质量门禁
 
 ```bash
 cargo test --workspace
@@ -209,18 +222,19 @@ cargo fmt --all -- --check
 | 策略 deny>ask>allow、L0–L4、R3 二次确认、能力令牌 | ✅ |
 | Trigger→Eval→Task→Run→Tool→Report、并发、暂停/停止 | ✅ |
 | 审批、回执/撤销、注意力预算、每日简报 | ✅ |
-| 记忆召回/候选/删除不再召回 | ✅（向量检索待 M2） |
+| 记忆召回/候选/删除不再召回、`.sbotmem` 导入导出/dry-run | ✅（向量检索待补齐） |
+| MCP 客户端：stdio/HTTP-SSE、握手、列工具、schema/风险映射 | ✅ |
+| 飞书 Webhook、通用 HMAC Webhook、IMAP 轮询、SMTP 发送 | ✅（飞书长连接后续） |
 | 浏览器控制台（收件箱/任务/审批/回执/记忆/设备/设置） | ✅ |
 | 配对、本地/远程认证、WebSocket 同步、Quick Tunnel | ✅ |
 | Watchdog 无进展/循环检测与分级干预 | ✅ |
 | GPUI/NSH 桌面壳、原生移动端、E2EE、云端常驻 | ⏳ M2 |
 
-已知限制：入站信道目前走确定性快筛后直接建任务，Router 模型的批量 Eval 与“线程直通执行器”
-完整版尚未接入；记忆检索使用 SQLite FTS5，本地向量/重嵌入待补齐；shell 是进程级约束而非
-OS 沙箱，HTTP 私有地址防护只覆盖 IP 字面量与 localhost 名称；Feishu 长连接与 IMAP 收信、
-MCP/浏览器/文档/日历工具尚未实现；Named Tunnel 需手工配置，Quick Tunnel 仅演示；mock
-Provider 不调用真实模型。桌面 GPUI/NSH、原生移动端、E2EE 与云端常驻在 M2。安全与范围
-决策见 [`docs/adr/`](docs/adr/)。
+已知限制：Router 模型 Eval 与线程直通已接入入站路径，但批量合并/策略失效重排仍为简化实现；
+记忆检索使用 SQLite FTS5，本地向量/重嵌入待补齐；shell 是进程级约束而非 OS 沙箱，HTTP
+私有地址防护只覆盖 IP 字面量与 localhost 名称；飞书长连接、浏览器/文档/日历工具仍在补齐；
+Named Tunnel 需手工配置，Quick Tunnel 仅演示；mock Provider 不调用真实模型。桌面 GPUI/NSH、
+原生移动端、E2EE 与云端常驻在 M2。安全与范围决策见 [`docs/adr/`](docs/adr/)。
 
 ---
 
