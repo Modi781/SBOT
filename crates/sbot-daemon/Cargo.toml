@@ -18,7 +18,9 @@ sbot-policy = { workspace = true }
 sbot-memory = { workspace = true }
 sbot-server = { workspace = true }
 sbot-watchdog = { workspace = true }
+sbot-channels = { workspace = true }
 tokio = { workspace = true }
+tokio-util = "0.7"
 anyhow = { workspace = true }
 clap = { workspace = true }
 tracing = { workspace = true }

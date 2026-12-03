@@ -7,15 +7,18 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
-use sbot_domain::{AutonomyLevel, RiskLevel};
+use sbot_channels::ChannelError;
+use sbot_channels::imap::{EmailPoller, ImapConfig, ImapMailbox, MailboxSource};
+use sbot_domain::{AutonomyLevel, ChannelKind, RiskLevel};
 use sbot_engine::attention::AttentionConfig;
-use sbot_engine::{Engine, EngineConfig, EngineDeps};
+use sbot_engine::{Engine, EngineApi, EngineConfig, EngineDeps, InboundEvent};
 use sbot_memory::{MemoryPort, MemorySettings, StoreMemoryRepository, StoreMemoryService};
 use sbot_policy::PolicyEngine;
 use sbot_server::{Server, ServerConfig, TlsSettings, TunnelManager};
 use sbot_store::Store;
 use sbot_tools::ToolRegistry;
 use sbot_watchdog::WatchdogConfig;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Parser)]
 #[command(name = "sbotd", version, about = "SBOT resident agent daemon")]
@@ -198,10 +201,91 @@ async fn main() -> Result<()> {
     );
     tracing::info!("open the console or run `sbot run \"...\"` from another shell");
 
+    // Inbound email is opt-in: nothing starts unless SBOT_IMAP_HOST is set.
+    let email_cancel = CancellationToken::new();
+    let _email_ingress = spawn_email_ingress(engine.clone(), email_cancel.clone());
+    // Dropped when main exits (including on a server error), cancelling the
+    // poller's run loop.
+    let _email_shutdown = email_cancel.drop_guard();
+
     Server::from_config(store, engine, server_config)
         .run()
         .await
         .context("server stopped")
+}
+
+/// Start IMAP polling when `SBOT_IMAP_HOST` is configured.
+///
+/// Returns `None` when email ingress is not requested or its environment is
+/// invalid. Logs only connection metadata, never message bodies or secrets.
+fn spawn_email_ingress(
+    engine: Arc<Engine>,
+    cancel: CancellationToken,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if std::env::var_os(sbot_channels::imap::ENV_IMAP_HOST).is_none() {
+        tracing::debug!("IMAP ingress disabled: SBOT_IMAP_HOST is not set");
+        return None;
+    }
+    let config = match ImapConfig::from_env() {
+        Ok(config) => config,
+        Err(error) => {
+            tracing::warn!(error = %error, "IMAP ingress disabled: invalid configuration");
+            return None;
+        }
+    };
+    let mailbox = match ImapMailbox::new(config.clone()) {
+        Ok(mailbox) => mailbox,
+        Err(error) => {
+            tracing::warn!(error = %error, "IMAP ingress disabled: invalid mailbox settings");
+            return None;
+        }
+    };
+    let source: Arc<dyn MailboxSource> = Arc::new(mailbox);
+    let poller = match EmailPoller::new(config.clone(), source) {
+        Ok(poller) => poller,
+        Err(error) => {
+            tracing::warn!(error = %error, "IMAP ingress disabled: invalid poller settings");
+            return None;
+        }
+    };
+    tracing::info!(
+        host = %config.host,
+        port = config.port,
+        mailbox = %config.mailbox,
+        tls = config.use_tls,
+        poll_interval_secs = config.poll_interval.as_secs(),
+        "IMAP email ingress starting"
+    );
+    Some(tokio::spawn(async move {
+        let result = poller
+            .run(cancel, move |event| {
+                let engine = engine.clone();
+                async move {
+                    let inbound = InboundEvent {
+                        workspace_id: None,
+                        channel: ChannelKind::Email,
+                        external_id: event.external_id,
+                        thread_external_id: event.thread_external_id,
+                        actor: event.actor,
+                        text: event.text,
+                        metadata: event.metadata,
+                    };
+                    engine
+                        .submit_inbound(inbound)
+                        .await
+                        .map(|_| ())
+                        .map_err(|error| {
+                            ChannelError::Validation(format!(
+                                "engine rejected inbound email: {error}"
+                            ))
+                        })
+                }
+            })
+            .await;
+        if let Err(error) = result {
+            tracing::error!(error = %error, "IMAP email ingress stopped");
+        }
+    }))
 }
 
 fn apply_overrides(config: &mut sbot_daemon::DaemonConfig, args: &Args) {
