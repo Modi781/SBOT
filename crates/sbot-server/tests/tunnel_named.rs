@@ -62,6 +62,27 @@ fn write_executable_script(path: &std::path::Path, body: &str) {
         .expect("chmod fake cloudflared");
 }
 
+#[cfg(unix)]
+async fn wait_for_contents(path: &std::path::Path, expected: &str) {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if std::fs::read_to_string(path)
+            .map(|contents| contents == expected)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{} did not contain the expected token",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[test]
 fn validates_named_hostnames() {
     for hostname in [
@@ -490,4 +511,101 @@ async fn health_failures_trigger_restart() {
 
     manager.stop().expect("stop named tunnel");
     server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rotate_saves_new_token_and_restarts_with_it() {
+    use std::time::Duration;
+
+    let env = TokenEnvVar::unset();
+    let directory = tempfile::tempdir().expect("tempdir");
+    let binary = directory.path().join("cloudflared");
+    let token_out = directory.path().join("token.txt");
+    let runs = directory.path().join("runs.txt");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s' \"$TUNNEL_TOKEN\" > \"{}\"\nprintf 'run\\n' >> \"{}\"\nexec sleep 30\n",
+        token_out.display(),
+        runs.display()
+    );
+    write_executable_script(&binary, &script);
+
+    let token_file = directory.path().join("stored-token");
+    std::fs::write(&token_file, "token-a\n").expect("write initial token");
+    let config = NamedTunnelConfig::new("sbot.example.com")
+        .with_token_env(env.name())
+        .with_token_file(&token_file)
+        .with_keychain(false)
+        .with_cloudflared_path(&binary)
+        // No health probe: this test only exercises rotation.
+        .with_health_path("")
+        .with_health_interval(Duration::from_millis(50))
+        .with_restart_backoff(Duration::from_millis(10));
+    let manager = TunnelManager::new(8787);
+
+    let started = manager.start_named(&config).await.expect("start named");
+    assert_eq!(started.state, TunnelState::Running);
+    wait_for_contents(&token_out, "token-a").await;
+
+    // A stale environment value must not win over the explicit rotated token.
+    unsafe { std::env::set_var(env.name(), "stale-env-token") };
+    let rotated = manager
+        .rotate_named_token(&config, "  token-b  ")
+        .await
+        .expect("rotate token");
+    assert_eq!(rotated.state, TunnelState::Running);
+    assert_eq!(rotated.restarts, 0);
+    assert!(!format!("{rotated:?}").contains("token-b"));
+
+    wait_for_contents(&token_out, "token-b").await;
+    assert_eq!(
+        std::fs::read_to_string(&token_file).expect("read saved token"),
+        "token-b"
+    );
+    let recorded = std::fs::read_to_string(&runs).expect("read run log");
+    assert!(
+        recorded.lines().count() >= 2,
+        "cloudflared should have started twice, got {recorded:?}"
+    );
+
+    manager.stop().expect("stop named tunnel");
+    assert_eq!(manager.named_status().state, TunnelState::Stopped);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn revoke_stops_tunnel_and_deletes_the_token() {
+    use std::time::Duration;
+
+    let env = TokenEnvVar::unset();
+    let directory = tempfile::tempdir().expect("tempdir");
+    let binary = directory.path().join("cloudflared");
+    write_executable_script(&binary, "#!/bin/sh\nexec sleep 30\n");
+
+    let token_file = directory.path().join("stored-token");
+    std::fs::write(&token_file, "revoke-token").expect("write initial token");
+    let config = NamedTunnelConfig::new("sbot.example.com")
+        .with_token_env(env.name())
+        .with_token_file(&token_file)
+        .with_keychain(false)
+        .with_cloudflared_path(&binary)
+        .with_health_path("")
+        .with_health_interval(Duration::from_millis(50));
+    let manager = TunnelManager::new(8787);
+
+    let started = manager.start_named(&config).await.expect("start named");
+    assert_eq!(started.state, TunnelState::Running);
+    assert_eq!(started.restarts, 0);
+
+    let revoked = manager
+        .revoke_named_token(&config)
+        .await
+        .expect("revoke token");
+    assert_eq!(revoked.state, TunnelState::Stopped);
+    assert_eq!(revoked.url, None);
+    assert!(!revoked.healthy);
+    assert_eq!(revoked.hostname, "sbot.example.com");
+    assert_eq!(revoked.restarts, started.restarts);
+    assert!(!token_file.exists(), "revoke must delete the token file");
+    assert!(!format!("{revoked:?}").contains("revoke-token"));
 }

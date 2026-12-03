@@ -34,8 +34,28 @@ self_signed = true
 mode = "off"
 auto_start = false
 token_env = "CLOUDFLARED_TOKEN"
+# Named Tunnel token lookup order: non-empty token_env, then the OS keychain
+# (use_keychain = true), then token_file. In named mode token_file defaults to
+# <data_dir>/cloudflared-token; the file is written atomically with mode 0600.
+# use_keychain = true
+# token_file = "~/.sbot/cloudflared-token"
 # hostname = "sbot.example.com"
 # cloudflared_path = "/usr/local/bin/cloudflared"
+#
+# Setup (guided, non-interactive; prints a config snippet and exits):
+#   sbotd --tunnel-setup --hostname sbot.example.com --tunnel-token-file token.txt
+#   cloudflared tunnel token <NAME> | sbotd --tunnel-setup --hostname sbot.example.com
+# Rotate (reads the new token from a file, never argv) and revoke:
+#   sbotd --tunnel-rotate-from new-token.txt
+#   sbotd --tunnel-revoke
+# Inspect mode, cloudflared path and token source without the token value:
+#   sbotd --tunnel-status
+#
+# DNS: create a CNAME in Cloudflare for the hostname pointing at the tunnel
+# target shown in the Zero Trust dashboard (or derived from the token). The
+# token contains the tunnel route, so no local ingress config is required.
+# Autostart: use the packaged systemd/launchd service templates (see
+# packaging/install.sh and docs); `auto_start` here is descriptive.
 
 [model]
 # provider/model; `mock/echo` is the offline deterministic provider.

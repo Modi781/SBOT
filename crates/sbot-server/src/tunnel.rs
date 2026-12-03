@@ -19,6 +19,8 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
 
+use crate::tunnel_token::{ResolvedToken, TunnelTokenStore};
+
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const START_POLL: Duration = Duration::from_millis(500);
 
@@ -100,6 +102,13 @@ pub struct NamedTunnelConfig {
     pub hostname: String,
     /// Environment variable holding the tunnel token.
     pub token_env: String,
+    /// Optional file holding the tunnel token.
+    ///
+    /// Used when the environment variable is unset and the keychain has no
+    /// entry.
+    pub token_file: Option<PathBuf>,
+    /// Try the OS keychain before the token file.
+    pub use_keychain: bool,
     /// Optional explicit `cloudflared` binary path.
     pub cloudflared_path: Option<PathBuf>,
     /// Additional `cloudflared` arguments, validated to reject token options.
@@ -127,6 +136,8 @@ impl Default for NamedTunnelConfig {
         Self {
             hostname: String::new(),
             token_env: DEFAULT_TOKEN_ENV.to_owned(),
+            token_file: None,
+            use_keychain: false,
             cloudflared_path: None,
             extra_args: Vec::new(),
             auto_restart: true,
@@ -150,6 +161,16 @@ impl NamedTunnelConfig {
 
     pub fn with_token_env(mut self, token_env: impl Into<String>) -> Self {
         self.token_env = token_env.into();
+        self
+    }
+
+    pub fn with_token_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.token_file = Some(path.into());
+        self
+    }
+
+    pub fn with_keychain(mut self, use_keychain: bool) -> Self {
+        self.use_keychain = use_keychain;
         self
     }
 
@@ -235,6 +256,13 @@ impl NamedTunnelConfig {
                 "token environment variable name is invalid".to_owned(),
             ));
         }
+        if let Some(token_file) = &self.token_file
+            && token_file.as_os_str().is_empty()
+        {
+            return Err(TunnelError::Config(
+                "token file path must not be empty".to_owned(),
+            ));
+        }
         if self.health_interval.is_zero() {
             return Err(TunnelError::Config(
                 "health check interval must be greater than zero".to_owned(),
@@ -300,20 +328,22 @@ pub enum TunnelError {
     Spawn(String),
     #[error("invalid tunnel configuration: {0}")]
     Config(String),
+    #[error("tunnel token storage I/O failed: {0}")]
+    Io(#[from] std::io::Error),
     #[error("tunnel manager lock is poisoned")]
     Lock,
 }
 
 /// Token wrapper whose `Debug` and `Display` output is always redacted.
 #[derive(Clone)]
-struct RedactedToken(String);
+pub struct RedactedToken(String);
 
 impl RedactedToken {
-    fn new(value: String) -> Self {
+    pub(crate) fn new(value: String) -> Self {
         Self(value)
     }
 
-    fn expose(&self) -> &str {
+    pub(crate) fn expose(&self) -> &str {
         &self.0
     }
 }
@@ -523,9 +553,11 @@ impl TunnelManager {
 
     /// Start a Cloudflare Named Tunnel.
     ///
-    /// The token is read only from `config.token_env` and passed to the child
-    /// through the `TUNNEL_TOKEN` environment variable, never through argv.
-    /// The public URL is `https://{hostname}` once the process is alive.
+    /// The token is resolved in this order: the configured environment
+    /// variable, the OS keychain (when enabled), then the configured token
+    /// file. It is passed to the child through the `TUNNEL_TOKEN` environment
+    /// variable, never through argv. The public URL is `https://{hostname}`
+    /// once the process is alive.
     ///
     /// A supervisor task watches the child process and, when enabled, probes
     /// the health endpoint. It restarts `cloudflared` with exponential backoff
@@ -541,7 +573,77 @@ impl TunnelManager {
             return Err(TunnelError::AlreadyRunning);
         }
 
-        let token = resolve_token(&config)?;
+        let resolved = resolve_token(&config)?;
+        tracing::debug!(
+            hostname = %config.hostname,
+            source = %resolved.source,
+            "Named Tunnel token resolved"
+        );
+        self.launch_named(config, resolved.token).await
+    }
+
+    /// Replace the stored Named Tunnel token and restart the tunnel.
+    ///
+    /// The current tunnel is stopped first, the new token is saved through the
+    /// configured store (keychain or file), and `cloudflared` is started with
+    /// the explicit token so a stale environment value cannot win. Restart
+    /// counters describe the new run and start at zero.
+    pub async fn rotate_named_token(
+        &self,
+        config: impl Into<NamedTunnelConfig>,
+        new_token: impl Into<String>,
+    ) -> Result<NamedTunnelStatus, TunnelError> {
+        let config = config.into();
+        config.validate()?;
+        let new_token = new_token.into();
+        let new_token = new_token.trim().to_owned();
+
+        // Stop unconditionally: this cancels a supervisor that may be in its
+        // restart backoff, so it cannot relaunch with the old token while the
+        // new one is being saved.
+        self.stop()?;
+        let store = TunnelTokenStore::from_named_config(&config);
+        let source = store.save(&new_token)?;
+        tracing::info!(
+            hostname = %config.hostname,
+            source = %source,
+            "Named Tunnel token rotated"
+        );
+        self.launch_named(config, RedactedToken::new(new_token))
+            .await
+    }
+
+    /// Revoke the stored Named Tunnel token and stop the tunnel.
+    ///
+    /// Restart counters are retained for diagnostics.
+    pub async fn revoke_named_token(
+        &self,
+        config: impl Into<NamedTunnelConfig>,
+    ) -> Result<NamedTunnelStatus, TunnelError> {
+        let config = config.into();
+        config.validate()?;
+        self.stop()?;
+        let store = TunnelTokenStore::from_named_config(&config);
+        let removed = store.delete()?;
+        tracing::info!(
+            hostname = %config.hostname,
+            removed,
+            "Named Tunnel token revoked"
+        );
+        Ok(self.named_status())
+    }
+
+    /// Start `cloudflared` with an already resolved token.
+    async fn launch_named(
+        &self,
+        config: NamedTunnelConfig,
+        token: RedactedToken,
+    ) -> Result<NamedTunnelStatus, TunnelError> {
+        config.validate()?;
+
+        if self.status().is_running() {
+            return Err(TunnelError::AlreadyRunning);
+        }
 
         let binary = match self.resolve_cloudflared(config.cloudflared_path.as_deref()) {
             Some(binary) => binary,
@@ -1007,22 +1109,24 @@ fn validate_health_path(path: &str) -> Result<(), TunnelError> {
     Ok(())
 }
 
-/// Read the token from the configured environment variable only.
-fn resolve_token(config: &NamedTunnelConfig) -> Result<RedactedToken, TunnelError> {
-    match std::env::var(&config.token_env) {
-        Ok(token) if !token.trim().is_empty() => Ok(RedactedToken::new(token)),
-        Ok(_) => Err(TunnelError::Config(format!(
-            "token environment variable {} is empty",
-            config.token_env
-        ))),
-        Err(std::env::VarError::NotPresent) => Err(TunnelError::Config(format!(
-            "token environment variable {} is not set",
-            config.token_env
-        ))),
-        Err(std::env::VarError::NotUnicode(_)) => Err(TunnelError::Config(format!(
-            "token environment variable {} is not valid Unicode",
-            config.token_env
-        ))),
+/// Resolve the token from the environment, keychain or file.
+///
+/// The error message names the environment variable and the configured file so
+/// the operator can act; it never contains a token value.
+fn resolve_token(config: &NamedTunnelConfig) -> Result<ResolvedToken, TunnelError> {
+    let store = TunnelTokenStore::from_named_config(config);
+    match store.resolve()? {
+        Some(resolved) => Ok(resolved),
+        None => {
+            let file_hint = match &config.token_file {
+                Some(path) => format!("write it to {}", path.display()),
+                None => "configure token_file or enable use_keychain".to_owned(),
+            };
+            Err(TunnelError::Config(format!(
+                "Named Tunnel token not found: set {}, store it in the OS keychain, or {file_hint}",
+                config.token_env
+            )))
+        }
     }
 }
 

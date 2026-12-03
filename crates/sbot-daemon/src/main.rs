@@ -21,6 +21,7 @@ use sbot_memory::{MemoryPort, MemorySettings, StoreMemoryRepository, StoreMemory
 use sbot_policy::PolicyEngine;
 use sbot_server::{
     NamedTunnelConfig, OutboxWorkerConfig, Server, ServerConfig, TlsSettings, TunnelManager,
+    TunnelTokenStore,
 };
 use sbot_store::Store;
 use sbot_tools::ToolRegistry;
@@ -45,10 +46,10 @@ async fn main() -> Result<()> {
     let _telemetry =
         sbot_daemon::telemetry::TelemetryGuard::new(init_tracing(&config, args.verbose));
 
-    // Cleanup, backup and restore are one-shot maintenance commands: they run
-    // before any engine/server construction and exit without starting the
-    // daemon.
-    if args.clean || args.backup_to.is_some() || args.restore_from.is_some() {
+    // Cleanup, backup, restore and Named Tunnel lifecycle commands are
+    // one-shot: they run before any engine/server construction and exit
+    // without starting the daemon.
+    if args.has_one_shot_action() {
         sbot_daemon::run_cli(&args, &config)
             .await
             .context("maintenance command failed")?;
@@ -283,19 +284,72 @@ async fn main() -> Result<()> {
                     Some(path) => TunnelManager::with_cloudflared_path(bind.port(), path),
                     None => TunnelManager::new(bind.port()),
                 };
-                let named = NamedTunnelConfig::new(hostname)
-                    .with_token_env(config.tunnel.token_env.clone());
-                match manager.start_named(named).await {
-                    Ok(status) => {
-                        server_config.public_endpoint = status.url.clone();
+                let token_file = config.tunnel.token_file_path(&config.data_dir);
+                let store = TunnelTokenStore::new(
+                    config.tunnel.token_env.clone(),
+                    token_file.clone(),
+                    config.tunnel.use_keychain,
+                );
+                // Resolve once to report the source and give an actionable hint;
+                // start_named resolves again when launching cloudflared.
+                let resolved = store.resolve();
+                let mut start = false;
+                match &resolved {
+                    Ok(Some(found)) => {
+                        start = true;
                         tracing::info!(
-                            url = status.url.as_deref().unwrap_or("<pending>"),
-                            hostname = %status.hostname,
-                            "Named Tunnel started"
+                            hostname = %hostname,
+                            source = %found.source,
+                            token_file = %token_file
+                                .as_deref()
+                                .map(|path| path.display().to_string())
+                                .unwrap_or_else(|| "<none>".to_owned()),
+                            "Named Tunnel token resolved"
                         );
                     }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "Named Tunnel unavailable; continuing locally");
+                    Ok(None) => {
+                        tracing::error!(
+                            hostname = %hostname,
+                            token_env = %config.tunnel.token_env,
+                            token_file = %token_file
+                                .as_deref()
+                                .map(|path| path.display().to_string())
+                                .unwrap_or_else(|| "<none>".to_owned()),
+                            "Named Tunnel token not found; set the environment variable, store it \
+                             with `sbotd --tunnel-setup --hostname <host>`, or write it to the \
+                             token file. Staying local."
+                        );
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            hostname = %hostname,
+                            error = %error,
+                            "Named Tunnel token is unusable; staying local"
+                        );
+                    }
+                }
+                if start {
+                    let mut named = NamedTunnelConfig::new(hostname)
+                        .with_token_env(config.tunnel.token_env.clone())
+                        .with_keychain(config.tunnel.use_keychain);
+                    if let Some(path) = &token_file {
+                        named = named.with_token_file(path);
+                    }
+                    match manager.start_named(named).await {
+                        Ok(status) => {
+                            server_config.public_endpoint = status.url.clone();
+                            tracing::info!(
+                                url = status.url.as_deref().unwrap_or("<pending>"),
+                                hostname = %status.hostname,
+                                "Named Tunnel started"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "Named Tunnel unavailable; continuing locally"
+                            );
+                        }
                     }
                 }
                 tunnel = Some(manager);

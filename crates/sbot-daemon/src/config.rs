@@ -87,6 +87,9 @@ impl DaemonConfig {
     pub fn normalize(&mut self) {
         self.data_dir = expand_tilde(&self.data_dir);
         self.workspace_root = expand_tilde(&self.workspace_root);
+        if let Some(token_file) = &self.tunnel.token_file {
+            self.tunnel.token_file = Some(expand_tilde(token_file));
+        }
         if self.data_dir.as_os_str().is_empty() {
             self.data_dir = default_data_dir();
         }
@@ -192,7 +195,34 @@ pub struct TunnelConfig {
     pub cloudflared_path: Option<PathBuf>,
     pub hostname: Option<String>,
     pub token_env: String,
+    /// Optional token file; named mode defaults to `<data_dir>/cloudflared-token`.
+    #[serde(default)]
+    pub token_file: Option<PathBuf>,
+    /// Try the OS keychain before the token file.
+    #[serde(default = "default_true")]
+    pub use_keychain: bool,
     pub auto_start: bool,
+}
+
+impl TunnelConfig {
+    /// Token file for named mode, falling back to `<data_dir>/cloudflared-token`.
+    ///
+    /// Other modes keep an explicit `token_file` but do not invent a default.
+    pub fn token_file_path(&self, data_dir: &Path) -> Option<PathBuf> {
+        if let Some(path) = &self.token_file {
+            return Some(path.clone());
+        }
+        self.mode
+            .eq_ignore_ascii_case("named")
+            .then(|| data_dir.join("cloudflared-token"))
+    }
+
+    /// Token file used by the setup wizard, which always targets named mode.
+    pub fn setup_token_file(&self, data_dir: &Path) -> PathBuf {
+        self.token_file
+            .clone()
+            .unwrap_or_else(|| data_dir.join("cloudflared-token"))
+    }
 }
 
 impl Default for TunnelConfig {
@@ -202,6 +232,8 @@ impl Default for TunnelConfig {
             cloudflared_path: None,
             hostname: None,
             token_env: "CLOUDFLARED_TOKEN".to_owned(),
+            token_file: None,
+            use_keychain: true,
             auto_start: false,
         }
     }
@@ -389,6 +421,47 @@ mod tests {
         assert_eq!(config.engine.concurrency, 8);
         assert_eq!(config.engine.max_steps, 12);
         assert_eq!(config.tunnel.mode, "quick");
+    }
+
+    #[test]
+    fn tunnel_token_file_resolution_and_keychain_default() {
+        let data_dir = Path::new("/var/lib/sbot");
+        let mut tunnel = TunnelConfig {
+            mode: "named".to_owned(),
+            ..TunnelConfig::default()
+        };
+        assert!(tunnel.use_keychain, "keychain is enabled by default");
+        assert_eq!(
+            tunnel.token_file_path(data_dir),
+            Some(data_dir.join("cloudflared-token"))
+        );
+
+        tunnel.mode = "off".to_owned();
+        assert_eq!(tunnel.token_file_path(data_dir), None);
+        assert_eq!(
+            tunnel.setup_token_file(data_dir),
+            data_dir.join("cloudflared-token")
+        );
+
+        let custom = data_dir.join("custom-token");
+        tunnel.token_file = Some(custom.clone());
+        assert_eq!(tunnel.token_file_path(data_dir), Some(custom.clone()));
+        assert_eq!(tunnel.setup_token_file(data_dir), custom);
+
+        let parsed = DaemonConfig::from_toml(
+            r#"
+            [tunnel]
+            mode = "named"
+            token_file = "~/cloudflared-token"
+            use_keychain = false
+            "#,
+        )
+        .unwrap();
+        assert!(!parsed.tunnel.use_keychain);
+        assert_eq!(
+            parsed.tunnel.token_file,
+            Some(default_home().join("cloudflared-token"))
+        );
     }
 
     #[test]

@@ -34,6 +34,24 @@ pub struct Args {
     /// Start a Cloudflare Quick Tunnel after binding.
     #[arg(long)]
     pub tunnel: bool,
+    /// Read a new Named Tunnel token from PATH, save it, print JSON and exit.
+    #[arg(long, value_name = "PATH")]
+    pub tunnel_rotate_from: Option<PathBuf>,
+    /// Delete the stored Named Tunnel token, print JSON and exit.
+    #[arg(long)]
+    pub tunnel_revoke: bool,
+    /// Print Named Tunnel status JSON (no token value) and exit.
+    #[arg(long)]
+    pub tunnel_status: bool,
+    /// Guided Named Tunnel setup: save an optional token, print JSON and exit.
+    #[arg(long)]
+    pub tunnel_setup: bool,
+    /// Hostname for --tunnel-setup, e.g. sbot.example.com.
+    #[arg(long = "hostname", value_name = "HOST")]
+    pub tunnel_hostname: Option<String>,
+    /// Read the setup token from PATH instead of stdin.
+    #[arg(long, value_name = "PATH")]
+    pub tunnel_token_file: Option<PathBuf>,
     /// Write an online backup of the database, print a JSON summary and exit.
     #[arg(long, value_name = "PATH")]
     pub backup_to: Option<PathBuf>,
@@ -61,6 +79,35 @@ pub struct Args {
     /// Enable debug logging.
     #[arg(long)]
     pub verbose: bool,
+}
+
+impl Args {
+    /// Whether the process should run a one-shot command instead of the daemon.
+    pub fn has_one_shot_action(&self) -> bool {
+        self.clean
+            || self.backup_to.is_some()
+            || self.restore_from.is_some()
+            || self.tunnel_rotate_from.is_some()
+            || self.tunnel_revoke
+            || self.tunnel_status
+            || self.tunnel_setup
+    }
+
+    /// Number of mutually exclusive one-shot actions requested.
+    pub fn one_shot_action_count(&self) -> usize {
+        [
+            self.clean,
+            self.backup_to.is_some(),
+            self.restore_from.is_some(),
+            self.tunnel_rotate_from.is_some(),
+            self.tunnel_revoke,
+            self.tunnel_status,
+            self.tunnel_setup,
+        ]
+        .into_iter()
+        .filter(|requested| *requested)
+        .count()
+    }
 }
 
 #[cfg(test)]
@@ -130,6 +177,47 @@ mod tests {
     }
 
     #[test]
+    fn tunnel_lifecycle_flags_parse() {
+        let args = Args::try_parse_from([
+            "sbotd",
+            "--tunnel-rotate-from",
+            "/tmp/new-token.txt",
+            "--tunnel-status",
+        ])
+        .expect("parse tunnel lifecycle flags");
+        assert_eq!(
+            args.tunnel_rotate_from.as_deref(),
+            Some(std::path::Path::new("/tmp/new-token.txt"))
+        );
+        assert!(args.tunnel_status);
+        assert!(!args.tunnel_revoke);
+        assert!(!args.tunnel_setup);
+        assert!(args.has_one_shot_action());
+        assert_eq!(args.one_shot_action_count(), 2);
+
+        let revoke = Args::try_parse_from(["sbotd", "--tunnel-revoke"]).expect("parse revoke");
+        assert!(revoke.tunnel_revoke);
+        assert_eq!(revoke.one_shot_action_count(), 1);
+
+        let setup = Args::try_parse_from([
+            "sbotd",
+            "--tunnel-setup",
+            "--hostname",
+            "sbot.example.com",
+            "--tunnel-token-file",
+            "/tmp/token.txt",
+        ])
+        .expect("parse setup");
+        assert!(setup.tunnel_setup);
+        assert_eq!(setup.tunnel_hostname.as_deref(), Some("sbot.example.com"));
+        assert_eq!(
+            setup.tunnel_token_file.as_deref(),
+            Some(std::path::Path::new("/tmp/token.txt"))
+        );
+        assert!(!setup.tunnel);
+    }
+
+    #[test]
     fn default_arguments_keep_normal_daemon_behavior() {
         let args = Args::try_parse_from(["sbotd"]).expect("parse defaults");
         assert!(args.backup_to.is_none());
@@ -138,5 +226,13 @@ mod tests {
         assert!(!args.clean);
         assert!(!args.clean_dry_run);
         assert!(!args.mock);
+        assert!(!args.has_one_shot_action());
+        assert_eq!(args.one_shot_action_count(), 0);
+        assert!(args.tunnel_rotate_from.is_none());
+        assert!(!args.tunnel_revoke);
+        assert!(!args.tunnel_status);
+        assert!(!args.tunnel_setup);
+        assert!(args.tunnel_hostname.is_none());
+        assert!(args.tunnel_token_file.is_none());
     }
 }
