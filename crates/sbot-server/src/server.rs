@@ -329,6 +329,7 @@ impl Server {
             .route("/webhook/generic", post(webhooks::generic_webhook))
             .route("/ws", get(ws_handler))
             .route("/health", get(health_handler))
+            .route("/metrics", get(metrics_handler))
             .fallback(not_found)
             .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
             .layer(middleware::from_fn(secure_headers))
@@ -460,6 +461,56 @@ async fn health_handler(
         protocol_version: sbot_protocol::PROTOCOL_VERSION,
         uptime_secs: state.started_at.elapsed().as_secs(),
     })
+}
+
+async fn metrics_handler(State(state): State<AppState>, request: Request) -> Response {
+    if let Err(error) = authorize_metrics(&state, &request) {
+        let (status, code, message) = match error {
+            AuthError::Capability(_) => (
+                StatusCode::FORBIDDEN,
+                app_codes::POLICY_DENIED,
+                "capability_denied",
+            ),
+            _ => (
+                StatusCode::UNAUTHORIZED,
+                app_codes::UNAUTHENTICATED,
+                "unauthenticated",
+            ),
+        };
+        return (status, Json(json!({ "error": message, "code": code }))).into_response();
+    }
+
+    match crate::metrics::render(&state).await {
+        Ok(body) => (
+            [
+                (header::CONTENT_TYPE, crate::metrics::CONTENT_TYPE),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            body,
+        )
+            .into_response(),
+        Err(error) => {
+            tracing::warn!(error = %error, "metrics collection failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "metrics unavailable\n").into_response()
+        }
+    }
+}
+
+/// Metrics are readable with the local token, from loopback, or with a paired
+/// token that carries `task.read`. Everything else is rejected.
+fn authorize_metrics(state: &ServerState, request: &Request) -> Result<(), AuthError> {
+    let remote = trusted_remote(request);
+    let token = extract_token(request.headers(), request.uri().query());
+    match state.authorizer.authorize(token.as_deref(), remote) {
+        Ok(context) => {
+            if !context.local {
+                context.require("task.read")?;
+            }
+            Ok(())
+        }
+        Err(AuthError::Missing) if token.is_none() && remote.is_some_and(is_loopback) => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 async fn rpc_handler(State(state): State<AppState>, request: Request) -> Response {

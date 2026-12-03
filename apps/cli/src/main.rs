@@ -30,8 +30,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::cli::{
-    Cli, Command, ContextCommand, DeviceCommand, InboxCommand, MemoryCommand, ReceiptCommand,
-    TaskCommand,
+    Cli, Command, ContextCommand, DeviceCommand, DiagnosticsCommand, InboxCommand, MemoryCommand,
+    ReceiptCommand, TaskCommand,
 };
 use crate::render::RenderedEvent;
 
@@ -108,6 +108,7 @@ fn needs_default_workspace(command: &Command) -> bool {
     !matches!(
         command,
         Command::Workspaces
+            | Command::Diagnostics { .. }
             | Command::Device {
                 command: DeviceCommand::Pair { .. }
                     | DeviceCommand::Status { .. }
@@ -216,6 +217,7 @@ async fn dispatch(ctx: Ctx, command: Command) -> anyhow::Result<()> {
         Command::Device { command } => cmd_device(&ctx, command).await,
         Command::Status => cmd_status(&ctx).await,
         Command::Brief => cmd_brief(&ctx).await,
+        Command::Diagnostics { command } => cmd_diagnostics(&ctx, command).await,
     }
 }
 
@@ -1744,6 +1746,31 @@ async fn cmd_device(ctx: &Ctx, command: DeviceCommand) -> anyhow::Result<()> {
                 return ctx.out.result(&result);
             }
             println!("Revoked pairing session {sid}.");
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_diagnostics(ctx: &Ctx, command: DiagnosticsCommand) -> anyhow::Result<()> {
+    match command {
+        DiagnosticsCommand::Export { path } => {
+            let result = ctx
+                .client
+                .diagnostics_export(DiagnosticsExportParams {
+                    workspace_id: ctx.workspace,
+                    path,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Wrote diagnostics bundle to {} ({} bytes; sections: {})",
+                result.path,
+                result.bytes,
+                result.sections.join(", ")
+            );
             Ok(())
         }
     }

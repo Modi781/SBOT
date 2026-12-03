@@ -80,6 +80,7 @@ fn authorize_method(context: &AuthContext, method: &str) -> Result<(), RpcError>
             local_only(context)
         }
         methods::MEMORY_EXPORT | methods::MEMORY_IMPORT => local_only(context),
+        methods::DIAGNOSTICS_EXPORT => local_only(context),
         methods::CONTEXT_PACK_LIST | methods::CONTEXT_PACK_GET => require(context, "task.read"),
         methods::CONTEXT_PACK_CREATE
         | methods::CONTEXT_PACK_UPDATE
@@ -595,6 +596,12 @@ async fn handle(
                 replaced: summary.replaced,
                 errors: summary.errors,
             })
+        }
+        methods::DIAGNOSTICS_EXPORT => {
+            let params: DiagnosticsExportParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let result = crate::diagnostics::export(state, workspace_id, &params.path).await?;
+            encode(result)
         }
         methods::CONTEXT_PACK_CREATE => {
             let params: ContextPackCreateParams = parse_params(request)?;

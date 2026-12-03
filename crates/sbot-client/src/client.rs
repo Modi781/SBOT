@@ -480,6 +480,17 @@ impl SbotClient {
         self.call(methods::WATCHDOG_STATUS, &empty_params()).await
     }
 
+    /// `diagnostics.export` (local-only).
+    ///
+    /// Writes a redacted JSON bundle on the server host and returns its path,
+    /// size and section names.
+    pub async fn diagnostics_export(
+        &self,
+        params: DiagnosticsExportParams,
+    ) -> Result<DiagnosticsExportResult, ClientError> {
+        self.call(methods::DIAGNOSTICS_EXPORT, &params).await
+    }
+
     /// Subscribe with automatic exponential-backoff reconnection.
     ///
     /// Each reconnection sends `sync.subscribe` with the last observed

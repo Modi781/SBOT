@@ -119,6 +119,12 @@ pub enum Command {
 
     /// Daily/weekly brief.
     Brief,
+
+    /// Diagnostics bundle commands.
+    Diagnostics {
+        #[command(subcommand)]
+        command: DiagnosticsCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -289,6 +295,15 @@ pub enum DeviceCommand {
     Status { sid: String },
     /// Revoke a pairing session / paired client.
     Revoke { sid: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DiagnosticsCommand {
+    /// Write a redacted diagnostics bundle to a local path.
+    Export {
+        /// Destination bundle path. Its parent directory must already exist.
+        path: String,
+    },
 }
 
 #[cfg(test)]
@@ -544,5 +559,24 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn diagnostics_export_parses_path_and_json_flag() {
+        let cli = Cli::try_parse_from([
+            "sbot",
+            "--json",
+            "diagnostics",
+            "export",
+            "/tmp/sbot-diag.json",
+        ])
+        .unwrap();
+        assert!(cli.json);
+        match cli.command {
+            Command::Diagnostics {
+                command: DiagnosticsCommand::Export { path },
+            } => assert_eq!(path, "/tmp/sbot-diag.json"),
+            _ => panic!("expected diagnostics export"),
+        }
     }
 }

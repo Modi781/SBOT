@@ -14,7 +14,8 @@ use tower::ServiceExt;
 
 use sbot_domain::{
     ActionRequest, Approval, ApprovalDecision, ApprovalId, ApprovalState, AutonomyLevel, Mandate,
-    RiskLevel, Run, RunState, Task, TaskId, TaskState, UndoState,
+    Notification, NotificationCategory, NotificationId, NotificationState, Priority, RiskLevel,
+    Run, RunState, Task, TaskId, TaskState, UndoState, Workspace, WorkspaceId,
 };
 use sbot_engine::{
     ApprovalOutcome, CreateTaskRequest, CreatedTask, EngineApi, EngineError, InboundEvent,
@@ -368,11 +369,20 @@ async fn get_call(
     uri: &str,
     remote: Option<SocketAddr>,
 ) -> (StatusCode, HeaderMap, String) {
-    let mut request = HttpRequest::builder()
-        .method("GET")
-        .uri(uri)
-        .body(Body::empty())
-        .unwrap();
+    get_call_with_token(harness, uri, None, remote).await
+}
+
+async fn get_call_with_token(
+    harness: &Harness,
+    uri: &str,
+    token: Option<&str>,
+    remote: Option<SocketAddr>,
+) -> (StatusCode, HeaderMap, String) {
+    let mut builder = HttpRequest::builder().method("GET").uri(uri);
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let mut request = builder.body(Body::empty()).unwrap();
     if let Some(remote) = remote {
         request.extensions_mut().insert(ConnectInfo(remote));
     }
@@ -1139,4 +1149,303 @@ async fn secondary_methods_are_wired() {
     )
     .await;
     assert_eq!(second_code["result"]["code"], "123456");
+}
+
+async fn insert_secret_notification(harness: &Harness) {
+    let workspace = harness
+        .store
+        .get_or_create_default_workspace()
+        .await
+        .expect("default workspace");
+    harness
+        .store
+        .create_notification(Notification {
+            id: NotificationId::new(),
+            workspace_id: workspace.id,
+            user_id: "local".to_owned(),
+            category: NotificationCategory::Anomaly,
+            priority: Priority::High,
+            state: NotificationState::Queued,
+            title: "NOTIFICATION-TITLE-SECRET".to_owned(),
+            body: "NOTIFICATION-BODY-SECRET".to_owned(),
+            why: "NOTIFICATION-WHY-SECRET".to_owned(),
+            payload: json!({"secret": "NOTIFICATION-PAYLOAD-SECRET"}),
+            created_at: Utc::now(),
+            read_at: None,
+            snoozed_until: None,
+            batch_id: None,
+        })
+        .await
+        .expect("create notification");
+}
+
+async fn paired_capability(harness: &Harness, port: u16) -> String {
+    let loopback = Some(SocketAddr::from(([127, 0, 0, 1], port)));
+    let (_, _, created) = rpc_call(
+        harness,
+        rpc_body("pairing.create", json!({"connection_mode": "quick"})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    let sid = created["result"]["sid"].as_str().unwrap().to_owned();
+    let code = created["result"]["code"].as_str().unwrap().to_owned();
+    let (_, _, claimed) = rpc_call(
+        harness,
+        rpc_body("pairing.claim", json!({"sid": sid, "code": code})),
+        None,
+        Some(remote_addr(port + 1)),
+    )
+    .await;
+    claimed["result"]["token"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn metrics_require_auth_and_expose_only_aggregates() {
+    let harness = harness().await;
+    let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 6001)));
+    let remote = Some(remote_addr(6002));
+
+    // Unpaired remote callers are rejected.
+    let (status, _, body) = get_call(&harness, "/metrics", remote).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["code"], 40101);
+    assert_eq!(body["error"], "unauthenticated");
+
+    // Loopback is trusted without the local token.
+    let (status, headers, body) = get_call(&harness, "/metrics", loopback).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("text/plain; version=0.0.4; charset=utf-8")
+    );
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    assert!(body.contains("sbot_build_info{version=\"0.1.0\"} 1"));
+
+    // Seed a task and a notification whose user text must never leak.
+    let (_, _, created) = rpc_call(
+        &harness,
+        rpc_body(
+            "task.create",
+            json!({"title": "TASK-TITLE-SECRET", "input": "TASK-INPUT-SECRET"}),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert!(created["result"]["task"]["id"].as_str().is_some());
+    insert_secret_notification(&harness).await;
+
+    let (status, _, body) =
+        get_call_with_token(&harness, "/metrics", Some("test-token"), remote).await;
+    assert_eq!(status, StatusCode::OK);
+    for metric in [
+        "sbot_uptime_seconds",
+        "sbot_workspaces_total",
+        "sbot_tasks_total{state=\"running\"}",
+        "sbot_events_total",
+        "sbot_approvals_pending",
+        "sbot_notifications_pending",
+        "sbot_workspace_runs_active",
+        "sbot_watchdog_alerts_total",
+        "sbot_cost_micros_total",
+    ] {
+        assert!(body.contains(metric), "missing metric {metric}");
+    }
+    assert!(body.contains("sbot_workspaces_total 1"));
+    assert!(body.contains("sbot_workspace_runs_active 1"));
+    assert!(body.contains("sbot_watchdog_alerts_total 1"));
+    assert!(body.contains("sbot_notifications_pending 1"));
+    for secret in [
+        "test-token",
+        "TASK-TITLE-SECRET",
+        "TASK-INPUT-SECRET",
+        "NOTIFICATION-TITLE-SECRET",
+        "NOTIFICATION-BODY-SECRET",
+    ] {
+        assert!(!body.contains(secret), "metrics leaked {secret}");
+    }
+}
+
+#[tokio::test]
+async fn metrics_accept_a_paired_token_with_task_read() {
+    let harness = harness().await;
+    let capability = paired_capability(&harness, 6010).await;
+    let (status, _, body) = get_call_with_token(
+        &harness,
+        "/metrics",
+        Some(&capability),
+        Some(remote_addr(6012)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("sbot_build_info"));
+    assert!(!body.contains(&capability));
+}
+
+#[tokio::test]
+async fn diagnostics_export_writes_redacted_bundle() {
+    let harness = harness().await;
+    let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 6020)));
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("diagnostics.json");
+    let path_text = path.to_str().unwrap().to_owned();
+
+    let (_, _, created) = rpc_call(
+        &harness,
+        rpc_body(
+            "task.create",
+            json!({"title": "TASK-TITLE-SECRET", "input": "TASK-INPUT-SECRET"}),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert!(created["result"]["task"]["id"].as_str().is_some());
+    insert_secret_notification(&harness).await;
+
+    let (status, _, response) = rpc_call(
+        &harness,
+        rpc_body("diagnostics.export", json!({"path": path_text})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let result = &response["result"];
+    assert_eq!(result["path"], path_text);
+    assert!(result["bytes"].as_u64().unwrap() > 0);
+    assert!(result["generated_at"].as_str().is_some());
+    let sections = result["sections"].as_array().unwrap();
+    for section in ["build", "store", "engine", "events"] {
+        assert!(
+            sections.iter().any(|value| value == section),
+            "missing section {section}"
+        );
+    }
+
+    let raw = std::fs::read(&path).expect("bundle written");
+    assert_eq!(raw.len() as u64, result["bytes"].as_u64().unwrap());
+    let text = String::from_utf8(raw.clone()).unwrap();
+    for secret in [
+        "test-token",
+        "TASK-TITLE-SECRET",
+        "TASK-INPUT-SECRET",
+        "NOTIFICATION-TITLE-SECRET",
+        "NOTIFICATION-BODY-SECRET",
+        "NOTIFICATION-WHY-SECRET",
+        "NOTIFICATION-PAYLOAD-SECRET",
+    ] {
+        assert!(!text.contains(secret), "bundle leaked {secret}");
+    }
+
+    let bundle: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(bundle["build"]["version"], "0.1.0");
+    assert_eq!(bundle["build"]["protocol_version"], 1);
+    assert_eq!(bundle["build"]["tls"], false);
+    assert_eq!(bundle["build"]["model_name"], "fake-model");
+    assert!(bundle["store"]["stats"]["tasks"].as_u64().unwrap() >= 1);
+    assert_eq!(bundle["store"]["pending_approvals"], 0);
+    assert!(!bundle["store"]["workspaces"].as_array().unwrap().is_empty());
+    assert!(bundle["store"]["audit_entries"].as_u64().is_some());
+    assert!(bundle["policy"]["version"].as_u64().is_some());
+    assert_eq!(bundle["engine"]["running"], true);
+    assert_eq!(bundle["engine"]["active_runs"], 1);
+    assert_eq!(bundle["engine"]["alerts"], 1);
+    assert!(bundle["events"]["kinds"]["task_created"].as_u64().unwrap() >= 1);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "bundle must be mode 0600");
+    }
+}
+
+#[tokio::test]
+async fn diagnostics_export_is_local_only() {
+    let harness = harness().await;
+    let capability = paired_capability(&harness, 6030).await;
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("diagnostics.json");
+
+    let (status, _, response) = rpc_call(
+        &harness,
+        rpc_body("diagnostics.export", json!({"path": path})),
+        Some(&capability),
+        Some(remote_addr(6032)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["error"]["code"], 40301);
+    assert_eq!(response["error"]["message"], "local_only");
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn diagnostics_export_rejects_invalid_destinations() {
+    let harness = harness().await;
+    let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 6040)));
+    let directory = tempfile::tempdir().expect("tempdir");
+
+    let missing_parent = directory.path().join("missing").join("bundle.json");
+    let (_, _, response) = rpc_call(
+        &harness,
+        rpc_body("diagnostics.export", json!({"path": missing_parent})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(response["error"]["code"], 40001);
+    assert_eq!(response["error"]["message"], "invalid_path");
+
+    let (_, _, response) = rpc_call(
+        &harness,
+        rpc_body(
+            "diagnostics.export",
+            json!({"path": directory.path().to_str().unwrap()}),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(response["error"]["code"], 40001);
+    assert_eq!(response["error"]["message"], "invalid_path");
+}
+
+#[tokio::test]
+async fn diagnostics_export_fails_closed_when_the_local_token_appears() {
+    let harness = harness().await;
+    let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 6050)));
+    harness
+        .store
+        .create_workspace(Workspace {
+            id: WorkspaceId::new(),
+            name: "test-token".to_owned(),
+            settings: json!({}),
+            created_at: Utc::now(),
+        })
+        .await
+        .expect("workspace named after the local token");
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("diagnostics.json");
+
+    let (_, _, response) = rpc_call(
+        &harness,
+        rpc_body("diagnostics.export", json!({"path": path})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(response["error"]["code"], 50001);
+    assert_eq!(response["error"]["message"], "diagnostics_redaction_failed");
+    assert!(!path.exists());
 }

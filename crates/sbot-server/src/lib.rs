@@ -1,6 +1,8 @@
 //! SBOT control-plane server: JSON-RPC, authentication, pairing and web assets.
 
 pub mod auth;
+mod diagnostics;
+mod metrics;
 pub mod pairing;
 pub mod rpc;
 pub mod server;

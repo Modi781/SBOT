@@ -121,6 +121,15 @@ async fn rpc_handler(State(state): State<RpcState>, headers: HeaderMap, body: By
         ),
         "task.create" => json_response(id, task_create_result()),
         "task.send" => json_response(id, json!({})),
+        "diagnostics.export" => json_response(
+            id,
+            json!({
+                "path": "/tmp/sbot-diag.json",
+                "bytes": 128,
+                "generated_at": "2026-12-03T00:00:00Z",
+                "sections": ["build", "store", "engine", "events"],
+            }),
+        ),
         "test.fail" => error_response(
             id,
             40301,
@@ -249,6 +258,27 @@ async fn create_and_send_generate_idempotency_keys() {
         .as_str()
         .expect("generated send idempotency key");
     assert!(send_key.parse::<Ulid>().is_ok());
+}
+
+#[tokio::test]
+async fn diagnostics_export_sends_path_and_parses_result() {
+    let state = RpcState::default();
+    let base_url = spawn_rpc_server(state.clone()).await;
+    let client = client_for(base_url);
+
+    let result = client
+        .diagnostics_export(sbot_protocol::params::DiagnosticsExportParams {
+            workspace_id: None,
+            path: "/tmp/sbot-diag.json".to_owned(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.bytes, 128);
+    assert_eq!(result.sections, vec!["build", "store", "engine", "events"]);
+
+    let requests = state.requests.lock().unwrap();
+    assert_eq!(requests[0].body["method"], "diagnostics.export");
+    assert_eq!(requests[0].body["params"]["path"], "/tmp/sbot-diag.json");
 }
 
 #[tokio::test]

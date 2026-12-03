@@ -63,6 +63,8 @@ pub const PAIRING_REVOKE: &str = "pairing.revoke";
 pub const WATCHDOG_STATUS: &str = "watchdog.status";
 pub const SERVER_HEALTH: &str = "server.health";
 pub const SERVER_INFO: &str = "server.info";
+/// Local-only: write a redacted diagnostics bundle JSON file.
+pub const DIAGNOSTICS_EXPORT: &str = "diagnostics.export";
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const EVENT_PUSH: &str = "event";

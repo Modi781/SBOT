@@ -592,6 +592,24 @@ pub struct ServerInfoResult {
     pub tunnel: Option<String>,
 }
 
+/// Parameters for the local-only `diagnostics.export` method.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticsExportParams {
+    /// Workspace used for policy/stat scoping; defaults to the first workspace.
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    /// Destination bundle path. Its parent directory must already exist.
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticsExportResult {
+    pub path: String,
+    pub bytes: u64,
+    pub generated_at: DateTime<Utc>,
+    pub sections: Vec<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -707,5 +725,24 @@ mod tests {
         assert_eq!(decoded.mode, "merge");
         assert_eq!(decoded.read, 2);
         assert_eq!(decoded.errors.len(), 1);
+    }
+
+    #[test]
+    fn diagnostics_export_params_and_result_round_trip() {
+        let params: DiagnosticsExportParams =
+            serde_json::from_str(r#"{"path": "/tmp/sbot-diag.json"}"#).unwrap();
+        assert_eq!(params.path, "/tmp/sbot-diag.json");
+        assert!(params.workspace_id.is_none());
+
+        let result = DiagnosticsExportResult {
+            path: "/tmp/sbot-diag.json".to_owned(),
+            bytes: 512,
+            generated_at: Utc::now(),
+            sections: vec!["build".to_owned(), "store".to_owned()],
+        };
+        let decoded: DiagnosticsExportResult =
+            serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap();
+        assert_eq!(decoded.bytes, 512);
+        assert_eq!(decoded.sections, vec!["build", "store"]);
     }
 }
