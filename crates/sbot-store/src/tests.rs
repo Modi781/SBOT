@@ -9,8 +9,9 @@ use sbot_domain::{
     EmailDraft, EmailDraftState, EventKind, Feedback, FeedbackId, FeedbackKind, FeedbackState,
     Mandate, MemberRole, MemberStatus, Memory, MemoryKind, MemoryScope, MemorySource, MemoryState,
     MemoryTier, Notification, NotificationCategory, NotificationState, OutboxEntry, OutboxState,
-    Receipt, RiskLevel, Run, RunState, Sensitivity, Task, TaskReport, TaskState, Thread, Trigger,
-    TriggerContent, TriggerDisposition, UndoState, Workspace, WorkspaceId, WorkspaceMember,
+    Receipt, RiskLevel, Run, RunState, Sensitivity, Subscription, SubscriptionId, SubscriptionKind,
+    SubscriptionState, Task, TaskReport, TaskState, Thread, Trigger, TriggerContent,
+    TriggerDisposition, UndoState, Workspace, WorkspaceId, WorkspaceMember,
 };
 use serde_json::json;
 
@@ -230,6 +231,7 @@ async fn open_applies_migration_and_persists() {
             "trigger_threads",
             "tasks",
             "subscriptions",
+            "thread_task_subscriptions",
             "runs",
             "approvals",
             "workspace_members",
@@ -382,7 +384,75 @@ async fn migration_0010_adds_feedback_table_to_existing_db() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, 11);
+    drop(store);
+}
+
+#[tokio::test]
+async fn migration_0011_renames_internal_bindings_and_adds_user_subscriptions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy-subscriptions.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (
+                 version    INTEGER PRIMARY KEY,
+                 applied_at INTEGER NOT NULL
+             );",
+        )
+        .unwrap();
+        for (version, sql) in [
+            (1_i64, crate::MIGRATION_0001),
+            (2, crate::MIGRATION_0002),
+            (3, crate::MIGRATION_0003),
+            (4, crate::MIGRATION_0004),
+            (5, crate::MIGRATION_0005),
+            (6, crate::MIGRATION_0006),
+            (7, crate::MIGRATION_0007),
+            (8, crate::MIGRATION_0008),
+            (9, crate::MIGRATION_0009),
+            (10, crate::MIGRATION_0010),
+        ] {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, 0)",
+                [version],
+            )
+            .unwrap();
+        }
+    }
+
+    // Reopening applies migration 11: the old thread->task projection is kept
+    // under its new name and the user subscription table is created.
+    let store = Store::open(&path).unwrap();
+    let conn = Connection::open(&path).unwrap();
+    for table in ["thread_task_subscriptions", "subscriptions"] {
+        let found: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = ?1",
+                [table],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(found, 1, "migration 0011 must provide {table}");
+    }
+    let columns: Vec<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(subscriptions)").unwrap();
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1)).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    for expected in ["workspace_id", "target", "last_activity_at"] {
+        assert!(
+            columns.iter().any(|name| name == expected),
+            "missing column {expected}: {columns:?}"
+        );
+    }
+    let version: i64 = conn
+        .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(version, 11);
     drop(store);
 }
 
@@ -3076,7 +3146,7 @@ async fn integrity_check_reports_ok_and_schema_version() {
     assert_eq!(report.foreign_key_violations, 0);
     // Migrations are forward-only and the expected head grows over time.
     assert!(
-        report.schema_version >= 10,
+        report.schema_version >= 11,
         "schema version should include every embedded migration: {report:?}"
     );
     assert!(report.ok);
@@ -4136,4 +4206,260 @@ async fn feedback_rejects_unknown_or_cross_workspace_links() {
         })
         .count();
     assert_eq!(feedback_events, 0);
+}
+
+fn subscription(
+    workspace_id: WorkspaceId,
+    thread_id: Option<sbot_domain::ThreadId>,
+    kind: SubscriptionKind,
+    target: &str,
+) -> Subscription {
+    Subscription {
+        id: SubscriptionId::new(),
+        workspace_id,
+        kind,
+        target: target.to_owned(),
+        thread_id,
+        label: Some("Release watch".to_owned()),
+        state: SubscriptionState::Active,
+        created_by: "alice".to_owned(),
+        created_at: now_ms(),
+        updated_at: now_ms(),
+        last_activity_at: None,
+    }
+}
+
+#[tokio::test]
+async fn subscription_create_list_update_delete_and_activity() {
+    let store = Store::open_in_memory().unwrap();
+    let default_workspace = store.get_or_create_default_workspace().await.unwrap();
+    let other_workspace = store.create_workspace(workspace()).await.unwrap();
+    let other_channel = store
+        .ensure_channel(channel(other_workspace.id))
+        .await
+        .unwrap();
+    let other_thread = store
+        .get_or_create_thread(other_channel.id, "other-thread", None)
+        .await
+        .unwrap();
+    let channel = store
+        .ensure_channel(channel(default_workspace.id))
+        .await
+        .unwrap();
+    let thread = store
+        .get_or_create_thread(channel.id, "release-thread", None)
+        .await
+        .unwrap();
+
+    // Unknown or cross-workspace threads are rejected before insert.
+    assert!(matches!(
+        store
+            .create_subscription(subscription(
+                default_workspace.id,
+                Some(sbot_domain::ThreadId::new()),
+                SubscriptionKind::Thread,
+                "thread/missing",
+            ))
+            .await
+            .unwrap_err(),
+        StoreError::NotFound { kind: "thread", .. }
+    ));
+    assert!(matches!(
+        store
+            .create_subscription(subscription(
+                default_workspace.id,
+                Some(other_thread.id),
+                SubscriptionKind::Thread,
+                "thread/cross",
+            ))
+            .await
+            .unwrap_err(),
+        StoreError::Conflict(_)
+    ));
+
+    let baseline = store
+        .events_since(default_workspace.id, 0, 200)
+        .await
+        .unwrap()
+        .len();
+    let first = subscription(
+        default_workspace.id,
+        Some(thread.id),
+        SubscriptionKind::EmailThread,
+        "mail/thread-1",
+    );
+    let created = store.create_subscription(first.clone()).await.unwrap();
+    assert_eq!(created, first);
+    let events = store
+        .events_since(default_workspace.id, 0, 200)
+        .await
+        .unwrap();
+    assert_eq!(events.len(), baseline + 1);
+    let recorded = events.last().unwrap();
+    assert_eq!(recorded.kind, EventKind::SubscriptionCreated);
+    assert_eq!(recorded.aggregate_id, created.id.to_string());
+    assert_eq!(recorded.payload["kind"], "email_thread");
+    assert_eq!(recorded.payload["target"], "mail/thread-1");
+
+    // The same target is unique inside a workspace but not across workspaces.
+    let duplicate = Subscription {
+        id: SubscriptionId::new(),
+        ..first.clone()
+    };
+    assert!(matches!(
+        store.create_subscription(duplicate).await.unwrap_err(),
+        StoreError::Conflict(_)
+    ));
+    let other = subscription(
+        other_workspace.id,
+        Some(other_thread.id),
+        SubscriptionKind::EmailThread,
+        "mail/thread-1",
+    );
+    store.create_subscription(other.clone()).await.unwrap();
+
+    // A second, untouched subscription sorts after the most recent activity.
+    let second = subscription(default_workspace.id, None, SubscriptionKind::Pr, "pr/42");
+    let second = store.create_subscription(second).await.unwrap();
+    let activity_at = now_ms() + Duration::seconds(1);
+    assert_eq!(
+        store
+            .touch_subscription_activity(default_workspace.id, thread.id, activity_at)
+            .await
+            .unwrap(),
+        1
+    );
+    let touched = store.get_subscription(created.id).await.unwrap().unwrap();
+    assert_eq!(touched.last_activity_at, Some(activity_at));
+    let listed = store
+        .list_subscriptions(default_workspace.id, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(listed, vec![touched.clone(), second.clone()]);
+
+    // Activity is monotonic and ignores muted subscriptions.
+    assert_eq!(
+        store
+            .touch_subscription_activity(default_workspace.id, thread.id, now_ms())
+            .await
+            .unwrap(),
+        0
+    );
+    let muted = store
+        .update_subscription_state(created.id, SubscriptionState::Muted)
+        .await
+        .unwrap();
+    assert_eq!(muted.state, SubscriptionState::Muted);
+    assert_eq!(
+        store
+            .touch_subscription_activity(
+                default_workspace.id,
+                thread.id,
+                activity_at + Duration::seconds(5),
+            )
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        store
+            .list_subscriptions(default_workspace.id, Some(SubscriptionState::Archived), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .list_subscriptions(default_workspace.id, Some(SubscriptionState::Muted), 10)
+            .await
+            .unwrap(),
+        vec![muted.clone()]
+    );
+
+    // Workspace isolation covers reads and activity touches.
+    assert!(
+        store
+            .list_subscriptions(other_workspace.id, None, 10)
+            .await
+            .unwrap()
+            .iter()
+            .all(|row| row.workspace_id == other_workspace.id)
+    );
+    assert_eq!(
+        store
+            .touch_subscription_activity(other_workspace.id, thread.id, activity_at)
+            .await
+            .unwrap(),
+        0
+    );
+
+    let archived = store
+        .update_subscription_state(created.id, SubscriptionState::Archived)
+        .await
+        .unwrap();
+    let events = store
+        .events_since(default_workspace.id, 0, 200)
+        .await
+        .unwrap();
+    let updated = events.last().unwrap();
+    assert_eq!(updated.kind, EventKind::SubscriptionUpdated);
+    assert_eq!(updated.aggregate_id, created.id.to_string());
+    assert_eq!(updated.payload["state"], "archived");
+
+    let deleted = store.delete_subscription(created.id).await.unwrap();
+    assert_eq!(deleted, archived);
+    assert!(store.get_subscription(created.id).await.unwrap().is_none());
+    let events = store
+        .events_since(default_workspace.id, 0, 200)
+        .await
+        .unwrap();
+    let removed = events.last().unwrap();
+    assert_eq!(removed.kind, EventKind::SubscriptionDeleted);
+    assert_eq!(removed.aggregate_id, created.id.to_string());
+    assert_eq!(removed.payload["target"], "mail/thread-1");
+    assert!(matches!(
+        store.delete_subscription(created.id).await.unwrap_err(),
+        StoreError::NotFound {
+            kind: "subscription",
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn subscription_thread_delete_detaches_and_workspace_purge_cascades() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, thread) = seed(&store).await;
+    let subscription = store
+        .create_subscription(subscription(
+            workspace.id,
+            Some(thread.id),
+            SubscriptionKind::GroupTopic,
+            "group/topic-1",
+        ))
+        .await
+        .unwrap();
+
+    // Threads have no store-level delete; the FK contract still detaches.
+    store
+        .execute_pragma(&format!("DELETE FROM threads WHERE id = '{}'", thread.id))
+        .await
+        .unwrap();
+    let detached = store
+        .get_subscription(subscription.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(detached.thread_id.is_none());
+
+    // Purging the owning workspace removes the subscription.
+    let report = store.purge_workspace(workspace.id).await.unwrap();
+    assert_eq!(report.workspace_id, workspace.id);
+    assert!(
+        store
+            .get_subscription(subscription.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

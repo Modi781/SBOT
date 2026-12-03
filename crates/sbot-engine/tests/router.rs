@@ -11,8 +11,9 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use sbot_domain::{
-    Channel, ChannelId, ChannelKind, EventKind, RunState, Task, TaskId, TaskState,
-    TriggerDisposition, WorkspaceId, now,
+    Channel, ChannelId, ChannelKind, EventKind, RunState, Subscription, SubscriptionId,
+    SubscriptionKind, SubscriptionState, Task, TaskId, TaskState, TriggerDisposition, WorkspaceId,
+    now,
 };
 use sbot_engine::{
     CreateTaskRequest, Engine, EngineApi, EngineConfig, EngineDeps, InboundEvent, SourceTrust,
@@ -506,6 +507,78 @@ async fn second_inbound_direct_passes_to_active_task() {
     assert_eq!(task.state, TaskState::Done);
     let runs = harness.store.list_runs(task_id).await.expect("runs");
     assert!(runs.iter().all(|run| run.state != RunState::Failed));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_pass_touches_linked_subscription_activity() {
+    let router = Arc::new(MockProvider::scripted_with_id(
+        "router",
+        vec![reply(r#"{"decision":"accept","title":"Start long work"}"#)],
+    ));
+    let worker = Arc::new(SlowWorker {
+        delay: Duration::from_millis(1_500),
+    });
+    let harness = build_harness(router, worker).await;
+
+    let first = harness
+        .engine
+        .submit_inbound(inbound("sub-msg-first", "thread-sub", "Start long work"))
+        .await
+        .expect("first inbound");
+    let task_id = first.task_id.expect("task id");
+    let task = harness
+        .store
+        .get_task(task_id)
+        .await
+        .expect("task")
+        .expect("stored task");
+    let thread_id = task.thread_id.expect("task thread");
+    let created_at = now();
+    let subscription = Subscription {
+        id: SubscriptionId::new(),
+        workspace_id: harness.workspace,
+        kind: SubscriptionKind::Thread,
+        target: "thread/sub".to_owned(),
+        thread_id: Some(thread_id),
+        label: Some("Direct watch".to_owned()),
+        state: SubscriptionState::Active,
+        created_by: "alice".to_owned(),
+        created_at,
+        updated_at: created_at,
+        last_activity_at: None,
+    };
+    harness
+        .store
+        .create_subscription(subscription.clone())
+        .await
+        .expect("subscription");
+
+    assert_eq!(
+        harness.engine.thread_active_task(thread_id).await,
+        Some(task_id),
+        "an active thread task must direct-pass"
+    );
+
+    let second = harness
+        .engine
+        .submit_inbound(inbound("sub-msg-second", "thread-sub", "Also check logs"))
+        .await
+        .expect("second inbound");
+    assert_eq!(second.disposition, "direct");
+
+    let stored = harness
+        .store
+        .get_subscription(subscription.id)
+        .await
+        .expect("read subscription")
+        .expect("stored subscription");
+    assert!(
+        stored.last_activity_at.is_some(),
+        "direct-passed activity must touch the linked subscription"
+    );
+
+    let task = wait_task_state(&harness.store, task_id, TaskState::Done).await;
+    assert_eq!(task.state, TaskState::Done);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

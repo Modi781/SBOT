@@ -1016,6 +1016,96 @@ export function feedbackStateLabel(value) {
 }
 
 /**
+ * Followable surfaces. Subscriptions never poll these providers; the label is
+ * only used to render the kind badge and create form.
+ */
+export const SUBSCRIPTION_KINDS = Object.freeze([
+  Object.freeze({ value: "thread", label: "Thread", hint: "A chat or work thread" }),
+  Object.freeze({ value: "pr", label: "PR", hint: "A pull request" }),
+  Object.freeze({
+    value: "email_thread",
+    label: "Email thread",
+    hint: "A mail conversation",
+  }),
+  Object.freeze({
+    value: "group_topic",
+    label: "Group topic",
+    hint: "A group chat topic",
+  }),
+]);
+
+export const SUBSCRIPTION_KIND_KEYS = Object.freeze(
+  SUBSCRIPTION_KINDS.map((kind) => kind.value),
+);
+
+const SUBSCRIPTION_KIND_BY_VALUE = new Map(
+  SUBSCRIPTION_KINDS.map((kind) => [kind.value, kind]),
+);
+
+const SUBSCRIPTION_STATE_LABELS = Object.freeze({
+  active: "Active",
+  muted: "Muted",
+  archived: "Archived",
+});
+
+/** Look up a subscription kind; unknown values degrade to a safe label. */
+export function subscriptionKindView(value) {
+  const key = String(value ?? "").trim();
+  return (
+    SUBSCRIPTION_KIND_BY_VALUE.get(key) || {
+      value: key || "unknown",
+      label: key || "Unknown",
+      hint: "",
+    }
+  );
+}
+
+export function subscriptionKindLabel(value) {
+  return subscriptionKindView(value).label;
+}
+
+export function subscriptionStateLabel(value) {
+  const key = String(value ?? "").trim();
+  return SUBSCRIPTION_STATE_LABELS[key] || (key || "Unknown");
+}
+
+/**
+ * Keep only well-formed subscription views matching `state` (`all` keeps
+ * everything). Rows without an id are ignored so corrupted responses cannot
+ * create duplicate action targets.
+ */
+export function filterSubscriptions(items, state = "all") {
+  const list = Array.isArray(items) ? items : [];
+  const wanted = String(state ?? "all").trim().toLowerCase();
+  return list.filter((item) => {
+    if (!item || typeof item !== "object") return false;
+    if (typeof item.id !== "string" || !item.id.trim()) return false;
+    if (wanted === "all") return true;
+    return String(item.state ?? "").trim().toLowerCase() === wanted;
+  });
+}
+
+/**
+ * Validate the create form before sending it. Returns an error string or null.
+ * The daemon enforces the same limits; this is only fast local feedback.
+ */
+export function validateSubscriptionDraft(draft = {}) {
+  const input = draft && typeof draft === "object" ? draft : {};
+  const kind = String(input.kind ?? "").trim();
+  if (!SUBSCRIPTION_KIND_KEYS.includes(kind)) return "Choose a subscription kind.";
+  const target = String(input.target ?? "").trim();
+  if (!target) return "Enter a target key.";
+  if (target.length > 2048) return "Target must be 2048 characters or fewer.";
+  const label = String(input.label ?? "").trim();
+  if (label.length > 200) return "Label must be 200 characters or fewer.";
+  const thread = String(input.thread_id ?? "").trim();
+  if (thread && !/^th_[0-9a-hjkmnp-tv-z]{26}$/i.test(thread)) {
+    return "Thread id must look like th_ followed by 26 characters.";
+  }
+  return null;
+}
+
+/**
  * Summarize a `task.stop_all` result for the inline status/toast.
  * @param {{stopped?: string[], failed?: {task_id?: string, error?: string}[]}} result
  */

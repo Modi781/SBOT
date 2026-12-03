@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.39 |
+| 版本 | v0.40 |
 | 日期 | 2026-12-04 |
-| 状态 | 实施中（本轮新增 52+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收/离线命令队列/性能门禁/混沌门禁/属性与覆盖率门禁/M2 健康中心/成本控制台/工作区导出与清除/运维控制台/反馈入口/上下文图谱；剩余见快照） |
+| 状态 | 实施中（本轮新增 53+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收/离线命令队列/性能门禁/混沌门禁/属性与覆盖率门禁/M2 健康中心/成本控制台/工作区导出与清除/运维控制台/反馈入口/上下文图谱/订阅管理；剩余见快照） |
 | 基线 | [PRD v0.7](../product/PRD.md) · [技术架构 v0.6](../tech/ARCHITECTURE.md) · [记忆 v0.7](../tech/MEMORY.md) · [UI 架构 v0.2](../tech/UI-ARCHITECTURE.md) · [路线图 v0.6](ROADMAP.md) · [模型 Provider 规划 v0.1](../product/MODEL-PROVIDERS.md) · `design/preview` 44 张原型板 |
 | 用法 | 按依赖顺序推进；`[ ]` 即工作项，完成后勾选；不含时间估算，以验收门槛而非日期驱动 |
 
@@ -53,7 +53,8 @@
 - M2 迁移/清除：`bfade05` `workspace.export` 可移植 JSON 清单（任务/run/审批/交付物/回执/记忆/上下文包/线程/触发器/信道非秘密字段，不含事件/审计/向量）与 `workspace.purge` 彻底清除（终态校验、事件触发器事务内重建、显式清理 context packs/audit/anchors、最后工作区自动重建 Default）；CLI/Web Danger Zone/隐私矩阵同步；整库迁移仍以 `sbotd --backup-to/--restore-from` 为准（ADR-0046）。
 - M2 运维 UI：`883e15c` `#/ops` 汇总屏（健康/成本预算/Provider/Watchdog 告警诊断/导出与诊断快捷入口），分区独立错误/重试，链接既有 Health/Settings/Watchdog 而非重复实现；Settings 增加 Audit 导出卡与 `?focus=` 锚点滚动（ADR-0047）。
 - M2 反馈：`f84baaa` 迁移 0010 `feedback`（kind up/down/correction/remember/forget，state new/linked/processed/dismissed，task/run 关联，FeedbackRecorded/Updated 事件）、store/RPC/CLI/Web 任务反馈卡与本地处理；审计仅记 feedback id/kind/task id，不含 comment；L2 候选生成/L3 回归评测留待后续（ADR-0048）。
-- M2 上下文图谱：本提交新增任务屏“Context graph”弹窗——`memory.episodes` depth 2，按深度分组节点、稳定 ID、边关系表、artifact/memory/approval 来源追溯、任务节点跳转与 truncated/空态；纯 `groupGraphNodes/graphEdges` 校验/去重/排序并有 node 测试；无图库依赖（ADR-0049）。
+- M2 上下文图谱：`2058aab` 任务屏“Context graph”弹窗——`memory.episodes` depth 2，按深度分组节点、稳定 ID、边关系表、artifact/memory/approval 来源追溯、任务节点跳转与 truncated/空态；纯 `groupGraphNodes/graphEdges` 校验/去重/排序并有 node 测试；无图库依赖（ADR-0049）。
+- M2 订阅：本提交新增迁移 0011 通用 `subscriptions`（thread/pr/email_thread/group_topic，active/muted/archived，唯一 workspace+kind+target），原内部 thread→task 表安全重命名为 `thread_task_subscriptions`；入站 trigger 最佳努力更新 `last_activity_at`；`subscriptions.create/list/update/delete` 返回计算出的 `direct_pass`/`task_id`；CLI 与 `#/subscriptions` 控制台支持筛选/创建/静音/归档/删除；无外部轮询（ADR-0050）。
 - 运维：`03b33a8` 安装/服务/签名模板 + 安全 CI。
 
 **已落地（已勾选）**
@@ -520,7 +521,7 @@ S0 决策冻结
 
 ### 4.10 M2-J 线程订阅中心与上下文图谱
 
-- [ ] **M2-J1 订阅管理**：关注的 PR/邮件串/群话题；订阅/退订；直通状态。
+- [x] **M2-J1 订阅管理**：关注的 PR/邮件串/群话题；订阅/退订；直通状态。实现：迁移 0011 新建通用 `subscriptions`（id/workspace/kind thread|pr|email_thread|group_topic/target/thread_id/label/state active|muted|archived/created_by/timestamps/last_activity_at，唯一 workspace+kind+target），原 0001 内部 thread→task 绑定表重命名为 `thread_task_subscriptions` 并保留数据/索引；`SubscriptionKind/State/Id sub_` 与 Created/Updated/Deleted 事件；store CRUD/唯一冲突/线程归属/单调 activity touch；引擎在 filtered/direct/slow inbound 后最佳努力更新活动时间，`EngineApi::thread_active_task` 计算直通状态；`subscriptions.create/list/update/delete`（create task.write+controller、list task.read、update/delete 本地+controller）与审计；CLI 与 `#/subscriptions` 控制台（状态筛选、创建、Mute/Unmute/Archive/Delete、direct-pass 徽标+任务链接、最近活动）；无外部轮询，见 [ADR-0050](../adr/0050-subscriptions.md)。
 - [x] **M2-J2 上下文图谱**：引用边投影；链式召回可视化；来源追溯。实现：任务屏新增只读“Context graph”卡，弹窗调用 `memory.episodes {task_id, depth:2, limit:10}`；按深度列展示节点（kind 徽标/标题/可选中稳定 ID/root 标记），task 节点经 `taskHref` 跳转；边表 `from → relation → to`；artifact/memory/approval 节点提供来源追溯区；摘要显示节点/边数、最深深度与 truncated；加载/错误/重试/空态与 auth-lost 处理；`logic.mjs` 新增 `groupGraphNodes`（校验/去重/稳定排序/kind 计数）与 `graphEdges`（去重/排序/非法过滤）及 6 个测试；移动端单列，无图库依赖，见 [ADR-0049](../adr/0049-context-graph-ui.md)。
 - [ ] **M2-J3 线程中心 UI**：原型 11；订阅列表、线程详情、关联任务、图谱。
 
@@ -761,3 +762,4 @@ S0 决策冻结
 | v0.37 | 2026-12-04 | M2 运维 UI：`#/ops` 汇总健康/成本预算/Provider/Watchdog 诊断/导出快捷入口、分区错误隔离、Settings 审计导出卡与 `?focus=` 锚点（ADR-0047）；全量 workspace 64 个 test result 绿、Web logic 61 测试；勾选项 94、未勾选 230，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与其余 M2/M3 |
 | v0.38 | 2026-12-04 | M2 反馈入口：迁移 0010 `feedback`、FeedbackKind/State/Id、create/list/update RPC/CLI/Web 任务反馈卡、审计不含 comment（ADR-0048）；全量 workspace 64 个 test result 绿、Web logic 62 测试；勾选项 95、未勾选 229，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-L2/L3 及其余 M2/M3 |
 | v0.39 | 2026-12-04 | M2 上下文图谱：任务屏 depth-2 节点/边可视化、稳定 ID、来源追溯、任务跳转、truncated/空态与输入校验（ADR-0049）；全量 workspace 64 个 test result 绿、Web logic 68 测试；勾选项 96、未勾选 228，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-F/G/H 等其余 M2/M3 |
+| v0.40 | 2026-12-04 | M2 订阅管理：迁移 0011 通用 subscriptions（内部绑定表安全重命名保留）、活动追踪、direct-pass 状态、RPC/CLI/`#/subscriptions` 控制台、无外部轮询（ADR-0050）；全量 workspace 64 个 test result 绿、Web logic 71 测试；勾选项 97、未勾选 227，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-F/G/H/K 等其余 M2/M3 |

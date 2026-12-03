@@ -89,6 +89,12 @@ pub enum Command {
         command: FeedbackCommand,
     },
 
+    /// Follow threads, PRs, mail threads and group topics.
+    Subscriptions {
+        #[command(subcommand)]
+        command: SubscriptionCommand,
+    },
+
     /// Stop every non-terminal task in the workspace.
     StopAll,
 
@@ -536,6 +542,39 @@ pub enum FeedbackCommand {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SubscriptionCommand {
+    /// List subscriptions, most recent activity first.
+    List {
+        /// Only active, muted or archived rows.
+        #[arg(long)]
+        state: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Follow a thread, PR, mail thread or group topic.
+    Add {
+        /// Subscription kind: thread, pr, email_thread or group_topic.
+        kind: String,
+        /// External key owned by the provider (PR number, mail thread id, ...).
+        target: String,
+        /// Local thread id used to compute direct-pass status.
+        #[arg(long)]
+        thread: Option<String>,
+        /// Human-readable label.
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Mute a subscription; activity keeps accruing but is excluded from lists.
+    Mute { subscription_id: String },
+    /// Reactivate a muted or archived subscription.
+    Unmute { subscription_id: String },
+    /// Archive a subscription without deleting its history.
+    Archive { subscription_id: String },
+    /// Permanently remove a subscription.
+    Delete { subscription_id: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1546,5 +1585,74 @@ mod tests {
             }
             _ => panic!("expected feedback list"),
         }
+    }
+
+    #[test]
+    fn subscription_commands_parse() {
+        let cli = Cli::try_parse_from([
+            "sbot",
+            "subscriptions",
+            "add",
+            "email_thread",
+            "mail/thread-1",
+            "--thread",
+            "th_01J8Z9V6R6A0M2N4P6Q8S0T2V0",
+            "--label",
+            "Release watch",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Subscriptions {
+                command:
+                    SubscriptionCommand::Add {
+                        kind,
+                        target,
+                        thread,
+                        label,
+                    },
+            } => {
+                assert_eq!(kind, "email_thread");
+                assert_eq!(target, "mail/thread-1");
+                assert_eq!(thread.as_deref(), Some("th_01J8Z9V6R6A0M2N4P6Q8S0T2V0"));
+                assert_eq!(label.as_deref(), Some("Release watch"));
+            }
+            _ => panic!("expected subscriptions add"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "sbot",
+            "subscriptions",
+            "list",
+            "--state",
+            "muted",
+            "--limit",
+            "5",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Subscriptions {
+                command: SubscriptionCommand::List { state, limit },
+            } => {
+                assert_eq!(state.as_deref(), Some("muted"));
+                assert_eq!(limit, 5);
+            }
+            _ => panic!("expected subscriptions list"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "sbot",
+            "subscriptions",
+            "mute",
+            "sub_01J8Z9V6R6A0M2N4P6Q8S0T2V0",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Subscriptions {
+                command: SubscriptionCommand::Mute { subscription_id },
+            } => assert_eq!(subscription_id, "sub_01J8Z9V6R6A0M2N4P6Q8S0T2V0"),
+            _ => panic!("expected subscriptions mute"),
+        }
+
+        assert!(Cli::try_parse_from(["sbot", "subscriptions", "add", "thread"]).is_err());
     }
 }

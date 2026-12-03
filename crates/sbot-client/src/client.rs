@@ -340,6 +340,38 @@ impl SbotClient {
         self.call(methods::FEEDBACK_UPDATE, &params).await
     }
 
+    /// `subscriptions.create`. Follows a thread, PR, mail thread or topic.
+    pub async fn create_subscription(
+        &self,
+        params: SubscriptionCreateParams,
+    ) -> Result<SubscriptionResult, ClientError> {
+        self.call(methods::SUBSCRIPTIONS_CREATE, &params).await
+    }
+
+    /// `subscriptions.list`. Rows include the computed direct-pass task.
+    pub async fn list_subscriptions(
+        &self,
+        params: SubscriptionListParams,
+    ) -> Result<SubscriptionListResult, ClientError> {
+        self.call(methods::SUBSCRIPTIONS_LIST, &params).await
+    }
+
+    /// `subscriptions.update` (local-only). Mutes, unmutes or archives.
+    pub async fn update_subscription(
+        &self,
+        params: SubscriptionUpdateParams,
+    ) -> Result<SubscriptionResult, ClientError> {
+        self.call(methods::SUBSCRIPTIONS_UPDATE, &params).await
+    }
+
+    /// `subscriptions.delete` (local-only). Removes a subscription.
+    pub async fn delete_subscription(
+        &self,
+        params: SubscriptionDeleteParams,
+    ) -> Result<SubscriptionResult, ClientError> {
+        self.call(methods::SUBSCRIPTIONS_DELETE, &params).await
+    }
+
     /// `device.register`.
     pub async fn register_device(
         &self,

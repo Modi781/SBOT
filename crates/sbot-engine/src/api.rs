@@ -502,6 +502,15 @@ pub trait EngineApi: Send + Sync {
         approval_id: ApprovalId,
     ) -> Result<SecondCode, EngineError>;
     async fn task_detail(&self, task_id: TaskId) -> Result<TaskDetail, EngineError>;
+    /// Return the active task a thread currently direct-passes to, if any.
+    ///
+    /// Subscriptions call this at read time to compute their direct-pass badge;
+    /// the binding itself is owned by the engine and is never persisted on the
+    /// subscription. Engines without thread routing return `None`.
+    async fn thread_active_task(&self, thread_id: ThreadId) -> Option<TaskId> {
+        let _ = thread_id;
+        None
+    }
     async fn watchdog_status(&self) -> Result<WatchdogSnapshot, EngineError>;
     /// Risk ceiling applied when a task omits `risk_ceiling`. The server
     /// compares it against a capability token's cap before creating the task.

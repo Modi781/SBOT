@@ -982,6 +982,26 @@ impl Engine {
         }
     }
 
+    /// Refresh `last_activity_at` for active subscriptions bound to a thread.
+    ///
+    /// Activity is bookkeeping: a failure is logged and never fails inbound
+    /// processing.
+    async fn touch_subscription_activity(&self, workspace_id: WorkspaceId, thread_id: ThreadId) {
+        if let Err(error) = self
+            .deps
+            .store
+            .touch_subscription_activity(workspace_id, thread_id, now())
+            .await
+        {
+            tracing::warn!(
+                error = %error,
+                %workspace_id,
+                %thread_id,
+                "failed to touch subscription activity"
+            );
+        }
+    }
+
     // -----------------------------------------------------------------
     // Thread routing
     // -----------------------------------------------------------------
@@ -1215,6 +1235,8 @@ impl Engine {
                 disposition: "duplicate".to_owned(),
             }));
         }
+        self.touch_subscription_activity(workspace_id, trigger.thread_id)
+            .await;
 
         let text = trigger.content.text.clone();
         self.send_task(task_id, text).await?;
@@ -4455,6 +4477,10 @@ impl EngineApi for Engine {
                 .insert_trigger(trigger)
                 .await
                 .map_err(map_store_error)?;
+            if inserted {
+                self.touch_subscription_activity(workspace_id, thread.id)
+                    .await;
+            }
             return Ok(InboundOutcome {
                 accepted: false,
                 task_id: None,
@@ -4533,6 +4559,8 @@ impl EngineApi for Engine {
                 disposition: "duplicate".to_owned(),
             });
         }
+        self.touch_subscription_activity(workspace_id, thread.id)
+            .await;
         if ignore {
             return Ok(InboundOutcome {
                 accepted: false,
@@ -4740,6 +4768,10 @@ impl EngineApi for Engine {
             code: confirmation.code.clone(),
             expires_at: confirmation.expires_at,
         })
+    }
+
+    async fn thread_active_task(&self, thread_id: ThreadId) -> Option<TaskId> {
+        self.mapped_thread_task(thread_id).await
     }
 
     async fn task_detail(&self, task_id: TaskId) -> Result<TaskDetail, EngineError> {

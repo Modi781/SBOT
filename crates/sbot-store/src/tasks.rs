@@ -107,7 +107,8 @@ impl Store {
 
             if let Some(thread_id) = task.thread_id {
                 conn.execute(
-                    "INSERT OR IGNORE INTO subscriptions (thread_id, task_id, kind, created_at)
+                    "INSERT OR IGNORE INTO thread_task_subscriptions
+                         (thread_id, task_id, kind, created_at)
                      VALUES (?1, ?2, 'primary', ?3)",
                     params![
                         thread_id.as_str(),

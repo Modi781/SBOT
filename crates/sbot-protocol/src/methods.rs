@@ -73,6 +73,15 @@ pub const FEEDBACK_LIST: &str = "feedback.list";
 /// Local-only: mark feedback processed or dismissed.
 pub const FEEDBACK_UPDATE: &str = "feedback.update";
 
+/// Follow an external thread, PR, mail thread or group topic.
+pub const SUBSCRIPTIONS_CREATE: &str = "subscriptions.create";
+/// List subscriptions with their computed direct-pass task.
+pub const SUBSCRIPTIONS_LIST: &str = "subscriptions.list";
+/// Local-only: mute, unmute or archive a subscription.
+pub const SUBSCRIPTIONS_UPDATE: &str = "subscriptions.update";
+/// Local-only: permanently delete a subscription.
+pub const SUBSCRIPTIONS_DELETE: &str = "subscriptions.delete";
+
 pub const MEMORY_LIST: &str = "memory.list";
 pub const MEMORY_SEARCH: &str = "memory.search";
 /// Search task history or return a one-hop episode chain.

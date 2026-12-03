@@ -4,6 +4,7 @@ import {
   INBOX_GROUP_LABELS,
   OFFLINE_QUEUE_KEY,
   OFFLINE_QUEUE_MAX,
+  SUBSCRIPTION_KINDS,
   applyEventsToState,
   applyPushToState,
   backoffDelay,
@@ -20,6 +21,7 @@ import {
   feedbackKindLabel,
   feedbackKindView,
   feedbackStateLabel,
+  filterSubscriptions,
   formatCost,
   formatDuration,
   formatJson,
@@ -49,9 +51,12 @@ import {
   safeJsonParse,
   sliceTimeline,
   stopAllSummary,
+  subscriptionKindLabel,
+  subscriptionStateLabel,
   suggestTaskExportPath,
   taskActions,
   truncate,
+  validateSubscriptionDraft,
   withoutOfflineCommand,
   workspaceExportSummary,
   workspacePurgeReady,
@@ -76,6 +81,7 @@ const NAV_ITEMS = [
   { key: "receipts", label: "Receipts", glyph: "Rc", href: "#/receipts" },
   { key: "context-packs", label: "Context", glyph: "Cp", href: "#/context-packs" },
   { key: "memory", label: "Memory", glyph: "Mm", href: "#/memory" },
+  { key: "subscriptions", label: "Subscriptions", glyph: "Sb", href: "#/subscriptions" },
   { key: "devices", label: "Devices", glyph: "Dv", href: "#/devices" },
   { key: "watchdog", label: "Watchdog", glyph: "Wd", href: "#/watchdog" },
   { key: "health", label: "Health", glyph: "Hl", href: "#/health" },
@@ -164,6 +170,9 @@ let state = {
   contextPacks: [],
   contextPacksError: null,
   contextPackDetail: null,
+
+  subscriptions: [],
+  subscriptionFilter: "all",
 
   diagnosticsPath: "",
   diagnosticsExport: null,
@@ -932,6 +941,7 @@ function parseRoute() {
     return id ? { name: "context-pack", id, query } : { name: "context-packs", id: null, query };
   }
   if (head === "memory") return { name: "memory", id: null, query };
+  if (head === "subscriptions") return { name: "subscriptions", id: null, query };
   if (head === "devices") return { name: "devices", id: null, query };
   if (head === "watchdog") return { name: "watchdog", id: null, query };
   if (head === "health") return { name: "health", id: null, query };
@@ -1579,6 +1589,9 @@ function renderCurrentScreen() {
       break;
     case "memory":
       nodes = renderMemoryScreen();
+      break;
+    case "subscriptions":
+      nodes = renderSubscriptionsScreen();
       break;
     case "devices":
       nodes = renderDevicesScreen();
@@ -5358,6 +5371,321 @@ function openMemoryRollbackDialog(memory, version) {
   });
 }
 
+/* -------------------------------------------------------- subscriptions */
+
+const SUBSCRIPTION_FILTERS = Object.freeze([
+  Object.freeze({ value: "all", label: "All" }),
+  Object.freeze({ value: "active", label: "Active" }),
+  Object.freeze({ value: "muted", label: "Muted" }),
+  Object.freeze({ value: "archived", label: "Archived" }),
+]);
+
+function renderSubscriptionsScreen() {
+  const nodes = [
+    screenHead(
+      "Follow",
+      "Subscriptions",
+      "Followed threads, PRs, mail threads and group topics. Activity arrives from inbound triggers; SBOT never polls the provider.",
+      [
+        button("New subscription", openSubscriptionCreateDialog, {
+          variant: "primary",
+          size: "sm",
+        }),
+      ],
+    ),
+  ];
+  nodes.push(...screenAlerts());
+  if (loadingOrError(nodes, state.subscriptions.length > 0)) return nodes;
+
+  const filter = state.subscriptionFilter || "all";
+  const rows = filterSubscriptions(state.subscriptions, filter);
+  const counts = { all: state.subscriptions.length };
+  for (const item of state.subscriptions) {
+    const key = String(item?.state || "");
+    if (key) counts[key] = (counts[key] || 0) + 1;
+  }
+  const filterSelect = el(
+    "select",
+    {
+      class: "select",
+      "aria-label": "Filter subscriptions by state",
+      onChange: (event) => {
+        state.subscriptionFilter = event.target.value;
+        renderAll({ force: true });
+      },
+    },
+    SUBSCRIPTION_FILTERS.map((option) =>
+      el("option", {
+        value: option.value,
+        text: `${option.label}${counts[option.value] ? ` (${counts[option.value]})` : ""}`,
+        selected: option.value === filter,
+      }),
+    ),
+  );
+  nodes.push(
+    el(
+      "div",
+      { class: "card card--flat row subscription-toolbar" },
+      el("label", { class: "row" }, el("span", { class: "field-label", text: "State" }), filterSelect),
+      el("span", { class: "spacer" }),
+      el("span", {
+        class: "small-note",
+        text: `Showing ${rows.length} of ${state.subscriptions.length}`,
+      }),
+      state.isLocal ? null : localOnlyTag(),
+    ),
+  );
+
+  if (!rows.length) {
+    nodes.push(
+      emptyBlock(
+        state.subscriptions.length ? "No subscriptions match this filter" : "No subscriptions yet",
+        state.subscriptions.length
+          ? "Choose another state or create a new subscription."
+          : "Follow an external thread, PR, mail thread or group topic to track its activity and direct-pass status here.",
+        [button("New subscription", openSubscriptionCreateDialog, { size: "sm" })],
+      ),
+    );
+    return nodes;
+  }
+
+  nodes.push(
+    el(
+      "div",
+      { class: "statelist", role: "list" },
+      rows.map((view) => renderSubscriptionCard(view)),
+    ),
+  );
+  return nodes;
+}
+
+function renderSubscriptionCard(view) {
+  const subscription = view;
+  const stateName = String(subscription.state || "");
+  const stateLabel = subscriptionStateLabel(stateName);
+  const kindLabel = subscriptionKindLabel(subscription.kind);
+  const label = String(subscription.label || "").trim();
+  const target = String(subscription.target || "").trim() || subscription.id;
+  const title = label || target;
+  const threadId = typeof subscription.thread_id === "string" ? subscription.thread_id : null;
+  const taskId = typeof view.task_id === "string" ? view.task_id : null;
+  const directPass = view.direct_pass === true && Boolean(taskId);
+  const lastActivity = subscription.last_activity_at
+    ? formatRelativeTime(subscription.last_activity_at)
+    : "No activity yet";
+
+  const actions = [];
+  if (state.isLocal) {
+    if (stateName === "active") {
+      actions.push(
+        button("Mute", (event) => updateSubscriptionState(subscription.id, "muted", event.currentTarget), {
+          size: "sm",
+          variant: "quiet",
+        }),
+      );
+    } else {
+      actions.push(
+        button(
+          stateName === "archived" ? "Activate" : "Unmute",
+          (event) => updateSubscriptionState(subscription.id, "active", event.currentTarget),
+          { size: "sm", variant: "quiet" },
+        ),
+      );
+    }
+    if (stateName !== "archived") {
+      actions.push(
+        button("Archive", (event) => updateSubscriptionState(subscription.id, "archived", event.currentTarget), {
+          size: "sm",
+          variant: "quiet",
+        }),
+      );
+    }
+    actions.push(
+      button("Delete", (event) => deleteSubscription(subscription, event.currentTarget), {
+        size: "sm",
+        variant: "danger",
+      }),
+    );
+  } else {
+    actions.push(localOnlyTag());
+  }
+
+  return el(
+    "article",
+    { class: "receipt-card subscription-card", role: "listitem" },
+    el(
+      "div",
+      { class: "card-head" },
+      el(
+        "div",
+        {},
+        el("div", { class: "card-title", text: title, title }),
+        el(
+          "div",
+          { class: "card-sub" },
+          el("span", { class: "mono", text: kindLabel }),
+          label ? el("span", { text: ` · ${target}` }) : null,
+        ),
+      ),
+      el("span", { class: "spacer" }),
+      badge(stateLabel, `badge-state state-${stateName.replace(/[^a-z0-9_]/gi, "_")}`),
+    ),
+    el(
+      "div",
+      { class: "chips mt-2" },
+      chip("kind", kindLabel),
+      chip("thread", threadId ? truncate(threadId, 22) : "unlinked"),
+      chip("activity", lastActivity),
+    ),
+    el(
+      "div",
+      { class: "row mt-3" },
+      directPass
+        ? badge("direct pass", "badge-ok", "This thread currently routes new messages to an active task")
+        : badge("no active task", "mono", "No active task is bound to this thread right now"),
+      taskId ? el("a", { class: "btn btn-ghost btn-sm", href: taskHref(taskId), text: "Open active task" }) : null,
+      el("span", { class: "spacer" }),
+      ...actions,
+    ),
+  );
+}
+
+async function updateSubscriptionState(subscriptionId, nextState, btn) {
+  setBusy(btn, true);
+  try {
+    const result = await client.rpc("subscriptions.update", {
+      subscription_id: subscriptionId,
+      state: nextState,
+    });
+    const updated = result?.subscription;
+    if (updated?.id) {
+      state.subscriptions = state.subscriptions.map((row) =>
+        row.id === updated.id
+          ? { ...row, ...updated, direct_pass: row.direct_pass, task_id: row.task_id }
+          : row,
+      );
+    }
+    setNotice(`Subscription ${subscriptionStateLabel(nextState).toLowerCase()}.`);
+    await loadRoute({ quiet: true });
+  } catch (error) {
+    setBusy(btn, false);
+    reportError(error);
+  }
+}
+
+async function deleteSubscription(subscription, btn) {
+  const target = subscription.label || subscription.target || subscription.id;
+  const confirmed = await confirmDialog({
+    title: "Delete subscription?",
+    body: `“${target}” will no longer be tracked. The event log keeps the audit trail.`,
+    confirmLabel: "Delete",
+    danger: true,
+  });
+  if (!confirmed) return;
+  setBusy(btn, true);
+  try {
+    await client.rpc("subscriptions.delete", { subscription_id: subscription.id });
+    setNotice("Subscription deleted.");
+    await loadRoute({ quiet: true });
+  } catch (error) {
+    setBusy(btn, false);
+    reportError(error);
+  }
+}
+
+function openSubscriptionCreateDialog() {
+  const kind = el(
+    "select",
+    { class: "select", name: "kind", "aria-label": "Subscription kind" },
+    SUBSCRIPTION_KINDS.map((option) =>
+      el("option", { value: option.value, text: option.label, title: option.hint }),
+    ),
+  );
+  const target = inputField({
+    placeholder: "acme/repo#42 or mail/thread-1",
+    name: "target",
+    spellcheck: "false",
+    maxlength: 2048,
+    required: true,
+    ariaLabel: "Subscription target",
+  });
+  const thread = inputField({
+    placeholder: "th_… (optional)",
+    name: "thread_id",
+    spellcheck: "false",
+    maxlength: 64,
+    ariaLabel: "Local thread id",
+  });
+  const label = inputField({
+    placeholder: "Release watch (optional)",
+    name: "label",
+    maxlength: 200,
+    ariaLabel: "Subscription label",
+  });
+  const error = el("div", { class: "field-error", role: "alert" });
+  const submit = button("Subscribe", async () => {
+    error.textContent = "";
+    const draft = {
+      kind: kind.value,
+      target: target.value,
+      thread_id: thread.value,
+      label: label.value,
+    };
+    const problem = validateSubscriptionDraft(draft);
+    if (problem) {
+      error.textContent = problem;
+      return;
+    }
+    setBusy(submit, true);
+    try {
+      await client.rpc("subscriptions.create", {
+        workspace_id: state.workspaceId,
+        kind: draft.kind,
+        target: draft.target.trim(),
+        thread_id: draft.thread_id.trim() || undefined,
+        label: draft.label.trim() || undefined,
+      });
+      closeModal();
+      setNotice("Subscription created.");
+      await loadRoute({ quiet: true });
+    } catch (err) {
+      setBusy(submit, false);
+      const info = extractInfo(err);
+      if (info.authRequired) {
+        closeModal();
+        handleAuthLost(info);
+        return;
+      }
+      error.textContent = info.message;
+      if (info.localOnly) {
+        error.append(
+          el("div", {
+            class: "local-only-note",
+            text: "This action is available only from the local desktop console.",
+          }),
+        );
+      }
+    }
+  }, { variant: "primary" });
+
+  openModal({
+    title: "New subscription",
+    subtitle: "Activity is driven by inbound triggers; no provider polling is started.",
+    body: [
+      field("Kind", kind, "What the target key identifies."),
+      field("Target", target, "External key owned by the provider, for example acme/repo#42."),
+      field(
+        "Thread id (optional)",
+        thread,
+        "Links this subscription to a local thread so the list can compute direct-pass status.",
+      ),
+      field("Label (optional)", label, "Shown in the console instead of the raw target."),
+      error,
+    ],
+    foot: [button("Cancel", () => closeModal(), { variant: "quiet" }), submit],
+  });
+}
+
 /* -------------------------------------------------------------- devices */
 
 function renderDevicesScreen() {
@@ -9112,6 +9440,9 @@ async function loadForRoute(route) {
     case "memory":
       await loadMemories();
       break;
+    case "subscriptions":
+      await loadSubscriptions();
+      break;
     case "devices":
       await loadDevices();
       break;
@@ -9320,6 +9651,15 @@ async function loadMemories() {
     memories = memories.filter((memory) => memory.state === state.memoryFilter);
   }
   state.memories = memories;
+}
+
+async function loadSubscriptions() {
+  requireWorkspace();
+  const result = await client.rpc("subscriptions.list", {
+    workspace_id: state.workspaceId,
+    limit: 200,
+  });
+  state.subscriptions = Array.isArray(result?.subscriptions) ? result.subscriptions : [];
 }
 
 async function loadDevices() {

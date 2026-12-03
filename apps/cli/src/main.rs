@@ -22,8 +22,8 @@ use sbot_domain::{
     Approval, ApprovalDecision, ApprovalDelegation, ApprovalId, ApprovalState, AutonomyLevel,
     ContextPack, ContextPackId, ContextSource, ContextSourceKind, DelegationScope, FeedbackKind,
     MemberRole, Memory, MemoryId, MemoryKind, MemoryState, MemoryTier, Notification,
-    NotificationId, NotificationState, Receipt, RiskLevel, TaskId, TaskReport, TaskState,
-    WorkspaceId, WorkspaceMember,
+    NotificationId, NotificationState, Receipt, RiskLevel, SubscriptionKind, SubscriptionState,
+    TaskId, TaskReport, TaskState, WorkspaceId, WorkspaceMember,
 };
 use sbot_protocol::methods;
 use sbot_protocol::params::*;
@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 use crate::cli::{
     AuditCommand, Cli, Command, ContextCommand, DelegationCommand, DeviceCommand,
     DiagnosticsCommand, EmailCommand, FeedbackCommand, InboxCommand, MemberCommand, MemoryCommand,
-    ReceiptCommand, TaskCommand, WatchdogCommand, WorkspaceCommand,
+    ReceiptCommand, SubscriptionCommand, TaskCommand, WatchdogCommand, WorkspaceCommand,
 };
 use crate::render::RenderedEvent;
 
@@ -219,6 +219,7 @@ async fn dispatch(ctx: Ctx, command: Command) -> anyhow::Result<()> {
         Command::Task { command } => cmd_task(&ctx, command).await,
         Command::Email { command } => cmd_email(&ctx, command).await,
         Command::Feedback { command } => cmd_feedback(&ctx, command).await,
+        Command::Subscriptions { command } => cmd_subscriptions(&ctx, command).await,
         Command::StopAll => cmd_stop_all(&ctx).await,
         Command::Approve {
             approval_id,
@@ -2367,6 +2368,160 @@ async fn cmd_feedback(ctx: &Ctx, command: FeedbackCommand) -> anyhow::Result<()>
             Ok(())
         }
     }
+}
+
+async fn cmd_subscriptions(ctx: &Ctx, command: SubscriptionCommand) -> anyhow::Result<()> {
+    match command {
+        SubscriptionCommand::List { state, limit } => {
+            let state = state.as_deref().map(parse_subscription_state).transpose()?;
+            let result = ctx
+                .client
+                .list_subscriptions(SubscriptionListParams {
+                    workspace_id: ctx.workspace,
+                    state,
+                    limit,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            if result.subscriptions.is_empty() {
+                println!("No subscriptions.");
+                return Ok(());
+            }
+            let now = Utc::now();
+            println!(
+                "{:<28} {:<12} {:<10} {:<12} {:<8} {:<14} TARGET",
+                "ID", "KIND", "STATE", "ACTIVITY", "DIRECT", "THREAD"
+            );
+            for view in result.subscriptions {
+                let subscription = view.subscription;
+                let activity = subscription
+                    .last_activity_at
+                    .map(|at| render::format_relative(at, now))
+                    .unwrap_or_else(|| "never".to_owned());
+                let thread = subscription
+                    .thread_id
+                    .map(|id| render::truncate(&id.to_string(), 14))
+                    .unwrap_or_else(|| "—".to_owned());
+                println!(
+                    "{:<28} {:<12} {:<10} {:<12} {:<8} {:<14} {}",
+                    subscription.id,
+                    subscription.kind.as_str(),
+                    subscription.state.as_str(),
+                    activity,
+                    if view.direct_pass { "yes" } else { "no" },
+                    thread,
+                    render::truncate(&subscription.target, 48)
+                );
+            }
+            Ok(())
+        }
+        SubscriptionCommand::Add {
+            kind,
+            target,
+            thread,
+            label,
+        } => {
+            let kind = parse_subscription_kind(&kind)?;
+            let thread_id = thread
+                .as_deref()
+                .map(|raw| {
+                    raw.parse()
+                        .map_err(|error| anyhow!("invalid thread id `{raw}`: {error}"))
+                })
+                .transpose()?;
+            let result = ctx
+                .client
+                .create_subscription(SubscriptionCreateParams {
+                    workspace_id: ctx.workspace,
+                    kind,
+                    target,
+                    thread_id,
+                    label,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Subscribed {} to {} [{}]",
+                result.subscription.id,
+                result.subscription.target,
+                result.subscription.state.as_str()
+            );
+            Ok(())
+        }
+        SubscriptionCommand::Mute { subscription_id } => {
+            set_subscription_state(ctx, &subscription_id, SubscriptionState::Muted).await
+        }
+        SubscriptionCommand::Unmute { subscription_id } => {
+            set_subscription_state(ctx, &subscription_id, SubscriptionState::Active).await
+        }
+        SubscriptionCommand::Archive { subscription_id } => {
+            set_subscription_state(ctx, &subscription_id, SubscriptionState::Archived).await
+        }
+        SubscriptionCommand::Delete { subscription_id } => {
+            let subscription_id = parse_subscription_id(&subscription_id)?;
+            let result = ctx
+                .client
+                .delete_subscription(SubscriptionDeleteParams { subscription_id })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Deleted subscription {} ({})",
+                result.subscription.id,
+                result.subscription.kind.as_str()
+            );
+            Ok(())
+        }
+    }
+}
+
+async fn set_subscription_state(
+    ctx: &Ctx,
+    raw_id: &str,
+    state: SubscriptionState,
+) -> anyhow::Result<()> {
+    let subscription_id = parse_subscription_id(raw_id)?;
+    let result = ctx
+        .client
+        .update_subscription(SubscriptionUpdateParams {
+            subscription_id,
+            state,
+        })
+        .await
+        .ctx(&ctx.server)?;
+    if ctx.out.json {
+        return ctx.out.result(&result);
+    }
+    println!(
+        "Subscription {} is now {}",
+        result.subscription.id,
+        result.subscription.state.as_str()
+    );
+    Ok(())
+}
+
+fn parse_subscription_kind(value: &str) -> anyhow::Result<SubscriptionKind> {
+    SubscriptionKind::from_wire(&value.trim().to_ascii_lowercase()).ok_or_else(|| {
+        anyhow!("invalid subscription kind `{value}` (thread, pr, email_thread, group_topic)")
+    })
+}
+
+fn parse_subscription_state(value: &str) -> anyhow::Result<SubscriptionState> {
+    SubscriptionState::from_wire(&value.trim().to_ascii_lowercase())
+        .ok_or_else(|| anyhow!("invalid subscription state `{value}` (active, muted, archived)"))
+}
+
+fn parse_subscription_id(raw: &str) -> anyhow::Result<sbot_domain::SubscriptionId> {
+    raw.parse()
+        .map_err(|error| anyhow!("invalid subscription id `{raw}`: {error}"))
 }
 
 fn parse_feedback_kind(value: &str) -> anyhow::Result<FeedbackKind> {

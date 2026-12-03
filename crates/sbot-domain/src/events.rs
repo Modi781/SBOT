@@ -118,6 +118,9 @@ event_kinds! {
     ContextPackLoaded => "context_pack_loaded",
     FeedbackRecorded => "feedback_recorded",
     FeedbackUpdated => "feedback_updated",
+    SubscriptionCreated => "subscription_created",
+    SubscriptionUpdated => "subscription_updated",
+    SubscriptionDeleted => "subscription_deleted",
     WatchdogAlert => "watchdog_alert",
     AuditRecorded => "audit_recorded",
 }

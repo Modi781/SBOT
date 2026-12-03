@@ -788,7 +788,7 @@ CREATE TABLE trigger_threads (
 CREATE TABLE tasks (
   id            TEXT PRIMARY KEY,
   workspace_id  TEXT NOT NULL,
-  thread_id     TEXT,                    -- 主线程；NULL = 用户直接创建，无外部 Thread；完整订阅见 subscriptions
+  thread_id     TEXT,                    -- 主线程；NULL = 用户直接创建，无外部 Thread；内部绑定见 thread_task_subscriptions
   title         TEXT NOT NULL,
   state         TEXT NOT NULL,
   mandate_json  TEXT NOT NULL,
@@ -797,13 +797,30 @@ CREATE TABLE tasks (
   ended_at      INTEGER
 );
 
--- Task 与 Thread 的多对多订阅；kind 区分主线程与上下文订阅
-CREATE TABLE subscriptions (
+-- Task 与 Thread 的内部绑定；迁移 0011 从 subscriptions 重命名以保留数据
+CREATE TABLE thread_task_subscriptions (
   thread_id     TEXT NOT NULL,
   task_id       TEXT NOT NULL,
   kind          TEXT NOT NULL,           -- primary / context
   created_at    INTEGER NOT NULL,
   PRIMARY KEY (thread_id, task_id)
+);
+
+-- M2-J1 用户订阅：关注外部 PR/邮件串/群话题；target 为外部键
+-- thread_id 可选，存在时用于读取时计算是否直通到活跃任务
+CREATE TABLE subscriptions (
+  id               TEXT PRIMARY KEY,
+  workspace_id     TEXT NOT NULL,
+  kind             TEXT NOT NULL,        -- thread / pr / email_thread / group_topic
+  target           TEXT NOT NULL,
+  thread_id        TEXT,
+  label            TEXT,
+  state            TEXT NOT NULL DEFAULT 'active',
+  created_by       TEXT NOT NULL,
+  created_at       INTEGER NOT NULL,
+  updated_at       INTEGER NOT NULL,
+  last_activity_at INTEGER,
+  UNIQUE (workspace_id, kind, target)
 );
 
 CREATE TABLE runs (
@@ -921,7 +938,9 @@ CREATE INDEX idx_events_ws_seq ON events (workspace_id, seq);
 CREATE INDEX idx_triggers_thread ON triggers (thread_id, received_at);
 CREATE INDEX idx_tasks_ws_state ON tasks (workspace_id, state);
 CREATE INDEX idx_runs_task ON runs (task_id);
-CREATE INDEX idx_subscriptions_task ON subscriptions (task_id);
+CREATE INDEX idx_subscriptions_task ON thread_task_subscriptions (task_id);
+CREATE INDEX idx_subscriptions_workspace_state ON subscriptions (workspace_id, state, last_activity_at DESC);
+CREATE INDEX idx_subscriptions_thread ON subscriptions (thread_id);
 CREATE INDEX idx_approvals_state ON approvals (state, requested_at);
 CREATE INDEX idx_approvals_expires ON approvals (state, expires_at);
 CREATE INDEX idx_delegations_user ON approval_delegations (workspace_id, to_user, state);
@@ -946,7 +965,7 @@ CREATE INDEX idx_outbox_state ON outbox (state, next_attempt_at);
 - 领域命令在单事务内修改聚合与 Outbox。
 - 外部副作用（发消息、调 API）在事务提交后由 Outbox worker 执行。
 - 至少一次投递 + `outbox.idempotency_key` 唯一约束；失败重试带退避与死信。
-- 用户直接创建的任务 `tasks.thread_id` 为 NULL；多线程订阅仍走 `subscriptions`。
+- 用户直接创建的任务 `tasks.thread_id` 为 NULL；Task 与 Thread 的内部绑定走 `thread_task_subscriptions`，用户关注的外部对象走 `subscriptions`。
 - 读模型最终一致；UI 以事件流为准，投影落后可接受。
 
 ---

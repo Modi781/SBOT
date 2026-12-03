@@ -7,6 +7,7 @@ import {
   INBOX_GROUPS,
   MAX_TIMELINE,
   OFFLINE_QUEUE_MAX,
+  SUBSCRIPTION_KINDS,
   applyEventsToState,
   applyPushToState,
   backoffDelay,
@@ -25,6 +26,7 @@ import {
   feedbackKindLabel,
   feedbackKindView,
   feedbackStateLabel,
+  filterSubscriptions,
   formatBytes,
   formatCost,
   formatDuration,
@@ -55,10 +57,14 @@ import {
   sliceTimeline,
   sortInboxByNeed,
   stopAllSummary,
+  subscriptionKindLabel,
+  subscriptionKindView,
+  subscriptionStateLabel,
   suggestTaskExportPath,
   taskActions,
   truncate,
   validateContextSourceDraft,
+  validateSubscriptionDraft,
   withoutOfflineCommand,
   workspaceExportSummary,
   workspacePurgeReady,
@@ -1364,4 +1370,89 @@ test("groupGraphNodes keeps prototype-like unknown kinds as own count keys", () 
   assert.deepEqual(Object.keys(grouped.countsByKind), ["__proto__", "constructor"]);
   assert.equal(Object.getOwnPropertyDescriptor(grouped.countsByKind, "__proto__").value, 1);
   assert.equal(grouped.countsByKind.constructor, 1);
+});
+
+test("subscription kinds and states label known values and degrade safely", () => {
+  assert.equal(SUBSCRIPTION_KINDS.length, 4);
+  assert.equal(subscriptionKindLabel("email_thread"), "Email thread");
+  assert.equal(subscriptionKindLabel(" PR "), "PR");
+  assert.equal(subscriptionKindLabel("custom"), "custom");
+  assert.equal(subscriptionKindLabel(""), "Unknown");
+  assert.equal(subscriptionKindLabel(null), "Unknown");
+  assert.equal(subscriptionKindView("group_topic").hint, "A group chat topic");
+  assert.equal(subscriptionStateLabel("active"), "Active");
+  assert.equal(subscriptionStateLabel("muted"), "Muted");
+  assert.equal(subscriptionStateLabel("archived"), "Archived");
+  assert.equal(subscriptionStateLabel("deleted"), "deleted");
+  assert.equal(subscriptionStateLabel(null), "Unknown");
+});
+
+test("filterSubscriptions keeps well-formed rows and filters by state", () => {
+  const rows = [
+    { id: "sub_1", state: "active" },
+    { id: "sub_2", state: "muted" },
+    { id: "sub_3", state: "archived" },
+    { id: "sub_4", state: "unknown" },
+    { id: " ", state: "active" },
+    { state: "active" },
+    null,
+    42,
+    "nope",
+  ];
+  assert.deepEqual(
+    filterSubscriptions(rows, "all").map((row) => row.id),
+    ["sub_1", "sub_2", "sub_3", "sub_4"],
+  );
+  assert.deepEqual(
+    filterSubscriptions(rows, "muted").map((row) => row.id),
+    ["sub_2"],
+  );
+  assert.deepEqual(
+    filterSubscriptions(rows, " ACTIVE ").map((row) => row.id),
+    ["sub_1"],
+  );
+  assert.deepEqual(filterSubscriptions(null), []);
+  assert.deepEqual(filterSubscriptions("nope"), []);
+});
+
+test("validateSubscriptionDraft accepts valid input and rejects bad drafts", () => {
+  const threadId = "th_01J8Z9V6R6A0M2N4P6Q8S0T2V0";
+  assert.equal(
+    validateSubscriptionDraft({
+      kind: "pr",
+      target: "acme/repo#42",
+      thread_id: "",
+      label: "Release PR",
+    }),
+    null,
+  );
+  assert.equal(
+    validateSubscriptionDraft({
+      kind: "email_thread",
+      target: "mail/thread-1",
+      thread_id: threadId,
+    }),
+    null,
+  );
+  assert.equal(validateSubscriptionDraft({ kind: "issue", target: "x" }), "Choose a subscription kind.");
+  assert.equal(validateSubscriptionDraft({ kind: "pr", target: "  " }), "Enter a target key.");
+  assert.equal(
+    validateSubscriptionDraft({ kind: "pr", target: "x".repeat(2049) }),
+    "Target must be 2048 characters or fewer.",
+  );
+  assert.equal(
+    validateSubscriptionDraft({ kind: "pr", target: "x", label: "l".repeat(201) }),
+    "Label must be 200 characters or fewer.",
+  );
+  assert.equal(
+    validateSubscriptionDraft({ kind: "pr", target: "x", thread_id: "thread-1" }),
+    "Thread id must look like th_ followed by 26 characters.",
+  );
+  assert.equal(
+    validateSubscriptionDraft({ kind: "pr", target: "x", thread_id: "th_01J8Z9V6R6A0M2N4P6Q8S0T2V" }),
+    "Thread id must look like th_ followed by 26 characters.",
+  );
+  assert.equal(validateSubscriptionDraft(), "Choose a subscription kind.");
+  assert.equal(validateSubscriptionDraft(null), "Choose a subscription kind.");
+  assert.equal(validateSubscriptionDraft("pr"), "Choose a subscription kind.");
 });

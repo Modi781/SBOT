@@ -24,7 +24,8 @@ use sbot_domain::{
     DeviceStatus, DomainError, EmailDraft, EmailDraftId, EmailDraftState, Feedback, FeedbackId,
     FeedbackState, MemberStatus, Memory, MemoryId, MemoryKind, MemoryScope, MemorySource,
     MemoryState, MemoryTier, Notification, NotificationCategory, NotificationId, NotificationState,
-    Priority, RiskLevel, Sensitivity, TaskId, Workspace, WorkspaceId, WorkspaceMember,
+    Priority, RiskLevel, Sensitivity, Subscription, SubscriptionId, SubscriptionState, TaskId,
+    Workspace, WorkspaceId, WorkspaceMember,
 };
 use sbot_engine::{
     AttentionGate, CreateTaskRequest, EngineError, TaskDetail, build_brief, group_inbox,
@@ -195,6 +196,15 @@ async fn enforce_id_scope(
     {
         ensure_workspace_scope(bound, feedback.workspace_id)?;
     }
+    if let Some(id) = id_param::<SubscriptionId>(map, "subscription_id")
+        && let Some(subscription) = state
+            .store
+            .get_subscription(id)
+            .await
+            .map_err(store_error)?
+    {
+        ensure_workspace_scope(bound, subscription.workspace_id)?;
+    }
     Ok(())
 }
 
@@ -240,7 +250,8 @@ fn required_capability(method: &str) -> Option<&'static str> {
         | methods::PRIVACY_STATUS
         | methods::HEALTH_STATUS
         | methods::HEALTH_TEST
-        | methods::FEEDBACK_LIST => Some("task.read"),
+        | methods::FEEDBACK_LIST
+        | methods::SUBSCRIPTIONS_LIST => Some("task.read"),
         methods::TASK_CREATE
         | methods::TASK_SEND
         | methods::TASK_PAUSE
@@ -248,6 +259,9 @@ fn required_capability(method: &str) -> Option<&'static str> {
         | methods::TASK_RETRY
         | methods::FEEDBACK_CREATE
         | methods::FEEDBACK_UPDATE
+        | methods::SUBSCRIPTIONS_CREATE
+        | methods::SUBSCRIPTIONS_UPDATE
+        | methods::SUBSCRIPTIONS_DELETE
         | methods::EMAIL_DRAFT_CANCEL => Some("task.write"),
         methods::TASK_STOP | methods::TASK_STOP_ALL => Some("task.stop"),
         methods::APPROVAL_RESPOND | methods::APPROVAL_BATCH_RESPOND => Some("approval.respond"),
@@ -281,6 +295,9 @@ fn requires_controller(method: &str) -> bool {
             | methods::TASK_RETRY
             | methods::FEEDBACK_CREATE
             | methods::FEEDBACK_UPDATE
+            | methods::SUBSCRIPTIONS_CREATE
+            | methods::SUBSCRIPTIONS_UPDATE
+            | methods::SUBSCRIPTIONS_DELETE
             | methods::APPROVAL_RESPOND
             | methods::APPROVAL_BATCH_RESPOND
             | methods::APPROVAL_SECOND_CODE
@@ -347,6 +364,8 @@ fn is_local_only(method: &str) -> bool {
             | methods::MEMORY_EXPORT
             | methods::MEMORY_IMPORT
             | methods::FEEDBACK_UPDATE
+            | methods::SUBSCRIPTIONS_UPDATE
+            | methods::SUBSCRIPTIONS_DELETE
             | methods::CONTEXT_PACK_CREATE
             | methods::CONTEXT_PACK_UPDATE
             | methods::CONTEXT_PACK_DELETE
@@ -1523,6 +1542,165 @@ async fn handle(
                 tracing::error!(error = %error, "failed to record the feedback audit entry");
             }
             encode(FeedbackResult { feedback })
+        }
+        methods::SUBSCRIPTIONS_CREATE => {
+            let params: SubscriptionCreateParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let target = params.target.trim();
+            if target.is_empty() {
+                return Err(RpcError::new(app_codes::BAD_PARAMS, "target_required"));
+            }
+            if target.chars().count() > 2_048 {
+                return Err(RpcError::new(app_codes::BAD_PARAMS, "target_too_long"));
+            }
+            let label = params
+                .label
+                .map(|text| text.trim().to_owned())
+                .filter(|text| !text.is_empty());
+            if label
+                .as_deref()
+                .is_some_and(|text| text.chars().count() > 200)
+            {
+                return Err(RpcError::new(app_codes::BAD_PARAMS, "label_too_long"));
+            }
+            if let Some(thread_id) = params.thread_id {
+                let thread = state
+                    .store
+                    .get_thread(thread_id)
+                    .await
+                    .map_err(store_error)?
+                    .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "thread_not_found"))?;
+                if thread.workspace_id != workspace_id {
+                    return Err(RpcError::new(app_codes::NOT_FOUND, "thread_not_found"));
+                }
+            }
+            let now = Utc::now();
+            let subscription = Subscription {
+                id: SubscriptionId::new(),
+                workspace_id,
+                kind: params.kind,
+                target: target.to_owned(),
+                thread_id: params.thread_id,
+                label,
+                state: SubscriptionState::Active,
+                created_by: context.principal_id.clone(),
+                created_at: now,
+                updated_at: now,
+                last_activity_at: None,
+            };
+            let subscription = state
+                .store
+                .create_subscription(subscription)
+                .await
+                .map_err(store_error)?;
+            // Audit metadata only: target keys are external identifiers, not
+            // message bodies or credentials.
+            if let Err(error) = state
+                .store
+                .append_audit(
+                    workspace_id,
+                    &context.principal_id,
+                    "subscription_created",
+                    &subscription.id.to_string(),
+                    json!({
+                        "subscription_id": subscription.id,
+                        "kind": subscription.kind,
+                        "target": subscription.target,
+                        "thread_id": subscription.thread_id,
+                    }),
+                )
+                .await
+            {
+                tracing::error!(error = %error, "failed to record the subscription audit entry");
+            }
+            encode(SubscriptionResult { subscription })
+        }
+        methods::SUBSCRIPTIONS_LIST => {
+            let params: SubscriptionListParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let subscriptions = state
+                .store
+                .list_subscriptions(workspace_id, params.state, params.limit)
+                .await
+                .map_err(store_error)?;
+            let mut views = Vec::with_capacity(subscriptions.len());
+            for subscription in subscriptions {
+                // Direct-pass is computed from the engine's live thread binding,
+                // never stored on the subscription row.
+                let task_id = match subscription.thread_id {
+                    Some(thread_id) => state.engine.thread_active_task(thread_id).await,
+                    None => None,
+                };
+                views.push(SubscriptionView {
+                    subscription,
+                    direct_pass: task_id.is_some(),
+                    task_id,
+                });
+            }
+            encode(SubscriptionListResult {
+                subscriptions: views,
+            })
+        }
+        methods::SUBSCRIPTIONS_UPDATE => {
+            let params: SubscriptionUpdateParams = parse_params(request)?;
+            let subscription = state
+                .store
+                .update_subscription_state(params.subscription_id, params.state)
+                .await
+                .map_err(store_error)?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, subscription.workspace_id)?;
+            }
+            if let Err(error) = state
+                .store
+                .append_audit(
+                    subscription.workspace_id,
+                    &context.principal_id,
+                    "subscription_updated",
+                    &subscription.id.to_string(),
+                    json!({
+                        "subscription_id": subscription.id,
+                        "kind": subscription.kind,
+                        "target": subscription.target,
+                        "thread_id": subscription.thread_id,
+                        "state": subscription.state,
+                    }),
+                )
+                .await
+            {
+                tracing::error!(error = %error, "failed to record the subscription audit entry");
+            }
+            encode(SubscriptionResult { subscription })
+        }
+        methods::SUBSCRIPTIONS_DELETE => {
+            let params: SubscriptionDeleteParams = parse_params(request)?;
+            let subscription = state
+                .store
+                .delete_subscription(params.subscription_id)
+                .await
+                .map_err(store_error)?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, subscription.workspace_id)?;
+            }
+            if let Err(error) = state
+                .store
+                .append_audit(
+                    subscription.workspace_id,
+                    &context.principal_id,
+                    "subscription_deleted",
+                    &subscription.id.to_string(),
+                    json!({
+                        "subscription_id": subscription.id,
+                        "kind": subscription.kind,
+                        "target": subscription.target,
+                        "thread_id": subscription.thread_id,
+                    }),
+                )
+                .await
+            {
+                tracing::error!(error = %error, "failed to record the subscription audit entry");
+            }
+            encode(SubscriptionResult { subscription })
         }
         methods::DEVICE_LIST => {
             let params: DeviceListParams = parse_params(request)?;
@@ -4591,6 +4769,162 @@ mod tests {
                 .iter()
                 .any(|entry| entry.action == "feedback_updated")
         );
+    }
+
+    #[tokio::test]
+    async fn subscriptions_crud_auth_and_audit() {
+        let state = test_state().await;
+        let workspace = state
+            .store
+            .get_or_create_default_workspace()
+            .await
+            .unwrap()
+            .id;
+        let local = AuthContext::local();
+
+        let response = call(
+            &state,
+            &local,
+            methods::SUBSCRIPTIONS_CREATE,
+            json!({
+                "kind": "email_thread",
+                "target": "mail/thread-1",
+                "label": "Release watch"
+            }),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result = response.result.unwrap();
+        assert_eq!(result["subscription"]["kind"], "email_thread");
+        assert_eq!(result["subscription"]["state"], "active");
+        assert_eq!(result["subscription"]["created_by"], "local");
+        let subscription_id = result["subscription"]["id"].as_str().unwrap().to_owned();
+
+        // The unique target is scoped to (workspace, kind, target).
+        let response = call(
+            &state,
+            &local,
+            methods::SUBSCRIPTIONS_CREATE,
+            json!({"kind": "email_thread", "target": "mail/thread-1"}),
+        )
+        .await;
+        assert_eq!(response.error.unwrap().code, app_codes::CONFLICT);
+
+        // An unknown thread is rejected before any row is written.
+        let response = call(
+            &state,
+            &local,
+            methods::SUBSCRIPTIONS_CREATE,
+            json!({
+                "kind": "thread",
+                "target": "thread/missing",
+                "thread_id": sbot_domain::ThreadId::new(),
+            }),
+        )
+        .await;
+        assert_eq!(response.error.unwrap().code, app_codes::NOT_FOUND);
+
+        // Viewers may read but never create or mutate.
+        let viewer = AuthContext {
+            capabilities: vec!["task.read".to_owned()],
+            ..remote_read_context()
+        };
+        let response = call(&state, &viewer, methods::SUBSCRIPTIONS_LIST, json!({})).await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result = response.result.unwrap();
+        assert_eq!(result["subscriptions"][0]["id"], subscription_id);
+        assert_eq!(result["subscriptions"][0]["direct_pass"], false);
+        assert!(result["subscriptions"][0].get("task_id").is_none());
+
+        let response = call(
+            &state,
+            &viewer,
+            methods::SUBSCRIPTIONS_CREATE,
+            json!({"kind": "pr", "target": "acme/repo#1"}),
+        )
+        .await;
+        assert_eq!(response.error.unwrap().code, app_codes::POLICY_DENIED);
+
+        // A remote controller may create, but state changes stay local-only.
+        let controller = remote_task_context();
+        let response = call(
+            &state,
+            &controller,
+            methods::SUBSCRIPTIONS_CREATE,
+            json!({"workspace_id": workspace, "kind": "pr", "target": "acme/repo#2"}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let remote_id = response.result.unwrap()["subscription"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let response = call(
+            &state,
+            &controller,
+            methods::SUBSCRIPTIONS_UPDATE,
+            json!({"subscription_id": remote_id, "state": "muted"}),
+        )
+        .await;
+        let error = response.error.unwrap();
+        assert_eq!(error.code, app_codes::POLICY_DENIED);
+        assert_eq!(error.message, "local_only");
+
+        // Local updates, filtering and deletion.
+        let response = call(
+            &state,
+            &local,
+            methods::SUBSCRIPTIONS_UPDATE,
+            json!({"subscription_id": subscription_id, "state": "muted"}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        assert_eq!(response.result.unwrap()["subscription"]["state"], "muted");
+        let response = call(
+            &state,
+            &local,
+            methods::SUBSCRIPTIONS_LIST,
+            json!({"state": "muted"}),
+        )
+        .await;
+        let result = response.result.unwrap();
+        assert_eq!(result["subscriptions"].as_array().unwrap().len(), 1);
+        assert_eq!(result["subscriptions"][0]["id"], subscription_id);
+
+        let response = call(
+            &state,
+            &local,
+            methods::SUBSCRIPTIONS_DELETE,
+            json!({"subscription_id": remote_id}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        assert!(
+            state
+                .store
+                .get_subscription(remote_id.parse().unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let entries = state.store.list_audit(workspace, 50).await.unwrap();
+        for action in [
+            "subscription_created",
+            "subscription_updated",
+            "subscription_deleted",
+        ] {
+            assert!(
+                entries.iter().any(|entry| entry.action == action),
+                "missing {action} audit entry"
+            );
+        }
+        let created = entries
+            .iter()
+            .find(|entry| entry.action == "subscription_created")
+            .unwrap();
+        assert_eq!(created.detail["kind"], "email_thread");
+        assert_eq!(created.detail["target"], "mail/thread-1");
     }
 
     #[tokio::test]

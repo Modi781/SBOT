@@ -6,8 +6,8 @@ use serde_json::Value;
 
 use crate::ids::{
     ApprovalId, ArtifactId, ChannelId, ContextPackId, DelegationId, DeviceId, EmailDraftId,
-    FeedbackId, MemoryId, NotificationId, OutboxId, ProjectId, ReceiptId, RunId, TaskId, ThreadId,
-    TriggerId, WorkspaceId,
+    FeedbackId, MemoryId, NotificationId, OutboxId, ProjectId, ReceiptId, RunId, SubscriptionId,
+    TaskId, ThreadId, TriggerId, WorkspaceId,
 };
 use crate::risk::{AutonomyLevel, NotificationCategory, Priority, RiskLevel};
 use crate::state::{ApprovalState, ChannelState, RunState, TaskState, ThreadState};
@@ -373,6 +373,86 @@ pub struct Feedback {
     pub processed_at: Option<DateTime<Utc>>,
     #[serde(default = "default_metadata")]
     pub metadata: Value,
+}
+
+/// What a user follows. The target is an external key owned by the provider
+/// (PR number, mail thread id, chat topic); SBOT never polls it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionKind {
+    Thread,
+    Pr,
+    EmailThread,
+    GroupTopic,
+}
+
+impl SubscriptionKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Thread => "thread",
+            Self::Pr => "pr",
+            Self::EmailThread => "email_thread",
+            Self::GroupTopic => "group_topic",
+        }
+    }
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Some(match value {
+            "thread" => Self::Thread,
+            "pr" => Self::Pr,
+            "email_thread" => Self::EmailThread,
+            "group_topic" => Self::GroupTopic,
+            _ => return None,
+        })
+    }
+}
+
+/// Lifecycle of a user subscription. Archived rows are kept for audit and can
+/// be reactivated by setting the state back to `active`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionState {
+    Active,
+    Muted,
+    Archived,
+}
+
+impl SubscriptionState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Muted => "muted",
+            Self::Archived => "archived",
+        }
+    }
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Some(match value {
+            "active" => Self::Active,
+            "muted" => Self::Muted,
+            "archived" => Self::Archived,
+            _ => return None,
+        })
+    }
+}
+
+/// One generic user subscription (`subscriptions`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Subscription {
+    pub id: SubscriptionId,
+    pub workspace_id: WorkspaceId,
+    pub kind: SubscriptionKind,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<ThreadId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub state: SubscriptionState,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1163,5 +1243,55 @@ mod tests {
         }
         assert_eq!(FeedbackKind::from_wire("maybe"), None);
         assert_eq!(FeedbackState::from_wire("done"), None);
+    }
+
+    #[test]
+    fn subscription_round_trips_with_snake_case_wire_values() {
+        let subscription = Subscription {
+            id: SubscriptionId::new(),
+            workspace_id: WorkspaceId::new(),
+            kind: SubscriptionKind::EmailThread,
+            target: "thread/CAM123".to_owned(),
+            thread_id: Some(ThreadId::new()),
+            label: Some("Release thread".to_owned()),
+            state: SubscriptionState::Muted,
+            created_by: "alice".to_owned(),
+            created_at: crate::now(),
+            updated_at: crate::now(),
+            last_activity_at: None,
+        };
+        assert!(subscription.id.to_string().starts_with("sub_"));
+        let encoded = serde_json::to_value(&subscription).unwrap();
+        assert_eq!(encoded["kind"], "email_thread");
+        assert_eq!(encoded["state"], "muted");
+        assert!(encoded.get("last_activity_at").is_none());
+        let decoded: Subscription = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, subscription);
+
+        for kind in [
+            SubscriptionKind::Thread,
+            SubscriptionKind::Pr,
+            SubscriptionKind::EmailThread,
+            SubscriptionKind::GroupTopic,
+        ] {
+            assert_eq!(SubscriptionKind::from_wire(kind.as_str()), Some(kind));
+            assert_eq!(
+                serde_json::to_string(&kind).unwrap(),
+                format!("\"{}\"", kind.as_str())
+            );
+        }
+        for state in [
+            SubscriptionState::Active,
+            SubscriptionState::Muted,
+            SubscriptionState::Archived,
+        ] {
+            assert_eq!(SubscriptionState::from_wire(state.as_str()), Some(state));
+            assert_eq!(
+                serde_json::to_string(&state).unwrap(),
+                format!("\"{}\"", state.as_str())
+            );
+        }
+        assert_eq!(SubscriptionKind::from_wire("issue"), None);
+        assert_eq!(SubscriptionState::from_wire("deleted"), None);
     }
 }

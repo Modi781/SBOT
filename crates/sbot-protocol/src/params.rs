@@ -8,8 +8,8 @@ use sbot_domain::{
     Approval, ApprovalDecision, ApprovalDelegation, Artifact, AutonomyLevel, ChannelKind,
     ContextPack, ContextPackId, ContextSource, DelegationId, DelegationScope, EventEnvelope,
     Feedback, FeedbackId, FeedbackKind, FeedbackState, MemberRole, Memory, Notification, Receipt,
-    RiskLevel, Run, RunState, Task, TaskState, Thread, Trigger, Workspace, WorkspaceId,
-    WorkspaceMember,
+    RiskLevel, Run, RunState, Subscription, SubscriptionId, SubscriptionKind, SubscriptionState,
+    Task, TaskId, TaskState, Thread, ThreadId, Trigger, Workspace, WorkspaceId, WorkspaceMember,
 };
 
 fn default_limit() -> usize {
@@ -699,6 +699,62 @@ pub struct FeedbackResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeedbackListResult {
     pub feedback: Vec<Feedback>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubscriptionCreateParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    pub kind: SubscriptionKind,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<ThreadId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubscriptionListParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<SubscriptionState>,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubscriptionUpdateParams {
+    pub subscription_id: SubscriptionId,
+    pub state: SubscriptionState,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubscriptionDeleteParams {
+    pub subscription_id: SubscriptionId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubscriptionResult {
+    pub subscription: Subscription,
+}
+
+/// One subscription row plus its read-time direct-pass computation.
+///
+/// `direct_pass` is never stored: the engine owns the thread-to-task binding
+/// and the server asks it for the active task on every list request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubscriptionView {
+    #[serde(flatten)]
+    pub subscription: Subscription,
+    pub direct_pass: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<TaskId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubscriptionListResult {
+    pub subscriptions: Vec<SubscriptionView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2573,5 +2629,85 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&list).unwrap()).unwrap();
         assert_eq!(decoded.feedback.len(), 1);
         assert_eq!(decoded.feedback[0].kind, FeedbackKind::Remember);
+    }
+
+    #[test]
+    fn subscription_params_and_views_round_trip() {
+        let workspace_id = WorkspaceId::new();
+        let thread_id = ThreadId::new();
+        let create: SubscriptionCreateParams = serde_json::from_str(&format!(
+            r#"{{"workspace_id": "{workspace_id}", "kind": "pr", "target": "acme/repo#42",
+                 "thread_id": "{thread_id}", "label": "Release PR"}}"#
+        ))
+        .unwrap();
+        assert_eq!(create.kind, SubscriptionKind::Pr);
+        assert_eq!(create.target, "acme/repo#42");
+        assert_eq!(create.thread_id, Some(thread_id));
+        assert_eq!(create.label.as_deref(), Some("Release PR"));
+
+        let defaults: SubscriptionCreateParams =
+            serde_json::from_str(r#"{"kind": "group_topic", "target": "chat/topic-1"}"#).unwrap();
+        assert!(defaults.workspace_id.is_none());
+        assert!(defaults.thread_id.is_none());
+        assert!(defaults.label.is_none());
+
+        let list: SubscriptionListParams = serde_json::from_str(r#"{"state": "active"}"#).unwrap();
+        assert_eq!(list.limit, 100);
+        assert_eq!(list.state, Some(SubscriptionState::Active));
+
+        let update: SubscriptionUpdateParams = serde_json::from_str(
+            r#"{"subscription_id": "sub_01J8Z9V6R6A0M2N4P6Q8S0T2V0", "state": "archived"}"#,
+        )
+        .unwrap();
+        assert_eq!(update.state, SubscriptionState::Archived);
+        let delete: SubscriptionDeleteParams =
+            serde_json::from_str(r#"{"subscription_id": "sub_01J8Z9V6R6A0M2N4P6Q8S0T2V0"}"#)
+                .unwrap();
+        assert_eq!(delete.subscription_id, update.subscription_id);
+
+        let subscription = Subscription {
+            id: update.subscription_id,
+            workspace_id,
+            kind: SubscriptionKind::EmailThread,
+            target: "mail/thread-1".to_owned(),
+            thread_id: Some(thread_id),
+            label: None,
+            state: SubscriptionState::Active,
+            created_by: "local".to_owned(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            last_activity_at: Some(Utc::now()),
+        };
+        let result = SubscriptionResult {
+            subscription: subscription.clone(),
+        };
+        let decoded: SubscriptionResult =
+            serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap();
+        assert_eq!(decoded.subscription, subscription);
+
+        let view = SubscriptionView {
+            subscription: subscription.clone(),
+            direct_pass: true,
+            task_id: Some(TaskId::new()),
+        };
+        let encoded = serde_json::to_value(&view).unwrap();
+        assert_eq!(encoded["kind"], "email_thread");
+        assert_eq!(encoded["direct_pass"], true);
+        assert!(encoded.get("task_id").is_some());
+        let decoded: SubscriptionView = serde_json::from_value(encoded).unwrap();
+        assert!(decoded.direct_pass);
+        assert_eq!(decoded.subscription, subscription);
+
+        let list = SubscriptionListResult {
+            subscriptions: vec![SubscriptionView {
+                subscription,
+                direct_pass: false,
+                task_id: None,
+            }],
+        };
+        let encoded = serde_json::to_value(&list).unwrap();
+        assert!(encoded["subscriptions"][0].get("task_id").is_none());
+        let decoded: SubscriptionListResult = serde_json::from_value(encoded).unwrap();
+        assert!(!decoded.subscriptions[0].direct_pass);
     }
 }
