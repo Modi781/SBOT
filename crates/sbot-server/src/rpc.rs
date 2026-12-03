@@ -25,7 +25,7 @@ use sbot_domain::{
     FeedbackState, MemberStatus, Memory, MemoryId, MemoryKind, MemoryScope, MemorySource,
     MemoryState, MemoryTier, Notification, NotificationCategory, NotificationId, NotificationState,
     Priority, RiskLevel, Sensitivity, Subscription, SubscriptionId, SubscriptionState, TaskId,
-    Workspace, WorkspaceId, WorkspaceMember,
+    Watch, WatchId, Workspace, WorkspaceId, WorkspaceMember,
 };
 use sbot_engine::{
     AttentionGate, CreateTaskRequest, EngineError, TaskDetail, build_brief, group_inbox,
@@ -205,6 +205,11 @@ async fn enforce_id_scope(
     {
         ensure_workspace_scope(bound, subscription.workspace_id)?;
     }
+    if let Some(id) = id_param::<WatchId>(map, "watch_id")
+        && let Some(watch) = state.store.get_watch(id).await.map_err(store_error)?
+    {
+        ensure_workspace_scope(bound, watch.workspace_id)?;
+    }
     Ok(())
 }
 
@@ -251,7 +256,10 @@ fn required_capability(method: &str) -> Option<&'static str> {
         | methods::HEALTH_STATUS
         | methods::HEALTH_TEST
         | methods::FEEDBACK_LIST
-        | methods::SUBSCRIPTIONS_LIST => Some("task.read"),
+        | methods::SUBSCRIPTIONS_LIST
+        | methods::WATCHES_LIST
+        | methods::WATCHES_TEST
+        | methods::WATCHES_HITS => Some("task.read"),
         methods::TASK_CREATE
         | methods::TASK_SEND
         | methods::TASK_PAUSE
@@ -262,6 +270,9 @@ fn required_capability(method: &str) -> Option<&'static str> {
         | methods::SUBSCRIPTIONS_CREATE
         | methods::SUBSCRIPTIONS_UPDATE
         | methods::SUBSCRIPTIONS_DELETE
+        | methods::WATCHES_CREATE
+        | methods::WATCHES_UPDATE
+        | methods::WATCHES_DELETE
         | methods::EMAIL_DRAFT_CANCEL => Some("task.write"),
         methods::TASK_STOP | methods::TASK_STOP_ALL => Some("task.stop"),
         methods::APPROVAL_RESPOND | methods::APPROVAL_BATCH_RESPOND => Some("approval.respond"),
@@ -298,6 +309,9 @@ fn requires_controller(method: &str) -> bool {
             | methods::SUBSCRIPTIONS_CREATE
             | methods::SUBSCRIPTIONS_UPDATE
             | methods::SUBSCRIPTIONS_DELETE
+            | methods::WATCHES_CREATE
+            | methods::WATCHES_UPDATE
+            | methods::WATCHES_DELETE
             | methods::APPROVAL_RESPOND
             | methods::APPROVAL_BATCH_RESPOND
             | methods::APPROVAL_SECOND_CODE
@@ -366,6 +380,9 @@ fn is_local_only(method: &str) -> bool {
             | methods::FEEDBACK_UPDATE
             | methods::SUBSCRIPTIONS_UPDATE
             | methods::SUBSCRIPTIONS_DELETE
+            | methods::WATCHES_CREATE
+            | methods::WATCHES_UPDATE
+            | methods::WATCHES_DELETE
             | methods::CONTEXT_PACK_CREATE
             | methods::CONTEXT_PACK_UPDATE
             | methods::CONTEXT_PACK_DELETE
@@ -1701,6 +1718,182 @@ async fn handle(
                 tracing::error!(error = %error, "failed to record the subscription audit entry");
             }
             encode(SubscriptionResult { subscription })
+        }
+        methods::WATCHES_CREATE => {
+            let params: WatchCreateParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let now = Utc::now();
+            let watch = Watch {
+                id: WatchId::new(),
+                workspace_id,
+                name: params.name,
+                enabled: params.enabled,
+                condition: params.condition,
+                action: params.action,
+                cooldown_secs: params.cooldown_secs,
+                created_by: context.principal_id.clone(),
+                created_at: now,
+                updated_at: now,
+            };
+            let watch = state.store.create_watch(watch).await.map_err(store_error)?;
+            if let Err(error) = state
+                .store
+                .append_audit(
+                    workspace_id,
+                    &context.principal_id,
+                    "watch_created",
+                    &watch.id.to_string(),
+                    json!({
+                        "watch_id": watch.id,
+                        "name": watch.name,
+                        "action": watch.action,
+                        "enabled": watch.enabled,
+                        "cooldown_secs": watch.cooldown_secs,
+                    }),
+                )
+                .await
+            {
+                tracing::error!(error = %error, "failed to record the watch audit entry");
+            }
+            encode(WatchResult { watch })
+        }
+        methods::WATCHES_LIST => {
+            let params: WatchListParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let watches = state
+                .store
+                .list_watches(workspace_id, params.enabled_only, params.limit)
+                .await
+                .map_err(store_error)?;
+            encode(WatchListResult { watches })
+        }
+        methods::WATCHES_UPDATE => {
+            let params: WatchUpdateParams = parse_params(request)?;
+            let existing = state
+                .store
+                .get_watch(params.watch_id)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "watch_not_found"))?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, existing.workspace_id)?;
+            }
+            let updated = Watch {
+                id: existing.id,
+                workspace_id: existing.workspace_id,
+                name: params.name.unwrap_or(existing.name),
+                enabled: params.enabled.unwrap_or(existing.enabled),
+                condition: params.condition.unwrap_or(existing.condition),
+                action: params.action.unwrap_or(existing.action),
+                cooldown_secs: params.cooldown_secs.unwrap_or(existing.cooldown_secs),
+                created_by: existing.created_by,
+                created_at: existing.created_at,
+                updated_at: Utc::now(),
+            };
+            let watch = state
+                .store
+                .update_watch(updated)
+                .await
+                .map_err(store_error)?;
+            if let Err(error) = state
+                .store
+                .append_audit(
+                    watch.workspace_id,
+                    &context.principal_id,
+                    "watch_updated",
+                    &watch.id.to_string(),
+                    json!({
+                        "watch_id": watch.id,
+                        "name": watch.name,
+                        "action": watch.action,
+                        "enabled": watch.enabled,
+                        "cooldown_secs": watch.cooldown_secs,
+                    }),
+                )
+                .await
+            {
+                tracing::error!(error = %error, "failed to record the watch audit entry");
+            }
+            encode(WatchResult { watch })
+        }
+        methods::WATCHES_DELETE => {
+            let params: WatchDeleteParams = parse_params(request)?;
+            let existing = state
+                .store
+                .get_watch(params.watch_id)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "watch_not_found"))?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, existing.workspace_id)?;
+            }
+            let watch = state
+                .store
+                .delete_watch(params.watch_id)
+                .await
+                .map_err(store_error)?;
+            if let Err(error) = state
+                .store
+                .append_audit(
+                    watch.workspace_id,
+                    &context.principal_id,
+                    "watch_deleted",
+                    &watch.id.to_string(),
+                    json!({
+                        "watch_id": watch.id,
+                        "name": watch.name,
+                        "action": watch.action,
+                    }),
+                )
+                .await
+            {
+                tracing::error!(error = %error, "failed to record the watch audit entry");
+            }
+            encode(WatchResult { watch })
+        }
+        methods::WATCHES_TEST => {
+            let params: WatchTestParams = parse_params(request)?;
+            let watch = state
+                .store
+                .get_watch(params.watch_id)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "watch_not_found"))?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, watch.workspace_id)?;
+            }
+            let evaluation = watch.condition.evaluate(
+                params.channel_kind,
+                params.actor.as_deref(),
+                &params.text,
+            );
+            // `watches.test` is deliberately side-effect free: no hit, event or
+            // notification is written, so operators can iterate on a rule.
+            encode(WatchTestResult {
+                matched: evaluation.matched,
+                reason: evaluation.reason,
+            })
+        }
+        methods::WATCHES_HITS => {
+            let params: WatchHitsParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            if let Some(watch_id) = params.watch_id {
+                let watch = state
+                    .store
+                    .get_watch(watch_id)
+                    .await
+                    .map_err(store_error)?
+                    .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "watch_not_found"))?;
+                if watch.workspace_id != workspace_id {
+                    return Err(RpcError::new(app_codes::NOT_FOUND, "watch_not_found"));
+                }
+            }
+            let hits = state
+                .store
+                .list_watch_hits(workspace_id, params.watch_id, params.limit)
+                .await
+                .map_err(store_error)?;
+            encode(WatchHitsResult { hits })
         }
         methods::DEVICE_LIST => {
             let params: DeviceListParams = parse_params(request)?;
@@ -4925,6 +5118,186 @@ mod tests {
             .unwrap();
         assert_eq!(created.detail["kind"], "email_thread");
         assert_eq!(created.detail["target"], "mail/thread-1");
+    }
+
+    #[tokio::test]
+    async fn watches_crud_test_hits_auth_and_audit() {
+        let state = test_state().await;
+        let workspace = state
+            .store
+            .get_or_create_default_workspace()
+            .await
+            .unwrap()
+            .id;
+        let local = AuthContext::local();
+
+        let response = call(
+            &state,
+            &local,
+            methods::WATCHES_CREATE,
+            json!({
+                "name": "Deploy failures",
+                "condition": {
+                    "channel_kinds": ["cli"],
+                    "keywords_all": ["deploy"],
+                    "keywords_any": ["failed", "error"]
+                },
+                "action": "notify",
+                "cooldown_secs": 60
+            }),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result = response.result.unwrap();
+        assert_eq!(result["watch"]["name"], "Deploy failures");
+        assert_eq!(result["watch"]["action"], "notify");
+        assert_eq!(result["watch"]["enabled"], true);
+        assert_eq!(result["watch"]["created_by"], "local");
+        assert_eq!(result["watch"]["cooldown_secs"], 60);
+        let watch_id = result["watch"]["id"].as_str().unwrap().to_owned();
+
+        // Empty filter entries are rejected before insert.
+        let response = call(
+            &state,
+            &local,
+            methods::WATCHES_CREATE,
+            json!({
+                "name": "Invalid",
+                "condition": {"keywords_all": ["  "]},
+                "action": "notify"
+            }),
+        )
+        .await;
+        assert_eq!(response.error.unwrap().code, app_codes::BAD_PARAMS);
+
+        // Viewers may list, test and read hits but not mutate.
+        let viewer = AuthContext {
+            capabilities: vec!["task.read".to_owned()],
+            ..remote_read_context()
+        };
+        let response = call(&state, &viewer, methods::WATCHES_LIST, json!({})).await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        assert_eq!(response.result.unwrap()["watches"][0]["id"], watch_id);
+
+        let response = call(
+            &state,
+            &viewer,
+            methods::WATCHES_TEST,
+            json!({
+                "watch_id": watch_id,
+                "text": "deploy FAILED on prod",
+                "channel_kind": "cli"
+            }),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result = response.result.unwrap();
+        assert_eq!(result["matched"], true);
+        assert_eq!(result["reason"], "condition matched");
+
+        let response = call(
+            &state,
+            &viewer,
+            methods::WATCHES_TEST,
+            json!({
+                "watch_id": watch_id,
+                "text": "rollback finished",
+                "channel_kind": "cli"
+            }),
+        )
+        .await;
+        assert_eq!(response.result.unwrap()["matched"], false);
+
+        let response = call(
+            &state,
+            &viewer,
+            methods::WATCHES_HITS,
+            json!({"watch_id": watch_id}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        assert!(
+            response.result.unwrap()["hits"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "watches.test must not record hits"
+        );
+
+        let response = call(
+            &state,
+            &viewer,
+            methods::WATCHES_CREATE,
+            json!({
+                "name": "Viewer rule",
+                "condition": {},
+                "action": "notify"
+            }),
+        )
+        .await;
+        assert_eq!(response.error.unwrap().code, app_codes::POLICY_DENIED);
+
+        // A remote controller still cannot create watch rules: they automate
+        // actions and stay local-operator only.
+        let controller = remote_task_context();
+        let response = call(
+            &state,
+            &controller,
+            methods::WATCHES_CREATE,
+            json!({
+                "workspace_id": workspace,
+                "name": "Remote rule",
+                "condition": {},
+                "action": "ignore"
+            }),
+        )
+        .await;
+        let error = response.error.unwrap();
+        assert_eq!(error.code, app_codes::POLICY_DENIED);
+        assert_eq!(error.message, "local_only");
+
+        let response = call(
+            &state,
+            &local,
+            methods::WATCHES_UPDATE,
+            json!({"watch_id": watch_id, "enabled": false, "action": "auto_task"}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result = response.result.unwrap();
+        assert_eq!(result["watch"]["enabled"], false);
+        assert_eq!(result["watch"]["action"], "auto_task");
+
+        let response = call(
+            &state,
+            &local,
+            methods::WATCHES_DELETE,
+            json!({"watch_id": watch_id}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        assert!(
+            state
+                .store
+                .get_watch(watch_id.parse().unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let entries = state.store.list_audit(workspace, 50).await.unwrap();
+        for action in ["watch_created", "watch_updated", "watch_deleted"] {
+            assert!(
+                entries.iter().any(|entry| entry.action == action),
+                "missing {action} audit entry"
+            );
+        }
+        let created = entries
+            .iter()
+            .find(|entry| entry.action == "watch_created")
+            .unwrap();
+        assert_eq!(created.detail["name"], "Deploy failures");
+        assert_eq!(created.detail["action"], "notify");
     }
 
     #[tokio::test]

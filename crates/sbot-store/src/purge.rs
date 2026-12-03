@@ -90,7 +90,8 @@ impl Store {
     ///
     /// Foreign-key cascades remove tasks, runs, approvals, artifacts, receipts,
     /// notifications, memories, channels, threads, triggers, devices, members,
-    /// delegations, outbox rows and subscriptions. `context_packs`,
+    /// delegations, outbox rows, subscriptions, watches and watch hits.
+    /// `context_packs`,
     /// `audit_log` and `audit_anchors` have no workspace foreign key and are
     /// deleted explicitly, together with the append-only event log. When the
     /// workspace was the last one, a new empty default workspace is inserted

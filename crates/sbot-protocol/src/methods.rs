@@ -82,6 +82,19 @@ pub const SUBSCRIPTIONS_UPDATE: &str = "subscriptions.update";
 /// Local-only: permanently delete a subscription.
 pub const SUBSCRIPTIONS_DELETE: &str = "subscriptions.delete";
 
+/// Create a deterministic watch rule (local controller only).
+pub const WATCHES_CREATE: &str = "watches.create";
+/// List watch rules.
+pub const WATCHES_LIST: &str = "watches.list";
+/// Local-only: replace selected fields of a watch rule.
+pub const WATCHES_UPDATE: &str = "watches.update";
+/// Local-only: delete a watch rule and its hits.
+pub const WATCHES_DELETE: &str = "watches.delete";
+/// Evaluate a watch against synthetic text without side effects.
+pub const WATCHES_TEST: &str = "watches.test";
+/// List recorded watch evaluations, newest first.
+pub const WATCHES_HITS: &str = "watches.hits";
+
 pub const MEMORY_LIST: &str = "memory.list";
 pub const MEMORY_SEARCH: &str = "memory.search";
 /// Search task history or return a one-hop episode chain.
@@ -183,6 +196,7 @@ pub fn push_method(kind: sbot_domain::EventKind) -> &'static str {
         ArtifactCreated => "artifact.created",
         ReceiptCreated | ReceiptUpdated => "receipt.updated",
         NotificationCreated | NotificationUpdated => "notification.updated",
+        WatchHit => "watch.triggered",
         WatchdogAlert => "watchdog.alert",
         _ => EVENT_PUSH,
     }
@@ -200,6 +214,7 @@ mod tests {
             "approval.requested"
         );
         assert_eq!(push_method(EventKind::TaskStateChanged), "task.updated");
+        assert_eq!(push_method(EventKind::WatchHit), "watch.triggered");
         assert_eq!(push_method(EventKind::WorkspaceCreated), EVENT_PUSH);
     }
 }

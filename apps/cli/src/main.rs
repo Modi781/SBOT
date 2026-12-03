@@ -20,10 +20,11 @@ use clap::Parser;
 use sbot_client::{ClientConfig, ClientError, SbotClient, new_idempotency_key};
 use sbot_domain::{
     Approval, ApprovalDecision, ApprovalDelegation, ApprovalId, ApprovalState, AutonomyLevel,
-    ContextPack, ContextPackId, ContextSource, ContextSourceKind, DelegationScope, FeedbackKind,
-    MemberRole, Memory, MemoryId, MemoryKind, MemoryState, MemoryTier, Notification,
+    ChannelKind, ContextPack, ContextPackId, ContextSource, ContextSourceKind, DelegationScope,
+    FeedbackKind, MemberRole, Memory, MemoryId, MemoryKind, MemoryState, MemoryTier, Notification,
     NotificationId, NotificationState, Receipt, RiskLevel, SubscriptionKind, SubscriptionState,
-    TaskId, TaskReport, TaskState, WorkspaceId, WorkspaceMember,
+    TaskId, TaskReport, TaskState, WatchAction, WatchCondition, WatchId, WorkspaceId,
+    WorkspaceMember,
 };
 use sbot_protocol::methods;
 use sbot_protocol::params::*;
@@ -33,7 +34,8 @@ use serde_json::{Value, json};
 use crate::cli::{
     AuditCommand, Cli, Command, ContextCommand, DelegationCommand, DeviceCommand,
     DiagnosticsCommand, EmailCommand, FeedbackCommand, InboxCommand, MemberCommand, MemoryCommand,
-    ReceiptCommand, SubscriptionCommand, TaskCommand, WatchdogCommand, WorkspaceCommand,
+    ReceiptCommand, SubscriptionCommand, TaskCommand, WatchCommand, WatchdogCommand,
+    WorkspaceCommand,
 };
 use crate::render::RenderedEvent;
 
@@ -220,6 +222,7 @@ async fn dispatch(ctx: Ctx, command: Command) -> anyhow::Result<()> {
         Command::Email { command } => cmd_email(&ctx, command).await,
         Command::Feedback { command } => cmd_feedback(&ctx, command).await,
         Command::Subscriptions { command } => cmd_subscriptions(&ctx, command).await,
+        Command::Watches { command } => cmd_watches(&ctx, command).await,
         Command::StopAll => cmd_stop_all(&ctx).await,
         Command::Approve {
             approval_id,
@@ -2511,6 +2514,228 @@ async fn set_subscription_state(
 fn parse_subscription_kind(value: &str) -> anyhow::Result<SubscriptionKind> {
     SubscriptionKind::from_wire(&value.trim().to_ascii_lowercase()).ok_or_else(|| {
         anyhow!("invalid subscription kind `{value}` (thread, pr, email_thread, group_topic)")
+    })
+}
+
+async fn cmd_watches(ctx: &Ctx, command: WatchCommand) -> anyhow::Result<()> {
+    match command {
+        WatchCommand::List { enabled, limit } => {
+            let result = ctx
+                .client
+                .list_watches(WatchListParams {
+                    workspace_id: ctx.workspace,
+                    enabled_only: enabled,
+                    limit,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            if result.watches.is_empty() {
+                println!("No watches.");
+                return Ok(());
+            }
+            let now = Utc::now();
+            println!(
+                "{:<28} {:<8} {:<10} {:>8} {:<10} NAME",
+                "ID", "STATE", "ACTION", "COOLDOWN", "CREATED"
+            );
+            for watch in result.watches {
+                println!(
+                    "{:<28} {:<8} {:<10} {:>7}s {:<10} {}",
+                    watch.id,
+                    if watch.enabled { "enabled" } else { "disabled" },
+                    watch.action.as_str(),
+                    watch.cooldown_secs,
+                    render::format_relative(watch.created_at, now),
+                    render::truncate(&watch.name, 48)
+                );
+            }
+            Ok(())
+        }
+        WatchCommand::Add {
+            name,
+            action,
+            channels,
+            actors,
+            keywords_all,
+            keywords_any,
+            cooldown,
+            disabled,
+            case_sensitive,
+        } => {
+            let action = parse_watch_action(&action)?;
+            let channel_kinds = channels
+                .iter()
+                .map(|kind| parse_channel_kind(kind))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let condition = WatchCondition {
+                channel_kinds,
+                actors,
+                keywords_all,
+                keywords_any,
+                case_insensitive: !case_sensitive,
+            };
+            let result = ctx
+                .client
+                .create_watch(WatchCreateParams {
+                    workspace_id: ctx.workspace,
+                    name,
+                    condition,
+                    action,
+                    cooldown_secs: cooldown,
+                    enabled: !disabled,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Created watch {} ({}; {})",
+                result.watch.id,
+                result.watch.action.as_str(),
+                if result.watch.enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                }
+            );
+            Ok(())
+        }
+        WatchCommand::Test {
+            watch_id,
+            text,
+            channel,
+            actor,
+        } => {
+            let watch_id = parse_watch_id(&watch_id)?;
+            let channel_kind = channel.as_deref().map(parse_channel_kind).transpose()?;
+            let result = ctx
+                .client
+                .test_watch(WatchTestParams {
+                    watch_id,
+                    text,
+                    channel_kind,
+                    actor,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "{}: {}",
+                if result.matched {
+                    "matched"
+                } else {
+                    "not matched"
+                },
+                result.reason
+            );
+            Ok(())
+        }
+        WatchCommand::Hits { watch, limit } => {
+            let watch_id = watch.as_deref().map(parse_watch_id).transpose()?;
+            let result = ctx
+                .client
+                .list_watch_hits(WatchHitsParams {
+                    workspace_id: ctx.workspace,
+                    watch_id,
+                    limit,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            if result.hits.is_empty() {
+                println!("No watch hits.");
+                return Ok(());
+            }
+            let now = Utc::now();
+            println!(
+                "{:<26} {:<28} {:<14} {:<10} {:<10} TASK",
+                "HIT", "WATCH", "OUTCOME", "ACTION", "WHEN"
+            );
+            for hit in result.hits {
+                println!(
+                    "{:<26} {:<28} {:<14} {:<10} {:<10} {}",
+                    hit.id,
+                    render::truncate(&hit.watch_id.to_string(), 28),
+                    hit.outcome.as_str(),
+                    hit.action.as_str(),
+                    render::format_relative(hit.matched_at, now),
+                    hit.task_id
+                        .map(|id| render::truncate(&id.to_string(), 26))
+                        .unwrap_or_else(|| "-".to_owned())
+                );
+            }
+            Ok(())
+        }
+        WatchCommand::Delete { watch_id } => {
+            let watch_id = parse_watch_id(&watch_id)?;
+            let result = ctx
+                .client
+                .delete_watch(WatchDeleteParams { watch_id })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!("Deleted watch {} ({})", result.watch.id, result.watch.name);
+            Ok(())
+        }
+        WatchCommand::Toggle { watch_id, state } => {
+            let watch_id = parse_watch_id(&watch_id)?;
+            let enabled = match state.trim().to_ascii_lowercase().as_str() {
+                "on" | "enable" | "enabled" => true,
+                "off" | "disable" | "disabled" => false,
+                _ => bail!("invalid watch state `{state}` (on or off)"),
+            };
+            let result = ctx
+                .client
+                .update_watch(WatchUpdateParams {
+                    watch_id,
+                    name: None,
+                    condition: None,
+                    action: None,
+                    cooldown_secs: None,
+                    enabled: Some(enabled),
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Watch {} is now {}",
+                result.watch.id,
+                if result.watch.enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                }
+            );
+            Ok(())
+        }
+    }
+}
+
+fn parse_watch_id(raw: &str) -> anyhow::Result<WatchId> {
+    raw.parse()
+        .map_err(|error| anyhow!("invalid watch id `{raw}`: {error}"))
+}
+
+fn parse_watch_action(value: &str) -> anyhow::Result<WatchAction> {
+    WatchAction::from_wire(&value.trim().to_ascii_lowercase())
+        .ok_or_else(|| anyhow!("invalid watch action `{value}` (notify, auto_task, ignore)"))
+}
+
+fn parse_channel_kind(value: &str) -> anyhow::Result<ChannelKind> {
+    ChannelKind::from_wire(&value.trim().to_ascii_lowercase()).ok_or_else(|| {
+        anyhow!("invalid channel kind `{value}` (cli, feishu, email, webhook, timer, web, github)")
     })
 }
 

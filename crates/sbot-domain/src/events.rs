@@ -121,6 +121,10 @@ event_kinds! {
     SubscriptionCreated => "subscription_created",
     SubscriptionUpdated => "subscription_updated",
     SubscriptionDeleted => "subscription_deleted",
+    WatchCreated => "watch_created",
+    WatchUpdated => "watch_updated",
+    WatchDeleted => "watch_deleted",
+    WatchHit => "watch_hit",
     WatchdogAlert => "watchdog_alert",
     AuditRecorded => "audit_recorded",
 }

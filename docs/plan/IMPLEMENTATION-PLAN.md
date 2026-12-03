@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.40 |
+| 版本 | v0.41 |
 | 日期 | 2026-12-04 |
-| 状态 | 实施中（本轮新增 53+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收/离线命令队列/性能门禁/混沌门禁/属性与覆盖率门禁/M2 健康中心/成本控制台/工作区导出与清除/运维控制台/反馈入口/上下文图谱/订阅管理；剩余见快照） |
+| 状态 | 实施中（本轮新增 54+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收/离线命令队列/性能门禁/混沌门禁/属性与覆盖率门禁/M2 健康中心/成本控制台/工作区导出与清除/运维控制台/反馈入口/上下文图谱/订阅管理/Watch 规则；剩余见快照） |
 | 基线 | [PRD v0.7](../product/PRD.md) · [技术架构 v0.6](../tech/ARCHITECTURE.md) · [记忆 v0.7](../tech/MEMORY.md) · [UI 架构 v0.2](../tech/UI-ARCHITECTURE.md) · [路线图 v0.6](ROADMAP.md) · [模型 Provider 规划 v0.1](../product/MODEL-PROVIDERS.md) · `design/preview` 44 张原型板 |
 | 用法 | 按依赖顺序推进；`[ ]` 即工作项，完成后勾选；不含时间估算，以验收门槛而非日期驱动 |
 
@@ -54,7 +54,8 @@
 - M2 运维 UI：`883e15c` `#/ops` 汇总屏（健康/成本预算/Provider/Watchdog 告警诊断/导出与诊断快捷入口），分区独立错误/重试，链接既有 Health/Settings/Watchdog 而非重复实现；Settings 增加 Audit 导出卡与 `?focus=` 锚点滚动（ADR-0047）。
 - M2 反馈：`f84baaa` 迁移 0010 `feedback`（kind up/down/correction/remember/forget，state new/linked/processed/dismissed，task/run 关联，FeedbackRecorded/Updated 事件）、store/RPC/CLI/Web 任务反馈卡与本地处理；审计仅记 feedback id/kind/task id，不含 comment；L2 候选生成/L3 回归评测留待后续（ADR-0048）。
 - M2 上下文图谱：`2058aab` 任务屏“Context graph”弹窗——`memory.episodes` depth 2，按深度分组节点、稳定 ID、边关系表、artifact/memory/approval 来源追溯、任务节点跳转与 truncated/空态；纯 `groupGraphNodes/graphEdges` 校验/去重/排序并有 node 测试；无图库依赖（ADR-0049）。
-- M2 订阅：本提交新增迁移 0011 通用 `subscriptions`（thread/pr/email_thread/group_topic，active/muted/archived，唯一 workspace+kind+target），原内部 thread→task 表安全重命名为 `thread_task_subscriptions`；入站 trigger 最佳努力更新 `last_activity_at`；`subscriptions.create/list/update/delete` 返回计算出的 `direct_pass`/`task_id`；CLI 与 `#/subscriptions` 控制台支持筛选/创建/静音/归档/删除；无外部轮询（ADR-0050）。
+- M2 订阅：`54b956d` 迁移 0011 通用 `subscriptions`（thread/pr/email_thread/group_topic，active/muted/archived，唯一 workspace+kind+target），原内部 thread→task 表安全重命名为 `thread_task_subscriptions`；入站 trigger 最佳努力更新 `last_activity_at`；`subscriptions.create/list/update/delete` 返回计算出的 `direct_pass`/`task_id`；CLI 与 `#/subscriptions` 控制台支持筛选/创建/静音/归档/删除；无外部轮询（ADR-0050）。
+- M2 Watch 规则：本提交新增迁移 0012 `watches`/`watch_hits`（多 channel/actor/keyword 条件、notify|auto_task|ignore、cooldown、hit 回放）；引擎在 slow path 以 AutoTask>Ignore>Notify 优先级执行，decisive watch 绕过 router/thread-direct，Notify 追加且上限 3，冷却命中记 suppressed；RPC/CLI create/list/update/delete/test/hits；F2 自然语言/F3 UI/F4 抑制策略未实现（ADR-0051）。
 - 运维：`03b33a8` 安装/服务/签名模板 + 安全 CI。
 
 **已落地（已勾选）**
@@ -494,7 +495,7 @@ S0 决策冻结
 
 ### 4.6 M2-F 触发规则与监控中心
 
-- [ ] **M2-F1 规则引擎与迁移**：新增 `watches`；多 Source 条件组合、频率、静默、自动处理；可测试、可回放。
+- [x] **M2-F1 规则引擎与迁移**：新增 `watches`；多 Source 条件组合、频率、静默、自动处理；可测试、可回放。实现：迁移 0012 `watches`/`watch_hits`；`WatchCondition` 支持 channel_kinds/actors/keywords_all/keywords_any（AND across 字段，空=任意，默认忽略大小写）与校验；`WatchAction notify|auto_task|ignore`、`cooldown_secs`、`WatchOutcome notified/task_created/ignored/suppressed`；store CRUD/键值校验/冷却查询/命中记录与列表/级联；引擎 slow path 优先 AutoTask>Ignore>Notify，decisive watch 插入 trigger 后绕过 thread-direct/router，Notify 追加且每 trigger 上限 3，冷却命中记 suppressed 并可回放；RPC `watches.create/list/update/delete/test/hits`（变更本地+controller、读 task.read）与审计；CLI `watches list/add/test/hits/delete/toggle`；F2 自然语言、F3 监控中心 UI、F4 误报抑制未实现，见 [ADR-0051](../adr/0051-watches.md)。
 - [ ] **M2-F2 自然语言 Watch**：群关键词、VIP 邮件、URL 变化、文件落地、CI 失败、价格、日程冲突；1 分钟内生效。
 - [ ] **M2-F3 监控中心 UI**：原型 10；Watch 列表、条件、动作、命中历史、静默/通知/自动处理。
 - [ ] **M2-F4 误报抑制**：阈值、去重、冷却期、反馈；命中审计。
@@ -763,3 +764,4 @@ S0 决策冻结
 | v0.38 | 2026-12-04 | M2 反馈入口：迁移 0010 `feedback`、FeedbackKind/State/Id、create/list/update RPC/CLI/Web 任务反馈卡、审计不含 comment（ADR-0048）；全量 workspace 64 个 test result 绿、Web logic 62 测试；勾选项 95、未勾选 229，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-L2/L3 及其余 M2/M3 |
 | v0.39 | 2026-12-04 | M2 上下文图谱：任务屏 depth-2 节点/边可视化、稳定 ID、来源追溯、任务跳转、truncated/空态与输入校验（ADR-0049）；全量 workspace 64 个 test result 绿、Web logic 68 测试；勾选项 96、未勾选 228，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-F/G/H 等其余 M2/M3 |
 | v0.40 | 2026-12-04 | M2 订阅管理：迁移 0011 通用 subscriptions（内部绑定表安全重命名保留）、活动追踪、direct-pass 状态、RPC/CLI/`#/subscriptions` 控制台、无外部轮询（ADR-0050）；全量 workspace 64 个 test result 绿、Web logic 71 测试；勾选项 97、未勾选 227，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-F/G/H/K 等其余 M2/M3 |
+| v0.41 | 2026-12-04 | M2 Watch 规则：迁移 0012 watches/watch_hits、多条件匹配、notify/auto_task/ignore、冷却与 suppressed 命中、slow-path 引擎执行、RPC/CLI test/hits（ADR-0051）；全量 workspace 65 个 test result 绿；勾选项 98、未勾选 226，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-F2/F3/F4、M2-G/H/K 等其余 M2/M3 |

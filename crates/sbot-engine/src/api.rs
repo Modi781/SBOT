@@ -13,7 +13,8 @@ use tokio::sync::broadcast;
 
 use sbot_domain::{
     Approval, ApprovalDecision, ApprovalId, Artifact, AutonomyLevel, ChannelKind, ContextPackId,
-    EventEnvelope, Receipt, RiskLevel, Run, Task, TaskId, ThreadId, WorkspaceId,
+    EventEnvelope, Receipt, RiskLevel, Run, Task, TaskId, ThreadId, WatchAction, WatchId,
+    WatchOutcome, WorkspaceId,
 };
 
 use crate::latency::LatencySnapshot;
@@ -337,6 +338,20 @@ pub struct InboundOutcome {
     #[serde(default)]
     pub task_id: Option<TaskId>,
     pub disposition: String,
+}
+
+/// One watch evaluation performed for an accepted trigger.
+///
+/// Returned by the engine for logging and tests. The durable copy lives in
+/// `watch_hits`; this is a compact projection of the same decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchEvaluation {
+    pub watch_id: WatchId,
+    pub name: String,
+    pub action: WatchAction,
+    pub outcome: WatchOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<TaskId>,
 }
 
 #[derive(Debug, Error)]

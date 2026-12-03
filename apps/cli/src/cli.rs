@@ -95,6 +95,12 @@ pub enum Command {
         command: SubscriptionCommand,
     },
 
+    /// Deterministic watch rules over inbound triggers.
+    Watches {
+        #[command(subcommand)]
+        command: WatchCommand,
+    },
+
     /// Stop every non-terminal task in the workspace.
     StopAll,
 
@@ -575,6 +581,71 @@ pub enum SubscriptionCommand {
     Archive { subscription_id: String },
     /// Permanently remove a subscription.
     Delete { subscription_id: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WatchCommand {
+    /// List watch rules, oldest first.
+    List {
+        /// Only enabled rules.
+        #[arg(long)]
+        enabled: bool,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Create a deterministic watch rule.
+    Add {
+        /// Human-readable rule name.
+        #[arg(long)]
+        name: String,
+        /// Action: notify (default), auto_task or ignore.
+        #[arg(long, default_value = "notify")]
+        action: String,
+        /// Channel kind to watch; repeatable. Omit for any channel.
+        #[arg(long = "channel")]
+        channels: Vec<String>,
+        /// Actor to watch; repeatable. Omit for any actor.
+        #[arg(long = "actor")]
+        actors: Vec<String>,
+        /// Required keyword (substring); repeatable. Every term must appear.
+        #[arg(long = "all")]
+        keywords_all: Vec<String>,
+        /// Optional keyword (substring); repeatable. At least one must appear.
+        #[arg(long = "any")]
+        keywords_any: Vec<String>,
+        /// Quiet window after a hit, in seconds.
+        #[arg(long, default_value_t = 0)]
+        cooldown: u64,
+        /// Create the rule disabled; enable later with `watches toggle`.
+        #[arg(long)]
+        disabled: bool,
+        /// Match keywords case-sensitively (default is case-insensitive).
+        #[arg(long)]
+        case_sensitive: bool,
+    },
+    /// Evaluate a watch against text without creating hits or notifications.
+    Test {
+        watch_id: String,
+        text: String,
+        /// Channel kind to test; omit to skip the channel filter.
+        #[arg(long)]
+        channel: Option<String>,
+        /// Actor to test; omit when the rule has no actor filter.
+        #[arg(long)]
+        actor: Option<String>,
+    },
+    /// List recorded watch evaluations, newest first.
+    Hits {
+        /// Restrict to one watch.
+        #[arg(long)]
+        watch: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Permanently remove a watch rule and its hit log.
+    Delete { watch_id: String },
+    /// Enable or disable a watch rule (`on` or `off`).
+    Toggle { watch_id: String, state: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1654,5 +1725,142 @@ mod tests {
         }
 
         assert!(Cli::try_parse_from(["sbot", "subscriptions", "add", "thread"]).is_err());
+    }
+
+    #[test]
+    fn watch_commands_parse() {
+        let cli = Cli::try_parse_from([
+            "sbot",
+            "watches",
+            "add",
+            "--name",
+            "Deploy failures",
+            "--action",
+            "auto_task",
+            "--channel",
+            "cli",
+            "--channel",
+            "webhook",
+            "--actor",
+            "alice",
+            "--all",
+            "deploy",
+            "--any",
+            "failed",
+            "--any",
+            "error",
+            "--cooldown",
+            "60",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Watches {
+                command:
+                    WatchCommand::Add {
+                        name,
+                        action,
+                        channels,
+                        actors,
+                        keywords_all,
+                        keywords_any,
+                        cooldown,
+                        disabled,
+                        case_sensitive,
+                    },
+            } => {
+                assert_eq!(name, "Deploy failures");
+                assert_eq!(action, "auto_task");
+                assert_eq!(channels, vec!["cli", "webhook"]);
+                assert_eq!(actors, vec!["alice"]);
+                assert_eq!(keywords_all, vec!["deploy"]);
+                assert_eq!(keywords_any, vec!["failed", "error"]);
+                assert_eq!(cooldown, 60);
+                assert!(!disabled);
+                assert!(!case_sensitive);
+            }
+            _ => panic!("expected watches add"),
+        }
+
+        let cli =
+            Cli::try_parse_from(["sbot", "watches", "list", "--enabled", "--limit", "5"]).unwrap();
+        match cli.command {
+            Command::Watches {
+                command: WatchCommand::List { enabled, limit },
+            } => {
+                assert!(enabled);
+                assert_eq!(limit, 5);
+            }
+            _ => panic!("expected watches list"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "sbot",
+            "watches",
+            "test",
+            "wh_01J8Z9V6R6A0M2N4P6Q8S0T2V0",
+            "deploy failed",
+            "--channel",
+            "cli",
+            "--actor",
+            "alice",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Watches {
+                command:
+                    WatchCommand::Test {
+                        watch_id,
+                        text,
+                        channel,
+                        actor,
+                    },
+            } => {
+                assert_eq!(watch_id, "wh_01J8Z9V6R6A0M2N4P6Q8S0T2V0");
+                assert_eq!(text, "deploy failed");
+                assert_eq!(channel.as_deref(), Some("cli"));
+                assert_eq!(actor.as_deref(), Some("alice"));
+            }
+            _ => panic!("expected watches test"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "sbot",
+            "watches",
+            "hits",
+            "--watch",
+            "wh_01J8Z9V6R6A0M2N4P6Q8S0T2V0",
+            "--limit",
+            "10",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Watches {
+                command: WatchCommand::Hits { watch, limit },
+            } => {
+                assert_eq!(watch.as_deref(), Some("wh_01J8Z9V6R6A0M2N4P6Q8S0T2V0"));
+                assert_eq!(limit, 10);
+            }
+            _ => panic!("expected watches hits"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "sbot",
+            "watches",
+            "toggle",
+            "wh_01J8Z9V6R6A0M2N4P6Q8S0T2V0",
+            "off",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Watches {
+                command: WatchCommand::Toggle { watch_id, state },
+            } => {
+                assert_eq!(watch_id, "wh_01J8Z9V6R6A0M2N4P6Q8S0T2V0");
+                assert_eq!(state, "off");
+            }
+            _ => panic!("expected watches toggle"),
+        }
+
+        assert!(Cli::try_parse_from(["sbot", "watches", "add", "--action", "notify"]).is_err());
     }
 }

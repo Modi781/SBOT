@@ -11,7 +11,8 @@ use sbot_domain::{
     MemoryTier, Notification, NotificationCategory, NotificationState, OutboxEntry, OutboxState,
     Receipt, RiskLevel, Run, RunState, Sensitivity, Subscription, SubscriptionId, SubscriptionKind,
     SubscriptionState, Task, TaskReport, TaskState, Thread, Trigger, TriggerContent,
-    TriggerDisposition, UndoState, Workspace, WorkspaceId, WorkspaceMember,
+    TriggerDisposition, UndoState, Watch, WatchAction, WatchCondition, WatchHit, WatchHitId,
+    WatchId, WatchOutcome, Workspace, WorkspaceId, WorkspaceMember,
 };
 use serde_json::json;
 
@@ -245,6 +246,9 @@ async fn open_applies_migration_and_persists() {
             "context_packs",
             "memory_versions",
             "feedback",
+            "subscriptions",
+            "watches",
+            "watch_hits",
             "events",
             "audit_log",
             "audit_anchors",
@@ -384,7 +388,7 @@ async fn migration_0010_adds_feedback_table_to_existing_db() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 11);
+    assert_eq!(version, 12);
     drop(store);
 }
 
@@ -452,7 +456,75 @@ async fn migration_0011_renames_internal_bindings_and_adds_user_subscriptions() 
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 11);
+    assert_eq!(version, 12);
+    drop(store);
+}
+
+#[tokio::test]
+async fn migration_0012_adds_watch_tables_to_existing_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy-watches.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (
+                 version    INTEGER PRIMARY KEY,
+                 applied_at INTEGER NOT NULL
+             );",
+        )
+        .unwrap();
+        for (version, sql) in [
+            (1_i64, crate::MIGRATION_0001),
+            (2, crate::MIGRATION_0002),
+            (3, crate::MIGRATION_0003),
+            (4, crate::MIGRATION_0004),
+            (5, crate::MIGRATION_0005),
+            (6, crate::MIGRATION_0006),
+            (7, crate::MIGRATION_0007),
+            (8, crate::MIGRATION_0008),
+            (9, crate::MIGRATION_0009),
+            (10, crate::MIGRATION_0010),
+            (11, crate::MIGRATION_0011),
+        ] {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, 0)",
+                [version],
+            )
+            .unwrap();
+        }
+    }
+
+    // Reopening applies migration 12 and creates the watch projections.
+    let store = Store::open(&path).unwrap();
+    let conn = Connection::open(&path).unwrap();
+    for table in ["watches", "watch_hits"] {
+        let found: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = ?1",
+                [table],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(found, 1, "migration 0012 must create {table}");
+    }
+    let columns: Vec<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(watch_hits)").unwrap();
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1)).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    for expected in ["watch_id", "trigger_id", "outcome", "payload_json"] {
+        assert!(
+            columns.iter().any(|name| name == expected),
+            "missing column {expected}: {columns:?}"
+        );
+    }
+    let version: i64 = conn
+        .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(version, 12);
     drop(store);
 }
 
@@ -4461,5 +4533,327 @@ async fn subscription_thread_delete_detaches_and_workspace_purge_cascades() {
             .await
             .unwrap()
             .is_none()
+    );
+}
+
+fn watch_fixture(
+    workspace_id: WorkspaceId,
+    name: &str,
+    action: WatchAction,
+    cooldown_secs: u64,
+) -> Watch {
+    Watch {
+        id: WatchId::new(),
+        workspace_id,
+        name: name.to_owned(),
+        enabled: true,
+        condition: WatchCondition {
+            channel_kinds: vec![ChannelKind::Cli],
+            actors: vec!["alice".to_owned()],
+            keywords_all: vec!["deploy".to_owned()],
+            keywords_any: vec!["failed".to_owned(), "error".to_owned()],
+            case_insensitive: true,
+        },
+        action,
+        cooldown_secs,
+        created_by: "operator".to_owned(),
+        created_at: now_ms(),
+        updated_at: now_ms(),
+    }
+}
+
+fn trigger_fixture(
+    workspace: &Workspace,
+    channel: &Channel,
+    thread: &Thread,
+    external_id: &str,
+    actor: &str,
+    text: &str,
+) -> Trigger {
+    Trigger {
+        id: sbot_domain::TriggerId::new(),
+        workspace_id: workspace.id,
+        channel_id: channel.id,
+        thread_id: thread.id,
+        external_id: Some(external_id.to_owned()),
+        actor: Some(actor.to_owned()),
+        content: TriggerContent::text(text),
+        disposition: TriggerDisposition::Accepted,
+        received_at: now_ms(),
+    }
+}
+
+fn watch_hit_fixture(
+    watch: &Watch,
+    trigger: &Trigger,
+    outcome: WatchOutcome,
+    matched_at: chrono::DateTime<chrono::Utc>,
+) -> WatchHit {
+    WatchHit {
+        id: WatchHitId::new(),
+        watch_id: watch.id,
+        workspace_id: watch.workspace_id,
+        trigger_id: trigger.id,
+        matched_at,
+        action: watch.action,
+        outcome,
+        task_id: None,
+        payload: json!({"channel": "cli", "actor": "alice"}),
+    }
+}
+
+#[tokio::test]
+async fn watch_create_list_update_delete_and_events() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, _thread) = seed(&store).await;
+
+    let mut fixture = watch_fixture(workspace.id, "  Deploy failures  ", WatchAction::Notify, 30);
+    fixture.condition.actors = vec![" alice ".to_owned(), "alice".to_owned()];
+    let created = store.create_watch(fixture.clone()).await.unwrap();
+    assert_eq!(created.name, "Deploy failures");
+    assert_eq!(created.condition.actors, vec!["alice".to_owned()]);
+    assert!(created.enabled);
+    assert_eq!(created.created_by, "operator");
+
+    let listed = store.list_watches(workspace.id, true, 10).await.unwrap();
+    assert_eq!(listed, vec![created.clone()]);
+    assert_eq!(
+        store.get_watch(created.id).await.unwrap(),
+        Some(created.clone())
+    );
+
+    let mut updated = created.clone();
+    updated.name = "Deploy failures v2".to_owned();
+    updated.action = WatchAction::AutoTask;
+    updated.cooldown_secs = 300;
+    updated.enabled = false;
+    updated.condition.keywords_all = vec!["deploy".to_owned(), "prod".to_owned()];
+    updated.updated_at = now_ms() + Duration::seconds(1);
+    let updated = store.update_watch(updated).await.unwrap();
+    assert_eq!(updated.name, "Deploy failures v2");
+    assert_eq!(updated.action, WatchAction::AutoTask);
+    assert!(!updated.enabled);
+    assert_eq!(updated.created_at, created.created_at);
+    assert_eq!(updated.created_by, created.created_by);
+    assert!(updated.updated_at > created.updated_at);
+    assert!(
+        store
+            .list_watches(workspace.id, true, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store.list_watches(workspace.id, false, 10).await.unwrap(),
+        vec![updated.clone()]
+    );
+
+    let removed = store.delete_watch(created.id).await.unwrap();
+    assert_eq!(removed, updated);
+    assert!(store.get_watch(created.id).await.unwrap().is_none());
+
+    let kinds: Vec<EventKind> = store
+        .events_since(workspace.id, 0, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|event| event.kind)
+        .filter(|kind| {
+            matches!(
+                kind,
+                EventKind::WatchCreated | EventKind::WatchUpdated | EventKind::WatchDeleted
+            )
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            EventKind::WatchCreated,
+            EventKind::WatchUpdated,
+            EventKind::WatchDeleted
+        ]
+    );
+}
+
+#[tokio::test]
+async fn watch_validation_and_workspace_isolation() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, _thread) = seed(&store).await;
+    let other = store
+        .create_workspace(crate::tests::workspace())
+        .await
+        .unwrap();
+
+    let mut invalid = watch_fixture(workspace.id, "bad", WatchAction::Notify, 0);
+    invalid.condition.keywords_all = vec!["  ".to_owned()];
+    assert!(matches!(
+        store.create_watch(invalid).await.unwrap_err(),
+        StoreError::Validation(_)
+    ));
+    let mut invalid = watch_fixture(workspace.id, "  ", WatchAction::Notify, 0);
+    invalid.name = "  ".to_owned();
+    assert!(matches!(
+        store.create_watch(invalid).await.unwrap_err(),
+        StoreError::Validation(_)
+    ));
+    let mut missing_workspace = watch_fixture(WorkspaceId::new(), "orphan", WatchAction::Notify, 0);
+    missing_workspace.workspace_id = WorkspaceId::new();
+    assert!(matches!(
+        store.create_watch(missing_workspace).await.unwrap_err(),
+        StoreError::NotFound {
+            kind: "workspace",
+            ..
+        }
+    ));
+
+    let watch = store
+        .create_watch(watch_fixture(
+            workspace.id,
+            "workspace scoped",
+            WatchAction::Notify,
+            0,
+        ))
+        .await
+        .unwrap();
+    assert!(
+        store
+            .list_watches(other.id, false, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Moving a watch across workspaces is rejected; the row stays put.
+    let mut moved = watch.clone();
+    moved.workspace_id = other.id;
+    assert!(matches!(
+        store.update_watch(moved).await.unwrap_err(),
+        StoreError::Conflict(_)
+    ));
+    assert_eq!(
+        store
+            .get_watch(watch.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .workspace_id,
+        workspace.id
+    );
+}
+
+#[tokio::test]
+async fn watch_hits_track_cooldown_order_and_cascade() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, channel, thread) = seed(&store).await;
+    let watch = store
+        .create_watch(watch_fixture(
+            workspace.id,
+            "hit ordering",
+            WatchAction::Notify,
+            60,
+        ))
+        .await
+        .unwrap();
+    let first_trigger = trigger_fixture(
+        &workspace,
+        &channel,
+        &thread,
+        "msg-1",
+        "alice",
+        "deploy failed",
+    );
+    let second_trigger = trigger_fixture(
+        &workspace,
+        &channel,
+        &thread,
+        "msg-2",
+        "alice",
+        "deploy error",
+    );
+    store.insert_trigger(first_trigger.clone()).await.unwrap();
+    store.insert_trigger(second_trigger.clone()).await.unwrap();
+
+    assert!(store.last_watch_hit_at(watch.id).await.unwrap().is_none());
+    let base = now_ms();
+    let first = store
+        .record_watch_hit(watch_hit_fixture(
+            &watch,
+            &first_trigger,
+            WatchOutcome::Notified,
+            base,
+        ))
+        .await
+        .unwrap();
+    let second = store
+        .record_watch_hit(watch_hit_fixture(
+            &watch,
+            &second_trigger,
+            WatchOutcome::Suppressed,
+            base + Duration::seconds(5),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.last_watch_hit_at(watch.id).await.unwrap(),
+        Some(base + Duration::seconds(5))
+    );
+
+    let hits = store
+        .list_watch_hits(workspace.id, Some(watch.id), 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        hits.iter().map(|hit| hit.id).collect::<Vec<_>>(),
+        vec![second.id, first.id],
+        "hits are newest first"
+    );
+    assert_eq!(hits[0].outcome, WatchOutcome::Suppressed);
+    assert_eq!(hits[1].payload["actor"], "alice");
+
+    // Missing triggers and cross-workspace watches are rejected.
+    let mut missing_trigger =
+        watch_hit_fixture(&watch, &first_trigger, WatchOutcome::Ignored, now_ms());
+    missing_trigger.trigger_id = sbot_domain::TriggerId::new();
+    assert!(matches!(
+        store.record_watch_hit(missing_trigger).await.unwrap_err(),
+        StoreError::NotFound {
+            kind: "trigger",
+            ..
+        }
+    ));
+    let other = store
+        .create_workspace(crate::tests::workspace())
+        .await
+        .unwrap();
+    let mut cross_workspace =
+        watch_hit_fixture(&watch, &first_trigger, WatchOutcome::Notified, now_ms());
+    cross_workspace.workspace_id = other.id;
+    assert!(matches!(
+        store.record_watch_hit(cross_workspace).await.unwrap_err(),
+        StoreError::Conflict(_)
+    ));
+    assert!(
+        store
+            .list_watch_hits(other.id, None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Deleting the watch cascades its hits but leaves the trigger and event log.
+    store.delete_watch(watch.id).await.unwrap();
+    assert!(
+        store
+            .list_watch_hits(workspace.id, None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .find_trigger(first_trigger.id)
+            .await
+            .unwrap()
+            .is_some()
     );
 }

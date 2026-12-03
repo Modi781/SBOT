@@ -105,6 +105,8 @@ id_type!(EmailDraftId, "emd_");
 id_type!(FeedbackId, "fb_");
 id_type!(SubscriptionId, "sub_");
 id_type!(SessionId, "ses_");
+id_type!(WatchId, "wh_");
+id_type!(WatchHitId, "whh_");
 id_type!(EventId, "");
 
 #[cfg(test)]

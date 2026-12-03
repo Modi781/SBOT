@@ -9,7 +9,8 @@ use sbot_domain::{
     ContextPack, ContextPackId, ContextSource, DelegationId, DelegationScope, EventEnvelope,
     Feedback, FeedbackId, FeedbackKind, FeedbackState, MemberRole, Memory, Notification, Receipt,
     RiskLevel, Run, RunState, Subscription, SubscriptionId, SubscriptionKind, SubscriptionState,
-    Task, TaskId, TaskState, Thread, ThreadId, Trigger, Workspace, WorkspaceId, WorkspaceMember,
+    Task, TaskId, TaskState, Thread, ThreadId, Trigger, Watch, WatchAction, WatchCondition,
+    WatchId, Workspace, WorkspaceId, WorkspaceMember,
 };
 
 fn default_limit() -> usize {
@@ -755,6 +756,94 @@ pub struct SubscriptionView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubscriptionListResult {
     pub subscriptions: Vec<SubscriptionView>,
+}
+
+/// Create one watch rule. The server fills creator and timestamps.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchCreateParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    pub name: String,
+    pub condition: WatchCondition,
+    pub action: WatchAction,
+    #[serde(default)]
+    pub cooldown_secs: u64,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchListParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    #[serde(default)]
+    pub enabled_only: bool,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+/// Replace selected watch fields. Absent fields keep their current value.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchUpdateParams {
+    pub watch_id: WatchId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<WatchCondition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<WatchAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchDeleteParams {
+    pub watch_id: WatchId,
+}
+
+/// Evaluate one watch against synthetic text without any side effects.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchTestParams {
+    pub watch_id: WatchId,
+    pub text: String,
+    /// Omit to skip the channel filter (keyword/actor-only test).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_kind: Option<ChannelKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchTestResult {
+    pub matched: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchHitsParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_id: Option<WatchId>,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchResult {
+    pub watch: Watch,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchListResult {
+    pub watches: Vec<Watch>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchHitsResult {
+    pub hits: Vec<sbot_domain::WatchHit>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2709,5 +2798,95 @@ mod tests {
         assert!(encoded["subscriptions"][0].get("task_id").is_none());
         let decoded: SubscriptionListResult = serde_json::from_value(encoded).unwrap();
         assert!(!decoded.subscriptions[0].direct_pass);
+    }
+
+    #[test]
+    fn watch_params_and_results_round_trip() {
+        let create: WatchCreateParams = serde_json::from_str(
+            r#"{
+                "name": "Deploy failures",
+                "condition": {
+                    "channel_kinds": ["cli", "webhook"],
+                    "actors": ["alice"],
+                    "keywords_all": ["deploy"],
+                    "keywords_any": ["failed", "error"]
+                },
+                "action": "auto_task",
+                "cooldown_secs": 120
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(create.name, "Deploy failures");
+        assert_eq!(create.action, WatchAction::AutoTask);
+        assert!(create.enabled);
+        assert!(create.condition.case_insensitive);
+        assert_eq!(create.cooldown_secs, 120);
+
+        let minimal: WatchCreateParams =
+            serde_json::from_str(r#"{"name": "everything", "condition": {}, "action": "notify"}"#)
+                .unwrap();
+        assert_eq!(minimal.cooldown_secs, 0);
+        assert!(minimal.enabled);
+
+        let update: WatchUpdateParams = serde_json::from_str(
+            r#"{"watch_id": "wh_01J8Z9V6R6A0M2N4P6Q8S0T2V0", "enabled": false}"#,
+        )
+        .unwrap();
+        assert_eq!(update.enabled, Some(false));
+        assert!(update.name.is_none());
+        assert!(update.condition.is_none());
+
+        let list: WatchListParams = serde_json::from_str(r#"{"enabled_only": true}"#).unwrap();
+        assert!(list.enabled_only);
+        assert_eq!(list.limit, 100);
+
+        let test: WatchTestParams = serde_json::from_str(
+            r#"{"watch_id": "wh_01J8Z9V6R6A0M2N4P6Q8S0T2V0", "text": "deploy failed", "channel_kind": "cli"}"#,
+        )
+        .unwrap();
+        assert_eq!(test.channel_kind, Some(ChannelKind::Cli));
+        assert!(test.actor.is_none());
+        let result = WatchTestResult {
+            matched: true,
+            reason: "condition matched".to_owned(),
+        };
+        let decoded: WatchTestResult =
+            serde_json::from_value(serde_json::to_value(&result).unwrap()).unwrap();
+        assert_eq!(decoded, result);
+
+        let hits: WatchHitsParams =
+            serde_json::from_str(r#"{"watch_id": "wh_01J8Z9V6R6A0M2N4P6Q8S0T2V0", "limit": 5}"#)
+                .unwrap();
+        assert!(hits.watch_id.is_some());
+        assert_eq!(hits.limit, 5);
+
+        let now = Utc::now();
+        let watch = Watch {
+            id: WatchId::new(),
+            workspace_id: WorkspaceId::new(),
+            name: "Deploy failures".to_owned(),
+            enabled: true,
+            condition: create.condition.clone(),
+            action: create.action,
+            cooldown_secs: create.cooldown_secs,
+            created_by: "alice".to_owned(),
+            created_at: now,
+            updated_at: now,
+        };
+        let result = WatchResult {
+            watch: watch.clone(),
+        };
+        let encoded = serde_json::to_value(&result).unwrap();
+        assert_eq!(encoded["watch"]["action"], "auto_task");
+        assert_eq!(encoded["watch"]["condition"]["keywords_all"][0], "deploy");
+        let decoded: WatchResult = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.watch, watch);
+
+        let list = WatchListResult {
+            watches: vec![watch],
+        };
+        let decoded: WatchListResult =
+            serde_json::from_value(serde_json::to_value(&list).unwrap()).unwrap();
+        assert_eq!(decoded.watches.len(), 1);
     }
 }

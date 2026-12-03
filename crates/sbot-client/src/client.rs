@@ -372,6 +372,54 @@ impl SbotClient {
         self.call(methods::SUBSCRIPTIONS_DELETE, &params).await
     }
 
+    /// `watches.create` (local-only). Creates a deterministic watch rule.
+    pub async fn create_watch(
+        &self,
+        params: WatchCreateParams,
+    ) -> Result<WatchResult, ClientError> {
+        self.call(methods::WATCHES_CREATE, &params).await
+    }
+
+    /// `watches.list`. Oldest first; enabled-only filters disabled rules.
+    pub async fn list_watches(
+        &self,
+        params: WatchListParams,
+    ) -> Result<WatchListResult, ClientError> {
+        self.call(methods::WATCHES_LIST, &params).await
+    }
+
+    /// `watches.update` (local-only). Replaces only the supplied fields.
+    pub async fn update_watch(
+        &self,
+        params: WatchUpdateParams,
+    ) -> Result<WatchResult, ClientError> {
+        self.call(methods::WATCHES_UPDATE, &params).await
+    }
+
+    /// `watches.delete` (local-only). Removes a watch and its hit log.
+    pub async fn delete_watch(
+        &self,
+        params: WatchDeleteParams,
+    ) -> Result<WatchResult, ClientError> {
+        self.call(methods::WATCHES_DELETE, &params).await
+    }
+
+    /// `watches.test`. Evaluates a watch against synthetic text only.
+    pub async fn test_watch(
+        &self,
+        params: WatchTestParams,
+    ) -> Result<WatchTestResult, ClientError> {
+        self.call(methods::WATCHES_TEST, &params).await
+    }
+
+    /// `watches.hits`. Newest evaluation first, optionally for one watch.
+    pub async fn list_watch_hits(
+        &self,
+        params: WatchHitsParams,
+    ) -> Result<WatchHitsResult, ClientError> {
+        self.call(methods::WATCHES_HITS, &params).await
+    }
+
     /// `device.register`.
     pub async fn register_device(
         &self,

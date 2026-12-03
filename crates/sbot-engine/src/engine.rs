@@ -25,7 +25,8 @@ use sbot_domain::{
     EventKind, Mandate, MemoryState, Notification, NotificationCategory, NotificationId,
     NotificationState, Receipt, ReceiptAction, ReceiptId, RiskLevel, Run, RunId, RunState, Task,
     TaskId, TaskReport, TaskState, Thread, ThreadId, Trigger, TriggerContent, TriggerDisposition,
-    TriggerId, UndoState, WorkspaceId, now, validate_text,
+    TriggerId, UndoState, Watch, WatchAction, WatchHit, WatchHitId, WatchOutcome, WorkspaceId, now,
+    validate_text,
 };
 use sbot_memory::MemoryPort;
 use sbot_model::{
@@ -42,7 +43,7 @@ use sbot_watchdog::{RunObservation, Watchdog, WatchdogAction, WatchdogConfig};
 use crate::api::{
     ApprovalOutcome, CreateTaskRequest, CreatedTask, EngineApi, EngineError, EngineMetricsSnapshot,
     InboundEvent, InboundOutcome, ModelProbe, ModelRoleView, SecondCode, SourceTrust,
-    StopAllFailure, TaskDetail, TaskStopAllOutcome, UndoOutcome, WatchdogSnapshot,
+    StopAllFailure, TaskDetail, TaskStopAllOutcome, UndoOutcome, WatchEvaluation, WatchdogSnapshot,
     default_trust_for_source,
 };
 use crate::attention::{AttentionConfig, AttentionGate, DeliveryDecision, InterruptionRequest};
@@ -74,6 +75,10 @@ const RECENT_INPUT_CHARS: usize = 500;
 const ROUTER_TIMEOUT: Duration = Duration::from_secs(4);
 /// Router-proposed titles are clamped to this many characters.
 const ROUTER_TITLE_CHARS: usize = 80;
+/// At most this many watch notifications are created per inbound trigger.
+const WATCH_NOTIFY_CAP: usize = 3;
+/// Watch evaluation reads at most this many enabled rules per workspace.
+const WATCH_EVAL_LIMIT: usize = 500;
 /// Fallback titles keep parity with the former fast-path title width.
 const FALLBACK_TITLE_CHARS: usize = 60;
 /// Reason recorded on runs/tasks cancelled by startup recovery.
@@ -157,6 +162,14 @@ pub struct EngineDeps {
     pub tools: Arc<ToolRegistry>,
     pub policy: Arc<PolicyEngine>,
     pub memory: Arc<dyn MemoryPort>,
+}
+
+/// One enabled watch that matched a trigger, with its cooldown snapshot.
+#[derive(Debug, Clone)]
+struct WatchCandidate {
+    watch: Watch,
+    /// The watch's cooldown was still active when the trigger arrived.
+    cooldown: bool,
 }
 
 /// Per-task run controls shared by the API surface and the worker task.
@@ -1257,6 +1270,303 @@ impl Engine {
             task_id: Some(task_id),
             disposition: "direct".to_owned(),
         }))
+    }
+
+    // -----------------------------------------------------------------
+    // Watch evaluation
+    // -----------------------------------------------------------------
+
+    /// Evaluate every enabled watch against one accepted trigger.
+    ///
+    /// The trigger must already be persisted because hits resolve it through a
+    /// foreign key. The returned projections mirror the durable `watch_hits`
+    /// rows. This public entry point is used by tests and future replay tools;
+    /// `submit_inbound` pre-computes candidates before inserting the trigger so
+    /// decisive rules can bypass routing without a second evaluation race.
+    pub async fn evaluate_watches(
+        &self,
+        workspace_id: WorkspaceId,
+        trigger: &Trigger,
+        channel: ChannelKind,
+    ) -> Result<Vec<WatchEvaluation>, EngineError> {
+        let candidates = self
+            .watch_candidates(workspace_id, trigger, channel.clone())
+            .await?;
+        self.apply_watch_candidates(workspace_id, trigger, channel, &candidates)
+            .await
+    }
+
+    /// Match enabled watches against a trigger and snapshot cooldown state.
+    ///
+    /// This performs no writes. The candidate order is the store's stable
+    /// `created_at, id` order, so "first matching AutoTask watch" is
+    /// deterministic.
+    async fn watch_candidates(
+        &self,
+        workspace_id: WorkspaceId,
+        trigger: &Trigger,
+        channel: ChannelKind,
+    ) -> Result<Vec<WatchCandidate>, EngineError> {
+        let watches = self
+            .deps
+            .store
+            .list_watches(workspace_id, true, WATCH_EVAL_LIMIT)
+            .await
+            .map_err(map_store_error)?;
+        let at = now();
+        let mut candidates = Vec::new();
+        for watch in watches {
+            if !watch.condition.matches(
+                channel.clone(),
+                trigger.actor.as_deref(),
+                &trigger.content.text,
+            ) {
+                continue;
+            }
+            let cooldown = if watch.cooldown_secs == 0 {
+                false
+            } else {
+                match self
+                    .deps
+                    .store
+                    .last_watch_hit_at(watch.id)
+                    .await
+                    .map_err(map_store_error)?
+                {
+                    Some(last) => {
+                        let cooldown = i64::try_from(watch.cooldown_secs).unwrap_or(i64::MAX);
+                        at.signed_duration_since(last).num_seconds() < cooldown
+                    }
+                    None => false,
+                }
+            };
+            candidates.push(WatchCandidate { watch, cooldown });
+        }
+        Ok(candidates)
+    }
+
+    /// Apply a pre-computed candidate set and record one hit per match.
+    ///
+    /// Priority is AutoTask > Ignore > Notify. Only the first active AutoTask
+    /// watch creates a task; every other match is recorded as suppressed with
+    /// a reason so the decision remains replayable. Notify actions are capped
+    /// at [`WATCH_NOTIFY_CAP`] per trigger.
+    async fn apply_watch_candidates(
+        &self,
+        workspace_id: WorkspaceId,
+        trigger: &Trigger,
+        channel: ChannelKind,
+        candidates: &[WatchCandidate],
+    ) -> Result<Vec<WatchEvaluation>, EngineError> {
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let chosen_auto = candidates.iter().find(|candidate| {
+            !candidate.cooldown && candidate.watch.action == WatchAction::AutoTask
+        });
+        let has_ignore = candidates
+            .iter()
+            .any(|candidate| !candidate.cooldown && candidate.watch.action == WatchAction::Ignore);
+        let mut evaluations = Vec::with_capacity(candidates.len());
+        let mut notifications = 0_usize;
+
+        for candidate in candidates {
+            let watch = &candidate.watch;
+            if candidate.cooldown {
+                evaluations.push(
+                    self.record_watch_hit(
+                        WatchHitId::new(),
+                        trigger,
+                        channel.clone(),
+                        watch,
+                        WatchOutcome::Suppressed,
+                        None,
+                        Some("cooldown"),
+                    )
+                    .await?,
+                );
+                continue;
+            }
+
+            if let Some(chosen) = chosen_auto {
+                if watch.id == chosen.watch.id && watch.action == WatchAction::AutoTask {
+                    let hit_id = WatchHitId::new();
+                    let title =
+                        format!("{}: {}", watch.name, fallback_title(&trigger.content.text));
+                    let created = self
+                        .create_task(CreateTaskRequest {
+                            workspace_id: Some(workspace_id),
+                            title,
+                            input: trigger.content.text.clone(),
+                            autonomy: None,
+                            risk_ceiling: None,
+                            idempotency_key: Some(format!("watch:{}", hit_id)),
+                            thread_id: Some(trigger.thread_id),
+                            context_pack_id: None,
+                            model: None,
+                            device: None,
+                            required_capabilities: Vec::new(),
+                            memory_mode: None,
+                        })
+                        .await?;
+                    evaluations.push(
+                        self.record_watch_hit(
+                            hit_id,
+                            trigger,
+                            channel.clone(),
+                            watch,
+                            WatchOutcome::TaskCreated,
+                            Some(created.task.id),
+                            None,
+                        )
+                        .await?,
+                    );
+                } else {
+                    evaluations.push(
+                        self.record_watch_hit(
+                            WatchHitId::new(),
+                            trigger,
+                            channel.clone(),
+                            watch,
+                            WatchOutcome::Suppressed,
+                            None,
+                            Some("auto_task_priority"),
+                        )
+                        .await?,
+                    );
+                }
+                continue;
+            }
+
+            if has_ignore {
+                if watch.action == WatchAction::Ignore {
+                    evaluations.push(
+                        self.record_watch_hit(
+                            WatchHitId::new(),
+                            trigger,
+                            channel.clone(),
+                            watch,
+                            WatchOutcome::Ignored,
+                            None,
+                            None,
+                        )
+                        .await?,
+                    );
+                } else {
+                    evaluations.push(
+                        self.record_watch_hit(
+                            WatchHitId::new(),
+                            trigger,
+                            channel.clone(),
+                            watch,
+                            WatchOutcome::Suppressed,
+                            None,
+                            Some("ignore_priority"),
+                        )
+                        .await?,
+                    );
+                }
+                continue;
+            }
+
+            if notifications >= WATCH_NOTIFY_CAP {
+                evaluations.push(
+                    self.record_watch_hit(
+                        WatchHitId::new(),
+                        trigger,
+                        channel.clone(),
+                        watch,
+                        WatchOutcome::Suppressed,
+                        None,
+                        Some("notification_cap"),
+                    )
+                    .await?,
+                );
+                continue;
+            }
+
+            self.create_notification(
+                workspace_id,
+                NotificationCategory::NeedsDecision,
+                format!("Watch: {}", watch.name),
+                clip_chars(&trigger.content.text, 500),
+                format!("watch {}", watch.name),
+                json!({
+                    "watch_id": watch.id,
+                    "trigger_id": trigger.id,
+                    "channel": channel.as_str(),
+                    "actor": trigger.actor,
+                }),
+            )
+            .await?;
+            notifications += 1;
+            evaluations.push(
+                self.record_watch_hit(
+                    WatchHitId::new(),
+                    trigger,
+                    channel.clone(),
+                    watch,
+                    WatchOutcome::Notified,
+                    None,
+                    None,
+                )
+                .await?,
+            );
+        }
+
+        Ok(evaluations)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn record_watch_hit(
+        &self,
+        hit_id: WatchHitId,
+        trigger: &Trigger,
+        channel: ChannelKind,
+        watch: &Watch,
+        outcome: WatchOutcome,
+        task_id: Option<TaskId>,
+        reason: Option<&str>,
+    ) -> Result<WatchEvaluation, EngineError> {
+        let mut payload = json!({
+            "watch_id": watch.id,
+            "trigger_id": trigger.id,
+            "channel": channel.as_str(),
+            "actor": trigger.actor,
+            "action": watch.action.as_str(),
+            "outcome": outcome.as_str(),
+        });
+        if let Some(reason) = reason {
+            payload["reason"] = json!(reason);
+        }
+        if let Some(task_id) = task_id {
+            payload["task_id"] = json!(task_id);
+        }
+        let hit = WatchHit {
+            id: hit_id,
+            watch_id: watch.id,
+            workspace_id: watch.workspace_id,
+            trigger_id: trigger.id,
+            matched_at: now(),
+            action: watch.action,
+            outcome,
+            task_id,
+            payload,
+        };
+        let hit = self
+            .deps
+            .store
+            .record_watch_hit(hit)
+            .await
+            .map_err(map_store_error)?;
+        Ok(WatchEvaluation {
+            watch_id: hit.watch_id,
+            name: watch.name.clone(),
+            action: hit.action,
+            outcome: hit.outcome,
+            task_id: hit.task_id,
+        })
     }
 
     /// Store a notification after applying the attention gate.
@@ -4488,8 +4798,69 @@ impl EngineApi for Engine {
             });
         }
 
+        // Watches run only on the slow path. The deterministic fast filter must
+        // stay free of rule evaluation, and thread-direct followups are
+        // handled below after the trigger is persisted.
+        let watch_candidates = self
+            .watch_candidates(workspace_id, &trigger, channel_kind.clone())
+            .await?;
+        let decisive = watch_candidates.iter().any(|candidate| {
+            !candidate.cooldown
+                && matches!(
+                    candidate.watch.action,
+                    WatchAction::AutoTask | WatchAction::Ignore
+                )
+        });
+
+        // A decisive watch bypasses thread-direct and router routing entirely.
+        // The trigger is inserted first so every hit satisfies its FK.
+        if decisive {
+            let (trigger, inserted) = self
+                .deps
+                .store
+                .insert_trigger(trigger)
+                .await
+                .map_err(map_store_error)?;
+            if !inserted {
+                return Ok(InboundOutcome {
+                    accepted: false,
+                    task_id: None,
+                    disposition: "duplicate".to_owned(),
+                });
+            }
+            self.touch_subscription_activity(workspace_id, thread.id)
+                .await;
+            let evaluations = self
+                .apply_watch_candidates(workspace_id, &trigger, channel_kind, &watch_candidates)
+                .await?;
+            if let Some(evaluation) = evaluations
+                .iter()
+                .find(|evaluation| evaluation.outcome == WatchOutcome::TaskCreated)
+            {
+                return Ok(InboundOutcome {
+                    accepted: true,
+                    task_id: evaluation.task_id,
+                    disposition: "watch_task".to_owned(),
+                });
+            }
+            return Ok(InboundOutcome {
+                accepted: false,
+                task_id: None,
+                disposition: "watch_ignored".to_owned(),
+            });
+        }
+
         // Slow path 1: a thread with an active task skips the router entirely.
         if let Some(outcome) = self.try_thread_direct(workspace_id, &trigger).await? {
+            if outcome.disposition != "duplicate" {
+                self.apply_watch_candidates(
+                    workspace_id,
+                    &trigger,
+                    channel_kind.clone(),
+                    &watch_candidates,
+                )
+                .await?;
+            }
             return Ok(outcome);
         }
 
@@ -4502,6 +4873,15 @@ impl EngineApi for Engine {
         // A task may have been registered for this thread while we waited;
         // direct-pass instead of evaluating or creating a second task.
         if let Some(outcome) = self.try_thread_direct(workspace_id, &trigger).await? {
+            if outcome.disposition != "duplicate" {
+                self.apply_watch_candidates(
+                    workspace_id,
+                    &trigger,
+                    channel_kind.clone(),
+                    &watch_candidates,
+                )
+                .await?;
+            }
             return Ok(outcome);
         }
 
@@ -4561,6 +4941,22 @@ impl EngineApi for Engine {
         }
         self.touch_subscription_activity(workspace_id, thread.id)
             .await;
+        // Notify actions are additive: they never change the router verdict.
+        let watch_evaluations = self
+            .apply_watch_candidates(
+                workspace_id,
+                &trigger,
+                channel_kind.clone(),
+                &watch_candidates,
+            )
+            .await?;
+        if !watch_evaluations.is_empty() {
+            tracing::debug!(
+                trigger_id = %trigger.id,
+                watch_hits = watch_evaluations.len(),
+                "watch actions applied after router eval"
+            );
+        }
         if ignore {
             return Ok(InboundOutcome {
                 accepted: false,

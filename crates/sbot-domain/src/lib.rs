@@ -8,6 +8,7 @@ pub mod events;
 pub mod ids;
 pub mod risk;
 pub mod state;
+pub mod watches;
 
 pub use entities::*;
 pub use error::DomainError;
@@ -15,6 +16,7 @@ pub use events::{EVENT_SCHEMA_VERSION, EventEnvelope, EventKind};
 pub use ids::*;
 pub use risk::*;
 pub use state::*;
+pub use watches::*;
 
 use chrono::{DateTime, Utc};
 
