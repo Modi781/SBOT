@@ -140,9 +140,7 @@ struct PtyArgs {
 }
 
 // Fields are resolved on every platform for identical validation, but only
-// the Unix PTY runner consumes them; non-Unix targets validate and discard the
-// plan before returning `Unsupported`.
-#[cfg_attr(not(unix), allow(dead_code))]
+// the Unix PTY runner consumes them.
 #[derive(Debug, Clone, Copy)]
 struct Plan {
     timeout: Duration,
@@ -213,7 +211,9 @@ impl Tool for PtyExecTool {
 
         #[cfg(not(unix))]
         {
-            let _ = plan;
+            // Validation is shared across platforms; reading the resolved plan
+            // keeps its fields live even though only the Unix runner uses them.
+            let _ = (plan.timeout, plan.rows, plan.cols);
             Err(unsupported_pty())
         }
         #[cfg(unix)]

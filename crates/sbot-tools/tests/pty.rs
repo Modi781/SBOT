@@ -103,6 +103,22 @@ async fn pty_allocates_a_tty_and_returns_clean_output() {
         .unwrap();
     assert_eq!(ansi.content.trim(), "red", "ansi not stripped: {ansi:?}");
 
+    // macOS script(1)'s `^D` + backspace startup artifact is stripped, in both
+    // its literal caret and raw EOT control-byte spellings.
+    let artifact = registry
+        .execute(
+            "pty.exec",
+            ctx.clone(),
+            json!({ "command": "printf '^D\\b\\bhi\\n'; printf '\\004\\b\\bj\\n'" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        artifact.content.trim(),
+        "hi\nj",
+        "eot/backspace artifact not stripped: {artifact:?}"
+    );
+
     // Best-effort dimensions are reported and exported as env hints.
     let dims = registry
         .execute(
@@ -168,10 +184,24 @@ async fn pty_writes_optional_stdin_and_closes_it() {
         .await
         .unwrap();
     assert_eq!(output.metadata["exit_code"], 0);
-    assert!(
-        output.content.contains("hello from stdin"),
-        "stdin was not echoed: {output:?}"
+    assert_eq!(output.metadata["stdin_bytes"], 17);
+    assert_eq!(
+        output.content.trim(),
+        "hello from stdin",
+        "stdin was not delivered exactly once: {output:?}"
     );
+
+    // A command can consume only part of the redirected file and still exit.
+    let partial = registry
+        .execute(
+            "pty.exec",
+            ctx.clone(),
+            json!({ "command": "head -c 5", "input": "hello from stdin\n" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(partial.metadata["exit_code"], 0);
+    assert_eq!(partial.content.trim(), "hello");
 
     // Without input, stdin is /dev/null, so `cat` sees EOF immediately.
     let empty = registry
@@ -179,6 +209,7 @@ async fn pty_writes_optional_stdin_and_closes_it() {
         .await
         .unwrap();
     assert_eq!(empty.metadata["exit_code"], 0);
+    assert_eq!(empty.metadata["stdin_bytes"], 0);
     assert!(empty.content.trim().is_empty(), "{empty:?}");
 }
 
