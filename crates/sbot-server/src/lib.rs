@@ -2,6 +2,12 @@
 
 pub mod auth;
 pub mod pairing;
+pub mod rpc;
+pub mod server;
+pub mod tunnel;
 
 pub use auth::{AuthContext, AuthError, Authorizer};
 pub use pairing::{PairedClient, PairingManager, PairingSession};
+pub use rpc::dispatch;
+pub use server::{RateLimiter, Server, ServerConfig, ServerState, TlsSettings, session_token_for};
+pub use tunnel::{TunnelError, TunnelManager, TunnelState, TunnelStatus};

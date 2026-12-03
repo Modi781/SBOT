@@ -1,0 +1,919 @@
+//! JSON-RPC method dispatch for the SBOT control plane.
+//!
+//! The dispatcher is transport agnostic: both `POST /rpc` and WebSocket request
+//! frames call [`dispatch`]. Capability and local-only policy is enforced here
+//! before the store or engine is touched.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+
+use chrono::Utc;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use sbot_domain::{
+    ApprovalDecision, DeviceStatus, DomainError, Memory, MemoryId, MemoryKind, MemoryScope,
+    MemorySource, MemoryState, MemoryTier, Sensitivity, WorkspaceId,
+};
+use sbot_engine::{AttentionGate, CreateTaskRequest, EngineError, build_brief, group_inbox};
+use sbot_protocol::params::*;
+use sbot_protocol::{
+    INVALID_PARAMS, INVALID_REQUEST, JSONRPC_VERSION, METHOD_NOT_FOUND, Request, Response,
+    RpcError, app_codes, methods,
+};
+use sbot_store::StoreError;
+
+use crate::auth::AuthContext;
+use crate::pairing::PairingError;
+use crate::server::{ServerState, auth_error};
+
+/// Dispatch one JSON-RPC request. The response always carries the request id.
+pub async fn dispatch(state: &ServerState, context: AuthContext, request: Request) -> Response {
+    if request.jsonrpc != JSONRPC_VERSION {
+        return Response::failure(
+            request.id,
+            RpcError::new(INVALID_REQUEST, "invalid_request"),
+        );
+    }
+
+    if let Err(error) = authorize_method(&context, &request.method) {
+        return Response::failure(request.id, error);
+    }
+
+    match handle(state, &context, &request).await {
+        Ok(result) => Response::success(request.id, result),
+        Err(error) => Response::failure(request.id, error),
+    }
+}
+
+fn authorize_method(context: &AuthContext, method: &str) -> Result<(), RpcError> {
+    match method {
+        methods::WORKSPACE_LIST | methods::TASK_LIST | methods::TASK_GET => {
+            require(context, "task.read")
+        }
+        methods::TASK_CREATE | methods::TASK_SEND | methods::TASK_PAUSE | methods::TASK_RESUME => {
+            require(context, "task.write")
+        }
+        methods::TASK_STOP => require(context, "task.stop"),
+        methods::APPROVAL_LIST => require(context, "task.read"),
+        methods::APPROVAL_RESPOND | methods::APPROVAL_BATCH_RESPOND => {
+            require(context, "approval.respond")
+        }
+        methods::APPROVAL_SECOND_CODE => local_only(context),
+        methods::RECEIPT_GET => require(context, "receipt.read"),
+        methods::RECEIPT_UNDO => require(context, "receipt.undo"),
+        methods::NOTIFICATION_LIST
+        | methods::NOTIFICATION_ACK
+        | methods::NOTIFICATION_SNOOZE
+        | methods::INBOX_SUMMARY
+        | methods::BRIEF_GET => require(context, "task.read"),
+        methods::DEVICE_LIST => require(context, "device.read"),
+        methods::DEVICE_REVOKE => local_only(context),
+        methods::MEMORY_LIST | methods::MEMORY_SEARCH => require(context, "memory.read"),
+        methods::MEMORY_CREATE | methods::MEMORY_UPDATE | methods::MEMORY_DELETE => {
+            local_only(context)
+        }
+        methods::POLICY_GET => local_only(context),
+        methods::COST_SUMMARY => require(context, "receipt.read"),
+        methods::SETTINGS_GET => require(context, "settings.read"),
+        methods::SETTINGS_UPDATE => local_only(context),
+        methods::SYNC_SUBSCRIBE
+        | methods::SYNC_SINCE
+        | methods::SYNC_STATUS
+        | methods::WATCHDOG_STATUS => require(context, "task.read"),
+        methods::PAIRING_CREATE | methods::PAIRING_STATUS | methods::PAIRING_REVOKE => {
+            local_only(context)
+        }
+        methods::PAIRING_CLAIM | methods::SERVER_HEALTH | methods::SERVER_INFO => Ok(()),
+        _ => Ok(()),
+    }
+}
+
+fn require(context: &AuthContext, capability: &str) -> Result<(), RpcError> {
+    context.require(capability).map_err(auth_error)
+}
+
+fn local_only(context: &AuthContext) -> Result<(), RpcError> {
+    context.require_local().map_err(auth_error)
+}
+
+async fn handle(
+    state: &ServerState,
+    _context: &AuthContext,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    match request.method.as_str() {
+        methods::WORKSPACE_LIST => {
+            let _: WorkspaceListParams = parse_params(request)?;
+            let workspaces = state.store.list_workspaces().await.map_err(store_error)?;
+            encode(WorkspaceListResult { workspaces })
+        }
+        methods::TASK_CREATE => {
+            let params: TaskCreateParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let created = state
+                .engine
+                .create_task(CreateTaskRequest {
+                    workspace_id: Some(workspace_id),
+                    title: params.title,
+                    input: params.input,
+                    autonomy: params.autonomy,
+                    risk_ceiling: params.risk_ceiling,
+                    idempotency_key: Some(
+                        params
+                            .idempotency_key
+                            .unwrap_or_else(|| ulid::Ulid::new().to_string()),
+                    ),
+                    thread_id: None,
+                })
+                .await
+                .map_err(engine_error)?;
+            encode(TaskCreateResult {
+                task: created.task,
+                run: created.run,
+            })
+        }
+        methods::TASK_SEND => {
+            let params: TaskSendParams = parse_params(request)?;
+            state
+                .engine
+                .send_task(params.task_id, params.message)
+                .await
+                .map_err(engine_error)?;
+            Ok(json!({}))
+        }
+        methods::TASK_STOP => {
+            let params: TaskIdParams = parse_params(request)?;
+            let task = state
+                .engine
+                .stop_task(params.task_id)
+                .await
+                .map_err(engine_error)?;
+            Ok(json!({ "task": task }))
+        }
+        methods::TASK_PAUSE => {
+            let params: TaskIdParams = parse_params(request)?;
+            let task = state
+                .engine
+                .pause_task(params.task_id)
+                .await
+                .map_err(engine_error)?;
+            Ok(json!({ "task": task }))
+        }
+        methods::TASK_RESUME => {
+            let params: TaskIdParams = parse_params(request)?;
+            let task = state
+                .engine
+                .resume_task(params.task_id)
+                .await
+                .map_err(engine_error)?;
+            Ok(json!({ "task": task }))
+        }
+        methods::TASK_LIST => {
+            let params: TaskListParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let tasks = state
+                .store
+                .list_tasks(workspace_id, params.state, params.limit)
+                .await
+                .map_err(store_error)?;
+            encode(TaskListResult { tasks })
+        }
+        methods::TASK_GET => {
+            let params: TaskIdParams = parse_params(request)?;
+            let detail = state
+                .engine
+                .task_detail(params.task_id)
+                .await
+                .map_err(engine_error)?;
+            encode(TaskGetResult {
+                task: detail.task,
+                runs: detail.runs,
+                artifacts: detail.artifacts,
+                approvals: detail.approvals,
+                receipt: detail.receipt,
+                events: detail.events,
+            })
+        }
+        methods::APPROVAL_LIST => {
+            let params: ApprovalListParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let mut approvals = state
+                .store
+                .list_approvals(workspace_id, params.state)
+                .await
+                .map_err(store_error)?;
+            approvals.truncate(params.limit);
+            encode(ApprovalListResult { approvals })
+        }
+        methods::APPROVAL_RESPOND => {
+            let params: ApprovalRespondParams = parse_params(request)?;
+            let decision: ApprovalDecision = params.decision;
+            let outcome = state
+                .engine
+                .respond_approval(
+                    params.approval_id,
+                    decision,
+                    params.decided_by,
+                    params.second_code,
+                )
+                .await
+                .map_err(engine_error)?;
+            encode(ApprovalRespondResult {
+                approval: outcome.approval,
+                task: outcome.task,
+            })
+        }
+        methods::APPROVAL_BATCH_RESPOND => {
+            let params: ApprovalBatchRespondParams = parse_params(request)?;
+            let mut results = Vec::new();
+            let mut errors = Vec::new();
+            for item in params.approvals {
+                let approval_id = item.approval_id;
+                match state
+                    .engine
+                    .respond_approval(
+                        approval_id,
+                        item.decision,
+                        item.decided_by,
+                        item.second_code,
+                    )
+                    .await
+                {
+                    Ok(outcome) => results.push(ApprovalRespondResult {
+                        approval: outcome.approval,
+                        task: outcome.task,
+                    }),
+                    Err(error) => {
+                        errors.push(format!("{}: {}", approval_id, engine_error(error).message))
+                    }
+                }
+            }
+            encode(ApprovalBatchRespondResult { results, errors })
+        }
+        methods::APPROVAL_SECOND_CODE => {
+            let params: ApprovalSecondCodeParams = parse_params(request)?;
+            let second = state
+                .engine
+                .approval_second_code(params.approval_id)
+                .await
+                .map_err(engine_error)?;
+            encode(ApprovalSecondCodeResult {
+                code: second.code,
+                expires_at: second.expires_at,
+            })
+        }
+        methods::RECEIPT_GET => {
+            let params: ReceiptGetParams = parse_params(request)?;
+            let receipt = state
+                .store
+                .get_receipt(params.task_id)
+                .await
+                .map_err(store_error)?;
+            encode(ReceiptGetResult { receipt })
+        }
+        methods::RECEIPT_UNDO => {
+            let params: ReceiptUndoParams = parse_params(request)?;
+            let outcome = state
+                .engine
+                .undo_receipt(params.task_id, params.action_index)
+                .await
+                .map_err(engine_error)?;
+            encode(ReceiptUndoResult {
+                receipt: outcome.receipt,
+                undone: outcome.undone,
+                failures: outcome.failures,
+            })
+        }
+        methods::NOTIFICATION_LIST => {
+            let params: NotificationListParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let mut notifications = state
+                .store
+                .list_notifications(workspace_id, params.include_dismissed)
+                .await
+                .map_err(store_error)?;
+            notifications.truncate(params.limit);
+            encode(NotificationListResult { notifications })
+        }
+        methods::NOTIFICATION_ACK => {
+            let params: NotificationAckParams = parse_params(request)?;
+            state
+                .store
+                .update_notification_state(
+                    params.notification_id,
+                    sbot_domain::NotificationState::Read,
+                )
+                .await
+                .map_err(store_error)?;
+            Ok(json!({}))
+        }
+        methods::NOTIFICATION_SNOOZE => {
+            let params: NotificationSnoozeParams = parse_params(request)?;
+            state
+                .store
+                .snooze_notification(params.notification_id, params.until)
+                .await
+                .map_err(store_error)?;
+            Ok(json!({}))
+        }
+        methods::INBOX_SUMMARY => {
+            let params: InboxSummaryParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let notifications = state
+                .store
+                .list_notifications(workspace_id, false)
+                .await
+                .map_err(store_error)?;
+            let groups = group_inbox(&notifications)
+                .into_iter()
+                .map(|group| InboxGroup {
+                    category: group.category,
+                    count: group.count,
+                })
+                .collect();
+            let interruptions_today = state
+                .store
+                .count_interruptions_today(workspace_id, "local")
+                .await
+                .map_err(store_error)? as usize;
+            let gate = AttentionGate::new(state.attention.clone());
+            encode(InboxSummaryResult {
+                groups,
+                interruptions_today,
+                interruption_budget: state.attention.budget_per_day,
+                do_not_disturb: gate.in_dnd(Utc::now()),
+            })
+        }
+        methods::BRIEF_GET => {
+            let params: BriefParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let notifications = state
+                .store
+                .list_notifications(workspace_id, false)
+                .await
+                .map_err(store_error)?;
+            let tasks = state
+                .store
+                .list_tasks(workspace_id, None, 200)
+                .await
+                .map_err(store_error)?;
+            let mut cost_micros = 0u64;
+            for task in tasks {
+                if let Some(receipt) = state
+                    .store
+                    .get_receipt(task.id)
+                    .await
+                    .map_err(store_error)?
+                {
+                    cost_micros += receipt
+                        .actions
+                        .iter()
+                        .map(|action| action.cost_micros)
+                        .sum::<u64>();
+                }
+            }
+            let brief = build_brief(&notifications, cost_micros, Utc::now());
+            encode(BriefResult {
+                generated_at: brief.generated_at,
+                completed: brief.completed,
+                pending_decisions: brief.pending_decisions,
+                anomalies: brief.anomalies,
+                cost_micros: brief.cost_micros,
+                summary: brief.summary,
+            })
+        }
+        methods::DEVICE_LIST => {
+            let params: DeviceListParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let devices = state
+                .store
+                .list_devices(workspace_id)
+                .await
+                .map_err(store_error)?;
+            let paired_clients = state
+                .authorizer
+                .pairing()
+                .clients()
+                .map_err(pairing_error)?
+                .into_iter()
+                .map(|client| PairedClient {
+                    sid: client.sid,
+                    name: client.name,
+                    platform: client.platform,
+                    created_at: client.created_at,
+                    last_seen_at: Some(client.last_seen_at),
+                    revoked: client.revoked,
+                })
+                .collect();
+            encode(DeviceListResult {
+                devices,
+                paired_clients,
+            })
+        }
+        methods::DEVICE_REVOKE => {
+            let params: DeviceRevokeParams = parse_params(request)?;
+            state
+                .store
+                .update_device_status(params.device_id, DeviceStatus::Revoked)
+                .await
+                .map_err(store_error)?;
+            Ok(json!({}))
+        }
+        methods::MEMORY_LIST => {
+            let params: MemoryListParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let mut memories = state
+                .store
+                .list_memories(workspace_id, params.state)
+                .await
+                .map_err(store_error)?;
+            memories.truncate(params.limit);
+            encode(MemoryListResult { memories })
+        }
+        methods::MEMORY_SEARCH => {
+            let params: MemorySearchParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let mut memories = state
+                .store
+                .search_memories(workspace_id, &params.query, params.limit)
+                .await
+                .map_err(store_error)?;
+            memories.truncate(params.limit);
+            encode(MemorySearchResult { memories })
+        }
+        methods::MEMORY_CREATE => {
+            let params: MemoryCreateParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let now = Utc::now();
+            let memory = Memory {
+                id: MemoryId::new(),
+                workspace_id,
+                project_id: None,
+                scope: params.scope.unwrap_or(MemoryScope::Workspace),
+                scope_id: workspace_id.to_string(),
+                tier: params.tier.unwrap_or(MemoryTier::Semantic),
+                kind: params.kind.unwrap_or(MemoryKind::Fact),
+                title: params.title,
+                content: params.content,
+                source: MemorySource::User,
+                source_ref: params.source_ref,
+                confidence: 1.0,
+                sensitivity: Sensitivity::Internal,
+                state: MemoryState::Active,
+                pinned: params.pinned,
+                created_at: now,
+                updated_at: now,
+            };
+            let memory = state
+                .store
+                .insert_memory(memory)
+                .await
+                .map_err(store_error)?;
+            encode(MemoryCreateResult { memory })
+        }
+        methods::MEMORY_UPDATE => {
+            let params: MemoryUpdateParams = parse_params(request)?;
+            let invalid_confidence = params.confidence.is_some_and(|confidence| {
+                !confidence.is_finite() || !(0.0..=1.0).contains(&confidence)
+            });
+            if invalid_confidence {
+                return Err(RpcError::new(INVALID_PARAMS, "invalid_params"));
+            }
+            let mut memory = state
+                .store
+                .get_memory(params.memory_id)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "not_found"))?;
+            if let Some(title) = params.title {
+                memory.title = title;
+            }
+            if let Some(content) = params.content {
+                memory.content = content;
+            }
+            if let Some(state_value) = params.state {
+                memory.state = state_value;
+            }
+            if let Some(pinned) = params.pinned {
+                memory.pinned = pinned;
+            }
+            if let Some(confidence) = params.confidence {
+                memory.confidence = confidence;
+            }
+            let memory = state
+                .store
+                .update_memory(memory)
+                .await
+                .map_err(store_error)?;
+            encode(MemoryUpdateResult { memory })
+        }
+        methods::MEMORY_DELETE => {
+            let params: MemoryDeleteParams = parse_params(request)?;
+            if params.hard {
+                state
+                    .store
+                    .delete_memory(params.memory_id)
+                    .await
+                    .map_err(store_error)?;
+            } else {
+                let mut memory = state
+                    .store
+                    .get_memory(params.memory_id)
+                    .await
+                    .map_err(store_error)?
+                    .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "not_found"))?;
+                memory.state = MemoryState::Deleted;
+                state
+                    .store
+                    .update_memory(memory)
+                    .await
+                    .map_err(store_error)?;
+            }
+            encode(MemoryDeleteResult { deleted: true })
+        }
+        methods::POLICY_GET => {
+            let _: PolicyGetParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, None).await?;
+            let settings = state
+                .store
+                .get_settings(workspace_id)
+                .await
+                .map_err(store_error)?;
+            let default = sbot_policy::PolicyConfig::default();
+            let (version, policy) = match settings.get("policy") {
+                Some(policy) => {
+                    let version = policy
+                        .get("version")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(default.version);
+                    (version, policy.clone())
+                }
+                None => (
+                    default.version,
+                    serde_json::to_value(&default)
+                        .map_err(|_| RpcError::new(app_codes::INTERNAL, "internal_error"))?,
+                ),
+            };
+            encode(PolicyGetResult { version, policy })
+        }
+        methods::COST_SUMMARY => {
+            let params: CostSummaryParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let tasks = state
+                .store
+                .list_tasks(workspace_id, None, 500)
+                .await
+                .map_err(store_error)?;
+            let task_count = tasks.len();
+            let mut by_tool: HashMap<String, CostBucket> = HashMap::new();
+            let mut by_model: HashMap<String, CostBucket> = HashMap::new();
+            let mut receipt_total = 0u64;
+            let mut report_total = 0u64;
+
+            for task in &tasks {
+                for run in state.store.list_runs(task.id).await.map_err(store_error)? {
+                    let model = run.model.unwrap_or_else(|| "unknown".to_owned());
+                    let bucket = by_model.entry(model.clone()).or_insert(CostBucket {
+                        name: model,
+                        micros: 0,
+                        calls: 0,
+                    });
+                    bucket.calls += 1;
+                    if let Some(report) = run.report {
+                        bucket.micros += report.cost_micros;
+                        report_total += report.cost_micros;
+                    }
+                }
+                if let Some(receipt) = state
+                    .store
+                    .get_receipt(task.id)
+                    .await
+                    .map_err(store_error)?
+                {
+                    for action in receipt.actions {
+                        receipt_total += action.cost_micros;
+                        let bucket = by_tool.entry(action.tool.clone()).or_insert(CostBucket {
+                            name: action.tool,
+                            micros: 0,
+                            calls: 0,
+                        });
+                        bucket.micros += action.cost_micros;
+                        bucket.calls += 1;
+                    }
+                }
+            }
+
+            encode(CostSummaryResult {
+                total_micros: receipt_total.max(report_total),
+                tasks: task_count,
+                by_tool: sorted_buckets(by_tool),
+                by_model: sorted_buckets(by_model),
+            })
+        }
+        methods::SETTINGS_GET => {
+            let _: SettingsGetParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, None).await?;
+            let settings = state
+                .store
+                .get_settings(workspace_id)
+                .await
+                .map_err(store_error)?;
+            encode(SettingsGetResult { settings })
+        }
+        methods::SETTINGS_UPDATE => {
+            let params: SettingsUpdateParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, None).await?;
+            state
+                .store
+                .set_settings(workspace_id, params.settings)
+                .await
+                .map_err(store_error)?;
+            Ok(json!({}))
+        }
+        methods::SYNC_SUBSCRIBE => {
+            let params: SyncSubscribeParams = parse_params(request)?;
+            let _ = params.last_seq;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let stats = state.store.stats(workspace_id).await.map_err(store_error)?;
+            let latest_seq = state
+                .store
+                .latest_seq(workspace_id)
+                .await
+                .map_err(store_error)?;
+            encode(SyncStatusResult {
+                latest_seq,
+                event_count: stats.events,
+                workspace_id: Some(workspace_id),
+            })
+        }
+        methods::SYNC_SINCE => {
+            let params: SyncSinceParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let limit = params.limit.clamp(1, 1000);
+            let events = state
+                .store
+                .events_since(workspace_id, params.last_seq, limit)
+                .await
+                .map_err(store_error)?;
+            let latest_seq = state
+                .store
+                .latest_seq(workspace_id)
+                .await
+                .map_err(store_error)?;
+            let last_returned = events
+                .last()
+                .map(|event| event.seq)
+                .unwrap_or(params.last_seq);
+            encode(SyncSinceResult {
+                has_more: events.len() == limit && latest_seq > last_returned,
+                events,
+                latest_seq,
+            })
+        }
+        methods::SYNC_STATUS => {
+            let _: SyncStatusResultParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, None).await?;
+            let stats = state.store.stats(workspace_id).await.map_err(store_error)?;
+            let latest_seq = state
+                .store
+                .latest_seq(workspace_id)
+                .await
+                .map_err(store_error)?;
+            encode(SyncStatusResult {
+                latest_seq,
+                event_count: stats.events,
+                workspace_id: Some(workspace_id),
+            })
+        }
+        methods::PAIRING_CREATE => {
+            let params: PairingCreateParams = parse_params(request)?;
+            let endpoint = params.endpoint.unwrap_or_else(|| {
+                state
+                    .public_endpoint
+                    .clone()
+                    .unwrap_or_else(|| default_endpoint(state.bind, state.tls))
+            });
+            let mode = params.connection_mode.unwrap_or_else(|| "quick".to_owned());
+            let session = state
+                .authorizer
+                .pairing()
+                .create_session(endpoint, mode)
+                .map_err(pairing_error)?;
+            encode(PairingCreateResult {
+                sid: session.sid,
+                code: session.code,
+                endpoint: session.endpoint,
+                protocol_version: session.protocol_version,
+                expires_at: session.expires_at,
+            })
+        }
+        methods::PAIRING_CLAIM => {
+            let params: PairingClaimParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, None).await?;
+            let claimed = state
+                .authorizer
+                .pairing()
+                .claim(
+                    &params.sid,
+                    &params.code,
+                    params.device_name,
+                    params.platform,
+                )
+                .map_err(pairing_error)?;
+            encode(PairingClaimResult {
+                token: claimed.token,
+                workspace_id,
+                expires_at: claimed.expires_at,
+                capabilities: claimed.capabilities,
+            })
+        }
+        methods::PAIRING_STATUS => {
+            let params: PairingStatusParams = parse_params(request)?;
+            let session = state
+                .authorizer
+                .pairing()
+                .session(&params.sid)
+                .map_err(pairing_error)?;
+            encode(PairingStatusResult {
+                sid: session.sid,
+                claimed: session.claimed,
+                expires_at: session.expires_at,
+            })
+        }
+        methods::PAIRING_REVOKE => {
+            let params: PairingRevokeParams = parse_params(request)?;
+            state
+                .authorizer
+                .pairing()
+                .revoke(&params.sid)
+                .map_err(pairing_error)?;
+            Ok(json!({}))
+        }
+        methods::WATCHDOG_STATUS => {
+            let _: ServerInfoParams = parse_params(request)?;
+            let snapshot = state.engine.watchdog_status().await.map_err(engine_error)?;
+            encode(WatchdogStatusResult {
+                running: snapshot.running,
+                last_tick_at: snapshot.last_tick_at,
+                alerts: snapshot.alerts,
+            })
+        }
+        methods::SERVER_HEALTH => {
+            let _: ServerInfoParams = parse_params(request)?;
+            encode(ServerHealthResult {
+                ok: true,
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                protocol_version: sbot_protocol::PROTOCOL_VERSION,
+                uptime_secs: state.started_at.elapsed().as_secs(),
+            })
+        }
+        methods::SERVER_INFO => {
+            let _: ServerInfoParams = parse_params(request)?;
+            let workspace_id = state
+                .store
+                .list_workspaces()
+                .await
+                .ok()
+                .and_then(|workspaces| workspaces.first().map(|workspace| workspace.id));
+            encode(ServerInfoResult {
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                protocol_version: sbot_protocol::PROTOCOL_VERSION,
+                workspace_id,
+                model: state.model_name.clone(),
+                tls: state.tls,
+                tunnel: state.public_endpoint.clone(),
+            })
+        }
+        _ => Err(RpcError::new(
+            METHOD_NOT_FOUND,
+            format!("method not found: {}", request.method),
+        )),
+    }
+}
+
+/// Accepts `{}` (or an absent params object) for methods without parameters.
+#[derive(Debug, Default, serde::Deserialize)]
+struct SyncStatusResultParams {}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct ServerInfoParams {}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct SyncSubscribeParams {
+    #[serde(default)]
+    workspace_id: Option<WorkspaceId>,
+    #[serde(default)]
+    last_seq: u64,
+}
+
+fn parse_params<T: DeserializeOwned>(request: &Request) -> Result<T, RpcError> {
+    let params = if request.params.is_null() {
+        Value::Object(serde_json::Map::new())
+    } else {
+        request.params.clone()
+    };
+    serde_json::from_value(params).map_err(|error| {
+        RpcError::new(INVALID_PARAMS, "invalid_params")
+            .with_data(json!({ "reason": error.to_string() }))
+    })
+}
+
+async fn resolve_workspace(
+    state: &ServerState,
+    workspace_id: Option<WorkspaceId>,
+) -> Result<WorkspaceId, RpcError> {
+    if let Some(workspace_id) = workspace_id {
+        return Ok(workspace_id);
+    }
+    state
+        .store
+        .get_or_create_default_workspace()
+        .await
+        .map(|workspace| workspace.id)
+        .map_err(store_error)
+}
+
+fn encode<T: serde::Serialize>(value: T) -> Result<Value, RpcError> {
+    serde_json::to_value(value).map_err(|_| RpcError::new(app_codes::INTERNAL, "internal_error"))
+}
+
+fn sorted_buckets(buckets: HashMap<String, CostBucket>) -> Vec<CostBucket> {
+    let mut buckets: Vec<CostBucket> = buckets.into_values().collect();
+    buckets.sort_by(|left, right| {
+        right
+            .micros
+            .cmp(&left.micros)
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    buckets
+}
+
+fn default_endpoint(bind: SocketAddr, tls: bool) -> String {
+    let port = bind.port();
+    let scheme = if tls { "https" } else { "http" };
+    let host = match bind.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => "127.0.0.1".to_owned(),
+        IpAddr::V6(ip) if ip.is_unspecified() => "[::1]".to_owned(),
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => format!("[{ip}]"),
+    };
+    format!("{scheme}://{host}:{port}")
+}
+
+fn engine_error(error: EngineError) -> RpcError {
+    let message = match &error {
+        EngineError::Validation(_) => "invalid_params",
+        EngineError::PolicyDenied(_) => "policy_denied",
+        EngineError::NotFound(_) => "not_found",
+        EngineError::InvalidState(_) => "invalid_transition",
+        EngineError::Store(_) | EngineError::Model(_) | EngineError::Internal(_) => {
+            "internal_error"
+        }
+    };
+    RpcError::new(error.code(), message)
+}
+
+fn store_error(error: StoreError) -> RpcError {
+    match error {
+        StoreError::NotFound { .. } => RpcError::new(app_codes::NOT_FOUND, "not_found"),
+        StoreError::InvalidTransition { .. } => {
+            RpcError::new(app_codes::INVALID_TRANSITION, "invalid_transition")
+        }
+        StoreError::Conflict(_) => RpcError::new(app_codes::CONFLICT, "conflict"),
+        StoreError::Validation(_) => RpcError::new(app_codes::BAD_PARAMS, "invalid_params"),
+        StoreError::Domain(error) => domain_error(error),
+        other => {
+            tracing::error!(error = %other, "store operation failed");
+            RpcError::new(app_codes::INTERNAL, "internal_error")
+        }
+    }
+}
+
+fn domain_error(error: DomainError) -> RpcError {
+    let code = i64::from(error.code());
+    let message = match &error {
+        DomainError::InvalidId { .. }
+        | DomainError::Validation(_)
+        | DomainError::Serialization(_) => "invalid_params",
+        DomainError::InvalidTransition { .. } => "invalid_transition",
+        DomainError::NotFound { .. } => "not_found",
+        DomainError::Conflict(_) => "conflict",
+        DomainError::PolicyDenied(_) => "policy_denied",
+    };
+    RpcError::new(code, message)
+}
+
+fn pairing_error(error: PairingError) -> RpcError {
+    match error {
+        PairingError::NotFound => RpcError::new(app_codes::NOT_FOUND, "not_found"),
+        PairingError::Expired => RpcError::new(app_codes::INVALID_TRANSITION, "pairing_expired"),
+        PairingError::CodeMismatch => RpcError::new(app_codes::UNAUTHENTICATED, "invalid_code"),
+        PairingError::AlreadyClaimed => {
+            RpcError::new(app_codes::INVALID_TRANSITION, "already_claimed")
+        }
+        PairingError::InvalidToken => RpcError::new(app_codes::UNAUTHENTICATED, "invalid_token"),
+        PairingError::Revoked => RpcError::new(app_codes::INVALID_TRANSITION, "pairing_revoked"),
+        PairingError::TooManyAttempts => RpcError::new(app_codes::RATE_LIMITED, "rate_limited"),
+    }
+}

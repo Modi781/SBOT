@@ -49,6 +49,17 @@ impl AuthContext {
         }
     }
 
+    /// Anonymous context used only for the public pairing claim endpoint.
+    pub fn public() -> Self {
+        Self {
+            principal_id: "public".to_owned(),
+            local: false,
+            sid: None,
+            capabilities: Vec::new(),
+            expires_at: None,
+        }
+    }
+
     pub fn require(&self, capability: &str) -> Result<(), AuthError> {
         if self.local || self.capabilities.iter().any(|c| c == capability) {
             Ok(())

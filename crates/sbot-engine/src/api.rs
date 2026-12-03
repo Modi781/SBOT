@@ -1,0 +1,162 @@
+//! Stable engine API consumed by the control-plane server and CLI.
+//!
+//! The engine owns task/run execution and approval coordination; the server
+//! only validates transport input and calls this trait. Keeping the contract
+//! here lets the server be tested with a fake engine.
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+use tokio::sync::broadcast;
+
+use sbot_domain::{
+    Approval, ApprovalDecision, ApprovalId, Artifact, AutonomyLevel, ChannelKind, EventEnvelope,
+    Receipt, RiskLevel, Run, Task, TaskId, ThreadId, WorkspaceId,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateTaskRequest {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    pub title: String,
+    pub input: String,
+    #[serde(default)]
+    pub autonomy: Option<AutonomyLevel>,
+    #[serde(default)]
+    pub risk_ceiling: Option<RiskLevel>,
+    /// Client-supplied idempotency key. The server/CLI generates one when absent.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<ThreadId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreatedTask {
+    pub task: Task,
+    pub run: Run,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalOutcome {
+    pub approval: Approval,
+    pub task: Task,
+    pub run: Run,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UndoOutcome {
+    pub receipt: Receipt,
+    pub undone: usize,
+    pub failures: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskDetail {
+    pub task: Task,
+    pub runs: Vec<Run>,
+    pub artifacts: Vec<Artifact>,
+    pub approvals: Vec<Approval>,
+    pub receipt: Option<Receipt>,
+    pub events: Vec<EventEnvelope>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecondCode {
+    pub code: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchdogSnapshot {
+    pub running: bool,
+    pub last_tick_at: Option<DateTime<Utc>>,
+    pub active_runs: usize,
+    pub alerts: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InboundEvent {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    pub channel: ChannelKind,
+    pub external_id: String,
+    pub thread_external_id: String,
+    #[serde(default)]
+    pub actor: Option<String>,
+    pub text: String,
+    #[serde(default)]
+    pub metadata: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InboundOutcome {
+    pub accepted: bool,
+    #[serde(default)]
+    pub task_id: Option<TaskId>,
+    pub disposition: String,
+}
+
+#[derive(Debug, Error)]
+pub enum EngineError {
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("invalid state: {0}")]
+    InvalidState(String),
+    #[error("policy denied: {0}")]
+    PolicyDenied(String),
+    #[error("validation failed: {0}")]
+    Validation(String),
+    #[error("store error: {0}")]
+    Store(String),
+    #[error("model error: {0}")]
+    Model(String),
+    #[error("internal error: {0}")]
+    Internal(String),
+}
+
+impl EngineError {
+    pub fn code(&self) -> i64 {
+        match self {
+            Self::Validation(_) => 40001,
+            Self::PolicyDenied(_) => 40301,
+            Self::NotFound(_) => 40401,
+            Self::InvalidState(_) => 40902,
+            Self::Store(_) | Self::Model(_) | Self::Internal(_) => 50001,
+        }
+    }
+}
+
+/// The engine surface used by protocol handlers. `subscribe` yields committed
+/// domain events in `seq` order; clients catch up via `sync.since` separately.
+#[async_trait]
+pub trait EngineApi: Send + Sync {
+    async fn create_task(&self, request: CreateTaskRequest) -> Result<CreatedTask, EngineError>;
+    async fn send_task(&self, task_id: TaskId, message: String) -> Result<(), EngineError>;
+    async fn stop_task(&self, task_id: TaskId) -> Result<Task, EngineError>;
+    async fn pause_task(&self, task_id: TaskId) -> Result<Task, EngineError>;
+    async fn resume_task(&self, task_id: TaskId) -> Result<Task, EngineError>;
+    async fn submit_inbound(&self, event: InboundEvent) -> Result<InboundOutcome, EngineError>;
+    async fn respond_approval(
+        &self,
+        approval_id: ApprovalId,
+        decision: ApprovalDecision,
+        decided_by: Option<String>,
+        second_code: Option<String>,
+    ) -> Result<ApprovalOutcome, EngineError>;
+    async fn undo_receipt(
+        &self,
+        task_id: TaskId,
+        action_index: Option<usize>,
+    ) -> Result<UndoOutcome, EngineError>;
+    /// Local-only one-time R3 confirmation code.
+    async fn approval_second_code(
+        &self,
+        approval_id: ApprovalId,
+    ) -> Result<SecondCode, EngineError>;
+    async fn task_detail(&self, task_id: TaskId) -> Result<TaskDetail, EngineError>;
+    async fn watchdog_status(&self) -> Result<WatchdogSnapshot, EngineError>;
+    fn subscribe(&self) -> broadcast::Receiver<EventEnvelope>;
+}

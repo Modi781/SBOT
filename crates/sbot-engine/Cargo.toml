@@ -15,6 +15,8 @@ sbot-channels = { workspace = true }
 sbot-watchdog = { workspace = true }
 async-trait = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { version = "0.7", features = ["rt"] }
+url = "2"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

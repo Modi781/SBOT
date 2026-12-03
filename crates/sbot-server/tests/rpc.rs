@@ -1,0 +1,976 @@
+//! End-to-end tests for the control-plane HTTP and JSON-RPC surface.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::extract::ConnectInfo;
+use axum::http::{HeaderMap, Request as HttpRequest, StatusCode, header};
+use chrono::{Duration as ChronoDuration, Utc};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use sbot_domain::{
+    ActionRequest, Approval, ApprovalDecision, ApprovalId, ApprovalState, AutonomyLevel, Mandate,
+    RiskLevel, Run, RunState, Task, TaskId, TaskState, UndoState,
+};
+use sbot_engine::{
+    ApprovalOutcome, CreateTaskRequest, CreatedTask, EngineApi, EngineError, InboundEvent,
+    InboundOutcome, SecondCode, TaskDetail, UndoOutcome, WatchdogSnapshot,
+};
+use sbot_protocol::{INVALID_PARAMS, METHOD_NOT_FOUND};
+use sbot_server::{Server, ServerConfig, ServerState, session_token_for};
+use sbot_store::Store;
+
+struct FakeEngine {
+    store: Arc<Store>,
+    events: tokio::sync::broadcast::Sender<sbot_domain::EventEnvelope>,
+    calls: Mutex<Vec<String>>,
+    decisions: Mutex<Vec<(ApprovalId, ApprovalDecision)>>,
+}
+
+impl FakeEngine {
+    fn new(store: Arc<Store>) -> Self {
+        let (events, _) = tokio::sync::broadcast::channel(64);
+        Self {
+            store,
+            events,
+            calls: Mutex::new(Vec::new()),
+            decisions: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn record(&self, method: &str) {
+        self.calls
+            .lock()
+            .expect("calls lock")
+            .push(method.to_owned());
+    }
+
+    fn called(&self, method: &str) -> bool {
+        self.calls
+            .lock()
+            .expect("calls lock")
+            .iter()
+            .any(|call| call == method)
+    }
+
+    fn decision_for(&self, approval_id: ApprovalId) -> Option<ApprovalDecision> {
+        self.decisions
+            .lock()
+            .expect("decisions lock")
+            .iter()
+            .find(|(id, _)| *id == approval_id)
+            .map(|(_, decision)| decision.clone())
+    }
+
+    fn store_error(error: sbot_store::StoreError) -> EngineError {
+        EngineError::Store(error.to_string())
+    }
+}
+
+#[async_trait]
+impl EngineApi for FakeEngine {
+    async fn create_task(&self, request: CreateTaskRequest) -> Result<CreatedTask, EngineError> {
+        self.record("create_task");
+        let workspace_id = match request.workspace_id {
+            Some(workspace_id) => workspace_id,
+            None => {
+                self.store
+                    .get_or_create_default_workspace()
+                    .await
+                    .map_err(Self::store_error)?
+                    .id
+            }
+        };
+        let mut mandate = Mandate::for_task(request.input, "test");
+        mandate.risk_ceiling = request.risk_ceiling.unwrap_or(RiskLevel::R2);
+        mandate.autonomy = request.autonomy.unwrap_or(AutonomyLevel::L2);
+        let task = Task {
+            id: TaskId::new(),
+            workspace_id,
+            thread_id: request.thread_id,
+            title: request.title,
+            state: TaskState::Running,
+            mandate,
+            policy_version: 1,
+            created_at: Utc::now(),
+            ended_at: None,
+        };
+        let run = Run {
+            id: sbot_domain::RunId::new(),
+            task_id: task.id,
+            state: RunState::Running,
+            model: Some("fake-model".to_owned()),
+            started_at: Utc::now(),
+            ended_at: None,
+            report: None,
+        };
+        let (task, run) = self
+            .store
+            .create_task_with_run(task, run)
+            .await
+            .map_err(Self::store_error)?;
+        Ok(CreatedTask { task, run })
+    }
+
+    async fn send_task(&self, _task_id: TaskId, _message: String) -> Result<(), EngineError> {
+        self.record("send_task");
+        Ok(())
+    }
+
+    async fn stop_task(&self, task_id: TaskId) -> Result<Task, EngineError> {
+        self.record("stop_task");
+        self.store
+            .update_task_state(task_id, TaskState::Cancelled, Some("stopped by test"))
+            .await
+            .map_err(Self::store_error)
+    }
+
+    async fn pause_task(&self, task_id: TaskId) -> Result<Task, EngineError> {
+        self.record("pause_task");
+        self.store
+            .update_task_state(task_id, TaskState::Paused, Some("paused by test"))
+            .await
+            .map_err(Self::store_error)
+    }
+
+    async fn resume_task(&self, task_id: TaskId) -> Result<Task, EngineError> {
+        self.record("resume_task");
+        self.store
+            .update_task_state(task_id, TaskState::Running, Some("resumed by test"))
+            .await
+            .map_err(Self::store_error)
+    }
+
+    async fn submit_inbound(&self, _event: InboundEvent) -> Result<InboundOutcome, EngineError> {
+        Ok(InboundOutcome {
+            accepted: false,
+            task_id: None,
+            disposition: "ignored".to_owned(),
+        })
+    }
+
+    async fn respond_approval(
+        &self,
+        approval_id: ApprovalId,
+        decision: ApprovalDecision,
+        decided_by: Option<String>,
+        second_code: Option<String>,
+    ) -> Result<ApprovalOutcome, EngineError> {
+        self.record("respond_approval");
+        let state = match decision {
+            ApprovalDecision::Approve | ApprovalDecision::ModifyApprove { .. } => {
+                ApprovalState::Approved
+            }
+            ApprovalDecision::Reject { .. } => ApprovalState::Rejected,
+        };
+        let approval = self
+            .store
+            .decide_approval(
+                approval_id,
+                state,
+                Some(decision.clone()),
+                decided_by.as_deref().unwrap_or("test"),
+                second_code.is_some(),
+            )
+            .await
+            .map_err(Self::store_error)?;
+        self.decisions
+            .lock()
+            .expect("decisions lock")
+            .push((approval_id, decision));
+        let task = self
+            .store
+            .get_task(approval.task_id)
+            .await
+            .map_err(Self::store_error)?
+            .ok_or_else(|| EngineError::NotFound(format!("task {}", approval.task_id)))?;
+        let run = self
+            .store
+            .list_runs(task.id)
+            .await
+            .map_err(Self::store_error)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| EngineError::NotFound(format!("run for task {}", task.id)))?;
+        Ok(ApprovalOutcome {
+            approval,
+            task,
+            run,
+        })
+    }
+
+    async fn undo_receipt(
+        &self,
+        task_id: TaskId,
+        _action_index: Option<usize>,
+    ) -> Result<UndoOutcome, EngineError> {
+        self.record("undo_receipt");
+        let receipt = self
+            .store
+            .set_receipt_undo(task_id, UndoState::Undone, Some(Utc::now()))
+            .await
+            .map_err(Self::store_error)?;
+        let undone = receipt.actions.len();
+        Ok(UndoOutcome {
+            receipt,
+            undone,
+            failures: Vec::new(),
+        })
+    }
+
+    async fn approval_second_code(
+        &self,
+        _approval_id: ApprovalId,
+    ) -> Result<SecondCode, EngineError> {
+        Ok(SecondCode {
+            code: "123456".to_owned(),
+            expires_at: Utc::now() + ChronoDuration::minutes(5),
+        })
+    }
+
+    async fn task_detail(&self, task_id: TaskId) -> Result<TaskDetail, EngineError> {
+        self.record("task_detail");
+        let task = self
+            .store
+            .get_task(task_id)
+            .await
+            .map_err(Self::store_error)?
+            .ok_or_else(|| EngineError::NotFound(format!("task {task_id}")))?;
+        let runs = self
+            .store
+            .list_runs(task.id)
+            .await
+            .map_err(Self::store_error)?;
+        let artifacts = self
+            .store
+            .list_artifacts(task.id)
+            .await
+            .map_err(Self::store_error)?;
+        let approvals = self
+            .store
+            .list_approvals(task.workspace_id, None)
+            .await
+            .map_err(Self::store_error)?
+            .into_iter()
+            .filter(|approval| approval.task_id == task.id)
+            .collect();
+        let receipt = self
+            .store
+            .get_receipt(task.id)
+            .await
+            .map_err(Self::store_error)?;
+        let events = self
+            .store
+            .events_since(task.workspace_id, 0, 200)
+            .await
+            .map_err(Self::store_error)?;
+        Ok(TaskDetail {
+            task,
+            runs,
+            artifacts,
+            approvals,
+            receipt,
+            events,
+        })
+    }
+
+    async fn watchdog_status(&self) -> Result<WatchdogSnapshot, EngineError> {
+        Ok(WatchdogSnapshot {
+            running: true,
+            last_tick_at: Some(Utc::now()),
+            active_runs: 1,
+            alerts: vec![json!({"kind": "test"})],
+        })
+    }
+
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<sbot_domain::EventEnvelope> {
+        self.events.subscribe()
+    }
+}
+
+struct Harness {
+    app: Router,
+    store: Arc<Store>,
+    engine: Arc<FakeEngine>,
+    state: Arc<ServerState>,
+}
+
+async fn harness() -> Harness {
+    harness_with_loopback(false).await
+}
+
+async fn harness_with_loopback(allow_loopback: bool) -> Harness {
+    let store = Arc::new(Store::open_in_memory().expect("in-memory store"));
+    store
+        .get_or_create_default_workspace()
+        .await
+        .expect("default workspace");
+    let engine = Arc::new(FakeEngine::new(store.clone()));
+    let mut config = ServerConfig::new("127.0.0.1:8787".parse().unwrap(), "test-token");
+    config.model_name = Some("fake-model".to_owned());
+    config.allow_loopback_without_token = allow_loopback;
+    let state = Arc::new(ServerState::from_config(
+        store.clone(),
+        engine.clone(),
+        &config,
+    ));
+    let app = Server::new(state.clone(), config).build_router();
+    Harness {
+        app,
+        store,
+        engine,
+        state,
+    }
+}
+
+fn rpc_body(method: &str, params: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": format!("test-{method}"),
+        "method": method,
+        "params": params,
+    })
+}
+
+async fn rpc_call(
+    harness: &Harness,
+    body: Value,
+    token: Option<&str>,
+    remote: Option<SocketAddr>,
+) -> (StatusCode, HeaderMap, Value) {
+    let mut builder = HttpRequest::builder()
+        .method("POST")
+        .uri("/rpc")
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let mut request = builder
+        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+        .unwrap();
+    if let Some(remote) = remote {
+        request.extensions_mut().insert(ConnectInfo(remote));
+    }
+    let response = harness.app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, headers, value)
+}
+
+async fn get_call(
+    harness: &Harness,
+    uri: &str,
+    remote: Option<SocketAddr>,
+) -> (StatusCode, HeaderMap, String) {
+    let mut request = HttpRequest::builder()
+        .method("GET")
+        .uri(uri)
+        .body(Body::empty())
+        .unwrap();
+    if let Some(remote) = remote {
+        request.extensions_mut().insert(ConnectInfo(remote));
+    }
+    let response = harness.app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+fn remote_addr(port: u16) -> SocketAddr {
+    SocketAddr::from(([203, 0, 113, 9], port))
+}
+
+#[tokio::test]
+async fn unpaired_non_loopback_request_is_rejected() {
+    let harness = harness().await;
+    let (status, _, body) = rpc_call(
+        &harness,
+        rpc_body("workspace.list", json!({})),
+        None,
+        Some(remote_addr(5001)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"]["code"], 40101);
+    assert_eq!(body["error"]["message"], "unauthenticated");
+}
+
+#[tokio::test]
+async fn local_token_lists_workspaces() {
+    let harness = harness().await;
+    let (status, headers, body) = rpc_call(
+        &harness,
+        rpc_body("workspace.list", json!({})),
+        Some("test-token"),
+        Some(SocketAddr::from(([127, 0, 0, 1], 5002))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    let workspaces = body["result"]["workspaces"].as_array().unwrap();
+    assert_eq!(workspaces.len(), 1);
+}
+
+#[tokio::test]
+async fn pairing_grants_remote_read_but_not_local_only_methods() {
+    let harness = harness().await;
+
+    let (status, _, created) = rpc_call(
+        &harness,
+        rpc_body("pairing.create", json!({"connection_mode": "quick"})),
+        Some("test-token"),
+        Some(SocketAddr::from(([127, 0, 0, 1], 5003))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let sid = created["result"]["sid"].as_str().unwrap().to_owned();
+    let code = created["result"]["code"].as_str().unwrap().to_owned();
+    assert_eq!(code.len(), 6);
+    assert!(
+        created["result"]["endpoint"]
+            .as_str()
+            .unwrap()
+            .starts_with("http://")
+    );
+
+    // The claim is public: no local token, non-loopback remote.
+    let (status, _, claimed) = rpc_call(
+        &harness,
+        rpc_body(
+            "pairing.claim",
+            json!({
+                "sid": sid,
+                "code": code,
+                "device_name": "Test phone",
+                "platform": "web",
+            }),
+        ),
+        None,
+        Some(remote_addr(5004)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let capability = claimed["result"]["token"].as_str().unwrap().to_owned();
+    assert!(claimed["result"]["workspace_id"].as_str().is_some());
+
+    let (status, _, listed) = rpc_call(
+        &harness,
+        rpc_body("task.list", json!({})),
+        Some(&capability),
+        Some(remote_addr(5005)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(listed["result"]["tasks"].is_array());
+
+    let (status, _, revoked) = rpc_call(
+        &harness,
+        rpc_body("pairing.revoke", json!({"sid": sid})),
+        Some(&capability),
+        Some(remote_addr(5006)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(revoked["error"]["code"], 40301);
+    assert_eq!(revoked["error"]["message"], "local_only");
+
+    let (status, _, settings) = rpc_call(
+        &harness,
+        rpc_body("settings.update", json!({"settings": {"theme": "dark"}})),
+        Some(&capability),
+        Some(remote_addr(5007)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(settings["error"]["code"], 40301);
+    assert_eq!(settings["error"]["message"], "local_only");
+}
+
+#[tokio::test]
+async fn task_create_maps_to_engine_and_lists_from_store() {
+    let harness = harness().await;
+    let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 5008)));
+    let (status, _, created) = rpc_call(
+        &harness,
+        rpc_body(
+            "task.create",
+            json!({"title": "Research competitors", "input": "focus on remote control"}),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let task_id = created["result"]["task"]["id"].as_str().unwrap().to_owned();
+    assert!(created["result"]["run"]["id"].as_str().is_some());
+    assert!(harness.engine.called("create_task"));
+
+    let (_, _, listed) = rpc_call(
+        &harness,
+        rpc_body("task.list", json!({})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    let tasks = listed["result"]["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["id"], task_id);
+
+    let (_, _, detail) = rpc_call(
+        &harness,
+        rpc_body("task.get", json!({"task_id": task_id})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(detail["result"]["task"]["id"], task_id);
+    assert_eq!(detail["result"]["runs"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn sync_since_returns_events_and_status_reports_latest_seq() {
+    let harness = harness().await;
+    let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 5009)));
+    let (_, _, created) = rpc_call(
+        &harness,
+        rpc_body("task.create", json!({"title": "Sync", "input": "events"})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert!(created["result"]["task"]["id"].as_str().is_some());
+
+    let (status, _, since) = rpc_call(
+        &harness,
+        rpc_body("sync.since", json!({"last_seq": 0, "limit": 100})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let events = since["result"]["events"].as_array().unwrap();
+    assert!(!events.is_empty());
+    let latest = since["result"]["latest_seq"].as_u64().unwrap();
+    assert!(latest >= events.len() as u64);
+    assert!(!since["result"]["has_more"].as_bool().unwrap());
+
+    let (_, _, sync_status) = rpc_call(
+        &harness,
+        rpc_body("sync.status", json!({})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(
+        sync_status["result"]["latest_seq"].as_u64().unwrap(),
+        latest
+    );
+    assert!(sync_status["result"]["workspace_id"].as_str().is_some());
+
+    let (_, _, subscribed) = rpc_call(
+        &harness,
+        rpc_body("sync.subscribe", json!({"last_seq": latest})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(subscribed["result"]["latest_seq"].as_u64().unwrap(), latest);
+}
+
+#[tokio::test]
+async fn static_assets_csp_and_loopback_session_token() {
+    let harness = harness().await;
+    let (status, headers, body) = get_call(&harness, "/", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap()
+            .starts_with("text/html")
+    );
+    let csp = headers
+        .get(header::CONTENT_SECURITY_POLICY)
+        .and_then(|value| value.to_str().ok())
+        .unwrap();
+    assert!(csp.contains("default-src 'self'"));
+    assert!(csp.contains("frame-ancestors 'none'"));
+    assert!(body.starts_with("<!doctype html>"));
+
+    let loopback = SocketAddr::from(([127, 0, 0, 1], 5010));
+    let (status, _, body) = get_call(&harness, "/api/session", Some(loopback)).await;
+    assert_eq!(status, StatusCode::OK);
+    let value: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["token"], "test-token");
+
+    let (status, _, _) = get_call(&harness, "/api/session", Some(remote_addr(5011))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    assert_eq!(
+        session_token_for(&harness.state, IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        Some("test-token")
+    );
+    assert_eq!(
+        session_token_for(&harness.state, IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))),
+        None
+    );
+}
+
+#[tokio::test]
+async fn invalid_params_and_unknown_methods_return_protocol_errors() {
+    let harness = harness().await;
+    let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 5012)));
+    let (status, _, invalid) = rpc_call(
+        &harness,
+        rpc_body("task.create", json!({"title": "missing input"})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(invalid["error"]["code"], INVALID_PARAMS);
+    assert_eq!(invalid["error"]["message"], "invalid_params");
+
+    let (_, _, unknown) = rpc_call(
+        &harness,
+        rpc_body("does.not.exist", json!({})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(unknown["error"]["code"], METHOD_NOT_FOUND);
+}
+
+#[tokio::test]
+async fn approval_respond_maps_decision_to_engine() {
+    let harness = harness().await;
+    let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 5013)));
+    let (_, _, created) = rpc_call(
+        &harness,
+        rpc_body(
+            "task.create",
+            json!({"title": "Approve me", "input": "write a file"}),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    let task_id: TaskId = created["result"]["task"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let task = harness.store.get_task(task_id).await.unwrap().unwrap();
+    let run = harness
+        .store
+        .list_runs(task_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let approval_id = ApprovalId::new();
+    harness
+        .store
+        .create_approval(Approval {
+            id: approval_id,
+            workspace_id: task.workspace_id,
+            task_id,
+            run_id: run.id,
+            action: ActionRequest {
+                tool: "fs.write".to_owned(),
+                arguments: json!({"path": "report.md"}),
+                summary: "Write report".to_owned(),
+                impact: "Creates a file".to_owned(),
+                preview: None,
+                reversible: true,
+                compensator: None,
+                idempotency_key: "idem-1".to_owned(),
+            },
+            risk: RiskLevel::R2,
+            policy_rule_id: None,
+            state: ApprovalState::Pending,
+            requested_at: Utc::now(),
+            expires_at: Utc::now() + ChronoDuration::minutes(10),
+            decided_at: None,
+            decided_by: None,
+            delegation_id: None,
+            decision: None,
+            second_confirmed: false,
+        })
+        .await
+        .unwrap();
+
+    let (status, _, responded) = rpc_call(
+        &harness,
+        rpc_body(
+            "approval.respond",
+            json!({
+                "approval_id": approval_id,
+                "decision": {"kind": "approve"},
+                "decided_by": "phone",
+            }),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(responded["result"]["approval"]["state"], "approved");
+    assert_eq!(responded["result"]["approval"]["decided_by"], "phone");
+    assert_eq!(responded["result"]["task"]["id"], task_id.to_string());
+
+    let stored = harness
+        .store
+        .get_approval(approval_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, ApprovalState::Approved);
+    assert_eq!(
+        harness.engine.decision_for(approval_id),
+        Some(ApprovalDecision::Approve)
+    );
+}
+
+#[tokio::test]
+async fn tunnel_proxy_headers_do_not_grant_local_trust() {
+    let harness = harness_with_loopback(true).await;
+    let loopback = SocketAddr::from(([127, 0, 0, 1], 5014));
+
+    // /api/session must not leak the local token when a tunnel is in front.
+    let mut request = HttpRequest::builder()
+        .method("GET")
+        .uri("/api/session")
+        .header("cf-connecting-ip", "203.0.113.9")
+        .body(Body::empty())
+        .unwrap();
+    request.extensions_mut().insert(ConnectInfo(loopback));
+    let response = harness.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    // Anonymous loopback trust must not apply to proxied requests either.
+    let mut request = HttpRequest::builder()
+        .method("POST")
+        .uri("/rpc")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("cf-connecting-ip", "203.0.113.9")
+        .body(Body::from(
+            serde_json::to_vec(&rpc_body("workspace.list", json!({}))).unwrap(),
+        ))
+        .unwrap();
+    request.extensions_mut().insert(ConnectInfo(loopback));
+    let response = harness.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn secondary_methods_are_wired() {
+    let harness = harness().await;
+    let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 5015)));
+
+    let (_, _, health) = rpc_call(
+        &harness,
+        rpc_body("server.health", json!({})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(health["result"]["ok"], true);
+    assert_eq!(health["result"]["protocol_version"], 1);
+
+    let (_, _, info) = rpc_call(
+        &harness,
+        rpc_body("server.info", json!({})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(info["result"]["model"], "fake-model");
+    assert_eq!(info["result"]["tls"], false);
+    assert!(info["result"]["workspace_id"].as_str().is_some());
+
+    let (_, _, watchdog) = rpc_call(
+        &harness,
+        rpc_body("watchdog.status", json!({})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(watchdog["result"]["running"], true);
+
+    let (_, _, policy) = rpc_call(
+        &harness,
+        rpc_body("policy.get", json!({})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert!(policy["result"]["version"].as_u64().unwrap() >= 1);
+    assert!(policy["result"]["policy"].is_object());
+
+    let (_, _, updated) = rpc_call(
+        &harness,
+        rpc_body("settings.update", json!({"settings": {"theme": "dark"}})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert!(updated["error"].is_null());
+    let (_, _, settings) = rpc_call(
+        &harness,
+        rpc_body("settings.get", json!({})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(settings["result"]["settings"]["theme"], "dark");
+
+    let (_, _, devices) = rpc_call(
+        &harness,
+        rpc_body("device.list", json!({})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert!(devices["result"]["devices"].is_array());
+    assert!(devices["result"]["paired_clients"].is_array());
+
+    let (_, _, memory) = rpc_call(
+        &harness,
+        rpc_body(
+            "memory.create",
+            json!({"title": "Remote control", "content": "Prefers the web console"}),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    let memory_id = memory["result"]["memory"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (_, _, memories) = rpc_call(
+        &harness,
+        rpc_body("memory.list", json!({})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(memories["result"]["memories"].as_array().unwrap().len(), 1);
+
+    let (_, _, found) = rpc_call(
+        &harness,
+        rpc_body("memory.search", json!({"query": "remote"})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(found["result"]["memories"].as_array().unwrap().len(), 1);
+
+    let (_, _, memory_updated) = rpc_call(
+        &harness,
+        rpc_body(
+            "memory.update",
+            json!({"memory_id": memory_id, "title": "Web console", "confidence": 0.9}),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(memory_updated["result"]["memory"]["title"], "Web console");
+
+    let (_, _, deleted) = rpc_call(
+        &harness,
+        rpc_body(
+            "memory.delete",
+            json!({"memory_id": memory_id, "hard": true}),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(deleted["result"]["deleted"], true);
+
+    let (_, _, notifications) = rpc_call(
+        &harness,
+        rpc_body("notification.list", json!({})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert!(notifications["result"]["notifications"].is_array());
+
+    let (_, _, inbox) = rpc_call(
+        &harness,
+        rpc_body("inbox.summary", json!({})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(inbox["result"]["groups"].as_array().unwrap().len(), 6);
+    assert_eq!(inbox["result"]["interruption_budget"], 5);
+    assert_eq!(inbox["result"]["do_not_disturb"], false);
+
+    let (_, _, brief) = rpc_call(
+        &harness,
+        rpc_body("brief.get", json!({})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert!(
+        brief["result"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("completed")
+    );
+
+    let (_, _, cost) = rpc_call(
+        &harness,
+        rpc_body("cost.summary", json!({})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert!(cost["result"]["by_tool"].is_array());
+    assert!(cost["result"]["by_model"].is_array());
+
+    let (_, _, receipt) = rpc_call(
+        &harness,
+        rpc_body("receipt.get", json!({"task_id": TaskId::new()})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert!(receipt["result"]["receipt"].is_null());
+
+    let (_, _, second_code) = rpc_call(
+        &harness,
+        rpc_body(
+            "approval.second_code",
+            json!({"approval_id": ApprovalId::new()}),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(second_code["result"]["code"], "123456");
+}

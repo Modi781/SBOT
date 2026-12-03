@@ -1784,10 +1784,13 @@ dependencies = [
  "sbot-client",
  "sbot-domain",
  "sbot-protocol",
+ "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]
@@ -1867,8 +1870,10 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-util",
  "tracing",
  "ulid",
+ "url",
 ]
 
 [[package]]
@@ -1944,10 +1949,12 @@ name = "sbot-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "axum-server",
  "base64 0.22.1",
  "chrono",
+ "futures-util",
  "hex",
  "rand 0.9.5",
  "rcgen",
@@ -1968,6 +1975,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tower",
  "tower-http",
  "tracing",
  "ulid",
