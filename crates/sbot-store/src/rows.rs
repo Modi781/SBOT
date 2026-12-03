@@ -279,6 +279,7 @@ pub(crate) fn memory(row: &Row<'_>) -> Result<Memory, StoreError> {
     let source_type: String = row.get("source_type")?;
     let sensitivity: String = row.get("sensitivity")?;
     let state: String = row.get("state")?;
+    let superseded_by: Option<String> = row.get("superseded_by")?;
     Ok(Memory {
         id: codec::parse_id(&id, "memory")?,
         workspace_id: codec::parse_id(&workspace_id, "workspace")?,
@@ -295,6 +296,9 @@ pub(crate) fn memory(row: &Row<'_>) -> Result<Memory, StoreError> {
         sensitivity: codec::decode_wire(&sensitivity, "memory.sensitivity")?,
         state: codec::decode_wire(&state, "memory.state")?,
         pinned: row.get::<_, i64>("pinned")? != 0,
+        superseded_by: codec::parse_opt_id(superseded_by, "memory")?,
+        valid_from: codec::opt_time(row.get("valid_from")?),
+        valid_to: codec::opt_time(row.get("valid_to")?),
         created_at: codec::time(row.get("created_at")?),
         updated_at: codec::time(row.get("updated_at")?),
     })

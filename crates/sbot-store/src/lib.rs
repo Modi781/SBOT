@@ -22,6 +22,7 @@ use thiserror::Error;
 use tokio::sync::Mutex;
 
 mod codec;
+mod conflicts;
 mod context_packs;
 mod maintenance;
 mod members;
@@ -43,6 +44,7 @@ const MIGRATION_0002: &str = include_str!("../../../migrations/sqlite/0002_memor
 const MIGRATION_0003: &str = include_str!("../../../migrations/sqlite/0003_context_packs.sql");
 const MIGRATION_0004: &str = include_str!("../../../migrations/sqlite/0004_memory_versions.sql");
 const MIGRATION_0005: &str = include_str!("../../../migrations/sqlite/0005_audit_anchors.sql");
+const MIGRATION_0006: &str = include_str!("../../../migrations/sqlite/0006_memory_supersede.sql");
 
 /// Upper bound for embedding dimensions accepted by the store.
 ///
@@ -51,8 +53,10 @@ const MIGRATION_0005: &str = include_str!("../../../migrations/sqlite/0005_audit
 /// embedding models (384/512/1024 dimensions).
 pub const MAX_VECTOR_DIM: usize = 8_192;
 
+pub use conflicts::{CONFLICT_THRESHOLD, conflict_score};
 pub use memories::MemoryVersion;
 pub use ops::{AUDIT_QUERY_LIMIT_MAX, redact_audit_detail};
+pub use sbot_domain::MemoryConflict;
 pub use vectors::{VectorRecord, decode_embedding, encode_embedding};
 
 /// Errors surfaced by the store.
@@ -261,6 +265,7 @@ fn migrate(conn: &Connection) -> Result<(), StoreError> {
         (3, MIGRATION_0003),
         (4, MIGRATION_0004),
         (5, MIGRATION_0005),
+        (6, MIGRATION_0006),
     ] {
         let applied = conn
             .query_row(

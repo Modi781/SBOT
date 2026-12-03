@@ -718,8 +718,28 @@ pub struct Memory {
     pub state: MemoryState,
     #[serde(default)]
     pub pinned: bool,
+    /// Replacement memory when this one was superseded.
+    #[serde(default)]
+    pub superseded_by: Option<MemoryId>,
+    /// Start of the interval in which this memory was considered valid.
+    #[serde(default)]
+    pub valid_from: Option<DateTime<Utc>>,
+    /// End of validity. Set when the memory is superseded; `None` means open.
+    #[serde(default)]
+    pub valid_to: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// A memory that may conflict with a subject memory, with a similarity score.
+///
+/// Scores come from `conflict_score` in `sbot-store`: `1.0` means the
+/// normalized title or content is equal, otherwise the value is the token
+/// Jaccard similarity between both memories.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryConflict {
+    pub memory: Memory,
+    pub score: f32,
 }
 
 /// Where a context-pack source comes from.

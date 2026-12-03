@@ -2,7 +2,10 @@
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, params};
-use sbot_domain::{EventKind, Memory, MemoryId, MemoryKind, MemoryState, MemoryTier, WorkspaceId};
+use sbot_domain::{
+    EventKind, Memory, MemoryConflict, MemoryId, MemoryKind, MemoryScope, MemoryState, MemoryTier,
+    WorkspaceId,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -12,7 +15,7 @@ use crate::{Store, StoreError, append_event_tx};
 
 const MEMORY_COLUMNS: &str = "id, workspace_id, project_id, scope_type, scope_id, tier, kind,
      title, content, search_text, content_hash, confidence, sensitivity, state, pinned,
-     source_type, source_ref, created_at, updated_at";
+     superseded_by, valid_from, valid_to, source_type, source_ref, created_at, updated_at";
 
 const VERSION_COLUMNS: &str = "id, version, title, content, tier, kind, state, confidence,
      pinned, source_ref, edited_by, reason, created_at";
@@ -133,7 +136,8 @@ fn write_memory_fields(conn: &Connection, memory: &Memory) -> Result<(), StoreEr
          SET project_id = ?2, scope_type = ?3, scope_id = ?4, tier = ?5, kind = ?6,
              title = ?7, content = ?8, search_text = ?9, content_hash = ?10,
              confidence = ?11, sensitivity = ?12, state = ?13, pinned = ?14,
-             source_type = ?15, source_ref = ?16, updated_at = ?17
+             superseded_by = ?15, valid_from = ?16, valid_to = ?17,
+             source_type = ?18, source_ref = ?19, updated_at = ?20
          WHERE id = ?1",
         params![
             memory.id.as_str(),
@@ -150,6 +154,9 @@ fn write_memory_fields(conn: &Connection, memory: &Memory) -> Result<(), StoreEr
             codec::wire(&memory.sensitivity)?,
             codec::wire(&memory.state)?,
             i64::from(memory.pinned),
+            memory.superseded_by.map(|id| id.as_str()),
+            codec::opt_millis(memory.valid_from),
+            codec::opt_millis(memory.valid_to),
             codec::wire(&memory.source)?,
             &memory.source_ref,
             codec::millis(memory.updated_at),
@@ -167,6 +174,9 @@ fn versioned_fields_changed(left: &Memory, right: &Memory) -> bool {
         || left.state != right.state
         || left.confidence != right.confidence
         || left.pinned != right.pinned
+        || left.superseded_by != right.superseded_by
+        || left.valid_from != right.valid_from
+        || left.valid_to != right.valid_to
 }
 
 /// Build a safe FTS5 prefix query from arbitrary user input.
@@ -216,9 +226,11 @@ fn fts_prefix_query(query: &str) -> Option<String> {
 impl Store {
     /// Insert a memory and emit `memory_created`.
     pub async fn insert_memory(&self, memory: Memory) -> Result<Memory, StoreError> {
+        let created_at = codec::truncate(memory.created_at);
         let memory = Memory {
-            created_at: codec::truncate(memory.created_at),
+            created_at,
             updated_at: codec::truncate(memory.updated_at),
+            valid_from: memory.valid_from.or(Some(created_at)),
             ..memory
         };
         self.with_write(|conn| {
@@ -228,9 +240,10 @@ impl Store {
                 "INSERT INTO memories
                      (id, workspace_id, project_id, scope_type, scope_id, tier, kind,
                       title, content, search_text, content_hash, confidence, sensitivity,
-                      state, pinned, source_type, source_ref, created_at, updated_at)
+                      state, pinned, superseded_by, valid_from, valid_to,
+                      source_type, source_ref, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                         ?14, ?15, ?16, ?17, ?18, ?19)",
+                         ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
                 params![
                     memory.id.as_str(),
                     memory.workspace_id.as_str(),
@@ -247,6 +260,9 @@ impl Store {
                     codec::wire(&memory.sensitivity)?,
                     codec::wire(&memory.state)?,
                     i64::from(memory.pinned),
+                    memory.superseded_by.map(|id| id.as_str()),
+                    codec::opt_millis(memory.valid_from),
+                    codec::opt_millis(memory.valid_to),
                     codec::wire(&memory.source)?,
                     &memory.source_ref,
                     codec::millis(memory.created_at),
@@ -311,6 +327,68 @@ impl Store {
         .await
     }
 
+    /// Find active or candidate memories in the same scope and kind that may
+    /// conflict with `exclude_id`.
+    ///
+    /// The subject memory is excluded from the result; every other row is
+    /// scored against it with [`crate::conflict_score`]. Results are ordered by
+    /// descending score, then most recently updated. Superseded, archived and
+    /// deleted memories are never returned.
+    pub async fn find_memory_conflicts(
+        &self,
+        workspace_id: WorkspaceId,
+        scope: MemoryScope,
+        scope_id: &str,
+        kind: MemoryKind,
+        exclude_id: MemoryId,
+    ) -> Result<Vec<MemoryConflict>, StoreError> {
+        let scope_id = scope_id.to_owned();
+        self.with_read(move |conn| {
+            let subject = fetch_memory(conn, exclude_id)?;
+            let memories = codec::query_vec(
+                conn,
+                &format!(
+                    "SELECT {MEMORY_COLUMNS} FROM memories
+                     WHERE workspace_id = ?1
+                       AND scope_type = ?2
+                       AND scope_id = ?3
+                       AND kind = ?4
+                       AND state IN ('candidate', 'active')
+                       AND id != ?5"
+                ),
+                params![
+                    workspace_id.as_str(),
+                    codec::wire(&scope)?,
+                    scope_id,
+                    codec::wire(&kind)?,
+                    exclude_id.as_str(),
+                ],
+                rows::memory,
+            )?;
+            let mut conflicts = memories
+                .into_iter()
+                .map(|memory| MemoryConflict {
+                    score: crate::conflict_score(
+                        &subject.title,
+                        &subject.content,
+                        &memory.title,
+                        &memory.content,
+                    ),
+                    memory,
+                })
+                .collect::<Vec<_>>();
+            conflicts.sort_by(|left, right| {
+                right
+                    .score
+                    .total_cmp(&left.score)
+                    .then_with(|| right.memory.updated_at.cmp(&left.memory.updated_at))
+                    .then_with(|| right.memory.id.cmp(&left.memory.id))
+            });
+            Ok(conflicts)
+        })
+        .await
+    }
+
     /// Replace the mutable fields of an existing memory and emit `memory_updated`.
     ///
     /// A new version row is appended only when a versioned field actually
@@ -361,6 +439,74 @@ impl Store {
                 codec::to_value(&updated, "memory")?,
             )?;
             Ok(updated)
+        })
+        .await
+    }
+
+    /// Mark `old_id` as superseded by `new_id` at `at`.
+    ///
+    /// Only candidate or active, non-core, unpinned memories may be
+    /// superseded. The old row keeps its content, FTS entry and vectors for
+    /// audit, but its state becomes `superseded`, `superseded_by` points at
+    /// the replacement, and `valid_to` closes the validity interval. A version
+    /// snapshot and a `memory_updated` event are appended in the same
+    /// transaction. Superseding an already superseded memory is an error.
+    pub async fn supersede_memory(
+        &self,
+        old_id: MemoryId,
+        new_id: MemoryId,
+        at: DateTime<Utc>,
+    ) -> Result<Memory, StoreError> {
+        if old_id == new_id {
+            return Err(StoreError::Validation(
+                "a memory cannot supersede itself".to_owned(),
+            ));
+        }
+        let at = codec::truncate(at);
+        self.with_write(move |conn| {
+            let existing = fetch_memory(conn, old_id)?;
+            if existing.state == MemoryState::Superseded || existing.superseded_by.is_some() {
+                return Err(StoreError::Conflict(format!(
+                    "memory {old_id} is already superseded"
+                )));
+            }
+            if !matches!(existing.state, MemoryState::Candidate | MemoryState::Active) {
+                return Err(StoreError::InvalidTransition {
+                    from: existing.state.as_str().to_owned(),
+                    to: MemoryState::Superseded.as_str().to_owned(),
+                });
+            }
+            if existing.tier == MemoryTier::Core || existing.pinned {
+                return Err(StoreError::Validation(
+                    "core or pinned memories cannot be superseded".to_owned(),
+                ));
+            }
+            let replacement = fetch_memory(conn, new_id)?;
+            if replacement.workspace_id != existing.workspace_id {
+                return Err(StoreError::Conflict(format!(
+                    "memory {new_id} belongs to another workspace"
+                )));
+            }
+            let superseded = Memory {
+                state: MemoryState::Superseded,
+                superseded_by: Some(new_id),
+                valid_from: existing.valid_from.or(Some(existing.created_at)),
+                valid_to: Some(at),
+                updated_at: at,
+                ..existing
+            };
+            write_memory_fields(conn, &superseded)?;
+            let version = next_version(conn, old_id)?;
+            let reason = format!("superseded by {new_id}");
+            insert_version_row(conn, &superseded, version, "system", Some(&reason))?;
+            append_event_tx(
+                conn,
+                superseded.workspace_id,
+                EventKind::MemoryUpdated,
+                superseded.id.as_str(),
+                codec::to_value(&superseded, "memory")?,
+            )?;
+            Ok(superseded)
         })
         .await
     }

@@ -13,7 +13,7 @@ pub use embeddings::{
     EmbeddingProvider, EmbeddingQuality, HashingEmbeddingProvider, ModelFileCheck, ModelManifest,
     VectorError, verify_model_file,
 };
-pub use sbot_store::MemoryVersion;
+pub use sbot_store::{CONFLICT_THRESHOLD, MemoryConflict, MemoryVersion, conflict_score};
 pub use vectors::{HybridResult, MemoryVectorService, Source, VectorState, VectorStatus};
 
 use std::sync::Arc;
@@ -193,6 +193,32 @@ pub trait MemoryRepository: Send + Sync {
         self.update(memory).await
     }
 
+    /// Find active/candidate memories in the same scope and kind, scored
+    /// against `exclude_id`. Repositories without conflict support return an
+    /// empty list by default.
+    async fn find_conflicts(
+        &self,
+        _workspace_id: WorkspaceId,
+        _scope: MemoryScope,
+        _scope_id: &str,
+        _kind: MemoryKind,
+        _exclude_id: MemoryId,
+    ) -> Result<Vec<MemoryConflict>, MemoryError> {
+        Ok(Vec::new())
+    }
+
+    /// Supersede `old_id` with `new_id` at time `at`.
+    async fn supersede(
+        &self,
+        _old_id: MemoryId,
+        _new_id: MemoryId,
+        _at: chrono::DateTime<Utc>,
+    ) -> Result<(), MemoryError> {
+        Err(MemoryError::Unavailable(
+            "memory supersession is not supported by this repository".to_owned(),
+        ))
+    }
+
     /// List version snapshots newest first.
     async fn list_versions(
         &self,
@@ -266,6 +292,28 @@ impl RecallResult {
         }
         out.push_str("</memory>");
         Some(out)
+    }
+}
+
+/// Result of a user-confirmed promotion (review approval or core promotion).
+///
+/// `superseded` lists older memories that were successfully closed by this
+/// promotion. `unresolved` lists significant conflicts that could not be
+/// superseded because they are core or pinned; both memories stay active.
+/// `requires_user_decision` is true exactly when `unresolved` is non-empty.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PromotionOutcome {
+    pub memory: Memory,
+    pub superseded: Vec<MemoryId>,
+    #[serde(default)]
+    pub unresolved: Vec<MemoryConflict>,
+    #[serde(default)]
+    pub requires_user_decision: bool,
+}
+
+impl From<PromotionOutcome> for Memory {
+    fn from(outcome: PromotionOutcome) -> Self {
+        outcome.memory
     }
 }
 
@@ -398,16 +446,32 @@ impl<R: MemoryRepository> MemoryService<R> {
             .await
     }
 
+    /// Conflicts for a memory that is about to be reviewed or promoted.
+    ///
+    /// Only same-workspace, same-scope, same-kind active/candidate memories
+    /// with [`CONFLICT_THRESHOLD`] or higher are returned. Core and pinned
+    /// memories are included: callers must surface them to the user instead of
+    /// silently superseding them.
+    pub async fn candidate_conflicts(
+        &self,
+        candidate_id: MemoryId,
+    ) -> Result<Vec<MemoryConflict>, MemoryError> {
+        let candidate = self.existing_memory(candidate_id).await?;
+        self.significant_conflicts(&candidate).await
+    }
+
     /// Explicit user-confirmed promotion to core memory.
     ///
     /// The memory must exist, carry a non-empty `source_ref` (provenance) and
     /// currently be a candidate or active. Promotion sets tier `core`, state
-    /// `active`, pins it, and records `actor` in the version history.
+    /// `active`, pins it, and records `actor` in the version history. Active
+    /// non-core, unpinned conflicts at or above the conflict threshold are
+    /// superseded; core or pinned conflicts are returned as unresolved.
     pub async fn promote_to_core(
         &self,
         memory_id: MemoryId,
         actor: &str,
-    ) -> Result<Memory, MemoryError> {
+    ) -> Result<PromotionOutcome, MemoryError> {
         let actor = validate_actor(actor)?;
         let mut memory = self.existing_memory(memory_id).await?;
         if memory
@@ -427,19 +491,19 @@ impl<R: MemoryRepository> MemoryService<R> {
         memory.tier = MemoryTier::Core;
         memory.state = MemoryState::Active;
         memory.pinned = true;
-        self.repository
-            .update_audited(memory, actor, Some("promoted to core"))
+        self.promote_with_supersession(memory, actor, "promoted to core")
             .await
     }
 
     /// Review a candidate: approve moves it to `active`, reject to `archived`.
-    /// Only `candidate` memories can be reviewed.
+    /// Only `candidate` memories can be reviewed. Approval runs the same
+    /// supersession pass as promotion; rejection never supersedes anything.
     pub async fn review_candidate(
         &self,
         memory_id: MemoryId,
         approve: bool,
         actor: &str,
-    ) -> Result<Memory, MemoryError> {
+    ) -> Result<PromotionOutcome, MemoryError> {
         let actor = validate_actor(actor)?;
         let mut memory = self.existing_memory(memory_id).await?;
         if memory.state != MemoryState::Candidate {
@@ -447,15 +511,79 @@ impl<R: MemoryRepository> MemoryService<R> {
                 "only candidate memories can be reviewed".to_owned(),
             ));
         }
-        let (state, reason) = if approve {
-            (MemoryState::Active, "candidate approved")
+        if approve {
+            memory.state = MemoryState::Active;
+            self.promote_with_supersession(memory, actor, "candidate approved")
+                .await
         } else {
-            (MemoryState::Archived, "candidate rejected")
-        };
-        memory.state = state;
-        self.repository
+            memory.state = MemoryState::Archived;
+            let memory = self
+                .repository
+                .update_audited(memory, actor, Some("candidate rejected"))
+                .await?;
+            Ok(PromotionOutcome {
+                memory,
+                superseded: Vec::new(),
+                unresolved: Vec::new(),
+                requires_user_decision: false,
+            })
+        }
+    }
+
+    async fn significant_conflicts(
+        &self,
+        memory: &Memory,
+    ) -> Result<Vec<MemoryConflict>, MemoryError> {
+        let conflicts = self
+            .repository
+            .find_conflicts(
+                memory.workspace_id,
+                memory.scope,
+                &memory.scope_id,
+                memory.kind,
+                memory.id,
+            )
+            .await?;
+        Ok(conflicts
+            .into_iter()
+            .filter(|conflict| conflict.score >= CONFLICT_THRESHOLD)
+            .collect())
+    }
+
+    async fn promote_with_supersession(
+        &self,
+        memory: Memory,
+        actor: &str,
+        reason: &str,
+    ) -> Result<PromotionOutcome, MemoryError> {
+        let conflicts = self.significant_conflicts(&memory).await?;
+        let mut to_supersede = Vec::new();
+        let mut unresolved = Vec::new();
+        for conflict in conflicts {
+            if conflict.memory.tier == MemoryTier::Core || conflict.memory.pinned {
+                unresolved.push(conflict);
+            } else {
+                to_supersede.push(conflict.memory.id);
+            }
+        }
+
+        let updated = self
+            .repository
             .update_audited(memory, actor, Some(reason))
-            .await
+            .await?;
+        let mut superseded = Vec::with_capacity(to_supersede.len());
+        for old_id in to_supersede {
+            self.repository
+                .supersede(old_id, updated.id, updated.updated_at)
+                .await?;
+            superseded.push(old_id);
+        }
+        Ok(PromotionOutcome {
+            memory: updated,
+            superseded,
+            requires_user_decision: !unresolved.is_empty(),
+            unresolved,
+        })
     }
 
     /// Restore a historical version through the repository. Rollback appends a
@@ -617,6 +745,33 @@ impl MemoryRepository for StoreMemoryRepository {
             .map_err(store_error)
     }
 
+    async fn find_conflicts(
+        &self,
+        workspace_id: WorkspaceId,
+        scope: MemoryScope,
+        scope_id: &str,
+        kind: MemoryKind,
+        exclude_id: MemoryId,
+    ) -> Result<Vec<MemoryConflict>, MemoryError> {
+        self.store
+            .find_memory_conflicts(workspace_id, scope, scope_id, kind, exclude_id)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn supersede(
+        &self,
+        old_id: MemoryId,
+        new_id: MemoryId,
+        at: chrono::DateTime<Utc>,
+    ) -> Result<(), MemoryError> {
+        self.store
+            .supersede_memory(old_id, new_id, at)
+            .await
+            .map(|_| ())
+            .map_err(store_error)
+    }
+
     async fn list_versions(
         &self,
         memory_id: MemoryId,
@@ -700,6 +855,9 @@ impl Candidate {
             sensitivity: self.sensitivity,
             state,
             pinned: false,
+            superseded_by: None,
+            valid_from: Some(now),
+            valid_to: None,
             created_at: now,
             updated_at: now,
         }
@@ -873,6 +1031,9 @@ mod tests {
             sensitivity: Sensitivity::Internal,
             state: MemoryState::Active,
             pinned: false,
+            superseded_by: None,
+            valid_from: Some(now),
+            valid_to: None,
             created_at: now,
             updated_at: now,
         }
@@ -984,5 +1145,42 @@ mod tests {
     fn token_estimate_is_positive() {
         assert!(estimate_tokens("hello world") >= 2);
         assert_eq!(estimate_tokens(""), 0);
+    }
+
+    #[test]
+    fn old_serialized_memories_default_supersede_fields() {
+        let workspace = WorkspaceId::new();
+        let memory = memory(workspace, MemoryTier::Semantic, "Legacy fact");
+        let mut value = serde_json::to_value(&memory).unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.remove("superseded_by");
+        object.remove("valid_from");
+        object.remove("valid_to");
+
+        let decoded: Memory = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.superseded_by, None);
+        assert_eq!(decoded.valid_from, None);
+        assert_eq!(decoded.valid_to, None);
+        assert_eq!(decoded.state, memory.state);
+    }
+
+    #[test]
+    fn candidate_conflicts_use_public_scoring_threshold() {
+        assert!(
+            conflict_score(
+                "Deploy target",
+                "Deploy target is staging",
+                "Deploy target",
+                "Deploy target is production"
+            ) >= CONFLICT_THRESHOLD
+        );
+        assert!(
+            conflict_score(
+                "Deploy target",
+                "Deploy target is staging",
+                "Lunch preference",
+                "User prefers vegetarian meals"
+            ) < CONFLICT_THRESHOLD
+        );
     }
 }

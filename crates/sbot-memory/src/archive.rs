@@ -714,6 +714,9 @@ fn build_memory(workspace_id: WorkspaceId, record: &ArchivedMemory, state: Memor
         sensitivity: record.sensitivity,
         state,
         pinned: record.pinned,
+        superseded_by: None,
+        valid_from: None,
+        valid_to: None,
         created_at: record.created_at,
         updated_at: record.updated_at,
     }

@@ -8,7 +8,9 @@ use sbot_domain::{
     Memory, MemoryId, MemoryKind, MemoryScope, MemorySource, MemoryState, MemoryTier, Sensitivity,
     WorkspaceId,
 };
-use sbot_memory::{MemoryService, MemorySettings, StoreMemoryRepository};
+use sbot_memory::{
+    CONFLICT_THRESHOLD, MemoryService, MemorySettings, StoreMemoryRepository, conflict_score,
+};
 use sbot_store::Store;
 
 fn memory(workspace: WorkspaceId, content: &str, tier: MemoryTier) -> Memory {
@@ -29,6 +31,9 @@ fn memory(workspace: WorkspaceId, content: &str, tier: MemoryTier) -> Memory {
         sensitivity: Sensitivity::Internal,
         state: MemoryState::Active,
         pinned: false,
+        superseded_by: None,
+        valid_from: Some(now),
+        valid_to: None,
         created_at: now,
         updated_at: now,
     }
@@ -115,13 +120,16 @@ async fn candidate_review_and_core_promotion_are_versioned() {
     service.remember(candidate).await.unwrap();
 
     let reviewed = service.review_candidate(id, true, "alice").await.unwrap();
-    assert_eq!(reviewed.state, MemoryState::Active);
-    assert_eq!(reviewed.tier, MemoryTier::Semantic);
+    assert_eq!(reviewed.memory.state, MemoryState::Active);
+    assert_eq!(reviewed.memory.tier, MemoryTier::Semantic);
+    assert!(reviewed.superseded.is_empty());
+    assert!(reviewed.unresolved.is_empty());
+    assert!(!reviewed.requires_user_decision);
 
     let promoted = service.promote_to_core(id, "alice").await.unwrap();
-    assert_eq!(promoted.tier, MemoryTier::Core);
-    assert_eq!(promoted.state, MemoryState::Active);
-    assert!(promoted.pinned);
+    assert_eq!(promoted.memory.tier, MemoryTier::Core);
+    assert_eq!(promoted.memory.state, MemoryState::Active);
+    assert!(promoted.memory.pinned);
 
     let versions = service.memory_versions(id, 10).await.unwrap();
     assert_eq!(
@@ -141,6 +149,252 @@ async fn candidate_review_and_core_promotion_are_versioned() {
 }
 
 #[tokio::test]
+async fn promotion_supersedes_conflicting_active_memory() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let workspace = store.get_or_create_default_workspace().await.unwrap();
+    let service = service(&store);
+
+    let old = memory(
+        workspace.id,
+        "Deploy target is staging",
+        MemoryTier::Semantic,
+    );
+    let old_id = old.id;
+    let old = store.insert_memory(old).await.unwrap();
+    let mut candidate = memory(
+        workspace.id,
+        "Deploy target is production",
+        MemoryTier::Semantic,
+    );
+    candidate.state = MemoryState::Candidate;
+    let candidate_id = candidate.id;
+    store.insert_memory(candidate).await.unwrap();
+
+    let outcome = service
+        .review_candidate(candidate_id, true, "alice")
+        .await
+        .unwrap();
+    assert_eq!(outcome.superseded, vec![old_id]);
+    assert!(outcome.unresolved.is_empty());
+    assert!(!outcome.requires_user_decision);
+    assert_eq!(outcome.memory.state, MemoryState::Active);
+
+    let predecessor = store.get_memory(old_id).await.unwrap().unwrap();
+    assert_eq!(predecessor.state, MemoryState::Superseded);
+    assert_eq!(predecessor.superseded_by, Some(candidate_id));
+    assert_eq!(predecessor.valid_from, Some(old.created_at));
+    assert_eq!(predecessor.valid_to, Some(outcome.memory.updated_at));
+
+    let hits = store
+        .search_memories(workspace.id, "Deploy", 10)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, candidate_id);
+
+    let recalled = service.recall(workspace.id, "Deploy", 2_000).await;
+    assert_eq!(recalled.relevant.len(), 1);
+    assert_eq!(recalled.relevant[0].memory.id, candidate_id);
+
+    let events = store.events_since(workspace.id, 0, 100).await.unwrap();
+    assert!(events.iter().any(|event| {
+        event.kind == sbot_domain::EventKind::MemoryUpdated && event.aggregate_id == old_id.as_str()
+    }));
+}
+
+#[tokio::test]
+async fn promotion_keeps_core_and_pinned_conflicts_unresolved() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let workspace = store.get_or_create_default_workspace().await.unwrap();
+    let service = service(&store);
+
+    let mut core = memory(workspace.id, "Deploy target is staging", MemoryTier::Core);
+    core.pinned = true;
+    let core_id = core.id;
+    store.insert_memory(core).await.unwrap();
+
+    let mut pinned = memory(
+        workspace.id,
+        "Deploy target is staging",
+        MemoryTier::Semantic,
+    );
+    pinned.pinned = true;
+    let pinned_id = pinned.id;
+    store.insert_memory(pinned).await.unwrap();
+
+    let normal = memory(
+        workspace.id,
+        "Deploy target is staging",
+        MemoryTier::Semantic,
+    );
+    let normal_id = normal.id;
+    store.insert_memory(normal).await.unwrap();
+
+    let mut candidate = memory(
+        workspace.id,
+        "Deploy target is production",
+        MemoryTier::Semantic,
+    );
+    candidate.state = MemoryState::Candidate;
+    let candidate_id = candidate.id;
+    store.insert_memory(candidate).await.unwrap();
+
+    let outcome = service
+        .review_candidate(candidate_id, true, "alice")
+        .await
+        .unwrap();
+    assert_eq!(outcome.superseded, vec![normal_id]);
+    assert_eq!(outcome.unresolved.len(), 2);
+    assert!(outcome.requires_user_decision);
+    let unresolved_ids = outcome
+        .unresolved
+        .iter()
+        .map(|conflict| conflict.memory.id)
+        .collect::<Vec<_>>();
+    assert!(unresolved_ids.contains(&core_id));
+    assert!(unresolved_ids.contains(&pinned_id));
+
+    for protected in [core_id, pinned_id] {
+        let memory = store.get_memory(protected).await.unwrap().unwrap();
+        assert_eq!(memory.state, MemoryState::Active);
+        assert_eq!(memory.superseded_by, None);
+    }
+    assert_eq!(
+        store.get_memory(normal_id).await.unwrap().unwrap().state,
+        MemoryState::Superseded
+    );
+
+    // Both protected memories and the new one stay recallable.
+    let recalled = service.recall(workspace.id, "Deploy", 2_000).await;
+    assert_eq!(recalled.core.len(), 1);
+    assert_eq!(recalled.core[0].memory.id, core_id);
+    assert!(
+        recalled
+            .relevant
+            .iter()
+            .any(|entry| entry.memory.id == candidate_id)
+    );
+}
+
+#[tokio::test]
+async fn consecutive_promotions_keep_a_chain_and_recall_only_the_newest() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let workspace = store.get_or_create_default_workspace().await.unwrap();
+    let service = service(&store);
+
+    let a = memory(
+        workspace.id,
+        "Deploy target is staging",
+        MemoryTier::Semantic,
+    );
+    let a_id = a.id;
+    store.insert_memory(a).await.unwrap();
+
+    let mut b = memory(
+        workspace.id,
+        "Deploy target is production",
+        MemoryTier::Semantic,
+    );
+    b.state = MemoryState::Candidate;
+    let b_id = b.id;
+    store.insert_memory(b).await.unwrap();
+    let first = service.review_candidate(b_id, true, "alice").await.unwrap();
+    assert_eq!(first.superseded, vec![a_id]);
+
+    let mut c = memory(
+        workspace.id,
+        "Deploy target is canary",
+        MemoryTier::Semantic,
+    );
+    c.state = MemoryState::Candidate;
+    let c_id = c.id;
+    store.insert_memory(c).await.unwrap();
+    let second = service.review_candidate(c_id, true, "alice").await.unwrap();
+    assert_eq!(second.superseded, vec![b_id]);
+
+    let a_stored = store.get_memory(a_id).await.unwrap().unwrap();
+    let b_stored = store.get_memory(b_id).await.unwrap().unwrap();
+    assert_eq!(a_stored.superseded_by, Some(b_id));
+    assert_eq!(b_stored.superseded_by, Some(c_id));
+    assert_eq!(a_stored.state, MemoryState::Superseded);
+    assert_eq!(b_stored.state, MemoryState::Superseded);
+
+    let hits = store
+        .search_memories(workspace.id, "Deploy", 10)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, c_id);
+    let recalled = service.recall(workspace.id, "Deploy", 2_000).await;
+    assert_eq!(recalled.relevant.len(), 1);
+    assert_eq!(recalled.relevant[0].memory.id, c_id);
+}
+
+#[tokio::test]
+async fn candidate_conflicts_only_returns_significant_same_kind_conflicts() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let workspace = store.get_or_create_default_workspace().await.unwrap();
+    let service = service(&store);
+
+    let old = memory(
+        workspace.id,
+        "Deploy target is staging",
+        MemoryTier::Semantic,
+    );
+    let old_id = old.id;
+    store.insert_memory(old).await.unwrap();
+    let unrelated = memory(
+        workspace.id,
+        "Lunch preference is vegetarian",
+        MemoryTier::Semantic,
+    );
+    store.insert_memory(unrelated).await.unwrap();
+
+    let mut candidate = memory(
+        workspace.id,
+        "Deploy target is production",
+        MemoryTier::Semantic,
+    );
+    candidate.state = MemoryState::Candidate;
+    let candidate_id = candidate.id;
+    store.insert_memory(candidate).await.unwrap();
+
+    let conflicts = service.candidate_conflicts(candidate_id).await.unwrap();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].memory.id, old_id);
+    assert!(conflicts[0].score >= CONFLICT_THRESHOLD);
+}
+
+#[test]
+fn conflict_score_ranks_duplicates_paraphrases_and_unrelated_text() {
+    assert_eq!(
+        conflict_score(
+            "Deploy target",
+            "Deploy target is staging",
+            "deploy target",
+            "Deploy target is staging"
+        ),
+        1.0
+    );
+    assert!(
+        conflict_score(
+            "Deploy target",
+            "Deploy target is staging",
+            "Deploy target",
+            "Deploy target is production"
+        ) >= CONFLICT_THRESHOLD
+    );
+    assert!(
+        conflict_score(
+            "Deploy target",
+            "Deploy target is staging",
+            "Lunch preference",
+            "User prefers vegetarian meals"
+        ) < CONFLICT_THRESHOLD
+    );
+}
+
+#[tokio::test]
 async fn review_reject_archives_and_rejects_non_candidates() {
     let store = Arc::new(Store::open_in_memory().unwrap());
     let workspace = store.get_or_create_default_workspace().await.unwrap();
@@ -152,7 +406,8 @@ async fn review_reject_archives_and_rejects_non_candidates() {
     store.insert_memory(candidate).await.unwrap();
 
     let rejected = service.review_candidate(id, false, "bob").await.unwrap();
-    assert_eq!(rejected.state, MemoryState::Archived);
+    assert_eq!(rejected.memory.state, MemoryState::Archived);
+    assert!(rejected.superseded.is_empty());
 
     // Already archived: not a candidate anymore.
     let error = service.review_candidate(id, true, "bob").await.unwrap_err();

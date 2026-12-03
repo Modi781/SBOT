@@ -62,6 +62,9 @@ fn memory(
         sensitivity,
         state,
         pinned: false,
+        superseded_by: None,
+        valid_from: Some(Utc::now()),
+        valid_to: None,
         created_at: Utc::now(),
         updated_at: Utc::now(),
     }

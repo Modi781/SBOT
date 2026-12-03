@@ -125,6 +125,9 @@ fn memory(
         sensitivity: Sensitivity::Internal,
         state,
         pinned: matches!(tier, MemoryTier::Core),
+        superseded_by: None,
+        valid_from: Some(now_ms()),
+        valid_to: None,
         created_at: now_ms(),
         updated_at: now_ms(),
     }
@@ -267,6 +270,61 @@ async fn open_applies_migration_and_persists() {
         store.get_workspace(workspace.id).await.unwrap().unwrap(),
         workspace
     );
+}
+
+#[tokio::test]
+async fn migration_0006_adds_supersede_columns_to_existing_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (
+                 version    INTEGER PRIMARY KEY,
+                 applied_at INTEGER NOT NULL
+             );",
+        )
+        .unwrap();
+        for (version, sql) in [
+            (1_i64, crate::MIGRATION_0001),
+            (2, crate::MIGRATION_0002),
+            (3, crate::MIGRATION_0003),
+            (4, crate::MIGRATION_0004),
+            (5, crate::MIGRATION_0005),
+        ] {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, 0)",
+                [version],
+            )
+            .unwrap();
+        }
+    }
+
+    // Reopening applies migration 6 only.
+    let store = Store::open(&path).unwrap();
+    let conn = Connection::open(&path).unwrap();
+    let mut columns = Vec::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(memories)").unwrap();
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1)).unwrap();
+        for name in rows {
+            columns.push(name.unwrap());
+        }
+    }
+    for expected in ["superseded_by", "valid_from", "valid_to"] {
+        assert!(
+            columns.iter().any(|name| name == expected),
+            "missing column {expected}: {columns:?}"
+        );
+    }
+    let version: i64 = conn
+        .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(version, 6);
+    drop(store);
 }
 
 #[tokio::test]
@@ -817,6 +875,194 @@ async fn delete_memory_cascades_optional_vector_table() {
     .unwrap();
 
     store.delete_memory(memory.id).await.unwrap();
+    let remaining: i64 = conn
+        .query_row("SELECT COUNT(*) FROM memory_vec", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(remaining, 0);
+}
+
+#[tokio::test]
+async fn supersede_memory_marks_old_row_and_hides_it_from_recall() {
+    let store = Store::open_in_memory().unwrap();
+    let workspace = store.create_workspace(workspace()).await.unwrap();
+    let old = memory(
+        workspace.id,
+        "Deploy target",
+        "Deploy target is staging",
+        MemoryState::Active,
+        MemoryTier::Semantic,
+    );
+    let new = memory(
+        workspace.id,
+        "Deploy target",
+        "Deploy target is production",
+        MemoryState::Active,
+        MemoryTier::Semantic,
+    );
+    store.insert_memory(old.clone()).await.unwrap();
+    store.insert_memory(new.clone()).await.unwrap();
+
+    let at = now_ms();
+    let superseded = store.supersede_memory(old.id, new.id, at).await.unwrap();
+    assert_eq!(superseded.state, MemoryState::Superseded);
+    assert_eq!(superseded.superseded_by, Some(new.id));
+    assert_eq!(superseded.valid_from, Some(old.created_at));
+    assert_eq!(superseded.valid_to, Some(at));
+
+    let stored = store.get_memory(old.id).await.unwrap().unwrap();
+    assert_eq!(stored.state, MemoryState::Superseded);
+    assert_eq!(stored.valid_to, Some(at));
+
+    let versions = store.list_memory_versions(old.id, 10).await.unwrap();
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions[0].state, MemoryState::Superseded);
+
+    let hits = store
+        .search_memories(workspace.id, "Deploy", 10)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, new.id);
+
+    let events = store.events_since(workspace.id, 0, 100).await.unwrap();
+    assert!(events.iter().any(|event| {
+        event.kind == EventKind::MemoryUpdated && event.aggregate_id == old.id.as_str()
+    }));
+
+    // Superseding twice is a conflict, never a silent no-op.
+    assert!(matches!(
+        store
+            .supersede_memory(old.id, new.id, at)
+            .await
+            .unwrap_err(),
+        StoreError::Conflict(_)
+    ));
+}
+
+#[tokio::test]
+async fn supersede_memory_rejects_core_pinned_and_archived_rows() {
+    let store = Store::open_in_memory().unwrap();
+    let workspace = store.create_workspace(workspace()).await.unwrap();
+    let replacement = memory(
+        workspace.id,
+        "Replacement",
+        "Replacement fact",
+        MemoryState::Active,
+        MemoryTier::Semantic,
+    );
+    store.insert_memory(replacement.clone()).await.unwrap();
+
+    let core = memory(
+        workspace.id,
+        "Protected core",
+        "Protected core fact",
+        MemoryState::Active,
+        MemoryTier::Core,
+    );
+    store.insert_memory(core.clone()).await.unwrap();
+    assert!(matches!(
+        store
+            .supersede_memory(core.id, replacement.id, now_ms())
+            .await
+            .unwrap_err(),
+        StoreError::Validation(_)
+    ));
+
+    let mut pinned = memory(
+        workspace.id,
+        "Pinned",
+        "Pinned fact",
+        MemoryState::Active,
+        MemoryTier::Semantic,
+    );
+    pinned.pinned = true;
+    store.insert_memory(pinned.clone()).await.unwrap();
+    assert!(matches!(
+        store
+            .supersede_memory(pinned.id, replacement.id, now_ms())
+            .await
+            .unwrap_err(),
+        StoreError::Validation(_)
+    ));
+
+    let archived = memory(
+        workspace.id,
+        "Archived",
+        "Archived fact",
+        MemoryState::Archived,
+        MemoryTier::Semantic,
+    );
+    store.insert_memory(archived.clone()).await.unwrap();
+    assert!(matches!(
+        store
+            .supersede_memory(archived.id, replacement.id, now_ms())
+            .await
+            .unwrap_err(),
+        StoreError::InvalidTransition { .. }
+    ));
+}
+
+#[tokio::test]
+async fn deleting_supersede_target_keeps_reference_and_removes_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("supersede-delete.db");
+    let store = Store::open(&path).unwrap();
+    let workspace = store.create_workspace(workspace()).await.unwrap();
+    let old = memory(
+        workspace.id,
+        "Deploy target",
+        "Deploy target is staging",
+        MemoryState::Active,
+        MemoryTier::Semantic,
+    );
+    let new = memory(
+        workspace.id,
+        "Deploy target",
+        "Deploy target is production",
+        MemoryState::Active,
+        MemoryTier::Semantic,
+    );
+    store.insert_memory(old.clone()).await.unwrap();
+    store.insert_memory(new.clone()).await.unwrap();
+    store
+        .supersede_memory(old.id, new.id, now_ms())
+        .await
+        .unwrap();
+
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch("CREATE TABLE memory_vec (memory_id TEXT PRIMARY KEY);")
+        .unwrap();
+    for id in [old.id, new.id] {
+        conn.execute(
+            "INSERT INTO memory_vec (memory_id) VALUES (?1)",
+            [id.as_str()],
+        )
+        .unwrap();
+    }
+
+    // Deleting the replacement keeps the predecessor's superseded_by pointer.
+    store.delete_memory(new.id).await.unwrap();
+    let predecessor = store.get_memory(old.id).await.unwrap().unwrap();
+    assert_eq!(predecessor.superseded_by, Some(new.id));
+    assert_eq!(predecessor.state, MemoryState::Superseded);
+    assert!(
+        store
+            .search_memories(workspace.id, "production", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Deleting the superseded predecessor removes its FTS and vector rows.
+    store.delete_memory(old.id).await.unwrap();
+    assert!(store.get_memory(old.id).await.unwrap().is_none());
+    assert!(
+        store
+            .search_memories(workspace.id, "staging", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let remaining: i64 = conn
         .query_row("SELECT COUNT(*) FROM memory_vec", [], |row| row.get(0))
         .unwrap();

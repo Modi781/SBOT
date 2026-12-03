@@ -379,6 +379,9 @@ mod tests {
             sensitivity: Sensitivity::Internal,
             state: MemoryState::Active,
             pinned: false,
+            superseded_by: None,
+            valid_from: Some(codec::now_millis()),
+            valid_to: None,
             created_at: codec::now_millis(),
             updated_at: codec::now_millis(),
         }
