@@ -243,7 +243,8 @@ pub fn build_brief(
         .filter(|n| n.category == NotificationCategory::Anomaly)
         .count();
     let summary = format!(
-        "{completed} completed, {pending_decisions} waiting for you, {anomalies} anomalies"
+        "{completed} completed, {pending_decisions} waiting for you, {anomalies} anomalies, \
+         {cost_micros} micros spent. Open the console to review and act."
     );
     Brief {
         generated_at,

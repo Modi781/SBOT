@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.16 |
+| 版本 | v0.17 |
 | 日期 | 2026-12-03 |
-| 状态 | 实施中（本轮新增 29+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等；剩余见快照） |
+| 状态 | 实施中（本轮新增 30+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收；剩余见快照） |
 | 基线 | [PRD v0.7](../product/PRD.md) · [技术架构 v0.6](../tech/ARCHITECTURE.md) · [记忆 v0.7](../tech/MEMORY.md) · [UI 架构 v0.2](../tech/UI-ARCHITECTURE.md) · [路线图 v0.6](ROADMAP.md) · [模型 Provider 规划 v0.1](../product/MODEL-PROVIDERS.md) · `design/preview` 44 张原型板 |
 | 用法 | 按依赖顺序推进；`[ ]` 即工作项，完成后勾选；不含时间估算，以验收门槛而非日期驱动 |
 
@@ -33,7 +33,8 @@
 - 回执/撤销：`c5682ff` 审批补偿方案展示、无补偿 R1 工具升级 R2 审批、撤销失败告警与手工修复入口（ADR-0027）。
 - 记忆验收：`d213843` `memory_acceptance` 端到端套件（跨任务召回、删除后不召回、上下文包引用可追溯、候选审核 + 核心晋升）。
 - 语义记忆：`07a9a04` 可选的模型化后台抽取（JSON 契约、10s 超时、确定性回退、密钥跳过）与 `memory.conflicts` RPC/CLI/Web 冲突展示（ADR-0028）。
-- 补偿器：本提交补齐失败撤销可重试/已完成撤销幂等、邮件草稿与排队发送的取消补偿（outbox 死信、已发送/发送中冲突、审计），见 [ADR-0029](../adr/0029-compensation-idempotency.md)。
+- 补偿器：`c085c22` 失败撤销可重试/已完成撤销幂等、邮件草稿与排队发送的取消补偿（outbox 死信、已发送/发送中冲突、审计），见 [ADR-0029](../adr/0029-compensation-idempotency.md)。
+- 注意力验收：本提交新增 `attention_acceptance`（5 次/日预算、DND、稍后提醒、简报可操作）、R3 审批禁止批量并保持 Pending、成员委托审批端到端测试。
 - 运维：`03b33a8` 安装/服务/签名模板 + 安全 CI。
 
 **已落地（已勾选）**
@@ -51,7 +52,7 @@
 - 不可逆动作：审批 `action` 携带 `reversible`/`compensator` 与影响说明；`clipboard.write`/`git.add`/`timer.create`/`timer.cancel` 等无补偿 R1 工具升级 R2 审批；撤销失败写审计并创建 Anomaly 通知，Web 回执保留手工修复入口，见 [ADR-0027](../adr/0027-irreversible-actions.md)。
 - 补偿器：文件/文档/日程经 `fs.restore` 补偿；撤销窗口默认 24h 且审计；`Failed` 回执可重试（跳过已补偿动作），`Undone` 重复撤销为成功 no-op；邮件草稿/排队发送可在投递前取消（outbox 按幂等键死信，已发送/发送中返回冲突），见 [ADR-0029](../adr/0029-compensation-idempotency.md)。
 - Watchdog：真实运行观测（最后工具开始时间、模型错误、队列积压、磁盘/内存）、Notify→Prompt→Restart→Terminate 分级、重启冷却与长任务宽限、异常通知/审计，见 [ADR-0019](../adr/0019-watchdog-hardening.md)。
-- 注意力：收件箱/打断预算/DND/摘要之外，新增每日/每周简报调度（本地时间可配）、通知入库与飞书/邮件 Outbox 投递、按日期幂等。
+- 注意力：收件箱/打断预算/DND/摘要之外，新增每日/每周简报调度（本地时间可配）、通知入库与飞书/邮件 Outbox 投递、按日期幂等；验收覆盖 5 次/日预算、DND、稍后提醒、简报可操作、R3 不参与批量审批与成员委托审批。
 - 安全：输入来源标签（trusted:user/untrusted:web/untrusted:im/tool:output）、非用户目标不进入 system prompt、回复脱敏、R2/R3/策略拒绝/诊断包一致的安全验收套件，见 [ADR-0020](../adr/0020-input-provenance-and-security-acceptance.md)。
 - 设备/本机协议：`sbotd` 默认 Unix Socket JSON-RPC（0600、本地令牌、复用同一 dispatch）、`sbot --unix-socket` 客户端；`device.register/heartbeat`、任务绑定设备（迁移 0007）、按 `required_capabilities` 路由、离线建任务/运行中离线阻断并通知、心跳恢复新 Run 续跑、watchdog 90s 心跳阈值、CLI `device register/heartbeat` 与 `run --device/--capability`。
 - 记忆：工作区/语义/core、候选审核、核心晋升、确定性/可选模型化异步抽取、冲突评分与 supersede/validity、`memory.conflicts` RPC/CLI/Web 展示、版本历史/回滚、`.sbotmem` 导入导出、上下文包 v0、FTS + 离线向量/质量切换/BM25 回退、情节记忆检索与多跳链式召回（稳定 ID/引用图/深度上限）及引擎注入、按任务记忆模式（inherit/read_only/off/ephemeral）。
@@ -316,7 +317,7 @@ S0 决策冻结
 - [x] **M1-I4 批量审批**：多选同类低风险审批，批量批准/拒绝或一键静默；逐条审计与回执；高风险审批不允许批量。
 - [x] **M1-I5 每日/每周简报**：完成、待决策、风险、成本；可通知桌面/手机 Web/飞书；简报内可操作。实现：daemon 按本地时间每日/每周（可配 `SBOT_BRIEF_HOUR/MINUTE/WEEKLY/WEEKDAY`）构建简报，写 `NeedsDecision` 通知，并按已启用飞书/邮件信道经 Outbox 投递；`brief:<date>:<adapter>` 幂等、状态文件 0600 防重启重复；IM 文本 ≤100 词并引导到控制台收件箱操作。
 - [x] **M1-I6 收件箱 UI**：原型 01 / 05 / 20；分组、计数、风险排序、打断预算条、免打扰状态、简报入口；批量选择、稍后提醒、委托入口。
-- [ ] **M1-I7 注意力验收**：默认一天打断 ≤5；免打扰、稍后提醒、批量审批、成员委托可用；简报可读可操作。
+- [x] **M1-I7 注意力验收**：默认一天打断 ≤5；免打扰、稍后提醒、批量审批、成员委托可用；简报可读可操作。实现：`attention_acceptance` 覆盖默认预算前 5 次 Deliver、第 6 次 Digest、Completed→Digest/Silenced→Silenced；22:00–08:00 DND 抑制、稍后提醒到期重新到期、简报计数/成本/控制台行动提示；服务端 `approval.batch_respond` 对 R3 返回 `high_risk_requires_individual_approval` 并保持 Pending，R2 批量成功；成员委托（正确 scope 成功、错误 scope/已撤销拒绝、`decided_by` 与决策落库）端到端通过。
 
 ### 3.10 M1-J Watchdog 完整化
 
@@ -717,3 +718,4 @@ S0 决策冻结
 | v0.14 | 2026-12-03 | 新增 `memory_acceptance` 端到端验收（跨任务召回、删除后不召回、上下文包引用、候选审核 + 核心晋升）；全量 workspace 57 个 test result 绿；勾选项 72、未勾选 252，剩余集中在 H3/H4/H12、G3、K3、桌面/移动接线、M1 Span 与 N/O 门禁、全部 M2/M3 |
 | v0.15 | 2026-12-03 | 补齐可选模型化后台记忆抽取（严格 JSON、10s 超时、密钥跳过、确定性回退）与 `memory.conflicts` RPC/CLI/Web 冲突展示（ADR-0028）；全量 workspace 57 个 test result 绿、Web logic 40/40；勾选项 73、未勾选 251，剩余集中在 H4/H12、G3、K3、桌面/移动接线、M1 Span 与 N/O 门禁、全部 M2/M3 |
 | v0.16 | 2026-12-03 | 补齐失败撤销可重试/已完成撤销幂等、邮件草稿/排队发送取消补偿（outbox 死信、已发送/发送中冲突、审计，ADR-0029）；全量 workspace 57 个 test result 绿；勾选项 74、未勾选 250，剩余集中在 H4/H12、K3、桌面/移动接线、M1 Span 与 N/O 门禁、全部 M2/M3 |
+| v0.17 | 2026-12-03 | 新增注意力验收（5 次/日预算、DND、稍后提醒、简报可操作）、R3 审批禁止批量、成员委托审批端到端；全量 workspace 58 个 test result 绿；勾选项 75、未勾选 249，剩余集中在 H4/H12、K3、M1 结构化日志/OTel Span、N/O 门禁、桌面/移动接线、全部 M2/M3 |

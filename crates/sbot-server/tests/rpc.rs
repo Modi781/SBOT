@@ -13,16 +13,17 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use sbot_domain::{
-    ActionRequest, Approval, ApprovalDecision, ApprovalId, ApprovalState, AutonomyLevel,
-    ContextPack, ContextPackId, ContextPackState, Mandate, MemoryId, Notification,
-    NotificationCategory, NotificationId, NotificationState, Priority, RiskLevel, Run, RunState,
-    Task, TaskId, TaskState, UndoState, Workspace, WorkspaceId,
+    ActionRequest, Approval, ApprovalDecision, ApprovalDelegation, ApprovalId, ApprovalState,
+    AutonomyLevel, ContextPack, ContextPackId, ContextPackState, DelegationId, DelegationScope,
+    DelegationState, Mandate, MemoryId, Notification, NotificationCategory, NotificationId,
+    NotificationState, Priority, RiskLevel, Run, RunState, Task, TaskId, TaskState, UndoState,
+    Workspace, WorkspaceId,
 };
 use sbot_engine::{
     ApprovalOutcome, CreateTaskRequest, CreatedTask, EngineApi, EngineError, InboundEvent,
     InboundOutcome, SecondCode, TaskDetail, UndoOutcome, WatchdogSnapshot,
 };
-use sbot_protocol::{INVALID_PARAMS, METHOD_NOT_FOUND};
+use sbot_protocol::{INVALID_PARAMS, METHOD_NOT_FOUND, app_codes};
 use sbot_server::{Server, ServerConfig, ServerState, session_token_for};
 use sbot_store::Store;
 
@@ -1825,6 +1826,175 @@ async fn approval_respond_maps_decision_to_engine() {
         harness.engine.decision_for(approval_id),
         Some(ApprovalDecision::Approve)
     );
+}
+
+#[tokio::test]
+async fn delegated_member_can_respond_to_approval() {
+    let harness = harness().await;
+    let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 5015)));
+
+    let (_, _, created) = rpc_call(
+        &harness,
+        rpc_body(
+            "task.create",
+            json!({"title": "Delegated approval", "input": "send the report"}),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    let task_id: TaskId = created["result"]["task"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let task = harness.store.get_task(task_id).await.unwrap().unwrap();
+    let run = harness
+        .store
+        .list_runs(task_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let approval_id = ApprovalId::new();
+    harness
+        .store
+        .create_approval(Approval {
+            id: approval_id,
+            workspace_id: task.workspace_id,
+            task_id,
+            run_id: run.id,
+            action: ActionRequest {
+                tool: "email.send".to_owned(),
+                arguments: json!({"to": "team@example.com"}),
+                summary: "Send report".to_owned(),
+                impact: "External email".to_owned(),
+                preview: None,
+                reversible: false,
+                compensator: None,
+                idempotency_key: "idem-delegated".to_owned(),
+            },
+            risk: RiskLevel::R2,
+            policy_rule_id: None,
+            state: ApprovalState::Pending,
+            requested_at: Utc::now(),
+            expires_at: Utc::now() + ChronoDuration::minutes(10),
+            decided_at: None,
+            decided_by: None,
+            delegation_id: None,
+            decision: None,
+            second_confirmed: false,
+        })
+        .await
+        .unwrap();
+
+    let seed_delegation = |scope: DelegationScope, scope_ref: Option<String>| {
+        let store = harness.store.clone();
+        let workspace_id = task.workspace_id;
+        async move {
+            store
+                .create_delegation(ApprovalDelegation {
+                    id: DelegationId::new(),
+                    workspace_id,
+                    from_user: "owner".to_owned(),
+                    to_user: "delegate".to_owned(),
+                    scope,
+                    scope_ref,
+                    state: DelegationState::Active,
+                    expires_at: None,
+                    created_at: Utc::now(),
+                })
+                .await
+                .unwrap()
+        }
+    };
+
+    // A delegation scoped to a different rule cannot authorize this approval.
+    let wrong_scope = seed_delegation(DelegationScope::Rule, Some("other-rule".to_owned())).await;
+    let (_, _, denied) = rpc_call(
+        &harness,
+        rpc_body(
+            "approval.respond",
+            json!({
+                "approval_id": approval_id,
+                "decision": {"kind": "approve"},
+                "decided_by": "delegate",
+                "delegation_id": wrong_scope.id.to_string(),
+            }),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(denied["error"]["code"], app_codes::POLICY_DENIED);
+    assert_eq!(denied["error"]["message"], "delegation_denied");
+
+    // A revoked delegation is rejected even when scope and delegate match.
+    let revoked = seed_delegation(DelegationScope::Approval, Some(approval_id.to_string())).await;
+    harness.store.revoke_delegation(revoked.id).await.unwrap();
+    let (_, _, denied) = rpc_call(
+        &harness,
+        rpc_body(
+            "approval.respond",
+            json!({
+                "approval_id": approval_id,
+                "decision": {"kind": "approve"},
+                "decided_by": "delegate",
+                "delegation_id": revoked.id.to_string(),
+            }),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(denied["error"]["code"], app_codes::POLICY_DENIED);
+    assert_eq!(denied["error"]["message"], "delegation_denied");
+    assert_eq!(
+        harness
+            .store
+            .get_approval(approval_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        ApprovalState::Pending
+    );
+
+    // An active approval-scoped delegation authorizes the delegate. The fake
+    // engine records the decision, proving the server resolved the delegation.
+    let active = seed_delegation(DelegationScope::Approval, Some(approval_id.to_string())).await;
+    let (status, _, responded) = rpc_call(
+        &harness,
+        rpc_body(
+            "approval.respond",
+            json!({
+                "approval_id": approval_id,
+                "decision": {"kind": "approve"},
+                "decided_by": "delegate",
+                "delegation_id": active.id.to_string(),
+            }),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(responded["error"].is_null(), "{}", responded);
+    assert_eq!(responded["result"]["approval"]["state"], "approved");
+    assert_eq!(responded["result"]["approval"]["decided_by"], "delegate");
+    assert_eq!(
+        harness.engine.decision_for(approval_id),
+        Some(ApprovalDecision::Approve)
+    );
+    let stored = harness
+        .store
+        .get_approval(approval_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, ApprovalState::Approved);
+    assert_eq!(stored.decided_by.as_deref(), Some("delegate"));
 }
 
 #[tokio::test]

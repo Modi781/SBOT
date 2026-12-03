@@ -903,8 +903,9 @@ mod tests {
         assert!(text.contains("2 completed"));
         assert!(text.contains("3 waiting for you"));
         assert!(text.contains("1 anomalies"));
-        assert!(text.contains("12345 micros"));
+        assert!(text.contains("Cost: 12345 micros."));
         assert!(text.contains("Open the console inbox to act."));
+        assert!(text.ends_with("Open the console inbox to act."));
     }
 
     #[tokio::test]

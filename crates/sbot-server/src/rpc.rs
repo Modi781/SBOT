@@ -632,6 +632,22 @@ async fn handle(
                     second_code,
                     delegation_id,
                 } = item;
+                // R3 approvals require the local one-time second code and must
+                // be confirmed individually; a batch must never approve them.
+                match state.store.get_approval(approval_id).await {
+                    Ok(Some(approval)) if approval.risk == RiskLevel::R3 => {
+                        errors.push(format!(
+                            "{}: high_risk_requires_individual_approval",
+                            approval_id
+                        ));
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        errors.push(format!("{}: {}", approval_id, store_error(error).message));
+                        continue;
+                    }
+                }
                 // A per-item ceiling violation must not abort the batch: record
                 // it and keep responding to the remaining approvals.
                 if let Err(error) =
@@ -3634,6 +3650,66 @@ mod tests {
             .await
             .expect("pending approval");
         approval_id
+    }
+
+    #[tokio::test]
+    async fn batch_approval_rejects_r3_and_keeps_it_pending() {
+        let (state, store, _dir) = engine_state().await;
+        let workspace = store.get_or_create_default_workspace().await.unwrap().id;
+        let first = seed_pending_approval(&store, workspace, RiskLevel::R2, None).await;
+        let second = seed_pending_approval(&store, workspace, RiskLevel::R2, None).await;
+        let high = seed_pending_approval(&store, workspace, RiskLevel::R3, None).await;
+        let local = AuthContext::local();
+
+        let response = call(
+            &state,
+            &local,
+            methods::APPROVAL_BATCH_RESPOND,
+            json!({
+                "approvals": [
+                    {"approval_id": first, "decision": {"kind": "approve"}},
+                    {"approval_id": high, "decision": {"kind": "approve"}},
+                    {"approval_id": second, "decision": {"kind": "approve"}},
+                ]
+            }),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result = response.result.unwrap();
+
+        let mut approved: Vec<String> = result["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["approval"]["id"].as_str().unwrap().to_owned())
+            .collect();
+        approved.sort();
+        let mut expected = vec![first.to_string(), second.to_string()];
+        expected.sort();
+        assert_eq!(approved, expected);
+
+        let errors = result["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1);
+        let error = errors[0].as_str().unwrap();
+        assert!(error.starts_with(&high.to_string()), "{error}");
+        assert!(
+            error.ends_with("high_risk_requires_individual_approval"),
+            "{error}"
+        );
+
+        // R3 stays pending: it needs the one-time second code individually.
+        assert_eq!(
+            store.get_approval(high).await.unwrap().unwrap().state,
+            ApprovalState::Pending
+        );
+        assert_eq!(
+            store.get_approval(first).await.unwrap().unwrap().state,
+            ApprovalState::Approved
+        );
+        assert_eq!(
+            store.get_approval(second).await.unwrap().unwrap().state,
+            ApprovalState::Approved
+        );
     }
 
     #[tokio::test]
