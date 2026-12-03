@@ -1,0 +1,929 @@
+//! Receipts, notifications, devices, outbox, settings, stats and audit.
+
+use chrono::{DateTime, Duration, NaiveTime, Utc};
+use rusqlite::{Connection, params};
+use sbot_domain::{
+    Device, DeviceId, DeviceStatus, EventKind, Notification, NotificationId, NotificationState,
+    OutboxEntry, OutboxId, Receipt, ReceiptAction, TaskId, UndoState, WorkspaceId, now,
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::codec;
+use crate::rows;
+use crate::{AuditEntry, Store, StoreError, StoreStats, append_event_tx};
+
+const RECEIPT_COLUMNS: &str =
+    "id, workspace_id, task_id, actions_json, state, undo_expires_at, undone_at, created_at";
+const NOTIFICATION_COLUMNS: &str = "id, workspace_id, user_id, category, priority, state, title,
+     body, why, payload_json, created_at, read_at, snoozed_until, batch_id";
+const DEVICE_COLUMNS: &str =
+    "id, workspace_id, name, platform, public_key, capabilities_json, status, last_seen_at";
+const OUTBOX_COLUMNS: &str = "id, workspace_id, channel_id, idempotency_key, payload_json,
+     state, attempts, next_attempt_at, created_at";
+const AUDIT_COLUMNS: &str =
+    "id, workspace_id, ts, actor, action, target, detail_json, prev_hash, hash";
+
+fn receipt_by_task(conn: &Connection, task_id: TaskId) -> Result<Option<Receipt>, StoreError> {
+    codec::query_opt(
+        conn,
+        &format!("SELECT {RECEIPT_COLUMNS} FROM receipts WHERE task_id = ?1"),
+        params![task_id.as_str()],
+        rows::receipt,
+    )
+}
+
+fn normalize_action(action: ReceiptAction) -> ReceiptAction {
+    ReceiptAction {
+        at: codec::truncate(action.at),
+        ..action
+    }
+}
+
+fn fetch_receipt(conn: &Connection, task_id: TaskId) -> Result<Receipt, StoreError> {
+    receipt_by_task(conn, task_id)?.ok_or_else(|| StoreError::NotFound {
+        kind: "receipt",
+        id: task_id.to_string(),
+    })
+}
+
+fn fetch_notification(conn: &Connection, id: NotificationId) -> Result<Notification, StoreError> {
+    codec::query_opt(
+        conn,
+        &format!("SELECT {NOTIFICATION_COLUMNS} FROM notifications WHERE id = ?1"),
+        params![id.as_str()],
+        rows::notification,
+    )?
+    .ok_or_else(|| StoreError::NotFound {
+        kind: "notification",
+        id: id.to_string(),
+    })
+}
+
+fn fetch_device(conn: &Connection, id: DeviceId) -> Result<Device, StoreError> {
+    codec::query_opt(
+        conn,
+        &format!("SELECT {DEVICE_COLUMNS} FROM devices WHERE id = ?1"),
+        params![id.as_str()],
+        rows::device,
+    )?
+    .ok_or_else(|| StoreError::NotFound {
+        kind: "device",
+        id: id.to_string(),
+    })
+}
+
+fn fetch_outbox(conn: &Connection, id: OutboxId) -> Result<OutboxEntry, StoreError> {
+    codec::query_opt(
+        conn,
+        &format!("SELECT {OUTBOX_COLUMNS} FROM outbox WHERE id = ?1"),
+        params![id.as_str()],
+        rows::outbox_entry,
+    )?
+    .ok_or_else(|| StoreError::NotFound {
+        kind: "outbox",
+        id: id.to_string(),
+    })
+}
+
+fn count(conn: &Connection, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Result<u64, StoreError> {
+    let value: i64 = conn.query_row(sql, params, |row| row.get(0))?;
+    codec::to_u64(value, "count")
+}
+
+fn read_settings(conn: &Connection, workspace_id: WorkspaceId) -> Result<Value, StoreError> {
+    let raw: String = conn
+        .query_row(
+            "SELECT settings_json FROM workspaces WHERE id = ?1",
+            params![workspace_id.as_str()],
+            |row| row.get(0),
+        )
+        .map_err(|err| match err {
+            rusqlite::Error::QueryReturnedNoRows => StoreError::NotFound {
+                kind: "workspace",
+                id: workspace_id.to_string(),
+            },
+            other => StoreError::Sqlite(other),
+        })?;
+    codec::from_json(&raw, "workspace.settings")
+}
+
+#[derive(Serialize)]
+struct AuditCanonical<'a> {
+    id: &'a str,
+    workspace_id: &'a str,
+    ts: i64,
+    actor: &'a str,
+    action: &'a str,
+    target: &'a str,
+    detail: &'a Value,
+    prev_hash: &'a str,
+}
+
+fn audit_hash(entry: &AuditEntry) -> Result<String, StoreError> {
+    let workspace_id = entry.workspace_id.as_str();
+    let canonical = AuditCanonical {
+        id: &entry.id,
+        workspace_id: &workspace_id,
+        ts: codec::millis(entry.ts),
+        actor: &entry.actor,
+        action: &entry.action,
+        target: &entry.target,
+        detail: &entry.detail,
+        prev_hash: &entry.prev_hash,
+    };
+    let bytes = serde_json::to_vec(&canonical)
+        .map_err(|err| StoreError::Corrupt(format!("failed to encode audit hash input: {err}")))?;
+    Ok(codec::sha256_hex(&bytes))
+}
+
+impl Store {
+    /// Insert the receipt for a task or replace its mutable fields.
+    pub async fn upsert_receipt(&self, receipt: Receipt) -> Result<Receipt, StoreError> {
+        let receipt = Receipt {
+            created_at: codec::truncate(receipt.created_at),
+            undo_expires_at: codec::opt_truncate(receipt.undo_expires_at),
+            undone_at: codec::opt_truncate(receipt.undone_at),
+            actions: receipt.actions.into_iter().map(normalize_action).collect(),
+            ..receipt
+        };
+        self.with_write(|conn| {
+            if let Some(existing) = receipt_by_task(conn, receipt.task_id)? {
+                if existing.workspace_id != receipt.workspace_id {
+                    return Err(StoreError::Conflict(format!(
+                        "receipt for task {} belongs to another workspace",
+                        receipt.task_id
+                    )));
+                }
+                let updated = Receipt {
+                    actions: receipt.actions,
+                    state: receipt.state,
+                    undo_expires_at: receipt.undo_expires_at,
+                    undone_at: receipt.undone_at,
+                    ..existing
+                };
+                let actions_json = codec::to_json(&updated.actions, "receipt.actions")?;
+                conn.execute(
+                    "UPDATE receipts
+                     SET actions_json = ?2, state = ?3, undo_expires_at = ?4, undone_at = ?5
+                     WHERE task_id = ?1",
+                    params![
+                        updated.task_id.as_str(),
+                        actions_json,
+                        codec::wire(&updated.state)?,
+                        codec::opt_millis(updated.undo_expires_at),
+                        codec::opt_millis(updated.undone_at),
+                    ],
+                )?;
+                append_event_tx(
+                    conn,
+                    updated.workspace_id,
+                    EventKind::ReceiptUpdated,
+                    updated.id.as_str(),
+                    codec::to_value(&updated, "receipt")?,
+                )?;
+                return Ok(updated);
+            }
+
+            let actions_json = codec::to_json(&receipt.actions, "receipt.actions")?;
+            conn.execute(
+                "INSERT INTO receipts
+                     (id, workspace_id, task_id, actions_json, state,
+                      undo_expires_at, undone_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    receipt.id.as_str(),
+                    receipt.workspace_id.as_str(),
+                    receipt.task_id.as_str(),
+                    actions_json,
+                    codec::wire(&receipt.state)?,
+                    codec::opt_millis(receipt.undo_expires_at),
+                    codec::opt_millis(receipt.undone_at),
+                    codec::millis(receipt.created_at),
+                ],
+            )
+            .map_err(|err| {
+                codec::conflict(err, format!("receipt already exists: {}", receipt.id))
+            })?;
+            append_event_tx(
+                conn,
+                receipt.workspace_id,
+                EventKind::ReceiptCreated,
+                receipt.id.as_str(),
+                codec::to_value(&receipt, "receipt")?,
+            )?;
+            Ok(receipt)
+        })
+        .await
+    }
+
+    /// Fetch the receipt for a task.
+    pub async fn get_receipt(&self, task_id: TaskId) -> Result<Option<Receipt>, StoreError> {
+        self.with_read(|conn| receipt_by_task(conn, task_id)).await
+    }
+
+    /// Append an executed action to a task's receipt.
+    pub async fn add_receipt_action(
+        &self,
+        task_id: TaskId,
+        action: ReceiptAction,
+    ) -> Result<Receipt, StoreError> {
+        self.with_write(|conn| {
+            let mut receipt = fetch_receipt(conn, task_id)?;
+            receipt.actions.push(normalize_action(action));
+            let actions_json = codec::to_json(&receipt.actions, "receipt.actions")?;
+            conn.execute(
+                "UPDATE receipts SET actions_json = ?2 WHERE task_id = ?1",
+                params![task_id.as_str(), actions_json],
+            )?;
+            append_event_tx(
+                conn,
+                receipt.workspace_id,
+                EventKind::ReceiptUpdated,
+                receipt.id.as_str(),
+                codec::to_value(&receipt, "receipt")?,
+            )?;
+            Ok(receipt)
+        })
+        .await
+    }
+
+    /// Update the undo state of a task's receipt.
+    pub async fn set_receipt_undo(
+        &self,
+        task_id: TaskId,
+        state: UndoState,
+        undone_at: Option<DateTime<Utc>>,
+    ) -> Result<Receipt, StoreError> {
+        let undone_at = codec::opt_truncate(undone_at);
+        self.with_write(|conn| {
+            let receipt = fetch_receipt(conn, task_id)?;
+            conn.execute(
+                "UPDATE receipts SET state = ?2, undone_at = ?3 WHERE task_id = ?1",
+                params![
+                    task_id.as_str(),
+                    codec::wire(&state)?,
+                    codec::opt_millis(undone_at),
+                ],
+            )?;
+            let updated = Receipt {
+                state,
+                undone_at,
+                ..receipt
+            };
+            append_event_tx(
+                conn,
+                updated.workspace_id,
+                EventKind::ReceiptUpdated,
+                updated.id.as_str(),
+                codec::to_value(&updated, "receipt")?,
+            )?;
+            Ok(updated)
+        })
+        .await
+    }
+
+    /// Insert a notification and emit `notification_created`.
+    pub async fn create_notification(
+        &self,
+        notification: Notification,
+    ) -> Result<Notification, StoreError> {
+        let notification = Notification {
+            created_at: codec::truncate(notification.created_at),
+            read_at: codec::opt_truncate(notification.read_at),
+            snoozed_until: codec::opt_truncate(notification.snoozed_until),
+            ..notification
+        };
+        self.with_write(|conn| {
+            let payload_json = codec::to_json(&notification.payload, "notification.payload")?;
+            conn.execute(
+                "INSERT INTO notifications
+                     (id, workspace_id, user_id, category, priority, state, title, body, why,
+                      payload_json, created_at, read_at, snoozed_until, batch_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    notification.id.as_str(),
+                    notification.workspace_id.as_str(),
+                    &notification.user_id,
+                    codec::wire(&notification.category)?,
+                    codec::wire(&notification.priority)?,
+                    codec::wire(&notification.state)?,
+                    &notification.title,
+                    &notification.body,
+                    &notification.why,
+                    payload_json,
+                    codec::millis(notification.created_at),
+                    codec::opt_millis(notification.read_at),
+                    codec::opt_millis(notification.snoozed_until),
+                    &notification.batch_id,
+                ],
+            )
+            .map_err(|err| {
+                codec::conflict(
+                    err,
+                    format!("notification already exists: {}", notification.id),
+                )
+            })?;
+            append_event_tx(
+                conn,
+                notification.workspace_id,
+                EventKind::NotificationCreated,
+                notification.id.as_str(),
+                codec::to_value(&notification, "notification")?,
+            )?;
+            Ok(notification)
+        })
+        .await
+    }
+
+    /// List notifications newest first. Dismissed rows are hidden unless asked.
+    pub async fn list_notifications(
+        &self,
+        workspace_id: WorkspaceId,
+        include_dismissed: bool,
+    ) -> Result<Vec<Notification>, StoreError> {
+        self.with_read(|conn| {
+            let filter = if include_dismissed {
+                ""
+            } else {
+                " AND state <> 'dismissed'"
+            };
+            codec::query_vec(
+                conn,
+                &format!(
+                    "SELECT {NOTIFICATION_COLUMNS} FROM notifications
+                     WHERE workspace_id = ?1{filter}
+                     ORDER BY created_at DESC, id DESC"
+                ),
+                params![workspace_id.as_str()],
+                rows::notification,
+            )
+        })
+        .await
+    }
+
+    /// Move a notification to a new state (`read` stamps `read_at`).
+    pub async fn update_notification_state(
+        &self,
+        id: NotificationId,
+        state: NotificationState,
+    ) -> Result<Notification, StoreError> {
+        self.with_write(|conn| {
+            let notification = fetch_notification(conn, id)?;
+            let read_at = if matches!(state, NotificationState::Read) {
+                notification.read_at.or_else(|| Some(codec::now_millis()))
+            } else {
+                notification.read_at
+            };
+            conn.execute(
+                "UPDATE notifications SET state = ?2, read_at = ?3 WHERE id = ?1",
+                params![
+                    id.as_str(),
+                    codec::wire(&state)?,
+                    codec::opt_millis(read_at),
+                ],
+            )?;
+            let updated = Notification {
+                state,
+                read_at,
+                ..notification
+            };
+            append_event_tx(
+                conn,
+                updated.workspace_id,
+                EventKind::NotificationUpdated,
+                updated.id.as_str(),
+                codec::to_value(&updated, "notification")?,
+            )?;
+            Ok(updated)
+        })
+        .await
+    }
+
+    /// Snooze a notification until a UTC instant.
+    pub async fn snooze_notification(
+        &self,
+        id: NotificationId,
+        until: DateTime<Utc>,
+    ) -> Result<Notification, StoreError> {
+        let until = codec::truncate(until);
+        self.with_write(|conn| {
+            let notification = fetch_notification(conn, id)?;
+            conn.execute(
+                "UPDATE notifications SET state = 'snoozed', snoozed_until = ?2 WHERE id = ?1",
+                params![id.as_str(), codec::millis(until)],
+            )?;
+            let updated = Notification {
+                state: NotificationState::Snoozed,
+                snoozed_until: Some(until),
+                ..notification
+            };
+            append_event_tx(
+                conn,
+                updated.workspace_id,
+                EventKind::NotificationUpdated,
+                updated.id.as_str(),
+                codec::to_value(&updated, "notification")?,
+            )?;
+            Ok(updated)
+        })
+        .await
+    }
+
+    /// Count today's interruptions for a user, excluding `completed` and
+    /// `silenced` categories.
+    pub async fn count_interruptions_today(
+        &self,
+        workspace_id: WorkspaceId,
+        user_id: &str,
+    ) -> Result<u64, StoreError> {
+        let start = now().date_naive().and_time(NaiveTime::MIN).and_utc();
+        let end = start + Duration::days(1);
+        self.with_read(|conn| {
+            count(
+                conn,
+                "SELECT COUNT(*) FROM notifications
+                 WHERE workspace_id = ?1 AND user_id = ?2
+                   AND created_at >= ?3 AND created_at < ?4
+                   AND category NOT IN ('completed', 'silenced')",
+                &[
+                    &workspace_id.as_str(),
+                    &user_id,
+                    &codec::millis(start),
+                    &codec::millis(end),
+                ],
+            )
+        })
+        .await
+    }
+
+    /// Register a device idempotently on its id, returning the stored row.
+    pub async fn register_device(&self, device: Device) -> Result<Device, StoreError> {
+        let device = Device {
+            last_seen_at: codec::opt_truncate(device.last_seen_at),
+            ..device
+        };
+        self.with_write(|conn| {
+            let capabilities_json = codec::to_json(&device.capabilities, "device.capabilities")?;
+            let inserted = conn.execute(
+                "INSERT OR IGNORE INTO devices
+                     (id, workspace_id, name, platform, public_key, capabilities_json,
+                      status, last_seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    device.id.as_str(),
+                    device.workspace_id.as_str(),
+                    &device.name,
+                    &device.platform,
+                    &device.public_key,
+                    capabilities_json,
+                    codec::wire(&device.status)?,
+                    codec::opt_millis(device.last_seen_at),
+                ],
+            )?;
+            if inserted == 0 {
+                return fetch_device(conn, device.id);
+            }
+            append_event_tx(
+                conn,
+                device.workspace_id,
+                EventKind::DeviceRegistered,
+                device.id.as_str(),
+                codec::to_value(&device, "device")?,
+            )?;
+            Ok(device)
+        })
+        .await
+    }
+
+    /// List devices in a workspace.
+    pub async fn list_devices(&self, workspace_id: WorkspaceId) -> Result<Vec<Device>, StoreError> {
+        self.with_read(|conn| {
+            codec::query_vec(
+                conn,
+                &format!(
+                    "SELECT {DEVICE_COLUMNS} FROM devices
+                     WHERE workspace_id = ?1 ORDER BY name ASC, id ASC"
+                ),
+                params![workspace_id.as_str()],
+                rows::device,
+            )
+        })
+        .await
+    }
+
+    /// Update a device status and emit `device_status_changed`.
+    pub async fn update_device_status(
+        &self,
+        id: DeviceId,
+        status: DeviceStatus,
+    ) -> Result<Device, StoreError> {
+        self.with_write(|conn| {
+            let device = fetch_device(conn, id)?;
+            conn.execute(
+                "UPDATE devices SET status = ?2 WHERE id = ?1",
+                params![id.as_str(), codec::wire(&status)?],
+            )?;
+            let updated = Device { status, ..device };
+            append_event_tx(
+                conn,
+                updated.workspace_id,
+                EventKind::DeviceStatusChanged,
+                updated.id.as_str(),
+                codec::to_value(&updated, "device")?,
+            )?;
+            Ok(updated)
+        })
+        .await
+    }
+
+    /// Enqueue an outbox entry, deduplicating on `(workspace_id, idempotency_key)`.
+    ///
+    /// Returns `(entry, inserted)`; duplicates return the stored entry with
+    /// `inserted = false` and do not emit an event.
+    pub async fn enqueue_outbox(
+        &self,
+        entry: OutboxEntry,
+    ) -> Result<(OutboxEntry, bool), StoreError> {
+        let entry = OutboxEntry {
+            created_at: codec::truncate(entry.created_at),
+            next_attempt_at: codec::opt_truncate(entry.next_attempt_at),
+            ..entry
+        };
+        self.with_write(|conn| {
+            let existing = codec::query_opt(
+                conn,
+                &format!(
+                    "SELECT {OUTBOX_COLUMNS} FROM outbox
+                     WHERE workspace_id = ?1 AND idempotency_key = ?2"
+                ),
+                params![entry.workspace_id.as_str(), &entry.idempotency_key],
+                rows::outbox_entry,
+            )?;
+            if let Some(existing) = existing {
+                return Ok((existing, false));
+            }
+            let payload_json = codec::to_json(&entry.payload, "outbox.payload")?;
+            conn.execute(
+                "INSERT INTO outbox
+                     (id, workspace_id, channel_id, idempotency_key, payload_json,
+                      state, attempts, next_attempt_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    entry.id.as_str(),
+                    entry.workspace_id.as_str(),
+                    entry.channel_id.map(|id| id.as_str()),
+                    &entry.idempotency_key,
+                    payload_json,
+                    codec::wire(&entry.state)?,
+                    i64::from(entry.attempts),
+                    codec::opt_millis(entry.next_attempt_at),
+                    codec::millis(entry.created_at),
+                ],
+            )
+            .map_err(|err| codec::conflict(err, format!("outbox entry exists: {}", entry.id)))?;
+            append_event_tx(
+                conn,
+                entry.workspace_id,
+                EventKind::OutboxQueued,
+                entry.id.as_str(),
+                codec::to_value(&entry, "outbox")?,
+            )?;
+            Ok((entry, true))
+        })
+        .await
+    }
+
+    /// List outbox entries ready for delivery, respecting `next_attempt_at`.
+    pub async fn list_pending_outbox(
+        &self,
+        workspace_id: WorkspaceId,
+        limit: usize,
+    ) -> Result<Vec<OutboxEntry>, StoreError> {
+        let limit = codec::sql_limit(limit);
+        let now_millis = codec::millis(now());
+        self.with_read(|conn| {
+            codec::query_vec(
+                conn,
+                &format!(
+                    "SELECT {OUTBOX_COLUMNS} FROM outbox
+                     WHERE workspace_id = ?1 AND state = 'pending'
+                       AND (next_attempt_at IS NULL OR next_attempt_at <= ?2)
+                     ORDER BY created_at ASC, id ASC LIMIT ?3"
+                ),
+                params![workspace_id.as_str(), now_millis, limit],
+                rows::outbox_entry,
+            )
+        })
+        .await
+    }
+
+    /// Mark an outbox entry sent. Idempotent when already sent.
+    pub async fn mark_outbox_sent(&self, id: OutboxId) -> Result<OutboxEntry, StoreError> {
+        self.with_write(|conn| {
+            let entry = fetch_outbox(conn, id)?;
+            if matches!(entry.state, sbot_domain::OutboxState::Sent) {
+                return Ok(entry);
+            }
+            conn.execute(
+                "UPDATE outbox SET state = 'sent' WHERE id = ?1",
+                params![id.as_str()],
+            )?;
+            let updated = OutboxEntry {
+                state: sbot_domain::OutboxState::Sent,
+                ..entry
+            };
+            append_event_tx(
+                conn,
+                updated.workspace_id,
+                EventKind::OutboxSent,
+                updated.id.as_str(),
+                codec::to_value(&updated, "outbox")?,
+            )?;
+            Ok(updated)
+        })
+        .await
+    }
+
+    /// Mark an outbox entry failed and increment its attempt counter.
+    pub async fn mark_outbox_failed(&self, id: OutboxId) -> Result<OutboxEntry, StoreError> {
+        self.with_write(|conn| {
+            let entry = fetch_outbox(conn, id)?;
+            let attempts = entry.attempts.saturating_add(1);
+            conn.execute(
+                "UPDATE outbox SET state = 'failed', attempts = ?2 WHERE id = ?1",
+                params![id.as_str(), i64::from(attempts)],
+            )?;
+            let updated = OutboxEntry {
+                state: sbot_domain::OutboxState::Failed,
+                attempts,
+                ..entry
+            };
+            append_event_tx(
+                conn,
+                updated.workspace_id,
+                EventKind::OutboxQueued,
+                updated.id.as_str(),
+                json!({
+                    "transition": "failed",
+                    "entry": &updated,
+                }),
+            )?;
+            Ok(updated)
+        })
+        .await
+    }
+
+    /// Read the workspace settings JSON object.
+    pub async fn get_settings(&self, workspace_id: WorkspaceId) -> Result<Value, StoreError> {
+        self.with_read(|conn| read_settings(conn, workspace_id))
+            .await
+    }
+
+    /// Replace the workspace settings JSON object.
+    pub async fn set_settings(
+        &self,
+        workspace_id: WorkspaceId,
+        settings: Value,
+    ) -> Result<Value, StoreError> {
+        if !settings.is_object() {
+            return Err(StoreError::Validation(
+                "workspace settings must be a JSON object".to_owned(),
+            ));
+        }
+        self.with_write(|conn| {
+            let raw = codec::to_json(&settings, "workspace.settings")?;
+            let changed = conn.execute(
+                "UPDATE workspaces SET settings_json = ?2 WHERE id = ?1",
+                params![workspace_id.as_str(), raw],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::NotFound {
+                    kind: "workspace",
+                    id: workspace_id.to_string(),
+                });
+            }
+            append_event_tx(
+                conn,
+                workspace_id,
+                EventKind::AuditRecorded,
+                workspace_id.as_str(),
+                json!({
+                    "change": "settings_replaced",
+                    "workspace_id": workspace_id,
+                    "settings": &settings,
+                }),
+            )?;
+            Ok(settings)
+        })
+        .await
+    }
+
+    /// Read one top-level settings key.
+    pub async fn get_setting(
+        &self,
+        workspace_id: WorkspaceId,
+        key: &str,
+    ) -> Result<Option<Value>, StoreError> {
+        let settings = self.get_settings(workspace_id).await?;
+        Ok(settings
+            .as_object()
+            .and_then(|object| object.get(key).cloned()))
+    }
+
+    /// Write one top-level settings key.
+    pub async fn set_setting(
+        &self,
+        workspace_id: WorkspaceId,
+        key: &str,
+        value: Value,
+    ) -> Result<(), StoreError> {
+        if key.is_empty() {
+            return Err(StoreError::Validation(
+                "settings key must not be empty".to_owned(),
+            ));
+        }
+        let key = key.to_owned();
+        self.with_write(move |conn| {
+            let mut settings = read_settings(conn, workspace_id)?;
+            let object = settings.as_object_mut().ok_or_else(|| {
+                StoreError::Conflict("workspace settings is not a JSON object".to_owned())
+            })?;
+            object.insert(key.clone(), value.clone());
+            let raw = codec::to_json(&settings, "workspace.settings")?;
+            conn.execute(
+                "UPDATE workspaces SET settings_json = ?2 WHERE id = ?1",
+                params![workspace_id.as_str(), raw],
+            )?;
+            append_event_tx(
+                conn,
+                workspace_id,
+                EventKind::AuditRecorded,
+                workspace_id.as_str(),
+                json!({
+                    "change": "setting_set",
+                    "workspace_id": workspace_id,
+                    "key": key,
+                    "value": value,
+                }),
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Aggregate counters for a workspace.
+    pub async fn stats(&self, workspace_id: WorkspaceId) -> Result<StoreStats, StoreError> {
+        self.with_read(|conn| {
+            let tasks = count(
+                conn,
+                "SELECT COUNT(*) FROM tasks WHERE workspace_id = ?1",
+                &[&workspace_id.as_str()],
+            )?;
+            let events = count(
+                conn,
+                "SELECT COUNT(*) FROM events WHERE workspace_id = ?1",
+                &[&workspace_id.as_str()],
+            )?;
+            let approvals = count(
+                conn,
+                "SELECT COUNT(*) FROM approvals WHERE workspace_id = ?1",
+                &[&workspace_id.as_str()],
+            )?;
+            let pending_notifications = count(
+                conn,
+                "SELECT COUNT(*) FROM notifications
+                 WHERE workspace_id = ?1 AND state = 'queued'",
+                &[&workspace_id.as_str()],
+            )?;
+            Ok(StoreStats {
+                tasks,
+                events,
+                approvals,
+                pending_notifications,
+            })
+        })
+        .await
+    }
+
+    /// Append a tamper-evident audit entry and emit `audit_recorded`.
+    pub async fn append_audit(
+        &self,
+        workspace_id: WorkspaceId,
+        actor: &str,
+        action: &str,
+        target: &str,
+        detail: Value,
+    ) -> Result<AuditEntry, StoreError> {
+        if actor.trim().is_empty() {
+            return Err(StoreError::Validation(
+                "audit actor must not be empty".to_owned(),
+            ));
+        }
+        if action.trim().is_empty() {
+            return Err(StoreError::Validation(
+                "audit action must not be empty".to_owned(),
+            ));
+        }
+        let actor = actor.to_owned();
+        let action = action.to_owned();
+        let target = target.to_owned();
+        self.with_write(move |conn| {
+            let prev_hash: String = conn
+                .query_row(
+                    "SELECT hash FROM audit_log WHERE workspace_id = ?1
+                     ORDER BY rowid DESC LIMIT 1",
+                    params![workspace_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional_hash()?;
+            let mut entry = AuditEntry {
+                id: ulid::Ulid::new().to_string(),
+                workspace_id,
+                ts: codec::now_millis(),
+                actor,
+                action,
+                target,
+                detail,
+                prev_hash,
+                hash: String::new(),
+            };
+            entry.hash = audit_hash(&entry)?;
+            let detail_json = codec::to_json(&entry.detail, "audit.detail")?;
+            conn.execute(
+                "INSERT INTO audit_log
+                     (id, workspace_id, ts, actor, action, target, detail_json, prev_hash, hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    &entry.id,
+                    entry.workspace_id.as_str(),
+                    codec::millis(entry.ts),
+                    &entry.actor,
+                    &entry.action,
+                    &entry.target,
+                    detail_json,
+                    &entry.prev_hash,
+                    &entry.hash,
+                ],
+            )?;
+            append_event_tx(
+                conn,
+                entry.workspace_id,
+                EventKind::AuditRecorded,
+                entry.id.clone(),
+                codec::to_value(&entry, "audit")?,
+            )?;
+            Ok(entry)
+        })
+        .await
+    }
+
+    /// List audit entries in chain order (oldest first).
+    pub async fn list_audit(
+        &self,
+        workspace_id: WorkspaceId,
+        limit: usize,
+    ) -> Result<Vec<AuditEntry>, StoreError> {
+        let limit = codec::sql_limit(limit);
+        self.with_read(|conn| {
+            codec::query_vec(
+                conn,
+                &format!(
+                    "SELECT {AUDIT_COLUMNS} FROM audit_log
+                     WHERE workspace_id = ?1 ORDER BY rowid ASC LIMIT ?2"
+                ),
+                params![workspace_id.as_str(), limit],
+                rows::audit_entry,
+            )
+        })
+        .await
+    }
+
+    /// Recompute the audit chain and report whether it is intact.
+    pub async fn verify_audit_chain(&self, workspace_id: WorkspaceId) -> Result<bool, StoreError> {
+        let entries = self.list_audit(workspace_id, usize::MAX).await?;
+        let mut prev_hash = String::new();
+        for entry in entries {
+            if entry.prev_hash != prev_hash || audit_hash(&entry)? != entry.hash {
+                return Ok(false);
+            }
+            prev_hash = entry.hash;
+        }
+        Ok(true)
+    }
+}
+
+/// `query_row` helper that turns "no rows" into an empty string (genesis hash).
+trait OptionalHash {
+    fn optional_hash(self) -> Result<String, StoreError>;
+}
+
+impl OptionalHash for Result<String, rusqlite::Error> {
+    fn optional_hash(self) -> Result<String, StoreError> {
+        match self {
+            Ok(hash) => Ok(hash),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(String::new()),
+            Err(err) => Err(StoreError::Sqlite(err)),
+        }
+    }
+}

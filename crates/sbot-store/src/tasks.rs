@@ -1,0 +1,621 @@
+//! Task, run, approval and artifact persistence with state machine checks.
+
+use rusqlite::{Connection, params};
+use sbot_domain::{
+    Approval, ApprovalDecision, ApprovalId, ApprovalState, Artifact, EventKind, Run, RunId,
+    RunState, Task, TaskId, TaskReport, TaskState, WorkspaceId,
+};
+use serde_json::json;
+
+use crate::codec;
+use crate::rows;
+use crate::{Store, StoreError, append_event_tx};
+
+const TASK_COLUMNS: &str =
+    "id, workspace_id, thread_id, title, state, mandate_json, policy_version, created_at, ended_at";
+const RUN_COLUMNS: &str = "id, task_id, state, model, started_at, ended_at, report_json";
+const APPROVAL_COLUMNS: &str = "id, workspace_id, task_id, run_id, action_json, risk,
+     policy_rule_id, state, requested_at, expires_at, decided_at, decided_by, delegation_id,
+     decision_json, second_confirmed";
+const ARTIFACT_COLUMNS: &str = "id, task_id, kind, uri, metadata_json, created_at";
+
+fn fetch_task(conn: &Connection, id: TaskId) -> Result<Task, StoreError> {
+    codec::query_opt(
+        conn,
+        &format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?1"),
+        params![id.as_str()],
+        rows::task,
+    )?
+    .ok_or_else(|| StoreError::NotFound {
+        kind: "task",
+        id: id.to_string(),
+    })
+}
+
+fn fetch_run(conn: &Connection, id: RunId) -> Result<Run, StoreError> {
+    codec::query_opt(
+        conn,
+        &format!("SELECT {RUN_COLUMNS} FROM runs WHERE id = ?1"),
+        params![id.as_str()],
+        rows::run,
+    )?
+    .ok_or_else(|| StoreError::NotFound {
+        kind: "run",
+        id: id.to_string(),
+    })
+}
+
+fn fetch_approval(conn: &Connection, id: ApprovalId) -> Result<Approval, StoreError> {
+    codec::query_opt(
+        conn,
+        &format!("SELECT {APPROVAL_COLUMNS} FROM approvals WHERE id = ?1"),
+        params![id.as_str()],
+        rows::approval,
+    )?
+    .ok_or_else(|| StoreError::NotFound {
+        kind: "approval",
+        id: id.to_string(),
+    })
+}
+
+impl Store {
+    /// Insert a task and its initial run atomically, emitting `task_created`
+    /// and `run_started`.
+    pub async fn create_task_with_run(
+        &self,
+        task: Task,
+        run: Run,
+    ) -> Result<(Task, Run), StoreError> {
+        if run.task_id != task.id {
+            return Err(StoreError::Validation(format!(
+                "run {} does not belong to task {}",
+                run.id, task.id
+            )));
+        }
+        let task = Task {
+            created_at: codec::truncate(task.created_at),
+            ended_at: codec::opt_truncate(task.ended_at),
+            ..task
+        };
+        let run = Run {
+            started_at: codec::truncate(run.started_at),
+            ended_at: codec::opt_truncate(run.ended_at),
+            ..run
+        };
+        self.with_write(|conn| {
+            let mandate_json = codec::to_json(&task.mandate, "task.mandate")?;
+            conn.execute(
+                "INSERT INTO tasks
+                     (id, workspace_id, thread_id, title, state, mandate_json,
+                      policy_version, created_at, ended_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    task.id.as_str(),
+                    task.workspace_id.as_str(),
+                    task.thread_id.map(|id| id.as_str()),
+                    &task.title,
+                    codec::wire(&task.state)?,
+                    mandate_json,
+                    codec::to_i64(task.policy_version, "task.policy_version")?,
+                    codec::millis(task.created_at),
+                    codec::opt_millis(task.ended_at),
+                ],
+            )
+            .map_err(|err| codec::conflict(err, format!("task already exists: {}", task.id)))?;
+
+            if let Some(thread_id) = task.thread_id {
+                conn.execute(
+                    "INSERT OR IGNORE INTO subscriptions (thread_id, task_id, kind, created_at)
+                     VALUES (?1, ?2, 'primary', ?3)",
+                    params![
+                        thread_id.as_str(),
+                        task.id.as_str(),
+                        codec::millis(task.created_at),
+                    ],
+                )?;
+            }
+
+            let report_json = match &run.report {
+                Some(report) => Some(codec::to_json(report, "run.report")?),
+                None => None,
+            };
+            conn.execute(
+                "INSERT INTO runs
+                     (id, task_id, state, model, started_at, ended_at, report_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    run.id.as_str(),
+                    run.task_id.as_str(),
+                    codec::wire(&run.state)?,
+                    &run.model,
+                    codec::millis(run.started_at),
+                    codec::opt_millis(run.ended_at),
+                    report_json,
+                ],
+            )
+            .map_err(|err| codec::conflict(err, format!("run already exists: {}", run.id)))?;
+
+            append_event_tx(
+                conn,
+                task.workspace_id,
+                EventKind::TaskCreated,
+                task.id.as_str(),
+                codec::to_value(&task, "task")?,
+            )?;
+            append_event_tx(
+                conn,
+                task.workspace_id,
+                EventKind::RunStarted,
+                run.id.as_str(),
+                codec::to_value(&run, "run")?,
+            )?;
+            Ok((task, run))
+        })
+        .await
+    }
+
+    /// Fetch a task by id.
+    pub async fn get_task(&self, id: TaskId) -> Result<Option<Task>, StoreError> {
+        self.with_read(|conn| {
+            codec::query_opt(
+                conn,
+                &format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?1"),
+                params![id.as_str()],
+                rows::task,
+            )
+        })
+        .await
+    }
+
+    /// List tasks in a workspace, optionally filtered by state.
+    pub async fn list_tasks(
+        &self,
+        workspace_id: WorkspaceId,
+        state: Option<TaskState>,
+        limit: usize,
+    ) -> Result<Vec<Task>, StoreError> {
+        let limit = codec::sql_limit(limit);
+        self.with_read(|conn| match state {
+            Some(state) => codec::query_vec(
+                conn,
+                &format!(
+                    "SELECT {TASK_COLUMNS} FROM tasks
+                     WHERE workspace_id = ?1 AND state = ?2
+                     ORDER BY created_at DESC, id DESC LIMIT ?3"
+                ),
+                params![workspace_id.as_str(), codec::wire(&state)?, limit],
+                rows::task,
+            ),
+            None => codec::query_vec(
+                conn,
+                &format!(
+                    "SELECT {TASK_COLUMNS} FROM tasks
+                     WHERE workspace_id = ?1
+                     ORDER BY created_at DESC, id DESC LIMIT ?2"
+                ),
+                params![workspace_id.as_str(), limit],
+                rows::task,
+            ),
+        })
+        .await
+    }
+
+    /// Apply a validated task state transition.
+    pub async fn update_task_state(
+        &self,
+        id: TaskId,
+        next: TaskState,
+        reason: Option<&str>,
+    ) -> Result<Task, StoreError> {
+        self.with_write(|conn| {
+            let task = fetch_task(conn, id)?;
+            if !task.state.can_transition_to(&next) {
+                return Err(StoreError::InvalidTransition {
+                    from: format!("{:?}", task.state),
+                    to: format!("{next:?}"),
+                });
+            }
+            let ended_at = task
+                .ended_at
+                .or_else(|| next.is_terminal().then(codec::now_millis));
+            conn.execute(
+                "UPDATE tasks SET state = ?2, ended_at = ?3 WHERE id = ?1",
+                params![
+                    id.as_str(),
+                    codec::wire(&next)?,
+                    codec::opt_millis(ended_at),
+                ],
+            )?;
+            append_event_tx(
+                conn,
+                task.workspace_id,
+                EventKind::TaskStateChanged,
+                id.as_str(),
+                json!({
+                    "task_id": id,
+                    "from": task.state,
+                    "to": next,
+                    "reason": reason,
+                }),
+            )?;
+            Ok(Task {
+                state: next,
+                ended_at,
+                ..task
+            })
+        })
+        .await
+    }
+
+    /// Fetch a run by id.
+    pub async fn get_run(&self, id: RunId) -> Result<Option<Run>, StoreError> {
+        self.with_read(|conn| {
+            codec::query_opt(
+                conn,
+                &format!("SELECT {RUN_COLUMNS} FROM runs WHERE id = ?1"),
+                params![id.as_str()],
+                rows::run,
+            )
+        })
+        .await
+    }
+
+    /// List runs for a task in start order.
+    pub async fn list_runs(&self, task_id: TaskId) -> Result<Vec<Run>, StoreError> {
+        self.with_read(|conn| {
+            codec::query_vec(
+                conn,
+                &format!(
+                    "SELECT {RUN_COLUMNS} FROM runs
+                     WHERE task_id = ?1 ORDER BY started_at ASC, id ASC"
+                ),
+                params![task_id.as_str()],
+                rows::run,
+            )
+        })
+        .await
+    }
+
+    /// Apply a validated run state transition.
+    pub async fn update_run_state(
+        &self,
+        id: RunId,
+        next: RunState,
+        reason: Option<&str>,
+    ) -> Result<Run, StoreError> {
+        self.with_write(|conn| {
+            let run = fetch_run(conn, id)?;
+            if !run.state.can_transition_to(&next) {
+                return Err(StoreError::InvalidTransition {
+                    from: format!("{:?}", run.state),
+                    to: format!("{next:?}"),
+                });
+            }
+            let ended_at = run
+                .ended_at
+                .or_else(|| next.is_terminal().then(codec::now_millis));
+            conn.execute(
+                "UPDATE runs SET state = ?2, ended_at = ?3 WHERE id = ?1",
+                params![
+                    id.as_str(),
+                    codec::wire(&next)?,
+                    codec::opt_millis(ended_at),
+                ],
+            )?;
+            let task = fetch_task(conn, run.task_id)?;
+            append_event_tx(
+                conn,
+                task.workspace_id,
+                EventKind::RunStateChanged,
+                id.as_str(),
+                json!({
+                    "run_id": id,
+                    "task_id": run.task_id,
+                    "from": run.state,
+                    "to": next,
+                    "reason": reason,
+                }),
+            )?;
+            Ok(Run {
+                state: next,
+                ended_at,
+                ..run
+            })
+        })
+        .await
+    }
+
+    /// Attach a report to a run and emit `task_reported`.
+    pub async fn set_run_report(
+        &self,
+        run_id: RunId,
+        report: TaskReport,
+    ) -> Result<Run, StoreError> {
+        self.with_write(|conn| {
+            let run = fetch_run(conn, run_id)?;
+            let report_json = codec::to_json(&report, "run.report")?;
+            conn.execute(
+                "UPDATE runs SET report_json = ?2 WHERE id = ?1",
+                params![run_id.as_str(), report_json],
+            )?;
+            let task = fetch_task(conn, run.task_id)?;
+            append_event_tx(
+                conn,
+                task.workspace_id,
+                EventKind::TaskReported,
+                run_id.as_str(),
+                json!({
+                    "run_id": run_id,
+                    "task_id": run.task_id,
+                    "report": report,
+                }),
+            )?;
+            Ok(Run {
+                report: Some(report),
+                ..run
+            })
+        })
+        .await
+    }
+
+    /// Insert an approval request and emit `approval_requested`.
+    pub async fn create_approval(&self, approval: Approval) -> Result<Approval, StoreError> {
+        let approval = Approval {
+            requested_at: codec::truncate(approval.requested_at),
+            expires_at: codec::truncate(approval.expires_at),
+            decided_at: codec::opt_truncate(approval.decided_at),
+            ..approval
+        };
+        self.with_write(|conn| {
+            let action_json = codec::to_json(&approval.action, "approval.action")?;
+            let decision_json = match &approval.decision {
+                Some(decision) => Some(codec::to_json(decision, "approval.decision")?),
+                None => None,
+            };
+            conn.execute(
+                "INSERT INTO approvals
+                     (id, workspace_id, task_id, run_id, action_json, risk, policy_rule_id,
+                      state, requested_at, expires_at, decided_at, decided_by, delegation_id,
+                      decision_json, second_confirmed)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                params![
+                    approval.id.as_str(),
+                    approval.workspace_id.as_str(),
+                    approval.task_id.as_str(),
+                    approval.run_id.as_str(),
+                    action_json,
+                    codec::wire(&approval.risk)?,
+                    &approval.policy_rule_id,
+                    codec::wire(&approval.state)?,
+                    codec::millis(approval.requested_at),
+                    codec::millis(approval.expires_at),
+                    codec::opt_millis(approval.decided_at),
+                    &approval.decided_by,
+                    &approval.delegation_id,
+                    decision_json,
+                    i64::from(approval.second_confirmed),
+                ],
+            )
+            .map_err(|err| {
+                codec::conflict(err, format!("approval already exists: {}", approval.id))
+            })?;
+            append_event_tx(
+                conn,
+                approval.workspace_id,
+                EventKind::ApprovalRequested,
+                approval.id.as_str(),
+                codec::to_value(&approval, "approval")?,
+            )?;
+            Ok(approval)
+        })
+        .await
+    }
+
+    /// Fetch an approval by id.
+    pub async fn get_approval(&self, id: ApprovalId) -> Result<Option<Approval>, StoreError> {
+        self.with_read(|conn| {
+            codec::query_opt(
+                conn,
+                &format!("SELECT {APPROVAL_COLUMNS} FROM approvals WHERE id = ?1"),
+                params![id.as_str()],
+                rows::approval,
+            )
+        })
+        .await
+    }
+
+    /// List approvals in a workspace, newest request first.
+    pub async fn list_approvals(
+        &self,
+        workspace_id: WorkspaceId,
+        state: Option<ApprovalState>,
+    ) -> Result<Vec<Approval>, StoreError> {
+        self.with_read(|conn| match state {
+            Some(state) => codec::query_vec(
+                conn,
+                &format!(
+                    "SELECT {APPROVAL_COLUMNS} FROM approvals
+                     WHERE workspace_id = ?1 AND state = ?2
+                     ORDER BY requested_at DESC, id DESC"
+                ),
+                params![workspace_id.as_str(), codec::wire(&state)?],
+                rows::approval,
+            ),
+            None => codec::query_vec(
+                conn,
+                &format!(
+                    "SELECT {APPROVAL_COLUMNS} FROM approvals
+                     WHERE workspace_id = ?1
+                     ORDER BY requested_at DESC, id DESC"
+                ),
+                params![workspace_id.as_str()],
+                rows::approval,
+            ),
+        })
+        .await
+    }
+
+    /// Decide a pending approval, then move the task according to
+    /// [`ApprovalState::to_task_state`].
+    pub async fn decide_approval(
+        &self,
+        id: ApprovalId,
+        state: ApprovalState,
+        decision: Option<ApprovalDecision>,
+        decided_by: &str,
+        second_confirmed: bool,
+    ) -> Result<Approval, StoreError> {
+        if decided_by.trim().is_empty() {
+            return Err(StoreError::Validation(
+                "decided_by must not be empty".to_owned(),
+            ));
+        }
+        let decided_by = decided_by.to_owned();
+        self.with_write(move |conn| {
+            let approval = fetch_approval(conn, id)?;
+            if !approval.state.can_transition_to(&state) {
+                return Err(StoreError::InvalidTransition {
+                    from: format!("{:?}", approval.state),
+                    to: format!("{state:?}"),
+                });
+            }
+            let decided_at = codec::now_millis();
+            let decision_json = match &decision {
+                Some(decision) => Some(codec::to_json(decision, "approval.decision")?),
+                None => None,
+            };
+            conn.execute(
+                "UPDATE approvals
+                 SET state = ?2, decided_at = ?3, decided_by = ?4,
+                     decision_json = ?5, second_confirmed = ?6
+                 WHERE id = ?1",
+                params![
+                    id.as_str(),
+                    codec::wire(&state)?,
+                    codec::millis(decided_at),
+                    &decided_by,
+                    decision_json,
+                    i64::from(second_confirmed),
+                ],
+            )?;
+
+            let updated = Approval {
+                state,
+                decided_at: Some(decided_at),
+                decided_by: Some(decided_by),
+                decision,
+                second_confirmed,
+                ..approval.clone()
+            };
+            append_event_tx(
+                conn,
+                approval.workspace_id,
+                EventKind::ApprovalDecided,
+                id.as_str(),
+                codec::to_value(&updated, "approval")?,
+            )?;
+
+            if let Some(task_next) = state.to_task_state() {
+                let task = fetch_task(conn, approval.task_id)?;
+                if task.state != task_next {
+                    if !task.state.can_transition_to(&task_next) {
+                        return Err(StoreError::InvalidTransition {
+                            from: format!("{:?}", task.state),
+                            to: format!("{task_next:?}"),
+                        });
+                    }
+                    let ended_at = task
+                        .ended_at
+                        .or_else(|| task_next.is_terminal().then(codec::now_millis));
+                    conn.execute(
+                        "UPDATE tasks SET state = ?2, ended_at = ?3 WHERE id = ?1",
+                        params![
+                            task.id.as_str(),
+                            codec::wire(&task_next)?,
+                            codec::opt_millis(ended_at),
+                        ],
+                    )?;
+                    append_event_tx(
+                        conn,
+                        task.workspace_id,
+                        EventKind::TaskStateChanged,
+                        task.id.as_str(),
+                        json!({
+                            "task_id": task.id,
+                            "from": task.state,
+                            "to": task_next,
+                            "reason": format!("approval {id} decided {state:?}"),
+                        }),
+                    )?;
+                }
+            }
+            Ok(updated)
+        })
+        .await
+    }
+
+    /// Insert an artifact and emit `artifact_created`.
+    pub async fn create_artifact(&self, artifact: Artifact) -> Result<Artifact, StoreError> {
+        let artifact = Artifact {
+            created_at: codec::truncate(artifact.created_at),
+            ..artifact
+        };
+        self.with_write(|conn| {
+            let workspace_id: WorkspaceId = conn
+                .query_row(
+                    "SELECT workspace_id FROM tasks WHERE id = ?1",
+                    params![artifact.task_id.as_str()],
+                    |row| row.get::<_, String>(0),
+                )
+                .map(|raw| codec::parse_id(&raw, "workspace"))
+                .map_err(|err| match err {
+                    rusqlite::Error::QueryReturnedNoRows => StoreError::NotFound {
+                        kind: "task",
+                        id: artifact.task_id.to_string(),
+                    },
+                    other => StoreError::Sqlite(other),
+                })??;
+            let metadata_json = codec::to_json(&artifact.metadata, "artifact.metadata")?;
+            conn.execute(
+                "INSERT INTO artifacts (id, task_id, kind, uri, metadata_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    artifact.id.as_str(),
+                    artifact.task_id.as_str(),
+                    &artifact.kind,
+                    &artifact.uri,
+                    metadata_json,
+                    codec::millis(artifact.created_at),
+                ],
+            )
+            .map_err(|err| {
+                codec::conflict(err, format!("artifact already exists: {}", artifact.id))
+            })?;
+            append_event_tx(
+                conn,
+                workspace_id,
+                EventKind::ArtifactCreated,
+                artifact.id.as_str(),
+                codec::to_value(&artifact, "artifact")?,
+            )?;
+            Ok(artifact)
+        })
+        .await
+    }
+
+    /// List artifacts for a task in creation order.
+    pub async fn list_artifacts(&self, task_id: TaskId) -> Result<Vec<Artifact>, StoreError> {
+        self.with_read(|conn| {
+            codec::query_vec(
+                conn,
+                &format!(
+                    "SELECT {ARTIFACT_COLUMNS} FROM artifacts
+                     WHERE task_id = ?1 ORDER BY created_at ASC, id ASC"
+                ),
+                params![task_id.as_str()],
+                rows::artifact,
+            )
+        })
+        .await
+    }
+}

@@ -1,0 +1,894 @@
+//! In-crate integration tests for the SQLite store.
+
+use chrono::Duration;
+use rusqlite::Connection;
+use sbot_domain::{
+    ActionRequest, Approval, ApprovalDecision, ApprovalState, Artifact, Channel, ChannelKind,
+    Device, DeviceStatus, EventKind, Mandate, Memory, MemoryKind, MemoryScope, MemorySource,
+    MemoryState, MemoryTier, Notification, NotificationCategory, NotificationState, OutboxEntry,
+    OutboxState, Receipt, RiskLevel, Run, RunState, Sensitivity, Task, TaskReport, TaskState,
+    Thread, Trigger, TriggerContent, TriggerDisposition, UndoState, Workspace, WorkspaceId,
+};
+use serde_json::json;
+
+use crate::{Store, StoreError};
+
+/// Fixture timestamps at the millisecond precision persisted by SQLite.
+fn now_ms() -> chrono::DateTime<chrono::Utc> {
+    sbot_domain::from_epoch_millis(sbot_domain::epoch_millis(sbot_domain::now()))
+}
+
+fn workspace() -> Workspace {
+    Workspace {
+        id: WorkspaceId::new(),
+        name: "Test workspace".to_owned(),
+        settings: json!({}),
+        created_at: now_ms(),
+    }
+}
+
+fn channel(workspace_id: WorkspaceId) -> Channel {
+    Channel {
+        id: sbot_domain::ChannelId::new(),
+        workspace_id,
+        kind: ChannelKind::Cli,
+        config: json!({}),
+        enabled: true,
+        read_position: None,
+        created_at: now_ms(),
+    }
+}
+
+fn task(workspace_id: WorkspaceId, thread_id: Option<sbot_domain::ThreadId>) -> Task {
+    Task {
+        id: sbot_domain::TaskId::new(),
+        workspace_id,
+        thread_id,
+        title: "Investigate incident".to_owned(),
+        state: TaskState::Proposed,
+        mandate: Mandate::for_task("investigate the incident", "user"),
+        policy_version: 1,
+        created_at: now_ms(),
+        ended_at: None,
+    }
+}
+
+fn run(task_id: sbot_domain::TaskId) -> Run {
+    Run {
+        id: sbot_domain::RunId::new(),
+        task_id,
+        state: RunState::Starting,
+        model: Some("test-model".to_owned()),
+        started_at: now_ms(),
+        ended_at: None,
+        report: None,
+    }
+}
+
+fn approval(
+    workspace_id: WorkspaceId,
+    task_id: sbot_domain::TaskId,
+    run_id: sbot_domain::RunId,
+) -> Approval {
+    let id = sbot_domain::ApprovalId::new();
+    Approval {
+        id,
+        workspace_id,
+        task_id,
+        run_id,
+        action: ActionRequest {
+            tool: "shell".to_owned(),
+            arguments: json!({"cmd": "ls"}),
+            summary: "list files".to_owned(),
+            impact: "read-only".to_owned(),
+            preview: None,
+            reversible: true,
+            compensator: None,
+            idempotency_key: format!("approval-{id}"),
+        },
+        risk: RiskLevel::R2,
+        policy_rule_id: Some("default".to_owned()),
+        state: ApprovalState::Pending,
+        requested_at: now_ms(),
+        expires_at: now_ms() + Duration::minutes(5),
+        decided_at: None,
+        decided_by: None,
+        delegation_id: None,
+        decision: None,
+        second_confirmed: false,
+    }
+}
+
+fn memory(
+    workspace_id: WorkspaceId,
+    title: &str,
+    content: &str,
+    state: MemoryState,
+    tier: MemoryTier,
+) -> Memory {
+    Memory {
+        id: sbot_domain::MemoryId::new(),
+        workspace_id,
+        project_id: None,
+        scope: MemoryScope::Workspace,
+        scope_id: workspace_id.as_str(),
+        tier,
+        kind: MemoryKind::Fact,
+        title: title.to_owned(),
+        content: content.to_owned(),
+        source: MemorySource::User,
+        source_ref: Some("test".to_owned()),
+        confidence: 0.9,
+        sensitivity: Sensitivity::Internal,
+        state,
+        pinned: matches!(tier, MemoryTier::Core),
+        created_at: now_ms(),
+        updated_at: now_ms(),
+    }
+}
+
+fn notification(
+    workspace_id: WorkspaceId,
+    user_id: &str,
+    category: NotificationCategory,
+) -> Notification {
+    Notification {
+        id: sbot_domain::NotificationId::new(),
+        workspace_id,
+        user_id: user_id.to_owned(),
+        category,
+        priority: category.priority(),
+        state: NotificationState::Queued,
+        title: category.label().to_owned(),
+        body: "body".to_owned(),
+        why: "because".to_owned(),
+        payload: json!({}),
+        created_at: now_ms(),
+        read_at: None,
+        snoozed_until: None,
+        batch_id: None,
+    }
+}
+
+fn outbox(workspace_id: WorkspaceId, key: &str, entry_id: sbot_domain::OutboxId) -> OutboxEntry {
+    OutboxEntry {
+        id: entry_id,
+        workspace_id,
+        channel_id: None,
+        idempotency_key: key.to_owned(),
+        payload: json!({"text": "hello"}),
+        state: OutboxState::Pending,
+        attempts: 0,
+        next_attempt_at: None,
+        created_at: now_ms(),
+    }
+}
+
+async fn seed(store: &Store) -> (Workspace, Channel, Thread) {
+    let workspace = store.create_workspace(workspace()).await.unwrap();
+    let channel = store.ensure_channel(channel(workspace.id)).await.unwrap();
+    let thread = store
+        .get_or_create_thread(channel.id, "external-1", Some("Test thread"))
+        .await
+        .unwrap();
+    (workspace, channel, thread)
+}
+
+#[tokio::test]
+async fn open_applies_migration_and_persists() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nested").join("sbot.db");
+    let workspace = workspace();
+    {
+        let store = Store::open(&path).unwrap();
+        assert!(store.list_workspaces().await.unwrap().is_empty());
+        store.create_workspace(workspace.clone()).await.unwrap();
+
+        let conn = Connection::open(&path).unwrap();
+        for table in [
+            "workspaces",
+            "channels",
+            "threads",
+            "triggers",
+            "trigger_threads",
+            "tasks",
+            "subscriptions",
+            "runs",
+            "approvals",
+            "workspace_members",
+            "approval_delegations",
+            "artifacts",
+            "memories",
+            "devices",
+            "outbox",
+            "notifications",
+            "receipts",
+            "events",
+            "audit_log",
+            "memories_fts",
+        ] {
+            let found: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name = ?1",
+                    [table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(found, 1, "missing table {table}");
+        }
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal_mode, "wal");
+        let immutable = conn
+            .execute("UPDATE events SET kind = 'tampered'", [])
+            .unwrap_err();
+        assert!(immutable.to_string().contains("immutable"));
+    }
+
+    // Reopening runs the migration check again and sees persisted data.
+    let store = Store::open(&path).unwrap();
+    assert_eq!(
+        store.get_workspace(workspace.id).await.unwrap().unwrap(),
+        workspace
+    );
+}
+
+#[tokio::test]
+async fn event_seq_is_workspace_monotonic_and_ordered() {
+    let store = Store::open_in_memory().unwrap();
+    let (ws, channel, _thread) = seed(&store).await;
+    assert_eq!(store.latest_seq(ws.id).await.unwrap(), 3);
+
+    let events = store.events_since(ws.id, 0, 100).await.unwrap();
+    assert_eq!(
+        events.iter().map(|event| event.seq).collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+    assert_eq!(events[0].kind, EventKind::WorkspaceCreated);
+    assert_eq!(events[1].kind, EventKind::ChannelCreated);
+    assert_eq!(events[2].kind, EventKind::ThreadCreated);
+
+    let page = store.events_since(ws.id, 1, 1).await.unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].seq, 2);
+    assert!(store.events_since(ws.id, 3, 100).await.unwrap().is_empty());
+
+    let custom = store
+        .append_event(
+            ws.id,
+            EventKind::WatchdogAlert,
+            "watchdog",
+            json!({"message": "stale run"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(custom.seq, 4);
+    assert_eq!(store.latest_seq(ws.id).await.unwrap(), 4);
+
+    // A second workspace starts its own sequence at 1.
+    let other = store.create_workspace(workspace()).await.unwrap();
+    assert_eq!(store.latest_seq(other.id).await.unwrap(), 1);
+    let _ = channel;
+}
+
+#[tokio::test]
+async fn task_and_run_transitions_are_validated() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, thread) = seed(&store).await;
+    let task = task(workspace.id, Some(thread.id));
+    let run = run(task.id);
+    let (task, run) = store
+        .create_task_with_run(task.clone(), run.clone())
+        .await
+        .unwrap();
+
+    let running = store
+        .update_task_state(task.id, TaskState::Running, Some("started"))
+        .await
+        .unwrap();
+    assert_eq!(running.state, TaskState::Running);
+    assert!(running.ended_at.is_none());
+
+    let done = store
+        .update_task_state(task.id, TaskState::Done, None)
+        .await
+        .unwrap();
+    assert_eq!(done.state, TaskState::Done);
+    assert!(done.ended_at.is_some());
+
+    let err = store
+        .update_task_state(task.id, TaskState::Running, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::InvalidTransition { .. }));
+
+    let running = store
+        .update_run_state(run.id, RunState::Running, None)
+        .await
+        .unwrap();
+    assert_eq!(running.state, RunState::Running);
+    let completed = store
+        .update_run_state(run.id, RunState::Completed, Some("finished"))
+        .await
+        .unwrap();
+    assert!(completed.ended_at.is_some());
+    let err = store
+        .update_run_state(run.id, RunState::Running, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::InvalidTransition { .. }));
+
+    let report = TaskReport {
+        summary: "all good".to_owned(),
+        artifacts: Vec::new(),
+        cost_micros: 10,
+        duration_ms: 20,
+    };
+    let reported = store.set_run_report(run.id, report.clone()).await.unwrap();
+    assert_eq!(reported.report, Some(report));
+    assert_eq!(
+        store.get_task(task.id).await.unwrap().unwrap().state,
+        TaskState::Done
+    );
+    assert_eq!(
+        store
+            .list_tasks(workspace.id, Some(TaskState::Done), 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(store.list_runs(task.id).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn rejected_approval_moves_task_to_waiting_input() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, thread) = seed(&store).await;
+    let task = task(workspace.id, Some(thread.id));
+    let run = run(task.id);
+    let (task, run) = store.create_task_with_run(task, run).await.unwrap();
+    store
+        .update_task_state(task.id, TaskState::Running, None)
+        .await
+        .unwrap();
+    store
+        .update_task_state(task.id, TaskState::WaitingApproval, None)
+        .await
+        .unwrap();
+
+    let approval = store
+        .create_approval(approval(workspace.id, task.id, run.id))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .list_approvals(workspace.id, Some(ApprovalState::Pending))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let decided = store
+        .decide_approval(
+            approval.id,
+            ApprovalState::Rejected,
+            Some(ApprovalDecision::Reject {
+                reason: Some("not now".to_owned()),
+            }),
+            "user-1",
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(decided.state, ApprovalState::Rejected);
+    assert_eq!(decided.decided_by.as_deref(), Some("user-1"));
+    assert!(decided.decided_at.is_some());
+
+    let task = store.get_task(task.id).await.unwrap().unwrap();
+    assert_eq!(task.state, TaskState::WaitingInput);
+    assert!(task.ended_at.is_none());
+
+    let err = store
+        .decide_approval(
+            approval.id,
+            ApprovalState::Approved,
+            Some(ApprovalDecision::Approve),
+            "user-1",
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::InvalidTransition { .. }));
+}
+
+#[tokio::test]
+async fn trigger_insert_is_idempotent_on_external_id() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, channel, thread) = seed(&store).await;
+    let first = Trigger {
+        id: sbot_domain::TriggerId::new(),
+        workspace_id: workspace.id,
+        channel_id: channel.id,
+        thread_id: thread.id,
+        external_id: Some("msg-1".to_owned()),
+        actor: Some("alice".to_owned()),
+        content: TriggerContent::text("hello"),
+        disposition: TriggerDisposition::Accepted,
+        received_at: now_ms(),
+    };
+    let (stored, inserted) = store.insert_trigger(first.clone()).await.unwrap();
+    assert!(inserted);
+    assert_eq!(stored.id, first.id);
+
+    let mut duplicate = first.clone();
+    duplicate.id = sbot_domain::TriggerId::new();
+    duplicate.content = TriggerContent::text("hello again");
+    let (stored, inserted) = store.insert_trigger(duplicate).await.unwrap();
+    assert!(!inserted);
+    assert_eq!(stored.id, first.id);
+    assert_eq!(stored.content.text, "hello");
+    assert_eq!(store.list_triggers(thread.id).await.unwrap().len(), 1);
+    assert_eq!(store.find_trigger(first.id).await.unwrap().unwrap(), first);
+}
+
+#[tokio::test]
+async fn outbox_is_idempotent_and_tracks_attempts() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, _thread) = seed(&store).await;
+    let first_id = sbot_domain::OutboxId::new();
+    let (entry, inserted) = store
+        .enqueue_outbox(outbox(workspace.id, "delivery-1", first_id))
+        .await
+        .unwrap();
+    assert!(inserted);
+    assert_eq!(entry.id, first_id);
+
+    let duplicate = outbox(workspace.id, "delivery-1", sbot_domain::OutboxId::new());
+    let (entry, inserted) = store.enqueue_outbox(duplicate).await.unwrap();
+    assert!(!inserted);
+    assert_eq!(entry.id, first_id);
+    assert_eq!(
+        store
+            .list_pending_outbox(workspace.id, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let sent = store.mark_outbox_sent(first_id).await.unwrap();
+    assert_eq!(sent.state, OutboxState::Sent);
+    assert!(
+        store
+            .list_pending_outbox(workspace.id, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let failing_id = sbot_domain::OutboxId::new();
+    store
+        .enqueue_outbox(outbox(workspace.id, "delivery-2", failing_id))
+        .await
+        .unwrap();
+    let failed = store.mark_outbox_failed(failing_id).await.unwrap();
+    assert_eq!(failed.state, OutboxState::Failed);
+    assert_eq!(failed.attempts, 1);
+}
+
+#[tokio::test]
+async fn memory_fts_supports_chinese_and_english_prefix_search() {
+    let store = Store::open_in_memory().unwrap();
+    let workspace = store.create_workspace(workspace()).await.unwrap();
+
+    let chinese = memory(
+        workspace.id,
+        "记忆系统偏好",
+        "用户希望回答简洁",
+        MemoryState::Active,
+        MemoryTier::Semantic,
+    );
+    let english = memory(
+        workspace.id,
+        "Rust async runtime",
+        "prefer tokio for services",
+        MemoryState::Active,
+        MemoryTier::Semantic,
+    );
+    let archived = memory(
+        workspace.id,
+        "记忆归档条目",
+        "old content",
+        MemoryState::Archived,
+        MemoryTier::Semantic,
+    );
+    let core = memory(
+        workspace.id,
+        "项目约束",
+        "always run clippy",
+        MemoryState::Active,
+        MemoryTier::Core,
+    );
+    for memory in [&chinese, &english, &archived, &core] {
+        store.insert_memory(memory.clone()).await.unwrap();
+    }
+
+    let hits = store
+        .search_memories(workspace.id, "记忆", 10)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, chinese.id);
+
+    let hits = store
+        .search_memories(workspace.id, "rust", 10)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, english.id);
+
+    // Archived memories never surface; operators in user input are neutralized.
+    assert!(
+        store
+            .search_memories(workspace.id, "old", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .search_memories(workspace.id, "\"记忆\" OR (old)", 10)
+            .await
+            .is_ok()
+    );
+    assert!(
+        store
+            .search_memories(workspace.id, "!!! ___", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let updated = Memory {
+        title: "记忆系统 设置偏好".to_owned(),
+        ..chinese.clone()
+    };
+    store.update_memory(updated).await.unwrap();
+    assert_eq!(
+        store
+            .search_memories(workspace.id, "设置", 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let core_memories = store.list_core_memories(workspace.id).await.unwrap();
+    assert_eq!(core_memories.len(), 1);
+    assert_eq!(core_memories[0].id, core.id);
+
+    store.delete_memory(chinese.id).await.unwrap();
+    assert!(store.get_memory(chinese.id).await.unwrap().is_none());
+    assert!(
+        store
+            .search_memories(workspace.id, "记忆", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn delete_memory_cascades_optional_vector_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vectors.db");
+    let store = Store::open(&path).unwrap();
+    let workspace = store.create_workspace(workspace()).await.unwrap();
+    let memory = memory(
+        workspace.id,
+        "记忆向量",
+        "embeddings live beside memories",
+        MemoryState::Active,
+        MemoryTier::Semantic,
+    );
+    store.insert_memory(memory.clone()).await.unwrap();
+
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch("CREATE TABLE memory_vec (memory_id TEXT PRIMARY KEY);")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO memory_vec (memory_id) VALUES (?1)",
+        [memory.id.as_str()],
+    )
+    .unwrap();
+
+    store.delete_memory(memory.id).await.unwrap();
+    let remaining: i64 = conn
+        .query_row("SELECT COUNT(*) FROM memory_vec", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(remaining, 0);
+}
+
+#[tokio::test]
+async fn interruption_count_excludes_completed_and_silenced() {
+    let store = Store::open_in_memory().unwrap();
+    let workspace = store.create_workspace(workspace()).await.unwrap();
+    for category in [
+        NotificationCategory::NeedsDecision,
+        NotificationCategory::PendingApproval,
+        NotificationCategory::Completed,
+        NotificationCategory::Silenced,
+        NotificationCategory::Anomaly,
+    ] {
+        store
+            .create_notification(notification(workspace.id, "alice", category))
+            .await
+            .unwrap();
+    }
+    store
+        .create_notification(notification(
+            workspace.id,
+            "bob",
+            NotificationCategory::NeedsInput,
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store
+            .count_interruptions_today(workspace.id, "alice")
+            .await
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        store
+            .count_interruptions_today(workspace.id, "bob")
+            .await
+            .unwrap(),
+        1
+    );
+
+    let notifications = store.list_notifications(workspace.id, false).await.unwrap();
+    assert_eq!(notifications.len(), 6);
+    let first = notifications[0].clone();
+    store
+        .update_notification_state(first.id, NotificationState::Dismissed)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .list_notifications(workspace.id, false)
+            .await
+            .unwrap()
+            .len(),
+        5
+    );
+    assert_eq!(
+        store
+            .list_notifications(workspace.id, true)
+            .await
+            .unwrap()
+            .len(),
+        6
+    );
+
+    let snoozed = store
+        .snooze_notification(first.id, now_ms() + Duration::hours(1))
+        .await
+        .unwrap();
+    assert_eq!(snoozed.state, NotificationState::Snoozed);
+    assert!(snoozed.snoozed_until.is_some());
+}
+
+#[tokio::test]
+async fn notification_state_update_stamps_read_at() {
+    let store = Store::open_in_memory().unwrap();
+    let workspace = store.create_workspace(workspace()).await.unwrap();
+    let notification = store
+        .create_notification(notification(
+            workspace.id,
+            "alice",
+            NotificationCategory::NeedsInput,
+        ))
+        .await
+        .unwrap();
+    assert!(notification.read_at.is_none());
+    let read = store
+        .update_notification_state(notification.id, NotificationState::Read)
+        .await
+        .unwrap();
+    assert!(read.read_at.is_some());
+}
+
+#[tokio::test]
+async fn audit_chain_is_tamper_evident() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.db");
+    let store = Store::open(&path).unwrap();
+    let workspace = store.create_workspace(workspace()).await.unwrap();
+
+    let first = store
+        .append_audit(
+            workspace.id,
+            "user-1",
+            "settings.update",
+            "workspace",
+            json!({"language": "zh"}),
+        )
+        .await
+        .unwrap();
+    let second = store
+        .append_audit(
+            workspace.id,
+            "user-1",
+            "memory.delete",
+            "memory",
+            json!({"count": 1}),
+        )
+        .await
+        .unwrap();
+    let third = store
+        .append_audit(
+            workspace.id,
+            "system",
+            "watchdog.alert",
+            "run",
+            json!({"stale": true}),
+        )
+        .await
+        .unwrap();
+
+    assert!(first.prev_hash.is_empty());
+    assert_eq!(second.prev_hash, first.hash);
+    assert_eq!(third.prev_hash, second.hash);
+    assert_eq!(first.hash.len(), 64);
+    assert!(store.verify_audit_chain(workspace.id).await.unwrap());
+
+    let entries = store.list_audit(workspace.id, 10).await.unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        vec![first.id.as_str(), second.id.as_str(), third.id.as_str()]
+    );
+
+    let conn = Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE audit_log SET actor = 'attacker' WHERE id = ?1",
+        [&second.id],
+    )
+    .unwrap();
+    assert!(!store.verify_audit_chain(workspace.id).await.unwrap());
+}
+
+#[tokio::test]
+async fn settings_stats_and_artifact_round_trip() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, thread) = seed(&store).await;
+    let task = task(workspace.id, Some(thread.id));
+    let run = run(task.id);
+    let (task, _run) = store.create_task_with_run(task, run).await.unwrap();
+
+    store
+        .set_setting(workspace.id, "language", json!("zh"))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_setting(workspace.id, "language").await.unwrap(),
+        Some(json!("zh"))
+    );
+    let settings = store
+        .set_settings(workspace.id, json!({"language": "en", "theme": "dark"}))
+        .await
+        .unwrap();
+    assert_eq!(settings["theme"], json!("dark"));
+
+    let artifact = store
+        .create_artifact(Artifact {
+            id: sbot_domain::ArtifactId::new(),
+            task_id: task.id,
+            kind: "report".to_owned(),
+            uri: "file:///tmp/report.md".to_owned(),
+            metadata: json!({"bytes": 42}),
+            created_at: now_ms(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(store.list_artifacts(task.id).await.unwrap(), vec![artifact]);
+
+    store
+        .create_notification(notification(
+            workspace.id,
+            "alice",
+            NotificationCategory::PendingApproval,
+        ))
+        .await
+        .unwrap();
+    let stats = store.stats(workspace.id).await.unwrap();
+    assert_eq!(stats.tasks, 1);
+    assert_eq!(stats.pending_notifications, 1);
+    assert!(stats.events >= 5);
+}
+
+#[tokio::test]
+async fn receipt_and_device_lifecycle() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, thread) = seed(&store).await;
+    let task = task(workspace.id, Some(thread.id));
+    let run = run(task.id);
+    let (task, _run) = store.create_task_with_run(task, run).await.unwrap();
+
+    let receipt = Receipt {
+        id: sbot_domain::ReceiptId::new(),
+        workspace_id: workspace.id,
+        task_id: task.id,
+        actions: Vec::new(),
+        state: UndoState::NotReversible,
+        undo_expires_at: None,
+        undone_at: None,
+        created_at: now_ms(),
+    };
+    store.upsert_receipt(receipt.clone()).await.unwrap();
+    let action = sbot_domain::ReceiptAction {
+        tool: "shell".to_owned(),
+        summary: "ls".to_owned(),
+        arguments_digest: "sha256:00".to_owned(),
+        affected: None,
+        preview: None,
+        result: Some("ok".to_owned()),
+        cost_micros: 0,
+        duration_ms: 1,
+        reversible: false,
+        compensated: false,
+        at: now_ms(),
+    };
+    let with_action = store.add_receipt_action(task.id, action).await.unwrap();
+    assert_eq!(with_action.actions.len(), 1);
+    let undone = store
+        .set_receipt_undo(task.id, UndoState::Undone, Some(now_ms()))
+        .await
+        .unwrap();
+    assert_eq!(undone.state, UndoState::Undone);
+    assert_eq!(
+        store.get_receipt(task.id).await.unwrap().unwrap().state,
+        UndoState::Undone
+    );
+
+    let device = Device {
+        id: sbot_domain::DeviceId::new(),
+        workspace_id: workspace.id,
+        name: "laptop".to_owned(),
+        platform: "linux".to_owned(),
+        public_key: "pk".to_owned(),
+        capabilities: vec!["notify".to_owned()],
+        status: DeviceStatus::Offline,
+        last_seen_at: None,
+    };
+    let registered = store.register_device(device.clone()).await.unwrap();
+    assert_eq!(registered, device);
+    assert_eq!(
+        store.register_device(device.clone()).await.unwrap().status,
+        DeviceStatus::Offline
+    );
+    let online = store
+        .update_device_status(device.id, DeviceStatus::Online)
+        .await
+        .unwrap();
+    assert_eq!(online.status, DeviceStatus::Online);
+    assert_eq!(store.list_devices(workspace.id).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn default_workspace_is_created_once() {
+    let store = Store::open_in_memory().unwrap();
+    let first = store.get_or_create_default_workspace().await.unwrap();
+    let second = store.get_or_create_default_workspace().await.unwrap();
+    assert_eq!(first.id, second.id);
+    assert_eq!(store.list_workspaces().await.unwrap().len(), 1);
+}

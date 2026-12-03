@@ -1,1 +1,281 @@
-//! sbot-store
+//! Durable SQLite event store for SBOT.
+//!
+//! `Store` owns a single write connection behind an async mutex. Every mutating
+//! method runs in one transaction and appends an [`EventEnvelope`] with a
+//! workspace-monotonic `seq` in that same transaction. Projection tables and
+//! the append-only event log therefore cannot drift apart.
+//!
+//! The schema lives at `migrations/sqlite/0001_init.sql` in the repository root
+//! and is embedded into the binary. SQLite runs in WAL mode with foreign keys
+//! enabled and a busy timeout for multi-process readers.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use sbot_domain::{DomainError, EventEnvelope, EventKind, WorkspaceId, epoch_millis, now};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+use tokio::sync::Mutex;
+
+mod codec;
+mod memories;
+mod ops;
+mod rows;
+mod tasks;
+mod triggers;
+mod workspaces;
+
+#[cfg(test)]
+mod tests;
+
+const MIGRATION_0001: &str = include_str!("../../../migrations/sqlite/0001_init.sql");
+
+/// Errors surfaced by the store.
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("domain error: {0}")]
+    Domain(#[from] DomainError),
+    #[error("{kind} not found: {id}")]
+    NotFound { kind: &'static str, id: String },
+    #[error("invalid state transition: {from} -> {to}")]
+    InvalidTransition { from: String, to: String },
+    #[error("conflict: {0}")]
+    Conflict(String),
+    #[error("validation failed: {0}")]
+    Validation(String),
+    #[error("stored data is corrupt: {0}")]
+    Corrupt(String),
+}
+
+/// Aggregate counters used by dashboards and health checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreStats {
+    pub tasks: u64,
+    pub events: u64,
+    pub approvals: u64,
+    pub pending_notifications: u64,
+}
+
+/// One entry of the tamper-evident workspace audit chain.
+///
+/// `hash` is SHA-256 over canonical serialized fields plus `prev_hash`, which
+/// chains each entry to its predecessor in the same workspace.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub id: String,
+    pub workspace_id: WorkspaceId,
+    pub ts: DateTime<Utc>,
+    pub actor: String,
+    pub action: String,
+    pub target: String,
+    pub detail: Value,
+    pub prev_hash: String,
+    pub hash: String,
+}
+
+/// SQLite-backed event store. Cloning shares the same connection.
+#[derive(Clone)]
+pub struct Store {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store").finish_non_exhaustive()
+    }
+}
+
+impl Store {
+    /// Open (or create) a store at `path`, creating parent directories.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        Self::from_connection(Connection::open(path)?)
+    }
+
+    /// Open an ephemeral in-memory store. Useful for tests and dry runs.
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        Self::from_connection(Connection::open_in_memory()?)
+    }
+
+    fn from_connection(conn: Connection) -> Result<Self, StoreError> {
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA temp_store = MEMORY;",
+        )?;
+        migrate(&conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    /// Run `f` inside a single write transaction. The transaction commits only
+    /// when `f` succeeds; errors roll back automatically on drop.
+    pub(crate) async fn with_write<T, F>(&self, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&Connection) -> Result<T, StoreError>,
+    {
+        let mut guard = self.conn.lock().await;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = f(&tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    /// Run `f` against the connection while holding the read/write lock.
+    pub(crate) async fn with_read<T, F>(&self, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&Connection) -> Result<T, StoreError>,
+    {
+        let guard = self.conn.lock().await;
+        f(&guard)
+    }
+
+    /// Append an event supplied by a caller (engine, watchdog, migrations).
+    ///
+    /// The store allocates the workspace `seq`; callers never supply it.
+    pub async fn append_event(
+        &self,
+        workspace_id: WorkspaceId,
+        kind: EventKind,
+        aggregate_id: impl Into<String>,
+        payload: Value,
+    ) -> Result<EventEnvelope, StoreError> {
+        let aggregate_id = aggregate_id.into();
+        self.with_write(|conn| append_event_tx(conn, workspace_id, kind, aggregate_id, payload))
+            .await
+    }
+
+    /// Read events with `seq > after_seq`, ordered by ascending `seq`.
+    pub async fn events_since(
+        &self,
+        workspace_id: WorkspaceId,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
+        let after = codec::to_i64(after_seq, "after_seq")?;
+        let limit = codec::sql_limit(limit);
+        self.with_read(|conn| {
+            codec::query_vec(
+                conn,
+                "SELECT id, v, workspace_id, seq, kind, aggregate_id, causation_id,
+                        correlation_id, payload_json, created_at
+                 FROM events
+                 WHERE workspace_id = ?1 AND seq > ?2
+                 ORDER BY seq ASC
+                 LIMIT ?3",
+                params![workspace_id.as_str(), after, limit],
+                rows::event,
+            )
+        })
+        .await
+    }
+
+    /// Highest event sequence for a workspace, or 0 when no events exist.
+    pub async fn latest_seq(&self, workspace_id: WorkspaceId) -> Result<u64, StoreError> {
+        self.with_read(|conn| {
+            let seq: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM events WHERE workspace_id = ?1",
+                params![workspace_id.as_str()],
+                |row| row.get(0),
+            )?;
+            codec::to_u64(seq, "event seq")
+        })
+        .await
+    }
+}
+
+fn migrate(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+             version    INTEGER PRIMARY KEY,
+             applied_at INTEGER NOT NULL
+         );",
+    )?;
+    let applied = conn
+        .query_row(
+            "SELECT version FROM schema_migrations WHERE version = 1",
+            [],
+            |_| Ok(()),
+        )
+        .optional()?;
+    if applied.is_some() {
+        return Ok(());
+    }
+
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(MIGRATION_0001)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
+        params![epoch_millis(now())],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn append_event_tx(
+    conn: &Connection,
+    workspace_id: WorkspaceId,
+    kind: EventKind,
+    aggregate_id: String,
+    payload: Value,
+) -> Result<EventEnvelope, StoreError> {
+    let seq = next_seq(conn, workspace_id)?;
+    let mut event = EventEnvelope::new(workspace_id, seq, kind, aggregate_id, payload);
+    event.ts = codec::truncate(event.ts);
+    insert_event(conn, &event)?;
+    Ok(event)
+}
+
+pub(crate) fn next_seq(conn: &Connection, workspace_id: WorkspaceId) -> Result<u64, StoreError> {
+    let seq: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE workspace_id = ?1",
+        params![workspace_id.as_str()],
+        |row| row.get(0),
+    )?;
+    codec::to_u64(seq, "event seq")
+}
+
+fn insert_event(conn: &Connection, event: &EventEnvelope) -> Result<(), StoreError> {
+    let id = event.id.as_str();
+    let workspace_id = event.workspace_id.as_str();
+    let causation_id = event.causation_id.as_ref().map(|id| id.as_str());
+    let payload_json = codec::to_json(&event.payload, "event.payload")?;
+    let seq = codec::to_i64(event.seq, "event seq")?;
+    conn.execute(
+        "INSERT INTO events (id, v, workspace_id, seq, kind, aggregate_id, causation_id,
+                             correlation_id, payload_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            id,
+            event.v,
+            workspace_id,
+            seq,
+            event.kind.as_str(),
+            &event.aggregate_id,
+            causation_id,
+            event.correlation_id.as_deref(),
+            payload_json,
+            codec::millis(event.ts),
+        ],
+    )?;
+    Ok(())
+}

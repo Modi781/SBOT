@@ -1,0 +1,307 @@
+//! Typed row mappers. Column names mirror the migration schema.
+
+use rusqlite::Row;
+use sbot_domain::{
+    Approval, Artifact, Channel, Device, EventEnvelope, EventKind, Memory, Notification,
+    OutboxEntry, Receipt, Run, Task, Thread, Trigger, Workspace,
+};
+
+use crate::codec;
+use crate::{AuditEntry, StoreError};
+
+pub(crate) fn workspace(row: &Row<'_>) -> Result<Workspace, StoreError> {
+    let id: String = row.get("id")?;
+    let settings_json: String = row.get("settings_json")?;
+    Ok(Workspace {
+        id: codec::parse_id(&id, "workspace")?,
+        name: row.get("name")?,
+        settings: codec::from_json(&settings_json, "workspace.settings")?,
+        created_at: codec::time(row.get("created_at")?),
+    })
+}
+
+pub(crate) fn channel(row: &Row<'_>) -> Result<Channel, StoreError> {
+    let id: String = row.get("id")?;
+    let workspace_id: String = row.get("workspace_id")?;
+    let kind: String = row.get("kind")?;
+    let config_json: String = row.get("config_json")?;
+    Ok(Channel {
+        id: codec::parse_id(&id, "channel")?,
+        workspace_id: codec::parse_id(&workspace_id, "workspace")?,
+        kind: codec::decode_wire(&kind, "channel.kind")?,
+        config: codec::from_json(&config_json, "channel.config")?,
+        enabled: row.get::<_, i64>("enabled")? != 0,
+        read_position: row.get("read_position")?,
+        created_at: codec::time(row.get("created_at")?),
+    })
+}
+
+pub(crate) fn thread(row: &Row<'_>) -> Result<Thread, StoreError> {
+    let id: String = row.get("id")?;
+    let workspace_id: String = row.get("workspace_id")?;
+    let channel_id: String = row.get("channel_id")?;
+    let state: String = row.get("state")?;
+    Ok(Thread {
+        id: codec::parse_id(&id, "thread")?,
+        workspace_id: codec::parse_id(&workspace_id, "workspace")?,
+        channel_id: codec::parse_id(&channel_id, "channel")?,
+        external_id: row.get("external_id")?,
+        title: row.get("title")?,
+        state: codec::decode_wire(&state, "thread.state")?,
+        created_at: codec::time(row.get("created_at")?),
+    })
+}
+
+pub(crate) fn trigger(row: &Row<'_>) -> Result<Trigger, StoreError> {
+    let id: String = row.get("id")?;
+    let workspace_id: String = row.get("workspace_id")?;
+    let channel_id: String = row.get("channel_id")?;
+    let thread_id: String = row.get("thread_id")?;
+    let content_json: String = row.get("content_json")?;
+    let disposition: String = row.get("disposition")?;
+    Ok(Trigger {
+        id: codec::parse_id(&id, "trigger")?,
+        workspace_id: codec::parse_id(&workspace_id, "workspace")?,
+        channel_id: codec::parse_id(&channel_id, "channel")?,
+        thread_id: codec::parse_id(&thread_id, "thread")?,
+        external_id: row.get("external_id")?,
+        actor: row.get("actor")?,
+        content: codec::from_json(&content_json, "trigger.content")?,
+        disposition: codec::decode_wire(&disposition, "trigger.disposition")?,
+        received_at: codec::time(row.get("received_at")?),
+    })
+}
+
+pub(crate) fn task(row: &Row<'_>) -> Result<Task, StoreError> {
+    let id: String = row.get("id")?;
+    let workspace_id: String = row.get("workspace_id")?;
+    let thread_id: Option<String> = row.get("thread_id")?;
+    let state: String = row.get("state")?;
+    let mandate_json: String = row.get("mandate_json")?;
+    let policy_version: i64 = row.get("policy_version")?;
+    Ok(Task {
+        id: codec::parse_id(&id, "task")?,
+        workspace_id: codec::parse_id(&workspace_id, "workspace")?,
+        thread_id: codec::parse_opt_id(thread_id, "thread")?,
+        title: row.get("title")?,
+        state: codec::decode_wire(&state, "task.state")?,
+        mandate: codec::from_json(&mandate_json, "task.mandate")?,
+        policy_version: codec::to_u64(policy_version, "task.policy_version")?,
+        created_at: codec::time(row.get("created_at")?),
+        ended_at: codec::opt_time(row.get("ended_at")?),
+    })
+}
+
+pub(crate) fn run(row: &Row<'_>) -> Result<Run, StoreError> {
+    let id: String = row.get("id")?;
+    let task_id: String = row.get("task_id")?;
+    let state: String = row.get("state")?;
+    let report_json: Option<String> = row.get("report_json")?;
+    Ok(Run {
+        id: codec::parse_id(&id, "run")?,
+        task_id: codec::parse_id(&task_id, "task")?,
+        state: codec::decode_wire(&state, "run.state")?,
+        model: row.get("model")?,
+        started_at: codec::time(row.get("started_at")?),
+        ended_at: codec::opt_time(row.get("ended_at")?),
+        report: match report_json {
+            Some(raw) => Some(codec::from_json(&raw, "run.report")?),
+            None => None,
+        },
+    })
+}
+
+pub(crate) fn approval(row: &Row<'_>) -> Result<Approval, StoreError> {
+    let id: String = row.get("id")?;
+    let workspace_id: String = row.get("workspace_id")?;
+    let task_id: String = row.get("task_id")?;
+    let run_id: String = row.get("run_id")?;
+    let action_json: String = row.get("action_json")?;
+    let risk: String = row.get("risk")?;
+    let state: String = row.get("state")?;
+    let decision_json: Option<String> = row.get("decision_json")?;
+    Ok(Approval {
+        id: codec::parse_id(&id, "approval")?,
+        workspace_id: codec::parse_id(&workspace_id, "workspace")?,
+        task_id: codec::parse_id(&task_id, "task")?,
+        run_id: codec::parse_id(&run_id, "run")?,
+        action: codec::from_json(&action_json, "approval.action")?,
+        risk: codec::decode_wire(&risk, "approval.risk")?,
+        policy_rule_id: row.get("policy_rule_id")?,
+        state: codec::decode_wire(&state, "approval.state")?,
+        requested_at: codec::time(row.get("requested_at")?),
+        expires_at: codec::time(row.get("expires_at")?),
+        decided_at: codec::opt_time(row.get("decided_at")?),
+        decided_by: row.get("decided_by")?,
+        delegation_id: row.get("delegation_id")?,
+        decision: match decision_json {
+            Some(raw) => Some(codec::from_json(&raw, "approval.decision")?),
+            None => None,
+        },
+        second_confirmed: row.get::<_, i64>("second_confirmed")? != 0,
+    })
+}
+
+pub(crate) fn artifact(row: &Row<'_>) -> Result<Artifact, StoreError> {
+    let id: String = row.get("id")?;
+    let task_id: String = row.get("task_id")?;
+    let metadata_json: String = row.get("metadata_json")?;
+    Ok(Artifact {
+        id: codec::parse_id(&id, "artifact")?,
+        task_id: codec::parse_id(&task_id, "task")?,
+        kind: row.get("kind")?,
+        uri: row.get("uri")?,
+        metadata: codec::from_json(&metadata_json, "artifact.metadata")?,
+        created_at: codec::time(row.get("created_at")?),
+    })
+}
+
+pub(crate) fn receipt(row: &Row<'_>) -> Result<Receipt, StoreError> {
+    let id: String = row.get("id")?;
+    let workspace_id: String = row.get("workspace_id")?;
+    let task_id: String = row.get("task_id")?;
+    let actions_json: String = row.get("actions_json")?;
+    let state: String = row.get("state")?;
+    Ok(Receipt {
+        id: codec::parse_id(&id, "receipt")?,
+        workspace_id: codec::parse_id(&workspace_id, "workspace")?,
+        task_id: codec::parse_id(&task_id, "task")?,
+        actions: codec::from_json(&actions_json, "receipt.actions")?,
+        state: codec::decode_wire(&state, "receipt.state")?,
+        undo_expires_at: codec::opt_time(row.get("undo_expires_at")?),
+        undone_at: codec::opt_time(row.get("undone_at")?),
+        created_at: codec::time(row.get("created_at")?),
+    })
+}
+
+pub(crate) fn notification(row: &Row<'_>) -> Result<Notification, StoreError> {
+    let id: String = row.get("id")?;
+    let workspace_id: String = row.get("workspace_id")?;
+    let category: String = row.get("category")?;
+    let priority: String = row.get("priority")?;
+    let state: String = row.get("state")?;
+    let payload_json: String = row.get("payload_json")?;
+    Ok(Notification {
+        id: codec::parse_id(&id, "notification")?,
+        workspace_id: codec::parse_id(&workspace_id, "workspace")?,
+        user_id: row.get("user_id")?,
+        category: codec::decode_wire(&category, "notification.category")?,
+        priority: codec::decode_wire(&priority, "notification.priority")?,
+        state: codec::decode_wire(&state, "notification.state")?,
+        title: row.get("title")?,
+        body: row.get("body")?,
+        why: row.get("why")?,
+        payload: codec::from_json(&payload_json, "notification.payload")?,
+        created_at: codec::time(row.get("created_at")?),
+        read_at: codec::opt_time(row.get("read_at")?),
+        snoozed_until: codec::opt_time(row.get("snoozed_until")?),
+        batch_id: row.get("batch_id")?,
+    })
+}
+
+pub(crate) fn outbox_entry(row: &Row<'_>) -> Result<OutboxEntry, StoreError> {
+    let id: String = row.get("id")?;
+    let workspace_id: String = row.get("workspace_id")?;
+    let channel_id: Option<String> = row.get("channel_id")?;
+    let payload_json: String = row.get("payload_json")?;
+    let state: String = row.get("state")?;
+    let attempts: i64 = row.get("attempts")?;
+    Ok(OutboxEntry {
+        id: codec::parse_id(&id, "outbox")?,
+        workspace_id: codec::parse_id(&workspace_id, "workspace")?,
+        channel_id: codec::parse_opt_id(channel_id, "channel")?,
+        idempotency_key: row.get("idempotency_key")?,
+        payload: codec::from_json(&payload_json, "outbox.payload")?,
+        state: codec::decode_wire(&state, "outbox.state")?,
+        attempts: codec::to_u32(attempts, "outbox.attempts")?,
+        next_attempt_at: codec::opt_time(row.get("next_attempt_at")?),
+        created_at: codec::time(row.get("created_at")?),
+    })
+}
+
+pub(crate) fn device(row: &Row<'_>) -> Result<Device, StoreError> {
+    let id: String = row.get("id")?;
+    let workspace_id: String = row.get("workspace_id")?;
+    let capabilities_json: String = row.get("capabilities_json")?;
+    let status: String = row.get("status")?;
+    Ok(Device {
+        id: codec::parse_id(&id, "device")?,
+        workspace_id: codec::parse_id(&workspace_id, "workspace")?,
+        name: row.get("name")?,
+        platform: row.get("platform")?,
+        public_key: row.get("public_key")?,
+        capabilities: codec::from_json(&capabilities_json, "device.capabilities")?,
+        status: codec::decode_wire(&status, "device.status")?,
+        last_seen_at: codec::opt_time(row.get("last_seen_at")?),
+    })
+}
+
+pub(crate) fn memory(row: &Row<'_>) -> Result<Memory, StoreError> {
+    let id: String = row.get("id")?;
+    let workspace_id: String = row.get("workspace_id")?;
+    let project_id: Option<String> = row.get("project_id")?;
+    let scope_type: String = row.get("scope_type")?;
+    let tier: String = row.get("tier")?;
+    let kind: String = row.get("kind")?;
+    let source_type: String = row.get("source_type")?;
+    let sensitivity: String = row.get("sensitivity")?;
+    let state: String = row.get("state")?;
+    Ok(Memory {
+        id: codec::parse_id(&id, "memory")?,
+        workspace_id: codec::parse_id(&workspace_id, "workspace")?,
+        project_id: codec::parse_opt_id(project_id, "project")?,
+        scope: codec::decode_wire(&scope_type, "memory.scope")?,
+        scope_id: row.get("scope_id")?,
+        tier: codec::decode_wire(&tier, "memory.tier")?,
+        kind: codec::decode_wire(&kind, "memory.kind")?,
+        title: row.get("title")?,
+        content: row.get("content")?,
+        source: codec::decode_wire(&source_type, "memory.source")?,
+        source_ref: row.get("source_ref")?,
+        confidence: row.get::<_, f64>("confidence")? as f32,
+        sensitivity: codec::decode_wire(&sensitivity, "memory.sensitivity")?,
+        state: codec::decode_wire(&state, "memory.state")?,
+        pinned: row.get::<_, i64>("pinned")? != 0,
+        created_at: codec::time(row.get("created_at")?),
+        updated_at: codec::time(row.get("updated_at")?),
+    })
+}
+
+pub(crate) fn event(row: &Row<'_>) -> Result<EventEnvelope, StoreError> {
+    let id: String = row.get("id")?;
+    let v: i64 = row.get("v")?;
+    let workspace_id: String = row.get("workspace_id")?;
+    let seq: i64 = row.get("seq")?;
+    let kind: String = row.get("kind")?;
+    let causation_id: Option<String> = row.get("causation_id")?;
+    let payload_json: String = row.get("payload_json")?;
+    Ok(EventEnvelope {
+        v: codec::to_u16(v, "event.v")?,
+        id: codec::parse_id(&id, "event")?,
+        workspace_id: codec::parse_id(&workspace_id, "workspace")?,
+        seq: codec::to_u64(seq, "event.seq")?,
+        ts: codec::time(row.get("created_at")?),
+        kind: EventKind::from_wire(&kind)
+            .ok_or_else(|| StoreError::Corrupt(format!("unknown event kind `{kind}`")))?,
+        aggregate_id: row.get("aggregate_id")?,
+        causation_id: codec::parse_opt_id(causation_id, "event")?,
+        correlation_id: row.get("correlation_id")?,
+        payload: codec::from_json(&payload_json, "event.payload")?,
+    })
+}
+
+pub(crate) fn audit_entry(row: &Row<'_>) -> Result<AuditEntry, StoreError> {
+    let workspace_id: String = row.get("workspace_id")?;
+    let detail_json: String = row.get("detail_json")?;
+    Ok(AuditEntry {
+        id: row.get("id")?,
+        workspace_id: codec::parse_id(&workspace_id, "workspace")?,
+        ts: codec::time(row.get("ts")?),
+        actor: row.get("actor")?,
+        action: row.get("action")?,
+        target: row.get("target")?,
+        detail: codec::from_json(&detail_json, "audit.detail")?,
+        prev_hash: row.get("prev_hash")?,
+        hash: row.get("hash")?,
+    })
+}
