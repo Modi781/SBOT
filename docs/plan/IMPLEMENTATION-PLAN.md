@@ -29,7 +29,7 @@
 - 模型：`ModelProvider` trait、四协议适配器（OpenAI Chat/Responses、Anthropic、Gemini）、P0 五家预设 + P1 七家配置预设（OpenRouter/Ollama/Qwen/Moonshot/GLM/SiliconFlow/Volcengine）、单任务模型覆盖（`task.create.model` / `sbot run --model`，precedence：任务 > worker 角色 > default）、重试 + 抖动、fallback 链、每 Provider 并发与熔断、Mock 契约测试、能力目录、模型网关测试与配置文档。
 - 工具：fs/shell/http、MCP（stdio/HTTP-SSE）、DOCX/XLSX/PPTX/PDF、日历/定时器、Git、浏览器 CDP、剪贴板、截图、PTY；补偿元数据/回执。
 - 引擎：Run 循环、任务时间/Token/成本/工具调用预算、审批生命周期、策略优先级/L0–L4/R0–R3、能力令牌、收据/撤销、Router Eval + 线程直通、注意力预算/DND/摘要、Watchdog。
-- 记忆：工作区/语义/core、候选审核、核心晋升、版本历史/回滚、`.sbotmem` 导入导出、上下文包 v0、FTS + 离线向量/质量切换/BM25 回退。
+- 记忆：工作区/语义/core、候选审核、核心晋升、冲突评分与 supersede/validity、版本历史/回滚、`.sbotmem` 导入导出、上下文包 v0、FTS + 离线向量/质量切换/BM25 回退。
 - 信道：CLI、飞书长连接 + Webhook + 卡片审批 + 线程回复、通用 HMAC Webhook、IMAP 轮询（规则/只读/回复头/草稿）、SMTP。
 - 客户端/远程：CLI、Web 控制台（收件箱/任务/审批/回执/记忆/设备/设置/上下文包/诊断/一键停止全部）、配对/TLS/Quick + Named Tunnel、WebSocket 同步、成员与审批委托。
 - 运维：Prometheus `/metrics`、脱敏诊断包、systemd/launchd/Windows 服务模板。
@@ -270,7 +270,7 @@ S0 决策冻结
 
 - [x] **M1-H1 工作区记忆**：用户可编辑的偏好、背景、常用指令；版本与来源；删除后不再召回。
 - [ ] **M1-H2 情节记忆**：任务/线程历史、决策、结果；检索 + 链式召回。
-- [ ] **M1-H3 语义记忆**：任务完成后异步抽取事实/偏好；来源、置信度、时间；冲突检测；用户可编辑/删除；删除同步移出索引。
+- [ ] **M1-H3 语义记忆**：任务完成后异步抽取事实/偏好；来源、置信度、时间；冲突检测；用户可编辑/删除；删除同步移出索引。已落地：确定性冲突评分、`superseded_by`/`valid_from`/`valid_to`（迁移 0006）、用户确认晋升时 supersede 非 core 冲突、core/pinned 冲突保留待决策、删除同步移出 FTS/向量；待补：模型化异步抽取与 RPC/UI 冲突展示。
 - [ ] **M1-H4 索引**：SQLite FTS5 + `jieba`（写入与查询同一分词器）+ `sqlite-vec` 向量（默认开启，可关闭）；按工作区分区；敏感字段加密；可配置不抽取。
 - [ ] **M1-H5 上下文预算**：固定区/任务区/近期区/召回区/引用区；Inline & Spill；全文上限与续读游标；`read_object` 按需读取。
 - [ ] **M1-H6 链式召回**：Trigger/Thread/Task/Run/Artifact/Memory 稳定 ID；注入关联 ID；沿引用图逐跳召回。
