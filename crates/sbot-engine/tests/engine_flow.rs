@@ -13,9 +13,10 @@ use tempfile::TempDir;
 
 use sbot_domain::{
     Approval, ApprovalDecision, ApprovalState, ContextPack, ContextPackId, ContextPackState,
-    ContextSource, ContextSourceKind, EventKind, Memory, MemoryId, MemoryKind, MemoryScope,
-    MemorySource, MemoryState, MemoryTier, Notification, NotificationCategory, RiskLevel, RunState,
-    Sensitivity, Task, TaskId, TaskState, UndoState, Workspace, WorkspaceId,
+    ContextSource, ContextSourceKind, EventKind, Mandate, Memory, MemoryId, MemoryKind,
+    MemoryScope, MemorySource, MemoryState, MemoryTier, Notification, NotificationCategory,
+    RiskLevel, Run, RunId, RunState, Sensitivity, Task, TaskId, TaskState, UndoState, Workspace,
+    WorkspaceId,
 };
 use sbot_engine::{CreateTaskRequest, Engine, EngineApi, EngineConfig, EngineDeps};
 use sbot_memory::{MemoryPort, MemoryService, MemorySettings, StoreMemoryRepository};
@@ -717,6 +718,109 @@ async fn stop_cancels_running_task_and_is_not_overwritten() {
         runs.iter().all(|run| run.state == RunState::Cancelled),
         "stop must cancel the active run"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_all_stops_running_tasks_skips_terminal_and_is_idempotent() {
+    let provider: Arc<dyn ModelProvider> = Arc::new(SlowProvider {
+        delay: Duration::from_secs(5),
+    });
+    let harness = build_harness(provider, "slow").await;
+
+    let first = harness
+        .engine
+        .create_task(request("First", "Slow"))
+        .await
+        .expect("create first");
+    let second = harness
+        .engine
+        .create_task(request("Second", "Slow"))
+        .await
+        .expect("create second");
+
+    // A terminal task in the same workspace must not be touched or reported.
+    let ended_at = Utc::now();
+    let done = Task {
+        id: TaskId::new(),
+        workspace_id: harness.workspace,
+        thread_id: None,
+        title: "Already done".to_owned(),
+        state: TaskState::Done,
+        mandate: Mandate::for_task("already done", "tester"),
+        policy_version: 1,
+        created_at: ended_at,
+        ended_at: Some(ended_at),
+    };
+    let done_id = done.id;
+    harness
+        .store
+        .create_task_with_run(
+            done,
+            Run {
+                id: RunId::new(),
+                task_id: done_id,
+                state: RunState::Completed,
+                model: None,
+                started_at: ended_at,
+                ended_at: Some(ended_at),
+                report: None,
+            },
+        )
+        .await
+        .expect("seed done task");
+
+    let outcome = harness.engine.stop_all_tasks(None).await.expect("stop all");
+    assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+    let mut stopped = outcome.stopped.clone();
+    stopped.sort();
+    let mut expected = vec![first.task.id, second.task.id];
+    expected.sort();
+    assert_eq!(stopped, expected);
+
+    for task_id in [first.task.id, second.task.id] {
+        let task = harness
+            .store
+            .get_task(task_id)
+            .await
+            .expect("task")
+            .expect("exists");
+        assert_eq!(task.state, TaskState::Cancelled);
+        let runs = harness.store.list_runs(task_id).await.expect("runs");
+        assert!(
+            runs.iter().all(|run| run.state == RunState::Cancelled),
+            "stop_all must cancel active runs"
+        );
+    }
+    let done_task = harness
+        .store
+        .get_task(done_id)
+        .await
+        .expect("done task")
+        .expect("exists");
+    assert_eq!(done_task.state, TaskState::Done);
+
+    // A second call finds no non-terminal tasks and stops nothing.
+    let again = harness
+        .engine
+        .stop_all_tasks(Some(harness.workspace))
+        .await
+        .expect("second stop all");
+    assert!(again.stopped.is_empty());
+    assert!(again.failed.is_empty());
+
+    let entries = harness
+        .store
+        .list_audit(harness.workspace, 100)
+        .await
+        .expect("audit");
+    let stop_all: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.action == "task.stop_all")
+        .collect();
+    assert_eq!(stop_all.len(), 2);
+    assert_eq!(stop_all[0].detail["stopped"], 2);
+    assert_eq!(stop_all[0].detail["failed"], 0);
+    assert_eq!(stop_all[1].detail["stopped"], 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

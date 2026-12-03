@@ -63,6 +63,26 @@ pub struct TaskIdParams {
     pub task_id: sbot_domain::TaskId,
 }
 
+/// `task.stop_all` params. `workspace_id: None` means the default workspace;
+/// tasks in other workspaces are never stopped.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TaskStopAllParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StopAllFailure {
+    pub task_id: sbot_domain::TaskId,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TaskStopAllResult {
+    pub stopped: Vec<sbot_domain::TaskId>,
+    pub failed: Vec<StopAllFailure>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskListParams {
     #[serde(default)]
@@ -916,6 +936,32 @@ mod tests {
         }"#;
         let params: TaskCreateParams = serde_json::from_str(raw).unwrap();
         assert_eq!(params.autonomy, Some(AutonomyLevel::L2));
+    }
+
+    #[test]
+    fn task_stop_all_params_and_result_round_trip() {
+        let defaults: TaskStopAllParams = serde_json::from_str("{}").unwrap();
+        assert!(defaults.workspace_id.is_none());
+
+        let workspace_id = WorkspaceId::new();
+        let params: TaskStopAllParams =
+            serde_json::from_str(&format!(r#"{{"workspace_id": "{workspace_id}"}}"#)).unwrap();
+        assert_eq!(params.workspace_id, Some(workspace_id));
+
+        let stopped = vec![sbot_domain::TaskId::new(), sbot_domain::TaskId::new()];
+        let result = TaskStopAllResult {
+            stopped: stopped.clone(),
+            failed: vec![StopAllFailure {
+                task_id: sbot_domain::TaskId::new(),
+                error: "invalid state: task is already Done".to_owned(),
+            }],
+        };
+        let decoded: TaskStopAllResult =
+            serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap();
+        assert_eq!(decoded.stopped, stopped);
+        assert_eq!(decoded.failed.len(), 1);
+        assert_eq!(decoded.failed[0].error, result.failed[0].error);
+        assert_eq!(decoded.failed[0].task_id, result.failed[0].task_id);
     }
 
     #[test]

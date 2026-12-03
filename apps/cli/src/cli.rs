@@ -64,6 +64,9 @@ pub enum Command {
         command: TaskCommand,
     },
 
+    /// Stop every non-terminal task in the workspace.
+    StopAll,
+
     /// List and respond to approvals.
     Approve {
         /// Approval id. Omit to list pending approvals.
@@ -472,6 +475,29 @@ mod tests {
             }
             _ => panic!("expected run command"),
         }
+    }
+
+    #[test]
+    fn stop_all_parses_global_workspace_and_json() {
+        let cli = Cli::try_parse_from(["sbot", "stop-all"]).unwrap();
+        assert!(matches!(cli.command, Command::StopAll));
+        assert!(cli.workspace.is_none());
+        assert!(!cli.json);
+
+        let cli = Cli::try_parse_from([
+            "sbot",
+            "stop-all",
+            "--workspace",
+            "ws_01J8Z9V6R6A0M2N4P6Q8S0T2V0",
+            "--json",
+        ])
+        .unwrap();
+        assert!(cli.json);
+        assert_eq!(
+            cli.workspace.as_deref(),
+            Some("ws_01J8Z9V6R6A0M2N4P6Q8S0T2V0")
+        );
+        assert!(matches!(cli.command, Command::StopAll));
     }
 
     #[test]

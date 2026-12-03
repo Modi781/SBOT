@@ -27,6 +27,7 @@ import {
   parseRpcError,
   safeJsonParse,
   sliceTimeline,
+  stopAllSummary,
   suggestTaskExportPath,
   taskActions,
   truncate,
@@ -1545,6 +1546,37 @@ function snoozeUntil(kind) {
 function renderTasksScreen() {
   const nodes = [
     screenHead("Work", "Tasks", "Create, inspect and steer runs.", [
+      button(
+        "Stop all",
+        async (event) => {
+          const btn = event.currentTarget;
+          const confirmed = await confirmDialog({
+            title: "Stop all tasks?",
+            body: "Every non-terminal task in this workspace will be cancelled. Actions already completed are not undone; use a receipt to revert reversible steps.",
+            confirmLabel: "Stop all",
+            danger: true,
+          });
+          if (!confirmed) return;
+          setBusy(btn, true);
+          try {
+            const result = await client.rpc("task.stop_all", {
+              workspace_id: state.workspaceId || undefined,
+            });
+            const summary = stopAllSummary(result);
+            setNotice(summary.text);
+            announce(summary.text);
+            await loadRoute({ quiet: true });
+          } catch (error) {
+            setBusy(btn, false);
+            reportError(error);
+          }
+        },
+        {
+          size: "sm",
+          variant: "danger",
+          disabled: !state.tasks.some((task) => !isTerminalTaskState(task.state)),
+        },
+      ),
       button(
         "New task",
         () => {

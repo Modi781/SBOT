@@ -8,7 +8,8 @@ pub mod engine;
 
 pub use api::{
     ApprovalOutcome, CreateTaskRequest, CreatedTask, EngineApi, EngineError, InboundEvent,
-    InboundOutcome, SecondCode, TaskDetail, UndoOutcome, WatchdogSnapshot,
+    InboundOutcome, SecondCode, StopAllFailure, TaskDetail, TaskStopAllOutcome, UndoOutcome,
+    WatchdogSnapshot,
 };
 pub use attention::{
     AttentionConfig, AttentionGate, Brief, DeliveryDecision, InboxGroupCount, InterruptionRequest,

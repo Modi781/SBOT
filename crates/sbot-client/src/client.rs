@@ -222,6 +222,14 @@ impl SbotClient {
         self.call_unit(methods::TASK_STOP, &params).await
     }
 
+    /// `task.stop_all`. `workspace_id: None` stops the default workspace only.
+    pub async fn stop_all_tasks(
+        &self,
+        params: TaskStopAllParams,
+    ) -> Result<TaskStopAllResult, ClientError> {
+        self.call(methods::TASK_STOP_ALL, &params).await
+    }
+
     /// `task.pause`.
     pub async fn pause_task(&self, params: TaskIdParams) -> Result<(), ClientError> {
         self.call_unit(methods::TASK_PAUSE, &params).await

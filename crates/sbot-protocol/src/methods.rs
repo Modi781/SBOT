@@ -6,6 +6,8 @@ pub const WORKSPACE_GET: &str = "workspace.get";
 pub const TASK_CREATE: &str = "task.create";
 pub const TASK_SEND: &str = "task.send";
 pub const TASK_STOP: &str = "task.stop";
+/// Stop every non-terminal task in a workspace (controller/local only).
+pub const TASK_STOP_ALL: &str = "task.stop_all";
 pub const TASK_PAUSE: &str = "task.pause";
 pub const TASK_RESUME: &str = "task.resume";
 pub const TASK_LIST: &str = "task.list";
@@ -78,6 +80,11 @@ pub const SETTINGS_UPDATE: &str = "settings.update";
 pub const SYNC_SUBSCRIBE: &str = "sync.subscribe";
 pub const SYNC_SINCE: &str = "sync.since";
 pub const SYNC_STATUS: &str = "sync.status";
+
+/// Read the single-controller state for a workspace.
+pub const CONTROL_STATUS: &str = "control.status";
+/// Take control when local, or when the current controller is stale.
+pub const CONTROL_TAKE_OVER: &str = "control.take_over";
 
 pub const PAIRING_CREATE: &str = "pairing.create";
 pub const PAIRING_CLAIM: &str = "pairing.claim";

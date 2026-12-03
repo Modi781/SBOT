@@ -61,6 +61,18 @@ pub struct UndoOutcome {
     pub failures: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StopAllFailure {
+    pub task_id: TaskId,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TaskStopAllOutcome {
+    pub stopped: Vec<TaskId>,
+    pub failed: Vec<StopAllFailure>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskDetail {
     pub task: Task,
@@ -146,6 +158,19 @@ pub trait EngineApi: Send + Sync {
     async fn create_task(&self, request: CreateTaskRequest) -> Result<CreatedTask, EngineError>;
     async fn send_task(&self, task_id: TaskId, message: String) -> Result<(), EngineError>;
     async fn stop_task(&self, task_id: TaskId) -> Result<Task, EngineError>;
+    /// Stop every non-terminal task in one workspace. `workspace_id: None`
+    /// targets the engine's default workspace only; other workspaces are
+    /// never touched. Tasks that are already terminal are skipped and are not
+    /// reported as failures, so the call is idempotent.
+    async fn stop_all_tasks(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+    ) -> Result<TaskStopAllOutcome, EngineError> {
+        let _ = workspace_id;
+        Err(EngineError::Invalid(
+            "stop all is not supported by this engine".to_owned(),
+        ))
+    }
     async fn pause_task(&self, task_id: TaskId) -> Result<Task, EngineError>;
     async fn resume_task(&self, task_id: TaskId) -> Result<Task, EngineError>;
     /// Create a fresh task/run from a failed, cancelled, rejected or blocked

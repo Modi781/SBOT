@@ -68,7 +68,7 @@ fn authorize_method(context: &AuthContext, method: &str) -> Result<(), RpcError>
         | methods::TASK_PAUSE
         | methods::TASK_RESUME
         | methods::TASK_RETRY => require(context, "task.write"),
-        methods::TASK_STOP => require(context, "task.stop"),
+        methods::TASK_STOP | methods::TASK_STOP_ALL => require(context, "task.stop"),
         methods::TASK_EXPORT => local_only(context),
         methods::APPROVAL_LIST => require(context, "task.read"),
         methods::APPROVAL_RESPOND | methods::APPROVAL_BATCH_RESPOND => {
@@ -184,6 +184,25 @@ async fn handle(
                 .await
                 .map_err(engine_error)?;
             Ok(json!({ "task": task }))
+        }
+        methods::TASK_STOP_ALL => {
+            let params: TaskStopAllParams = parse_params(request)?;
+            let outcome = state
+                .engine
+                .stop_all_tasks(params.workspace_id)
+                .await
+                .map_err(engine_error)?;
+            encode(TaskStopAllResult {
+                stopped: outcome.stopped,
+                failed: outcome
+                    .failed
+                    .into_iter()
+                    .map(|failure| StopAllFailure {
+                        task_id: failure.task_id,
+                        error: failure.error,
+                    })
+                    .collect(),
+            })
         }
         methods::TASK_PAUSE => {
             let params: TaskIdParams = parse_params(request)?;
@@ -2597,6 +2616,62 @@ mod tests {
         let error = response.error.expect("done tasks cannot be retried");
         assert_eq!(error.code, app_codes::INVALID_TRANSITION);
         assert_eq!(error.message, "invalid_transition");
+    }
+
+    #[tokio::test]
+    async fn task_stop_all_stops_only_the_target_workspace_and_requires_task_stop() {
+        let (state, store, _dir) = engine_state().await;
+        let workspace = store.get_or_create_default_workspace().await.unwrap().id;
+        let running_a = seed_task(&store, workspace, TaskState::Running, "Running A").await;
+        let running_b = seed_task(&store, workspace, TaskState::Running, "Running B").await;
+        let done = seed_task(&store, workspace, TaskState::Done, "Already done").await;
+
+        // `task.write` alone is not enough; stop-all mirrors `task.stop`.
+        let response = call(
+            &state,
+            &remote_task_context(),
+            methods::TASK_STOP_ALL,
+            json!({}),
+        )
+        .await;
+        let error = response.error.expect("task.write must not allow stop-all");
+        assert_eq!(error.code, app_codes::POLICY_DENIED);
+
+        let remote_stop = AuthContext {
+            principal_id: "phone".to_owned(),
+            local: false,
+            sid: Some("sid_stop".to_owned()),
+            capabilities: vec!["task.read".to_owned(), "task.stop".to_owned()],
+            expires_at: None,
+        };
+        let response = call(&state, &remote_stop, methods::TASK_STOP_ALL, json!({})).await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result = response.result.unwrap();
+        let mut stopped: Vec<String> = result["stopped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap().to_owned())
+            .collect();
+        stopped.sort();
+        let mut expected = vec![running_a.to_string(), running_b.to_string()];
+        expected.sort();
+        assert_eq!(stopped, expected);
+        assert!(result["failed"].as_array().unwrap().is_empty());
+
+        let done_task = store.get_task(done).await.unwrap().unwrap();
+        assert_eq!(done_task.state, TaskState::Done);
+        for task_id in [running_a, running_b] {
+            let task = store.get_task(task_id).await.unwrap().unwrap();
+            assert_eq!(task.state, TaskState::Cancelled);
+        }
+
+        // Idempotent: no non-terminal tasks remain.
+        let response = call(&state, &remote_stop, methods::TASK_STOP_ALL, json!({})).await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result = response.result.unwrap();
+        assert!(result["stopped"].as_array().unwrap().is_empty());
+        assert!(result["failed"].as_array().unwrap().is_empty());
     }
 
     async fn seed_pending_approval(

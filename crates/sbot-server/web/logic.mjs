@@ -826,6 +826,25 @@ export function canRetryTask(state) {
   return RETRYABLE_TASK_STATES.has(String(state ?? ""));
 }
 
+/**
+ * Summarize a `task.stop_all` result for the inline status/toast.
+ * @param {{stopped?: string[], failed?: {task_id?: string, error?: string}[]}} result
+ */
+export function stopAllSummary(result) {
+  const stopped = Array.isArray(result?.stopped) ? result.stopped.length : 0;
+  const failed = Array.isArray(result?.failed) ? result.failed.length : 0;
+  if (!stopped && !failed) {
+    return { stopped, failed, text: "No running tasks to stop." };
+  }
+  const stoppedText = `stopped ${stopped} task${stopped === 1 ? "" : "s"}`;
+  const failedText = failed ? `, ${failed} failed` : "";
+  return {
+    stopped,
+    failed,
+    text: `${stoppedText.charAt(0).toUpperCase()}${stoppedText.slice(1)}${failedText}.`,
+  };
+}
+
 /** Suggested local destination for a task export; the user can edit it. */
 export function suggestTaskExportPath(taskId, format) {
   const safe = String(taskId ?? "")

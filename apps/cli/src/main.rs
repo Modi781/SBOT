@@ -192,6 +192,7 @@ async fn dispatch(ctx: Ctx, command: Command) -> anyhow::Result<()> {
             detach,
         } => cmd_run(&ctx, prompt, title, autonomy, risk_ceiling, model, detach).await,
         Command::Task { command } => cmd_task(&ctx, command).await,
+        Command::StopAll => cmd_stop_all(&ctx).await,
         Command::Approve {
             approval_id,
             approve,
@@ -459,6 +460,30 @@ async fn cmd_attach(ctx: &Ctx, raw_task_id: &str) -> anyhow::Result<()> {
     }
     let outcome = follow_task(ctx, task_id, next_seq, false).await?;
     finish_follow(task_id, outcome)
+}
+
+async fn cmd_stop_all(ctx: &Ctx) -> anyhow::Result<()> {
+    let result = ctx
+        .client
+        .stop_all_tasks(TaskStopAllParams {
+            workspace_id: ctx.workspace,
+        })
+        .await
+        .ctx(&ctx.server)?;
+    if ctx.out.json {
+        return ctx.out.result(&result);
+    }
+    let suffix = if result.stopped.len() == 1 { "" } else { "s" };
+    println!(
+        "Stopped {} task{}; {} failed.",
+        result.stopped.len(),
+        suffix,
+        result.failed.len()
+    );
+    for failure in &result.failed {
+        eprintln!("  {}: {}", failure.task_id, failure.error);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy)]

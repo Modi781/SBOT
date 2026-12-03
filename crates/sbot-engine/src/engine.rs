@@ -40,7 +40,8 @@ use sbot_watchdog::{RunObservation, Watchdog, WatchdogAction, WatchdogConfig};
 
 use crate::api::{
     ApprovalOutcome, CreateTaskRequest, CreatedTask, EngineApi, EngineError, InboundEvent,
-    InboundOutcome, SecondCode, TaskDetail, UndoOutcome, WatchdogSnapshot,
+    InboundOutcome, SecondCode, StopAllFailure, TaskDetail, TaskStopAllOutcome, UndoOutcome,
+    WatchdogSnapshot,
 };
 use crate::attention::{AttentionConfig, AttentionGate, DeliveryDecision, InterruptionRequest};
 use crate::credentials::{
@@ -1232,6 +1233,51 @@ impl Engine {
         {
             controls.remove(&task_id);
         }
+    }
+
+    /// Shared stop path for `task.stop` and `task.stop_all`: cancel the run
+    /// token, remove the control, cancel non-terminal runs and the task, and
+    /// unbind the thread mapping.
+    async fn stop_task_inner(&self, task_id: TaskId) -> Result<Task, EngineError> {
+        let task = self.get_task(task_id).await?;
+        if let Some(control) = self.controls.lock().await.remove(&task_id) {
+            control.cancel.cancel();
+        }
+        let task = if task.state.is_terminal() {
+            task
+        } else {
+            match self.ensure_task_state(task.id, TaskState::Cancelled).await {
+                Ok(task) => task,
+                Err(err) => {
+                    // The worker observes the same cancellation token and may
+                    // transition the task to Cancelled concurrently. Treat
+                    // that outcome as success rather than a spurious
+                    // `Cancelled -> Cancelled` conflict.
+                    let current = self.get_task(task_id).await?;
+                    if current.state == TaskState::Cancelled {
+                        current
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
+        };
+        self.remove_thread_task(&task).await;
+        let runs = self.deps.store.list_runs(task_id).await.unwrap_or_default();
+        for run in runs {
+            if run.state.is_terminal() {
+                continue;
+            }
+            let result = self
+                .deps
+                .store
+                .update_run_state(run.id, RunState::Cancelled, Some("stopped"))
+                .await;
+            if let Err(err) = result {
+                tracing::debug!(error = %err, "run already left running state");
+            }
+        }
+        Ok(task)
     }
 
     async fn wait_while_paused(&self, control: &RunControl) {
@@ -2908,45 +2954,47 @@ impl EngineApi for Engine {
     }
 
     async fn stop_task(&self, task_id: TaskId) -> Result<Task, EngineError> {
-        let task = self.get_task(task_id).await?;
-        if let Some(control) = self.controls.lock().await.get(&task_id).cloned() {
-            control.cancel.cancel();
-        }
-        let task = if task.state.is_terminal() {
-            task
-        } else {
-            match self.ensure_task_state(task.id, TaskState::Cancelled).await {
-                Ok(task) => task,
-                Err(err) => {
-                    // The worker observes the same cancellation token and may
-                    // transition the task to Cancelled concurrently. Treat
-                    // that outcome as success rather than a spurious
-                    // `Cancelled -> Cancelled` conflict.
-                    let current = self.get_task(task_id).await?;
-                    if current.state == TaskState::Cancelled {
-                        current
-                    } else {
-                        return Err(err);
-                    }
-                }
-            }
-        };
-        self.remove_thread_task(&task).await;
-        let runs = self.deps.store.list_runs(task_id).await.unwrap_or_default();
-        for run in runs {
-            if run.state.is_terminal() {
-                continue;
-            }
-            let result = self
-                .deps
-                .store
-                .update_run_state(run.id, RunState::Cancelled, Some("stopped"))
-                .await;
-            if let Err(err) = result {
-                tracing::debug!(error = %err, "run already left running state");
+        self.stop_task_inner(task_id).await
+    }
+
+    async fn stop_all_tasks(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+    ) -> Result<TaskStopAllOutcome, EngineError> {
+        // `None` means the engine's default workspace, never "all workspaces".
+        let workspace_id = self.resolve_workspace(workspace_id).await?;
+        let tasks = self
+            .deps
+            .store
+            .list_tasks(workspace_id, None, 10_000)
+            .await
+            .map_err(map_store_error)?;
+        let mut outcome = TaskStopAllOutcome::default();
+        for task in tasks.into_iter().filter(|task| !task.state.is_terminal()) {
+            match self.stop_task_inner(task.id).await {
+                Ok(_) => outcome.stopped.push(task.id),
+                // One task failing (for example, a concurrent transition)
+                // must not abort stopping the rest.
+                Err(err) => outcome.failed.push(StopAllFailure {
+                    task_id: task.id,
+                    error: err.to_string(),
+                }),
             }
         }
-        Ok(task)
+        self.audit(
+            workspace_id,
+            "task.stop_all",
+            workspace_id.to_string(),
+            json!({
+                "workspace_id": workspace_id,
+                "stopped": outcome.stopped.len(),
+                "failed": outcome.failed.len(),
+                "stopped_task_ids": outcome.stopped,
+                "failed_tasks": outcome.failed,
+            }),
+        )
+        .await;
+        Ok(outcome)
     }
 
     async fn pause_task(&self, task_id: TaskId) -> Result<Task, EngineError> {

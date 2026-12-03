@@ -32,6 +32,7 @@ import {
   safeJsonParse,
   sliceTimeline,
   sortInboxByNeed,
+  stopAllSummary,
   suggestTaskExportPath,
   taskActions,
   truncate,
@@ -644,4 +645,29 @@ test("contextPackSourceCounts counts by kind and total", () => {
     { file: 2, folder: 1, url: 1, total: 4 },
   );
   assert.deepEqual(contextPackSourceCounts(null), { file: 0, folder: 0, url: 0, total: 0 });
+});
+
+test("stopAllSummary reports stopped and failed counts", () => {
+  assert.deepEqual(stopAllSummary({ stopped: ["t1", "t2"], failed: [] }), {
+    stopped: 2,
+    failed: 0,
+    text: "Stopped 2 tasks.",
+  });
+  assert.deepEqual(
+    stopAllSummary({
+      stopped: ["t1"],
+      failed: [{ task_id: "t2", error: "invalid state" }],
+    }),
+    { stopped: 1, failed: 1, text: "Stopped 1 task, 1 failed." },
+  );
+  assert.deepEqual(stopAllSummary({ stopped: [], failed: [] }), {
+    stopped: 0,
+    failed: 0,
+    text: "No running tasks to stop.",
+  });
+  assert.deepEqual(stopAllSummary(null), {
+    stopped: 0,
+    failed: 0,
+    text: "No running tasks to stop.",
+  });
 });
