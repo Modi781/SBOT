@@ -205,6 +205,9 @@ fn memory(
         sensitivity,
         state: MemoryState::Active,
         pinned: false,
+        superseded_by: None,
+        valid_from: Some(now),
+        valid_to: None,
         created_at: now,
         updated_at: now,
     }

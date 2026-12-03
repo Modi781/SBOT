@@ -1200,6 +1200,179 @@ async fn paired_capability(harness: &Harness, port: u16) -> String {
     claimed["result"]["token"].as_str().unwrap().to_owned()
 }
 
+async fn pair_client(harness: &Harness, port: u16, name: &str) -> (String, String) {
+    let loopback = Some(SocketAddr::from(([127, 0, 0, 1], port)));
+    let (_, _, created) = rpc_call(
+        harness,
+        rpc_body("pairing.create", json!({"connection_mode": "quick"})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    let sid = created["result"]["sid"].as_str().unwrap().to_owned();
+    let code = created["result"]["code"].as_str().unwrap().to_owned();
+    let (_, _, claimed) = rpc_call(
+        harness,
+        rpc_body(
+            "pairing.claim",
+            json!({"sid": sid, "code": code, "device_name": name}),
+        ),
+        None,
+        Some(remote_addr(port + 1)),
+    )
+    .await;
+    let token = claimed["result"]["token"].as_str().unwrap().to_owned();
+    (sid, token)
+}
+
+#[tokio::test]
+async fn controller_is_single_and_viewers_are_read_only() {
+    let harness = harness().await;
+    let (controller_sid, controller) = pair_client(&harness, 7001, "Desktop").await;
+    let (_viewer_sid, viewer) = pair_client(&harness, 7011, "Phone").await;
+
+    let (_, _, status) = rpc_call(
+        &harness,
+        rpc_body("control.status", json!({})),
+        Some(&viewer),
+        Some(remote_addr(7003)),
+    )
+    .await;
+    assert_eq!(status["result"]["role"], "viewer");
+    assert_eq!(status["result"]["controller"]["client_id"], controller_sid);
+    assert_eq!(status["result"]["controller"]["name"], "Desktop");
+    assert!(status["result"]["controller"]["since"].is_string());
+    assert_eq!(status["result"]["viewers"], 1);
+    assert_eq!(status["result"]["stale"], false);
+
+    let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 7004)));
+    let (_, _, local_status) = rpc_call(
+        &harness,
+        rpc_body("control.status", json!({})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(local_status["result"]["role"], "local");
+
+    // Viewers may read.
+    let (_, _, listed) = rpc_call(
+        &harness,
+        rpc_body("task.list", json!({})),
+        Some(&viewer),
+        Some(remote_addr(7005)),
+    )
+    .await;
+    assert!(listed["result"]["tasks"].is_array());
+
+    // Viewers may not mutate.
+    let (_, _, denied) = rpc_call(
+        &harness,
+        rpc_body("task.create", json!({"title": "blocked", "input": "x"})),
+        Some(&viewer),
+        Some(remote_addr(7006)),
+    )
+    .await;
+    assert_eq!(denied["error"]["code"], 40350);
+    assert_eq!(denied["error"]["message"], "not_controller");
+
+    // The controller and local callers may mutate.
+    let (_, _, created) = rpc_call(
+        &harness,
+        rpc_body("task.create", json!({"title": "allowed", "input": "x"})),
+        Some(&controller),
+        Some(remote_addr(7007)),
+    )
+    .await;
+    assert!(created["result"]["task"]["id"].is_string());
+    let (_, _, local_created) = rpc_call(
+        &harness,
+        rpc_body("task.create", json!({"title": "local", "input": "x"})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert!(local_created["result"]["task"]["id"].is_string());
+
+    // A fresh controller cannot be taken over.
+    let (_, _, denied_take_over) = rpc_call(
+        &harness,
+        rpc_body("control.take_over", json!({})),
+        Some(&viewer),
+        Some(remote_addr(7008)),
+    )
+    .await;
+    assert_eq!(denied_take_over["error"]["code"], 40350);
+    assert_eq!(denied_take_over["error"]["message"], "not_controller");
+}
+
+#[tokio::test]
+async fn local_takeover_demotes_the_paired_controller() {
+    let harness = harness().await;
+    let (_controller_sid, controller) = pair_client(&harness, 7041, "Desktop").await;
+    let (_viewer_sid, viewer) = pair_client(&harness, 7051, "Phone").await;
+    let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 7043)));
+
+    let (_, _, taken) = rpc_call(
+        &harness,
+        rpc_body("control.take_over", json!({})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(taken["result"]["role"], "local");
+    assert_eq!(taken["result"]["previous_controller"]["name"], "Desktop");
+
+    // The takeover is recorded on the workspace event log.
+    let workspace_id = harness
+        .store
+        .get_or_create_default_workspace()
+        .await
+        .unwrap()
+        .id;
+    let events = harness
+        .store
+        .events_since(workspace_id, 0, 1_000)
+        .await
+        .unwrap();
+    assert!(events.iter().any(|event| {
+        event.kind == sbot_domain::EventKind::DeviceStatusChanged
+            && event.payload["role"] == "local"
+    }));
+
+    // The old controller is now a viewer and can no longer mutate.
+    let (_, _, denied) = rpc_call(
+        &harness,
+        rpc_body("task.create", json!({"title": "demoted", "input": "x"})),
+        Some(&controller),
+        Some(remote_addr(7044)),
+    )
+    .await;
+    assert_eq!(denied["error"]["code"], 40350);
+
+    // With no paired controller, a viewer may take over.
+    let (_, _, taken) = rpc_call(
+        &harness,
+        rpc_body("control.take_over", json!({})),
+        Some(&viewer),
+        Some(remote_addr(7045)),
+    )
+    .await;
+    assert_eq!(taken["result"]["role"], "controller");
+    assert_eq!(taken["result"]["controller"]["name"], "Phone");
+
+    let (_, _, status) = rpc_call(
+        &harness,
+        rpc_body("control.status", json!({})),
+        Some(&viewer),
+        Some(remote_addr(7046)),
+    )
+    .await;
+    assert_eq!(status["result"]["role"], "controller");
+    assert_eq!(status["result"]["controller"]["name"], "Phone");
+    assert_eq!(status["result"]["viewers"], 1);
+}
+
 #[tokio::test]
 async fn metrics_require_auth_and_expose_only_aggregates() {
     let harness = harness().await;

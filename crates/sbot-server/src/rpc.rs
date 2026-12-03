@@ -40,13 +40,17 @@ use crate::pairing::PairingError;
 use crate::server::{ServerState, auth_error};
 
 /// Dispatch one JSON-RPC request. The response always carries the request id.
-pub async fn dispatch(state: &ServerState, context: AuthContext, request: Request) -> Response {
+pub async fn dispatch(state: &ServerState, mut context: AuthContext, request: Request) -> Response {
     if request.jsonrpc != JSONRPC_VERSION {
         return Response::failure(
             request.id,
             RpcError::new(INVALID_REQUEST, "invalid_request"),
         );
     }
+
+    // Paired clients refresh liveness and role on every authenticated RPC so
+    // stale-controller takeover and demotion apply to live WebSocket sessions.
+    state.authorizer.touch(&mut context);
 
     if let Err(error) = authorize_method(&context, &request.method) {
         return Response::failure(request.id, error);
@@ -59,66 +63,131 @@ pub async fn dispatch(state: &ServerState, context: AuthContext, request: Reques
 }
 
 fn authorize_method(context: &AuthContext, method: &str) -> Result<(), RpcError> {
+    if let Some(capability) = required_capability(method) {
+        require(context, capability)?;
+    }
+    if is_local_only(method) {
+        local_only(context)?;
+    }
+    // Role is an additional gate: viewers may read but not mutate. The public
+    // pairing-claim context is exempt because it has no role yet.
+    if requires_controller(method) && !context.is_controller() && !context.is_public() {
+        return Err(not_controller());
+    }
+    Ok(())
+}
+
+fn required_capability(method: &str) -> Option<&'static str> {
     match method {
-        methods::WORKSPACE_LIST | methods::TASK_LIST | methods::TASK_GET => {
-            require(context, "task.read")
-        }
+        methods::WORKSPACE_LIST
+        | methods::TASK_LIST
+        | methods::TASK_GET
+        | methods::APPROVAL_LIST
+        | methods::MEMBER_LIST
+        | methods::DELEGATION_LIST
+        | methods::NOTIFICATION_LIST
+        | methods::NOTIFICATION_ACK
+        | methods::NOTIFICATION_SNOOZE
+        | methods::INBOX_SUMMARY
+        | methods::BRIEF_GET
+        | methods::AUDIT_LIST
+        | methods::AUDIT_VERIFY
+        | methods::CONTEXT_PACK_LIST
+        | methods::CONTEXT_PACK_GET
+        | methods::SYNC_SUBSCRIBE
+        | methods::SYNC_SINCE
+        | methods::SYNC_STATUS
+        | methods::WATCHDOG_STATUS => Some("task.read"),
         methods::TASK_CREATE
         | methods::TASK_SEND
         | methods::TASK_PAUSE
         | methods::TASK_RESUME
-        | methods::TASK_RETRY => require(context, "task.write"),
-        methods::TASK_STOP | methods::TASK_STOP_ALL => require(context, "task.stop"),
-        methods::TASK_EXPORT => local_only(context),
-        methods::APPROVAL_LIST => require(context, "task.read"),
-        methods::APPROVAL_RESPOND | methods::APPROVAL_BATCH_RESPOND => {
-            require(context, "approval.respond")
-        }
-        methods::APPROVAL_SECOND_CODE => local_only(context),
-        methods::MEMBER_LIST => require(context, "task.read"),
-        methods::MEMBER_INVITE | methods::MEMBER_REVOKE => local_only(context),
-        methods::DELEGATION_LIST => require(context, "task.read"),
-        methods::DELEGATION_CREATE | methods::DELEGATION_REVOKE => local_only(context),
-        methods::RECEIPT_GET => require(context, "receipt.read"),
-        methods::RECEIPT_UNDO => require(context, "receipt.undo"),
-        methods::NOTIFICATION_LIST
-        | methods::NOTIFICATION_ACK
-        | methods::NOTIFICATION_SNOOZE
-        | methods::INBOX_SUMMARY
-        | methods::BRIEF_GET => require(context, "task.read"),
-        methods::DEVICE_LIST => require(context, "device.read"),
-        methods::DEVICE_REVOKE => local_only(context),
+        | methods::TASK_RETRY => Some("task.write"),
+        methods::TASK_STOP | methods::TASK_STOP_ALL => Some("task.stop"),
+        methods::APPROVAL_RESPOND | methods::APPROVAL_BATCH_RESPOND => Some("approval.respond"),
+        methods::RECEIPT_GET | methods::COST_SUMMARY => Some("receipt.read"),
+        methods::RECEIPT_UNDO => Some("receipt.undo"),
+        methods::DEVICE_LIST => Some("device.read"),
         methods::MEMORY_LIST | methods::MEMORY_SEARCH | methods::MEMORY_VERSIONS => {
-            require(context, "memory.read")
+            Some("memory.read")
         }
-        methods::MEMORY_CREATE | methods::MEMORY_UPDATE | methods::MEMORY_DELETE => {
-            local_only(context)
-        }
-        methods::MEMORY_PROMOTE | methods::MEMORY_ROLLBACK | methods::MEMORY_REVIEW => {
-            local_only(context)
-        }
-        methods::MEMORY_EXPORT | methods::MEMORY_IMPORT => local_only(context),
-        methods::DIAGNOSTICS_EXPORT => local_only(context),
-        methods::AUDIT_LIST | methods::AUDIT_VERIFY => require(context, "task.read"),
-        methods::AUDIT_EXPORT | methods::AUDIT_PRUNE => local_only(context),
-        methods::CONTEXT_PACK_LIST | methods::CONTEXT_PACK_GET => require(context, "task.read"),
-        methods::CONTEXT_PACK_CREATE
-        | methods::CONTEXT_PACK_UPDATE
-        | methods::CONTEXT_PACK_DELETE => local_only(context),
-        methods::POLICY_GET => local_only(context),
-        methods::COST_SUMMARY => require(context, "receipt.read"),
-        methods::SETTINGS_GET => require(context, "settings.read"),
-        methods::SETTINGS_UPDATE => local_only(context),
-        methods::SYNC_SUBSCRIBE
-        | methods::SYNC_SINCE
-        | methods::SYNC_STATUS
-        | methods::WATCHDOG_STATUS => require(context, "task.read"),
-        methods::PAIRING_CREATE | methods::PAIRING_STATUS | methods::PAIRING_REVOKE => {
-            local_only(context)
-        }
-        methods::PAIRING_CLAIM | methods::SERVER_HEALTH | methods::SERVER_INFO => Ok(()),
-        _ => Ok(()),
+        methods::SETTINGS_GET => Some("settings.read"),
+        _ => None,
     }
+}
+
+fn requires_controller(method: &str) -> bool {
+    matches!(
+        method,
+        methods::TASK_CREATE
+            | methods::TASK_SEND
+            | methods::TASK_STOP
+            | methods::TASK_STOP_ALL
+            | methods::TASK_PAUSE
+            | methods::TASK_RESUME
+            | methods::TASK_RETRY
+            | methods::APPROVAL_RESPOND
+            | methods::APPROVAL_BATCH_RESPOND
+            | methods::APPROVAL_SECOND_CODE
+            | methods::RECEIPT_UNDO
+            | methods::MEMORY_CREATE
+            | methods::MEMORY_UPDATE
+            | methods::MEMORY_DELETE
+            | methods::MEMORY_PROMOTE
+            | methods::MEMORY_ROLLBACK
+            | methods::MEMORY_REVIEW
+            | methods::MEMORY_IMPORT
+            | methods::CONTEXT_PACK_CREATE
+            | methods::CONTEXT_PACK_UPDATE
+            | methods::CONTEXT_PACK_DELETE
+            | methods::MEMBER_INVITE
+            | methods::MEMBER_REVOKE
+            | methods::DELEGATION_CREATE
+            | methods::DELEGATION_REVOKE
+            | methods::SETTINGS_UPDATE
+            | methods::PAIRING_CREATE
+            | methods::PAIRING_CLAIM
+            | methods::PAIRING_REVOKE
+            | methods::DEVICE_REVOKE
+            | methods::TASK_EXPORT
+            | methods::DIAGNOSTICS_EXPORT
+            | methods::AUDIT_EXPORT
+            | methods::AUDIT_PRUNE
+    )
+}
+
+fn is_local_only(method: &str) -> bool {
+    matches!(
+        method,
+        methods::TASK_EXPORT
+            | methods::APPROVAL_SECOND_CODE
+            | methods::MEMBER_INVITE
+            | methods::MEMBER_REVOKE
+            | methods::DELEGATION_CREATE
+            | methods::DELEGATION_REVOKE
+            | methods::DEVICE_REVOKE
+            | methods::MEMORY_CREATE
+            | methods::MEMORY_UPDATE
+            | methods::MEMORY_DELETE
+            | methods::MEMORY_PROMOTE
+            | methods::MEMORY_ROLLBACK
+            | methods::MEMORY_REVIEW
+            | methods::MEMORY_EXPORT
+            | methods::MEMORY_IMPORT
+            | methods::CONTEXT_PACK_CREATE
+            | methods::CONTEXT_PACK_UPDATE
+            | methods::CONTEXT_PACK_DELETE
+            | methods::DIAGNOSTICS_EXPORT
+            | methods::AUDIT_EXPORT
+            | methods::AUDIT_PRUNE
+            | methods::SETTINGS_UPDATE
+            | methods::PAIRING_CREATE
+            | methods::PAIRING_REVOKE
+    )
+}
+
+fn not_controller() -> RpcError {
+    RpcError::new(app_codes::NOT_CONTROLLER, "not_controller")
 }
 
 fn require(context: &AuthContext, capability: &str) -> Result<(), RpcError> {
@@ -131,7 +200,7 @@ fn local_only(context: &AuthContext) -> Result<(), RpcError> {
 
 async fn handle(
     state: &ServerState,
-    _context: &AuthContext,
+    context: &AuthContext,
     request: &Request,
 ) -> Result<Value, RpcError> {
     match request.method.as_str() {
@@ -655,20 +724,24 @@ async fn handle(
         methods::MEMORY_PROMOTE => {
             let params: MemoryPromoteParams = parse_params(request)?;
             let actor = memory_actor(params.actor)?;
-            let memory = memory_service(state)
+            let outcome = memory_service(state)
                 .promote_to_core(params.memory_id, &actor)
                 .await
                 .map_err(memory_error)?;
-            encode(MemoryPromoteResult { memory })
+            encode(MemoryPromoteResult {
+                memory: outcome.memory,
+            })
         }
         methods::MEMORY_REVIEW => {
             let params: MemoryReviewParams = parse_params(request)?;
             let actor = memory_actor(params.actor)?;
-            let memory = memory_service(state)
+            let outcome = memory_service(state)
                 .review_candidate(params.memory_id, params.approve, &actor)
                 .await
                 .map_err(memory_error)?;
-            encode(MemoryReviewResult { memory })
+            encode(MemoryReviewResult {
+                memory: outcome.memory,
+            })
         }
         methods::MEMORY_ROLLBACK => {
             let params: MemoryRollbackParams = parse_params(request)?;
@@ -706,6 +779,9 @@ async fn handle(
                 sensitivity: Sensitivity::Internal,
                 state: MemoryState::Active,
                 pinned: params.pinned,
+                superseded_by: None,
+                valid_from: Some(now),
+                valid_to: None,
                 created_at: now,
                 updated_at: now,
             };
@@ -1139,6 +1215,72 @@ async fn handle(
                 event_count: stats.events,
                 workspace_id: Some(workspace_id),
             })
+        }
+        methods::CONTROL_STATUS => {
+            let _: ServerInfoParams = parse_params(request)?;
+            let snapshot = state
+                .authorizer
+                .pairing()
+                .control_snapshot()
+                .map_err(pairing_error)?;
+            encode(ControlStatusResult {
+                role: context.role_label().to_owned(),
+                controller: snapshot.controller,
+                viewers: snapshot.viewers,
+                stale: snapshot.stale,
+            })
+        }
+        methods::CONTROL_TAKE_OVER => {
+            let _: ServerInfoParams = parse_params(request)?;
+            let pairing = state.authorizer.pairing();
+            if context.local {
+                let previous = pairing.take_over_local().map_err(pairing_error)?;
+                tracing::info!(
+                    previous = previous.as_ref().map(|info| info.client_id.as_str()),
+                    "local client took control"
+                );
+                let aggregate = previous
+                    .as_ref()
+                    .map(|info| info.client_id.clone())
+                    .unwrap_or_else(|| "local".to_owned());
+                record_control_change(
+                    state,
+                    &aggregate,
+                    json!({"role": "local", "previous_controller": &previous}),
+                )
+                .await;
+                Ok(json!({
+                    "role": "local",
+                    "controller": Value::Null,
+                    "previous_controller": previous,
+                }))
+            } else {
+                let key = context.pairing_key.as_deref().ok_or_else(not_controller)?;
+                let outcome = pairing.take_over(key).map_err(pairing_error)?;
+                tracing::info!(
+                    controller = %outcome.controller.client_id,
+                    previous = outcome
+                        .previous_controller
+                        .as_ref()
+                        .map(|info| info.client_id.as_str()),
+                    "paired client took control"
+                );
+                record_control_change(
+                    state,
+                    &outcome.controller.client_id,
+                    json!({
+                        "role": "controller",
+                        "controller": &outcome.controller,
+                        "previous_controller": &outcome.previous_controller,
+                    }),
+                )
+                .await;
+                Ok(json!({
+                    "role": "controller",
+                    "controller": outcome.controller,
+                    "previous_controller": outcome.previous_controller,
+                }))
+            }
         }
         methods::PAIRING_CREATE => {
             let params: PairingCreateParams = parse_params(request)?;
@@ -1620,6 +1762,27 @@ async fn resolve_workspace(
         .map_err(store_error)
 }
 
+/// Record a control change on the event log so connected clients and
+/// `sync.since` observers see it. Best effort: the takeover already happened
+/// in memory, so a store failure is logged instead of failing the RPC.
+async fn record_control_change(state: &ServerState, aggregate_id: &str, payload: Value) {
+    let Ok(workspace_id) = resolve_workspace(state, None).await else {
+        return;
+    };
+    if let Err(error) = state
+        .store
+        .append_event(
+            workspace_id,
+            sbot_domain::EventKind::DeviceStatusChanged,
+            aggregate_id,
+            payload,
+        )
+        .await
+    {
+        tracing::warn!(%error, "failed to record controller change event");
+    }
+}
+
 fn encode<T: serde::Serialize>(value: T) -> Result<Value, RpcError> {
     serde_json::to_value(value).map_err(|_| RpcError::new(app_codes::INTERNAL, "internal_error"))
 }
@@ -1873,6 +2036,14 @@ fn domain_error(error: DomainError) -> RpcError {
     RpcError::new(code, message)
 }
 
+#[derive(Debug, serde::Serialize)]
+struct ControlStatusResult {
+    role: String,
+    controller: Option<crate::pairing::ControllerInfo>,
+    viewers: usize,
+    stale: bool,
+}
+
 fn pairing_error(error: PairingError) -> RpcError {
     match error {
         PairingError::NotFound => RpcError::new(app_codes::NOT_FOUND, "not_found"),
@@ -1884,6 +2055,7 @@ fn pairing_error(error: PairingError) -> RpcError {
         PairingError::InvalidToken => RpcError::new(app_codes::UNAUTHENTICATED, "invalid_token"),
         PairingError::Revoked => RpcError::new(app_codes::INVALID_TRANSITION, "pairing_revoked"),
         PairingError::TooManyAttempts => RpcError::new(app_codes::RATE_LIMITED, "rate_limited"),
+        PairingError::NotController => not_controller(),
     }
 }
 
@@ -2126,6 +2298,9 @@ mod tests {
             sensitivity: Sensitivity::Internal,
             state,
             pinned: false,
+            superseded_by: None,
+            valid_from: Some(now),
+            valid_to: None,
             created_at: now,
             updated_at: now,
         }
@@ -2152,6 +2327,8 @@ mod tests {
             sid: Some("sid_test".to_owned()),
             capabilities: vec!["memory.read".to_owned()],
             expires_at: None,
+            role: crate::pairing::ClientRole::Viewer,
+            pairing_key: None,
         }
     }
 
@@ -2328,6 +2505,8 @@ mod tests {
             sid: Some("sid_task".to_owned()),
             capabilities: vec!["task.read".to_owned(), "task.write".to_owned()],
             expires_at: None,
+            role: crate::pairing::ClientRole::Controller,
+            pairing_key: None,
         }
     }
 
@@ -2643,6 +2822,8 @@ mod tests {
             sid: Some("sid_stop".to_owned()),
             capabilities: vec!["task.read".to_owned(), "task.stop".to_owned()],
             expires_at: None,
+            role: crate::pairing::ClientRole::Controller,
+            pairing_key: None,
         };
         let response = call(&state, &remote_stop, methods::TASK_STOP_ALL, json!({})).await;
         assert!(response.error.is_none(), "{:?}", response.error);

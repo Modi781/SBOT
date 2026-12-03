@@ -1124,6 +1124,9 @@ async fn memory_injection_reaches_the_system_prompt() {
             sensitivity: Sensitivity::Internal,
             state: MemoryState::Active,
             pinned: false,
+            superseded_by: None,
+            valid_from: Some(at),
+            valid_to: None,
             created_at: at,
             updated_at: at,
         })

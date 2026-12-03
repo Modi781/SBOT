@@ -17,6 +17,8 @@ pub mod app_codes {
     pub const UNAUTHENTICATED: i64 = 40101;
     pub const TOKEN_EXPIRED: i64 = 40102;
     pub const POLICY_DENIED: i64 = 40301;
+    /// Caller is a read-only viewer and the current controller is not stale.
+    pub const NOT_CONTROLLER: i64 = 40350;
     pub const NOT_FOUND: i64 = 40401;
     pub const CONFLICT: i64 = 40901;
     pub const INVALID_TRANSITION: i64 = 40902;

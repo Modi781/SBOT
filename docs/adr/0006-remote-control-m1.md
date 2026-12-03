@@ -28,6 +28,22 @@ E2EE 在 M2。需要明确本地 CLI/浏览器与远程浏览器的认证差别�
 6. 隧道 token 只从环境/Keychain 读取，不写入日志或诊断包；M1 明确 Cloudflare 边缘可见
    内容，E2EE 在 M2。
 
+## 单一控制者与只读观察者（M1-K8）
+
+同一工作区同时只有一个 Controller。首次成功完成 `pairing.claim` 的客户端成为
+Controller，之后配对成功的客户端为 Viewer；本地令牌始终视为 Controller。
+
+- `control.status` 返回当前角色、控制者（`client_id`/`name`/`since`）、Viewer 数量与
+  控制者是否过期，任何已认证调用方均可读取。
+- `control.take_over` 对本地始终成功；对 Viewer 仅在没有控制者或控制者空闲超过
+  `CONTROL_STALE_AFTER`（5 分钟）时成功，否则返回 `not_controller`（40350）。成功后
+  调用方成为 Controller，原控制者降级为 Viewer，并在事件日志记录一次
+  `device_status_changed` 事件。
+- 该操作不参与 R3 二次确认，也不能绕过审批校验。
+- Viewer 只允许只读方法；任何修改状态的方法都要求 Controller 或本地调用，否则返回
+  `not_controller`（40350）。每次已认证 RPC 都刷新配对客户端的 `last_seen_at`，用于
+  判定控制者是否过期。
+
 ## 后果
 
 - 未配对远程请求在认证层被拒绝，不进入 RPC 处理。

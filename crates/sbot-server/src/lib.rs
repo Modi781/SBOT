@@ -16,7 +16,7 @@ pub use outbox::{
     DEFAULT_MAX_BACKOFF, DEFAULT_MAX_PER_SECOND_PER_ADAPTER, DEFAULT_POLL_INTERVAL,
     OutboxDrainStats, OutboxPayload, OutboxWorker, OutboxWorkerConfig, enqueue_outbox,
 };
-pub use pairing::{PairedClient, PairingManager, PairingSession};
+pub use pairing::{ClientRole, PairedClient, PairingManager, PairingSession};
 pub use rpc::dispatch;
 pub use server::{RateLimiter, Server, ServerConfig, ServerState, TlsSettings, session_token_for};
 pub use tunnel::{

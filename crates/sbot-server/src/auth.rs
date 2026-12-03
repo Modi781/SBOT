@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 
-use crate::pairing::{PairingError, PairingManager, generate_token};
+use crate::pairing::{ClientRole, PairingError, PairingManager, generate_token};
 
 #[derive(Debug, Error)]
 pub enum AuthError {
@@ -32,6 +32,9 @@ pub struct AuthContext {
     pub sid: Option<String>,
     pub capabilities: Vec<String>,
     pub expires_at: Option<DateTime<Utc>>,
+    pub role: ClientRole,
+    /// Token hash of the paired client, used for per-RPC liveness tracking.
+    pub pairing_key: Option<String>,
 }
 
 impl AuthContext {
@@ -46,6 +49,8 @@ impl AuthContext {
                 .chain(std::iter::once("admin".to_owned()))
                 .collect(),
             expires_at: None,
+            role: ClientRole::Controller,
+            pairing_key: None,
         }
     }
 
@@ -57,6 +62,8 @@ impl AuthContext {
             sid: None,
             capabilities: Vec::new(),
             expires_at: None,
+            role: ClientRole::Viewer,
+            pairing_key: None,
         }
     }
 
@@ -73,6 +80,24 @@ impl AuthContext {
             Ok(())
         } else {
             Err(AuthError::LocalOnly)
+        }
+    }
+
+    /// Local callers and the paired controller may mutate workspace state.
+    pub fn is_controller(&self) -> bool {
+        self.local || self.role == ClientRole::Controller
+    }
+
+    pub fn is_public(&self) -> bool {
+        self.principal_id == "public"
+    }
+
+    /// Label used by `control.status`: local, controller or viewer.
+    pub fn role_label(&self) -> &'static str {
+        if self.local {
+            "local"
+        } else {
+            self.role.as_str()
         }
     }
 }
@@ -124,6 +149,8 @@ impl Authorizer {
                 sid: Some(client.sid),
                 capabilities: client.capabilities,
                 expires_at: Some(client.expires_at),
+                role: client.role,
+                pairing_key: Some(crate::pairing::hash_token(token)),
             });
         }
 
@@ -135,6 +162,17 @@ impl Authorizer {
 
     pub fn is_local_token(&self, token: &str) -> bool {
         constant_time_eq(token.as_bytes(), self.local_token.as_bytes())
+    }
+
+    /// Refresh the paired client's last-seen time and role for every
+    /// authenticated RPC. Long-lived WebSocket contexts pick up takeovers here.
+    pub fn touch(&self, context: &mut AuthContext) {
+        if let Some(key) = &context.pairing_key {
+            let _ = self.pairing.touch(key);
+            if let Ok(Some(role)) = self.pairing.role_of(key) {
+                context.role = role;
+            }
+        }
     }
 }
 
