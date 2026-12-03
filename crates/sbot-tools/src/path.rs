@@ -44,10 +44,11 @@ pub fn resolve_workspace_path(root: &Path, input: &str) -> Result<WorkspacePath,
     };
 
     let normalized = lexical_normalize(&joined).ok_or_else(|| escape(input))?;
-    if !normalized.starts_with(&canonical_root) {
-        return Err(escape(input));
-    }
-
+    // Do not compare the lexical path with the canonical root: on macOS the
+    // temp/workspace path may contain symlinked prefixes (`/var` ->
+    // `/private/var`), so an absolute path inside the workspace would look
+    // foreign. `resolve_existing_ancestor` canonicalizes and then checks the
+    // real boundary for both existing and not-yet-created paths.
     let absolute = resolve_existing_ancestor(&normalized, &canonical_root, input)?;
     if !absolute.starts_with(&canonical_root) {
         return Err(escape(input));
@@ -153,5 +154,26 @@ mod tests {
                 .absolute
                 .starts_with(dir.path().canonicalize().unwrap())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absolute_path_through_symlinked_root_is_inside() {
+        let real = tempfile::tempdir().unwrap();
+        let link = real.path().join("link");
+        std::os::unix::fs::symlink(real.path(), &link).unwrap();
+        let target = real.path().join("nested.txt");
+        std::fs::write(&target, "inside").unwrap();
+
+        // Mirrors macOS `/var` -> `/private/var`: the caller sees the symlink
+        // prefix while the canonical root uses the real path.
+        let resolved =
+            resolve_workspace_path(&link, &target.to_string_lossy()).expect("inside path");
+        assert_eq!(resolved.relative, "nested.txt");
+
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("outside.txt");
+        std::fs::write(&outside_file, "outside").unwrap();
+        assert!(resolve_workspace_path(&link, &outside_file.to_string_lossy()).is_err());
     }
 }
