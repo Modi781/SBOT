@@ -515,6 +515,13 @@ pub struct EmailDraftRejectParams {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmailDraftCancelParams {
+    pub draft_id: sbot_domain::EmailDraftId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EmailDraftResult {
     pub draft: sbot_domain::EmailDraft,
 }

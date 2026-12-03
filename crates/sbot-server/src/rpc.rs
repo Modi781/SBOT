@@ -37,7 +37,7 @@ use sbot_protocol::{
     INVALID_PARAMS, INVALID_REQUEST, JSONRPC_VERSION, METHOD_NOT_FOUND, Request, Response,
     RpcError, app_codes, methods,
 };
-use sbot_store::StoreError;
+use sbot_store::{OutboxCancelOutcome, StoreError};
 
 use crate::auth::AuthContext;
 use crate::pairing::PairingError;
@@ -234,7 +234,8 @@ fn required_capability(method: &str) -> Option<&'static str> {
         | methods::TASK_SEND
         | methods::TASK_PAUSE
         | methods::TASK_RESUME
-        | methods::TASK_RETRY => Some("task.write"),
+        | methods::TASK_RETRY
+        | methods::EMAIL_DRAFT_CANCEL => Some("task.write"),
         methods::TASK_STOP | methods::TASK_STOP_ALL => Some("task.stop"),
         methods::APPROVAL_RESPOND | methods::APPROVAL_BATCH_RESPOND => Some("approval.respond"),
         methods::RECEIPT_GET | methods::COST_SUMMARY => Some("receipt.read"),
@@ -290,6 +291,7 @@ fn requires_controller(method: &str) -> bool {
             | methods::EMAIL_DRAFT_SUBMIT
             | methods::EMAIL_DRAFT_APPROVE
             | methods::EMAIL_DRAFT_REJECT
+            | methods::EMAIL_DRAFT_CANCEL
             | methods::TASK_EXPORT
             | methods::DIAGNOSTICS_EXPORT
             | methods::AUDIT_EXPORT
@@ -1064,6 +1066,84 @@ async fn handle(
                 )
                 .await;
             encode(EmailDraftResult { draft: rejected })
+        }
+        methods::EMAIL_DRAFT_CANCEL => {
+            let params: EmailDraftCancelParams = parse_params(request)?;
+            let draft = state
+                .store
+                .get_email_draft(params.draft_id)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "draft_not_found"))?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, draft.workspace_id)?;
+            }
+            let outbox_key = format!("email-draft:{}", draft.id);
+            let (cancelled, outbox_outcome) = match draft.state {
+                // Already cancelled: idempotent success.
+                EmailDraftState::Rejected => (draft.clone(), "already_rejected"),
+                EmailDraftState::Draft | EmailDraftState::PendingApproval => {
+                    let cancelled = state
+                        .store
+                        .cancel_email_draft(draft.id, params.reason.as_deref())
+                        .await
+                        .map_err(store_error)?;
+                    (cancelled, "not_queued")
+                }
+                EmailDraftState::Approved | EmailDraftState::Queued => {
+                    match state
+                        .store
+                        .cancel_outbox_by_key(draft.workspace_id, &outbox_key)
+                        .await
+                        .map_err(store_error)?
+                    {
+                        OutboxCancelOutcome::Cancelled(_) => {
+                            let cancelled = state
+                                .store
+                                .cancel_email_draft(draft.id, params.reason.as_deref())
+                                .await
+                                .map_err(store_error)?;
+                            (cancelled, "cancelled")
+                        }
+                        // Nothing queued: an approved draft is still safe to
+                        // cancel, but a queued draft implies the delivery may
+                        // already have happened outside the outbox.
+                        OutboxCancelOutcome::NotFound => {
+                            if draft.state == EmailDraftState::Approved {
+                                let cancelled = state
+                                    .store
+                                    .cancel_email_draft(draft.id, params.reason.as_deref())
+                                    .await
+                                    .map_err(store_error)?;
+                                (cancelled, "not_found")
+                            } else {
+                                return Err(RpcError::new(app_codes::CONFLICT, "already_sent"));
+                            }
+                        }
+                        OutboxCancelOutcome::AlreadySent => {
+                            return Err(RpcError::new(app_codes::CONFLICT, "already_sent"));
+                        }
+                        OutboxCancelOutcome::InFlight => {
+                            return Err(RpcError::new(app_codes::CONFLICT, "in_flight"));
+                        }
+                    }
+                }
+            };
+            let _ = state
+                .store
+                .append_audit(
+                    cancelled.workspace_id,
+                    &context.principal_id,
+                    "email_draft_cancelled",
+                    &cancelled.id.to_string(),
+                    json!({
+                        "draft_id": cancelled.id,
+                        "reason": params.reason,
+                        "outbox_outcome": outbox_outcome,
+                    }),
+                )
+                .await;
+            encode(EmailDraftResult { draft: cancelled })
         }
         methods::DEVICE_LIST => {
             let params: DeviceListParams = parse_params(request)?;

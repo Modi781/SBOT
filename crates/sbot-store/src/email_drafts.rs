@@ -2,7 +2,7 @@
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Row, params};
-use sbot_domain::{EmailDraft, EmailDraftId, EmailDraftState, EventKind, WorkspaceId};
+use sbot_domain::{EmailDraft, EmailDraftId, EmailDraftState, EventKind, WorkspaceId, now};
 
 use crate::{Store, StoreError, append_event_tx, codec};
 
@@ -182,6 +182,67 @@ impl Store {
                 updated_at: now,
                 approved_at,
                 rejected_at,
+                error,
+                ..draft
+            };
+            append_event_tx(
+                conn,
+                updated.workspace_id,
+                EventKind::EmailDraftUpdated,
+                updated.id.as_str(),
+                codec::to_value(&updated, "email draft")?,
+            )?;
+            Ok(updated)
+        })
+        .await
+    }
+
+    /// Cancel a draft by moving it to `Rejected`.
+    ///
+    /// Cancellation is allowed from every non-terminal state (`Draft`,
+    /// `PendingApproval`, `Approved`, `Queued`), which the generic
+    /// [`EmailDraftState::can_transition_to`] table deliberately does not
+    /// express. Calling it on an already rejected draft returns that draft
+    /// unchanged, so retries are idempotent.
+    pub async fn cancel_email_draft(
+        &self,
+        id: EmailDraftId,
+        reason: Option<&str>,
+    ) -> Result<EmailDraft, StoreError> {
+        let now = codec::truncate(now());
+        self.with_write(|conn| {
+            let draft = fetch(conn, id)?;
+            if draft.state == EmailDraftState::Rejected {
+                return Ok(draft);
+            }
+            if !matches!(
+                draft.state,
+                EmailDraftState::Draft
+                    | EmailDraftState::PendingApproval
+                    | EmailDraftState::Approved
+                    | EmailDraftState::Queued
+            ) {
+                return Err(StoreError::InvalidTransition {
+                    from: format!("{:?}", draft.state),
+                    to: format!("{:?}", EmailDraftState::Rejected),
+                });
+            }
+            let error = Some(reason.unwrap_or("cancelled").to_owned());
+            conn.execute(
+                "UPDATE email_drafts
+                 SET state = 'rejected', updated_at = ?2, rejected_at = ?3, error = ?4
+                 WHERE id = ?1",
+                params![
+                    id.as_str(),
+                    codec::millis(now),
+                    codec::millis(now),
+                    error.as_deref(),
+                ],
+            )?;
+            let updated = EmailDraft {
+                state: EmailDraftState::Rejected,
+                updated_at: now,
+                rejected_at: Some(now),
                 error,
                 ..draft
             };

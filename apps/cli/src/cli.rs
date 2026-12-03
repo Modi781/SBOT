@@ -445,6 +445,12 @@ pub enum EmailCommand {
         #[arg(long)]
         reason: Option<String>,
     },
+    /// Cancel a draft, including one already queued for delivery.
+    Cancel {
+        draft_id: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1084,6 +1090,25 @@ mod tests {
                 command: EmailCommand::Approve { draft_id, .. },
             } => assert_eq!(draft_id, "emd_1"),
             _ => panic!("expected email draft approve"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "sbot",
+            "email",
+            "cancel",
+            "emd_1",
+            "--reason",
+            "changed my mind",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Email {
+                command: EmailCommand::Cancel { draft_id, reason },
+            } => {
+                assert_eq!(draft_id, "emd_1");
+                assert_eq!(reason.as_deref(), Some("changed my mind"));
+            }
+            _ => panic!("expected email draft cancel"),
         }
     }
 

@@ -1444,6 +1444,155 @@ async fn email_draft_is_queued_only_after_approval() {
 }
 
 #[tokio::test]
+async fn email_draft_cancel_withdraws_queued_delivery() {
+    let harness = harness().await;
+    let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 5012)));
+    let workspace = harness
+        .store
+        .get_or_create_default_workspace()
+        .await
+        .expect("workspace");
+
+    let (_, _, created) = rpc_call(
+        &harness,
+        rpc_body(
+            "email.draft.create",
+            json!({"to": "owner@example.com", "subject": "Status", "body": "All good"}),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    let draft_id = created["result"]["draft"]["id"]
+        .as_str()
+        .expect("draft id")
+        .to_owned();
+    rpc_call(
+        &harness,
+        rpc_body("email.draft.submit", json!({"draft_id": draft_id})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    rpc_call(
+        &harness,
+        rpc_body("email.draft.approve", json!({"draft_id": draft_id})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(
+        harness
+            .store
+            .list_pending_outbox(workspace.id, 10)
+            .await
+            .expect("outbox")
+            .len(),
+        1
+    );
+
+    let (status, _, cancelled) = rpc_call(
+        &harness,
+        rpc_body(
+            "email.draft.cancel",
+            json!({"draft_id": draft_id, "reason": "changed my mind"}),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cancelled["result"]["draft"]["state"], "rejected");
+    assert_eq!(cancelled["result"]["draft"]["error"], "changed my mind");
+    assert!(
+        harness
+            .store
+            .list_pending_outbox(workspace.id, 10)
+            .await
+            .expect("outbox")
+            .is_empty(),
+        "cancelling a queued draft must withdraw its outbox row"
+    );
+
+    // Repeating the cancellation is an idempotent success.
+    let (status, _, again) = rpc_call(
+        &harness,
+        rpc_body("email.draft.cancel", json!({"draft_id": draft_id})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(again["result"]["draft"]["state"], "rejected");
+
+    let audit = harness
+        .store
+        .list_audit(workspace.id, 100)
+        .await
+        .expect("audit");
+    assert!(
+        audit
+            .iter()
+            .any(|entry| entry.action == "email_draft_cancelled"
+                && entry.detail["draft_id"] == json!(draft_id)),
+        "audit: {audit:?}"
+    );
+
+    // A delivered outbox row can no longer be cancelled.
+    let (_, _, sent_draft) = rpc_call(
+        &harness,
+        rpc_body(
+            "email.draft.create",
+            json!({"to": "owner@example.com", "subject": "Sent", "body": "Already out"}),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    let sent_id = sent_draft["result"]["draft"]["id"]
+        .as_str()
+        .expect("draft id")
+        .to_owned();
+    let (submit_status, _, _) = rpc_call(
+        &harness,
+        rpc_body("email.draft.submit", json!({"draft_id": sent_id})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(submit_status, StatusCode::OK);
+    let (approve_status, _, _) = rpc_call(
+        &harness,
+        rpc_body("email.draft.approve", json!({"draft_id": sent_id})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(approve_status, StatusCode::OK);
+    let queued = harness
+        .store
+        .list_pending_outbox(workspace.id, 10)
+        .await
+        .expect("outbox");
+    assert_eq!(queued.len(), 1);
+    harness
+        .store
+        .mark_outbox_sent(queued[0].id)
+        .await
+        .expect("sent");
+    let (status, _, conflict) = rpc_call(
+        &harness,
+        rpc_body("email.draft.cancel", json!({"draft_id": sent_id})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(conflict["error"]["code"], 40901);
+    assert_eq!(conflict["error"]["message"], "already_sent");
+}
+
+#[tokio::test]
 async fn task_trace_returns_why_and_runs() {
     let harness = harness().await;
     let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 5010)));

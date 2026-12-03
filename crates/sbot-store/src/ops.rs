@@ -4,7 +4,8 @@ use chrono::{DateTime, Duration, NaiveTime, Utc};
 use rusqlite::{Connection, params};
 use sbot_domain::{
     Device, DeviceId, DeviceStatus, EventKind, Notification, NotificationId, NotificationState,
-    OutboxEntry, OutboxId, Receipt, ReceiptAction, Task, TaskId, UndoState, WorkspaceId, now,
+    OutboxEntry, OutboxId, OutboxState, Receipt, ReceiptAction, Task, TaskId, UndoState,
+    WorkspaceId, now,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -106,6 +107,19 @@ fn read_settings(conn: &Connection, workspace_id: WorkspaceId) -> Result<Value, 
             other => StoreError::Sqlite(other),
         })?;
     codec::from_json(&raw, "workspace.settings")
+}
+
+/// Result of cancelling an outbox entry by its idempotency key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutboxCancelOutcome {
+    /// The entry was moved to the terminal `dead_lettered` state.
+    Cancelled(OutboxEntry),
+    /// No entry exists for the workspace/idempotency-key pair.
+    NotFound,
+    /// The entry was already delivered; cancellation is too late.
+    AlreadySent,
+    /// A delivery worker currently owns the entry; cancellation is unsafe.
+    InFlight,
 }
 
 #[derive(Serialize)]
@@ -769,6 +783,63 @@ impl Store {
                 codec::to_value(&entry, "outbox")?,
             )?;
             Ok((entry, true))
+        })
+        .await
+    }
+
+    /// Cancel an outbox entry by `(workspace_id, idempotency_key)`.
+    ///
+    /// Cancellation dead-letters an entry that has not been delivered yet and
+    /// deliberately leaves the attempt counter untouched: this is a user
+    /// decision, not a failed delivery. It is idempotent — cancelling an
+    /// already dead-lettered entry updates it again and emits a second event.
+    /// Entries owned by a delivery worker (`sending`) and delivered entries
+    /// (`sent`) cannot be cancelled.
+    pub async fn cancel_outbox_by_key(
+        &self,
+        workspace_id: WorkspaceId,
+        idempotency_key: &str,
+    ) -> Result<OutboxCancelOutcome, StoreError> {
+        self.with_write(|conn| {
+            let entry = codec::query_opt(
+                conn,
+                &format!(
+                    "SELECT {OUTBOX_COLUMNS} FROM outbox
+                     WHERE workspace_id = ?1 AND idempotency_key = ?2"
+                ),
+                params![workspace_id.as_str(), idempotency_key],
+                rows::outbox_entry,
+            )?;
+            let Some(entry) = entry else {
+                return Ok(OutboxCancelOutcome::NotFound);
+            };
+            match entry.state {
+                OutboxState::Sent => Ok(OutboxCancelOutcome::AlreadySent),
+                OutboxState::Sending => Ok(OutboxCancelOutcome::InFlight),
+                OutboxState::Pending | OutboxState::Failed | OutboxState::DeadLettered => {
+                    conn.execute(
+                        "UPDATE outbox SET state = 'dead_lettered', next_attempt_at = NULL
+                         WHERE id = ?1",
+                        params![entry.id.as_str()],
+                    )?;
+                    let updated = OutboxEntry {
+                        state: OutboxState::DeadLettered,
+                        next_attempt_at: None,
+                        ..entry
+                    };
+                    append_event_tx(
+                        conn,
+                        updated.workspace_id,
+                        EventKind::OutboxDeadLettered,
+                        updated.id.as_str(),
+                        json!({
+                            "transition": "cancelled",
+                            "reason": "cancelled before delivery",
+                        }),
+                    )?;
+                    Ok(OutboxCancelOutcome::Cancelled(updated))
+                }
+            }
         })
         .await
     }

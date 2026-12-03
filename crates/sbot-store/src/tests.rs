@@ -14,7 +14,7 @@ use sbot_domain::{
 };
 use serde_json::json;
 
-use crate::{Store, StoreError};
+use crate::{OutboxCancelOutcome, Store, StoreError};
 
 /// Fixture timestamps at the millisecond precision persisted by SQLite.
 fn now_ms() -> chrono::DateTime<chrono::Utc> {
@@ -793,6 +793,86 @@ async fn outbox_dead_letter_is_terminal_and_emits_event() {
     assert_eq!(dead_event.aggregate_id, id.as_str());
     assert_eq!(dead_event.payload["transition"], "dead_lettered");
     assert_eq!(dead_event.payload["reason"], "unknown adapter");
+}
+
+#[tokio::test]
+async fn outbox_cancel_by_key_dead_letters_unless_sent_or_inflight() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, _thread) = seed(&store).await;
+
+    let pending = sbot_domain::OutboxId::new();
+    store
+        .enqueue_outbox(outbox(workspace.id, "cancel-1", pending))
+        .await
+        .unwrap();
+    let cancelled = store
+        .cancel_outbox_by_key(workspace.id, "cancel-1")
+        .await
+        .unwrap();
+    let OutboxCancelOutcome::Cancelled(entry) = cancelled else {
+        panic!("expected cancellation, got {cancelled:?}");
+    };
+    assert_eq!(entry.id, pending);
+    assert_eq!(entry.state, OutboxState::DeadLettered);
+    assert_eq!(
+        entry.attempts, 0,
+        "cancellation must not count as an attempt"
+    );
+    assert_eq!(entry.next_attempt_at, None);
+    assert_eq!(outbox_state(&store, pending).await, "dead_lettered");
+
+    let events = store.events_since(workspace.id, 0, 100).await.unwrap();
+    let dead_event = events
+        .iter()
+        .rev()
+        .find(|event| event.kind == EventKind::OutboxDeadLettered)
+        .expect("cancel event");
+    assert_eq!(dead_event.aggregate_id, pending.as_str());
+    assert_eq!(dead_event.payload["transition"], "cancelled");
+    assert_eq!(dead_event.payload["reason"], "cancelled before delivery");
+
+    // Cancelling again is an idempotent dead-letter update.
+    let again = store
+        .cancel_outbox_by_key(workspace.id, "cancel-1")
+        .await
+        .unwrap();
+    assert!(matches!(again, OutboxCancelOutcome::Cancelled(_)));
+
+    let delivered = sbot_domain::OutboxId::new();
+    store
+        .enqueue_outbox(outbox(workspace.id, "cancel-2", delivered))
+        .await
+        .unwrap();
+    store.mark_outbox_sent(delivered).await.unwrap();
+    assert_eq!(
+        store
+            .cancel_outbox_by_key(workspace.id, "cancel-2")
+            .await
+            .unwrap(),
+        OutboxCancelOutcome::AlreadySent
+    );
+
+    let inflight = sbot_domain::OutboxId::new();
+    store
+        .enqueue_outbox(outbox(workspace.id, "cancel-3", inflight))
+        .await
+        .unwrap();
+    assert!(store.claim_outbox(inflight).await.unwrap());
+    assert_eq!(
+        store
+            .cancel_outbox_by_key(workspace.id, "cancel-3")
+            .await
+            .unwrap(),
+        OutboxCancelOutcome::InFlight
+    );
+
+    assert_eq!(
+        store
+            .cancel_outbox_by_key(workspace.id, "missing")
+            .await
+            .unwrap(),
+        OutboxCancelOutcome::NotFound
+    );
 }
 
 #[tokio::test]
@@ -1860,6 +1940,62 @@ async fn email_draft_state_machine_and_listing() {
         1
     );
     assert!(store.get_email_draft(draft.id).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn email_draft_cancel_is_idempotent_from_queued() {
+    let store = Store::open_in_memory().unwrap();
+    let workspace = store.get_or_create_default_workspace().await.unwrap();
+    let now = now_ms();
+    let draft = EmailDraft {
+        id: sbot_domain::EmailDraftId::new(),
+        workspace_id: workspace.id,
+        to_address: "owner@example.com".to_owned(),
+        subject: "Cancel me".to_owned(),
+        body: "Body".to_owned(),
+        in_reply_to: None,
+        references: Vec::new(),
+        state: EmailDraftState::Draft,
+        created_by: "local".to_owned(),
+        created_at: now,
+        updated_at: now,
+        approved_at: None,
+        rejected_at: None,
+        error: None,
+    };
+    store.create_email_draft(draft.clone()).await.unwrap();
+    store
+        .transition_email_draft(draft.id, EmailDraftState::PendingApproval, now, None)
+        .await
+        .unwrap();
+    store
+        .transition_email_draft(draft.id, EmailDraftState::Approved, now, None)
+        .await
+        .unwrap();
+    store
+        .transition_email_draft(draft.id, EmailDraftState::Queued, now, None)
+        .await
+        .unwrap();
+
+    let cancelled = store
+        .cancel_email_draft(draft.id, Some("user changed their mind"))
+        .await
+        .unwrap();
+    assert_eq!(cancelled.state, EmailDraftState::Rejected);
+    assert!(cancelled.rejected_at.is_some());
+    assert_eq!(cancelled.error.as_deref(), Some("user changed their mind"));
+
+    let again = store.cancel_email_draft(draft.id, None).await.unwrap();
+    assert_eq!(again, cancelled, "repeated cancellation is a no-op");
+
+    let events = store.events_since(workspace.id, 0, 100).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| event.kind == EventKind::EmailDraftUpdated
+                && event.aggregate_id == draft.id.as_str()
+                && event.payload["state"] == json!("rejected"))
+    );
 }
 
 #[tokio::test]

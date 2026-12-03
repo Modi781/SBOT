@@ -2110,6 +2110,106 @@ async fn undo_failure_notifies_and_keeps_failed_state() {
     );
 }
 
+#[tokio::test]
+async fn failed_undo_can_be_retried_idempotently() {
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::TextDelta("done".to_owned()),
+        CompletionEvent::Done,
+    ]]));
+    let harness = build_harness(provider, "mock").await;
+
+    let created = harness
+        .engine
+        .create_task(request("Undo retry", "Undo retry"))
+        .await
+        .expect("create");
+    wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+
+    let detail = harness
+        .engine
+        .task_detail(created.task.id)
+        .await
+        .expect("detail");
+    let receipt = detail.receipt.expect("receipt");
+    let undo_dir = harness._dir.path().join(".sbot").join("undo");
+    std::fs::create_dir_all(&undo_dir).expect("undo dir");
+    harness
+        .store
+        .upsert_receipt(Receipt {
+            actions: vec![ReceiptAction {
+                tool: "fs.write".to_owned(),
+                summary: "write notes.txt".to_owned(),
+                arguments_digest: "digest".to_owned(),
+                affected: Some("notes.txt".to_owned()),
+                preview: None,
+                result: None,
+                cost_micros: 0,
+                duration_ms: 0,
+                reversible: true,
+                compensated: false,
+                at: Utc::now(),
+            }],
+            state: UndoState::Available,
+            undo_expires_at: Some(Utc::now() + chrono::Duration::minutes(10)),
+            ..receipt
+        })
+        .await
+        .expect("receipt");
+    harness
+        .store
+        .create_artifact(Artifact {
+            id: ArtifactId::new(),
+            task_id: created.task.id,
+            kind: "undo".to_owned(),
+            uri: ".sbot/undo/missing.bak".to_owned(),
+            metadata: json!({ "action_index": 0 }),
+            created_at: Utc::now(),
+        })
+        .await
+        .expect("artifact");
+
+    let failed = harness
+        .engine
+        .undo_receipt(created.task.id, None)
+        .await
+        .expect("first undo reports failures");
+    assert!(!failed.failures.is_empty());
+    assert_eq!(failed.receipt.state, UndoState::Failed);
+    assert_eq!(failed.undone, 0);
+
+    // Repair the missing backup, then retry the same receipt.
+    std::fs::write(undo_dir.join("missing.bak"), "original notes\n").expect("backup");
+    std::fs::write(
+        undo_dir.join("missing.json"),
+        json!({"path": "notes.txt", "existed": true}).to_string(),
+    )
+    .expect("backup metadata");
+
+    let retried = harness
+        .engine
+        .undo_receipt(created.task.id, None)
+        .await
+        .expect("retry succeeds");
+    assert!(retried.failures.is_empty(), "{:?}", retried.failures);
+    assert_eq!(retried.undone, 1);
+    assert_eq!(retried.receipt.state, UndoState::Undone);
+    assert!(retried.receipt.actions[0].compensated);
+    assert_eq!(
+        std::fs::read_to_string(harness._dir.path().join("notes.txt")).expect("restored file"),
+        "original notes\n"
+    );
+
+    // A completed undo is an idempotent no-op, not an error.
+    let repeated = harness
+        .engine
+        .undo_receipt(created.task.id, None)
+        .await
+        .expect("repeated undo");
+    assert_eq!(repeated.undone, 0);
+    assert!(repeated.failures.is_empty());
+    assert_eq!(repeated.receipt.state, UndoState::Undone);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn poller_broadcasts_events_to_subscribers() {
     let provider = Arc::new(MockProvider::scripted(vec![vec![

@@ -3473,11 +3473,23 @@ impl Engine {
             .await
             .map_err(map_store_error)?
             .ok_or_else(|| EngineError::NotFound(format!("receipt for task {task_id}")))?;
-        if receipt.state != UndoState::Available {
-            return Err(EngineError::InvalidState(format!(
-                "receipt is {:?}, not available for undo",
-                receipt.state
-            )));
+        match receipt.state {
+            // A failed undo is retryable: only actions still marked
+            // uncompensated are processed below.
+            UndoState::Available | UndoState::Failed => {}
+            // Repeating a completed undo is a successful no-op.
+            UndoState::Undone => {
+                return Ok(UndoOutcome {
+                    receipt,
+                    undone: 0,
+                    failures: Vec::new(),
+                });
+            }
+            other => {
+                return Err(EngineError::InvalidState(format!(
+                    "receipt is {other:?}, not available for undo"
+                )));
+            }
         }
         let expires_at = receipt
             .undo_expires_at

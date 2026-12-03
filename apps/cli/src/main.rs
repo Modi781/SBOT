@@ -2148,6 +2148,24 @@ async fn cmd_email(ctx: &Ctx, command: EmailCommand) -> anyhow::Result<()> {
             println!("Draft {} rejected", result.draft.id);
             Ok(())
         }
+        EmailCommand::Cancel { draft_id, reason } => {
+            let result = ctx
+                .client
+                .cancel_email_draft(EmailDraftCancelParams {
+                    draft_id: parse_email_draft_id(&draft_id)?,
+                    reason,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Draft {} cancelled ({:?})",
+                result.draft.id, result.draft.state
+            );
+            Ok(())
+        }
     }
 }
 

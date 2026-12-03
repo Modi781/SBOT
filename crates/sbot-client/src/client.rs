@@ -290,6 +290,15 @@ impl SbotClient {
         self.call(methods::EMAIL_DRAFT_REJECT, &params).await
     }
 
+    /// `email.draft.cancel`. Cancels a draft and, when possible, its queued
+    /// outbox delivery. Fails with a conflict if delivery already started.
+    pub async fn cancel_email_draft(
+        &self,
+        params: EmailDraftCancelParams,
+    ) -> Result<EmailDraftResult, ClientError> {
+        self.call(methods::EMAIL_DRAFT_CANCEL, &params).await
+    }
+
     /// `device.register`.
     pub async fn register_device(
         &self,

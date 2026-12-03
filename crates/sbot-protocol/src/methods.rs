@@ -57,6 +57,8 @@ pub const EMAIL_DRAFT_LIST: &str = "email.draft.list";
 pub const EMAIL_DRAFT_SUBMIT: &str = "email.draft.submit";
 pub const EMAIL_DRAFT_APPROVE: &str = "email.draft.approve";
 pub const EMAIL_DRAFT_REJECT: &str = "email.draft.reject";
+/// Cancel a draft in any non-terminal state, including a queued delivery.
+pub const EMAIL_DRAFT_CANCEL: &str = "email.draft.cancel";
 
 pub const MEMORY_LIST: &str = "memory.list";
 pub const MEMORY_SEARCH: &str = "memory.search";
