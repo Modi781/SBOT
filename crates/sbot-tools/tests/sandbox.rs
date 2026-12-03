@@ -6,9 +6,11 @@ use std::time::Duration;
 
 use serde_json::json;
 
+#[cfg(target_os = "macos")]
+use sbot_tools::seatbelt_profile;
 use sbot_tools::{
     NetworkPolicy, Sandbox, SandboxPolicy, ToolContext, ToolOutput, ToolRegistry,
-    default_read_roots, default_write_roots, seatbelt_profile,
+    default_read_roots, default_write_roots,
 };
 
 fn context(root: &Path, policy: SandboxPolicy) -> ToolContext {
@@ -135,6 +137,7 @@ fn validation_rejects_empty_missing_and_root_roots() {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn seatbelt_profile_escapes_paths_and_denies_network() {
     let policy = SandboxPolicy {

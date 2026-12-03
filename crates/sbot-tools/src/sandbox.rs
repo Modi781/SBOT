@@ -302,18 +302,43 @@ impl Sandbox {
         );
 
         let mechanism = platform_mechanism().to_string();
-        let status = match &policy_error {
+        // `status` is only mutated by the macOS probe below.
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let mut status = match &policy_error {
             Some(err) => SandboxStatus {
                 supported: false,
-                mechanism,
+                mechanism: mechanism.clone(),
                 reason: Some(format!("invalid sandbox policy: {err}")),
             },
             None => SandboxStatus {
                 supported: mechanism_supported,
-                mechanism,
+                mechanism: mechanism.clone(),
                 reason: mechanism_reason,
             },
         };
+        // A syntactically valid profile can still be unusable with the running
+        // OS build (missing system paths, sandbox-exec changes). Probe a trivial
+        // shell before executing user commands; an unusable profile falls back
+        // explicitly instead of surfacing as a mysterious command failure.
+        #[cfg(target_os = "macos")]
+        if status.supported
+            && policy.enabled
+            && !seatbelt_profile_works(
+                &read_roots,
+                &write_roots,
+                &policy.network,
+                policy.allow_exec,
+            )
+        {
+            status = SandboxStatus {
+                supported: false,
+                mechanism,
+                reason: Some(
+                    "macOS sandbox-exec profile probe failed; the shell runs without Seatbelt"
+                        .to_string(),
+                ),
+            };
+        }
 
         let (network_state, network_enforced, network_note) = if !policy.enabled {
             ("disabled".to_string(), false, None)
@@ -760,6 +785,28 @@ fn platform_mechanism() -> &'static str {
     {
         "none"
     }
+}
+
+#[cfg(target_os = "macos")]
+fn seatbelt_profile_works(
+    read_roots: &[PathBuf],
+    write_roots: &[PathBuf],
+    network: &NetworkPolicy,
+    allow_exec: bool,
+) -> bool {
+    let profile = seatbelt_profile_from_roots(read_roots, write_roots, network, allow_exec);
+    std::process::Command::new("/usr/bin/sandbox-exec")
+        .arg("-p")
+        .arg(profile)
+        .arg("/bin/sh")
+        .arg("-c")
+        .arg("exit 0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
 }
 
 #[cfg(target_os = "macos")]
