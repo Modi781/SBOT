@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { performance } from "node:perf_hooks";
 
 import {
+  FEEDBACK_KINDS,
   INBOX_GROUPS,
   MAX_TIMELINE,
   OFFLINE_QUEUE_MAX,
@@ -21,6 +22,9 @@ import {
   enqueueOfflineCommand,
   escapeHtml,
   eventKindToPushMethod,
+  feedbackKindLabel,
+  feedbackKindView,
+  feedbackStateLabel,
   formatBytes,
   formatCost,
   formatDuration,
@@ -628,6 +632,36 @@ test("taskActions mirrors allowed task transitions", () => {
   assert.equal(taskActions("done").canSend, false);
   assert.equal(isTerminalTaskState("failed"), true);
   assert.equal(isTerminalTaskState("running"), false);
+});
+
+test("feedback helpers expose labeled kinds and comment requirements", () => {
+  assert.deepEqual(
+    FEEDBACK_KINDS.map((kind) => kind.value),
+    ["up", "down", "correction", "remember", "forget"],
+  );
+  for (const kind of FEEDBACK_KINDS) {
+    assert.equal(feedbackKindView(kind.value), kind);
+    assert.equal(feedbackKindLabel(kind.value), kind.label);
+  }
+  assert.equal(feedbackKindView("correction").requiresComment, true);
+  assert.equal(feedbackKindView("remember").requiresComment, true);
+  assert.equal(feedbackKindView("forget").requiresComment, true);
+  assert.equal(feedbackKindView("up").requiresComment, false);
+  assert.equal(feedbackKindView("down").requiresComment, false);
+  assert.equal(feedbackKindLabel("up"), "Good");
+  assert.equal(feedbackKindLabel("down"), "Bad");
+
+  // Unknown or missing values degrade to a readable label instead of throwing.
+  assert.equal(feedbackKindLabel("mystery"), "mystery");
+  assert.equal(feedbackKindView(undefined).label, "Unknown");
+  assert.equal(feedbackKindView("mystery").requiresComment, false);
+
+  assert.equal(feedbackStateLabel("new"), "New");
+  assert.equal(feedbackStateLabel("linked"), "Linked");
+  assert.equal(feedbackStateLabel("processed"), "Processed");
+  assert.equal(feedbackStateLabel("dismissed"), "Dismissed");
+  assert.equal(feedbackStateLabel(undefined), "Unknown");
+  assert.equal(feedbackStateLabel("custom"), "custom");
 });
 
 test("applyPushToState patches an approval decision from a partial push", () => {

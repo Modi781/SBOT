@@ -7,12 +7,17 @@ use serde_json::Value;
 use sbot_domain::{
     Approval, ApprovalDecision, ApprovalDelegation, Artifact, AutonomyLevel, ChannelKind,
     ContextPack, ContextPackId, ContextSource, DelegationId, DelegationScope, EventEnvelope,
-    MemberRole, Memory, Notification, Receipt, RiskLevel, Run, RunState, Task, TaskState, Thread,
-    Trigger, Workspace, WorkspaceId, WorkspaceMember,
+    Feedback, FeedbackId, FeedbackKind, FeedbackState, MemberRole, Memory, Notification, Receipt,
+    RiskLevel, Run, RunState, Task, TaskState, Thread, Trigger, Workspace, WorkspaceId,
+    WorkspaceMember,
 };
 
 fn default_limit() -> usize {
     100
+}
+
+fn default_metadata() -> Value {
+    Value::Object(Default::default())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -653,6 +658,47 @@ pub struct EmailDraftResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EmailDraftListResult {
     pub drafts: Vec<sbot_domain::EmailDraft>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeedbackCreateParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<sbot_domain::TaskId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<sbot_domain::RunId>,
+    pub kind: FeedbackKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    #[serde(default = "default_metadata")]
+    pub metadata: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeedbackListParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<sbot_domain::TaskId>,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeedbackUpdateParams {
+    pub feedback_id: FeedbackId,
+    pub state: FeedbackState,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeedbackResult {
+    pub feedback: Feedback,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeedbackListResult {
+    pub feedback: Vec<Feedback>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2464,5 +2510,68 @@ mod tests {
             serde_json::from_str(r#"{"path": "/tmp/audit.jsonl"}"#).unwrap();
         assert!(params.workspace_id.is_none());
         assert_eq!(params.path, "/tmp/audit.jsonl");
+    }
+
+    #[test]
+    fn feedback_params_and_results_round_trip() {
+        let workspace_id = WorkspaceId::new();
+        let task_id = sbot_domain::TaskId::new();
+        let run_id = sbot_domain::RunId::new();
+        let params: FeedbackCreateParams = serde_json::from_str(&format!(
+            r#"{{"workspace_id": "{workspace_id}", "task_id": "{task_id}",
+                 "run_id": "{run_id}", "kind": "correction",
+                 "comment": "Use staging", "metadata": {{"source": "web"}}}}"#
+        ))
+        .unwrap();
+        assert_eq!(params.workspace_id, Some(workspace_id));
+        assert_eq!(params.task_id, Some(task_id));
+        assert_eq!(params.run_id, Some(run_id));
+        assert_eq!(params.kind, FeedbackKind::Correction);
+        assert_eq!(params.comment.as_deref(), Some("Use staging"));
+        assert_eq!(params.metadata["source"], "web");
+
+        let defaults: FeedbackCreateParams = serde_json::from_str(r#"{"kind": "up"}"#).unwrap();
+        assert_eq!(defaults.kind, FeedbackKind::Up);
+        assert!(defaults.task_id.is_none());
+        assert!(defaults.run_id.is_none());
+        assert_eq!(defaults.metadata, serde_json::json!({}));
+
+        let list: FeedbackListParams = serde_json::from_str("{}").unwrap();
+        assert_eq!(list.limit, 100);
+        assert!(list.task_id.is_none());
+
+        let update: FeedbackUpdateParams = serde_json::from_str(
+            r#"{"feedback_id": "fb_01J8Z9V6R6A0M2N4P6Q8S0T2V0", "state": "dismissed"}"#,
+        )
+        .unwrap();
+        assert_eq!(update.state, FeedbackState::Dismissed);
+
+        let feedback = Feedback {
+            id: update.feedback_id,
+            workspace_id,
+            task_id: Some(task_id),
+            run_id: None,
+            kind: FeedbackKind::Remember,
+            comment: Some("Always cite sources".to_owned()),
+            created_by: "local".to_owned(),
+            created_at: Utc::now(),
+            state: FeedbackState::Linked,
+            processed_at: None,
+            metadata: serde_json::json!({}),
+        };
+        let result = FeedbackResult {
+            feedback: feedback.clone(),
+        };
+        let decoded: FeedbackResult =
+            serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap();
+        assert_eq!(decoded.feedback, feedback);
+
+        let list = FeedbackListResult {
+            feedback: vec![feedback],
+        };
+        let decoded: FeedbackListResult =
+            serde_json::from_str(&serde_json::to_string(&list).unwrap()).unwrap();
+        assert_eq!(decoded.feedback.len(), 1);
+        assert_eq!(decoded.feedback[0].kind, FeedbackKind::Remember);
     }
 }

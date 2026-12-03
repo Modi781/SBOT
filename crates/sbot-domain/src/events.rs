@@ -116,6 +116,8 @@ event_kinds! {
     MemoryUpdated => "memory_updated",
     MemoryDeleted => "memory_deleted",
     ContextPackLoaded => "context_pack_loaded",
+    FeedbackRecorded => "feedback_recorded",
+    FeedbackUpdated => "feedback_updated",
     WatchdogAlert => "watchdog_alert",
     AuditRecorded => "audit_recorded",
 }

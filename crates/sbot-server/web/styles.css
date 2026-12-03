@@ -1399,6 +1399,39 @@ a:hover {
   margin-top: var(--space-3);
 }
 
+.feedback-actions {
+  display: flex;
+  gap: var(--space-1);
+  flex-wrap: wrap;
+  margin-top: var(--space-3);
+}
+
+.feedback-row {
+  padding: var(--space-2) 0;
+  border-top: 1px solid var(--color-line);
+}
+
+.feedback-row:first-child {
+  border-top: 0;
+  padding-top: 0;
+}
+
+.feedback-comment {
+  margin: var(--space-1) 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 640px) {
+  .feedback-actions .btn {
+    flex: 1 1 auto;
+  }
+
+  .feedback-row .row {
+    align-items: flex-start;
+  }
+}
+
 .message-form {
   display: flex;
   gap: var(--space-2);

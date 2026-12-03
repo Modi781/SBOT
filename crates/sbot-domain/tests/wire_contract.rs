@@ -9,9 +9,9 @@ use std::fmt::Debug;
 
 use sbot_domain::{
     ApprovalState, AutonomyLevel, ChannelKind, ContextPackState, ContextSourceKind,
-    DelegationScope, DelegationState, DomainError, EventKind, MemberRole, MemberStatus, MemoryKind,
-    MemoryScope, MemorySource, MemoryState, MemoryTier, NotificationCategory, Priority, RiskLevel,
-    TaskId, TriggerDisposition,
+    DelegationScope, DelegationState, DomainError, EventKind, FeedbackKind, FeedbackState,
+    MemberRole, MemberStatus, MemoryKind, MemoryScope, MemorySource, MemoryState, MemoryTier,
+    NotificationCategory, Priority, RiskLevel, TaskId, TriggerDisposition,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -173,6 +173,27 @@ fn entity_enum_wire_names_are_stable() {
             ("archived", ContextPackState::Archived),
         ],
         ContextPackState::from_wire
+    );
+
+    assert_wire_enum!(
+        [
+            ("up", FeedbackKind::Up),
+            ("down", FeedbackKind::Down),
+            ("correction", FeedbackKind::Correction),
+            ("remember", FeedbackKind::Remember),
+            ("forget", FeedbackKind::Forget),
+        ],
+        FeedbackKind::from_wire
+    );
+
+    assert_wire_enum!(
+        [
+            ("new", FeedbackState::New),
+            ("linked", FeedbackState::Linked),
+            ("processed", FeedbackState::Processed),
+            ("dismissed", FeedbackState::Dismissed),
+        ],
+        FeedbackState::from_wire
     );
 }
 

@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.37 |
+| 版本 | v0.38 |
 | 日期 | 2026-12-04 |
-| 状态 | 实施中（本轮新增 50+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收/离线命令队列/性能门禁/混沌门禁/属性与覆盖率门禁/M2 健康中心/成本控制台/工作区导出与清除/运维控制台；剩余见快照） |
+| 状态 | 实施中（本轮新增 51+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收/离线命令队列/性能门禁/混沌门禁/属性与覆盖率门禁/M2 健康中心/成本控制台/工作区导出与清除/运维控制台/反馈入口；剩余见快照） |
 | 基线 | [PRD v0.7](../product/PRD.md) · [技术架构 v0.6](../tech/ARCHITECTURE.md) · [记忆 v0.7](../tech/MEMORY.md) · [UI 架构 v0.2](../tech/UI-ARCHITECTURE.md) · [路线图 v0.6](ROADMAP.md) · [模型 Provider 规划 v0.1](../product/MODEL-PROVIDERS.md) · `design/preview` 44 张原型板 |
 | 用法 | 按依赖顺序推进；`[ ]` 即工作项，完成后勾选；不含时间估算，以验收门槛而非日期驱动 |
 
@@ -51,7 +51,8 @@
 - M2 健康中心：`f138fdb` `health.status`（server/providers/channels/devices/watchdog/metrics/storage/pairing）与 `health.test`（真实模型 completion、通道配置、设备心跳、隧道、存储完整性，均 5s 有界、无秘密/完整错误体）；独立 `#/health` 控制台与 `openDiagnosis` 复用；协议自持 wire 类型，`sbot-protocol` 不依赖 engine；daemon 注入 `database_path`（ADR-0044）。
 - M2 成本控制台：`1c01b52` task/workspace/model/tool/day 维度、UTC 日/月预算阈值与告警横幅、`cost.budget.get/set`、`cost.export`（CSV/JSON 本地产物、0600、审计）、Settings Cost 卡与五维表；项目维度留待 M2-G（ADR-0045）。
 - M2 迁移/清除：`bfade05` `workspace.export` 可移植 JSON 清单（任务/run/审批/交付物/回执/记忆/上下文包/线程/触发器/信道非秘密字段，不含事件/审计/向量）与 `workspace.purge` 彻底清除（终态校验、事件触发器事务内重建、显式清理 context packs/audit/anchors、最后工作区自动重建 Default）；CLI/Web Danger Zone/隐私矩阵同步；整库迁移仍以 `sbotd --backup-to/--restore-from` 为准（ADR-0046）。
-- M2 运维 UI：本提交新增 `#/ops` 汇总屏（健康/成本预算/Provider/Watchdog 告警诊断/导出与诊断快捷入口），分区独立错误/重试，链接既有 Health/Settings/Watchdog 而非重复实现；Settings 增加 Audit 导出卡与 `?focus=` 锚点滚动（ADR-0047）。
+- M2 运维 UI：`883e15c` `#/ops` 汇总屏（健康/成本预算/Provider/Watchdog 告警诊断/导出与诊断快捷入口），分区独立错误/重试，链接既有 Health/Settings/Watchdog 而非重复实现；Settings 增加 Audit 导出卡与 `?focus=` 锚点滚动（ADR-0047）。
+- M2 反馈：本提交新增迁移 0010 `feedback`（kind up/down/correction/remember/forget，state new/linked/processed/dismissed，task/run 关联，FeedbackRecorded/Updated 事件）、store/RPC/CLI/Web 任务反馈卡与本地处理；审计仅记 feedback id/kind/task id，不含 comment；L2 候选生成/L3 回归评测留待后续（ADR-0048）。
 - 运维：`03b33a8` 安装/服务/签名模板 + 安全 CI。
 
 **已落地（已勾选）**
@@ -530,7 +531,7 @@ S0 决策冻结
 
 ### 4.12 M2-L 反馈与学习闭环
 
-- [ ] **M2-L1 反馈入口与迁移**：新增 `feedback`；赞/踩、纠正、“记住/别再”；关联任务与 Run。
+- [x] **M2-L1 反馈入口与迁移**：新增 `feedback`；赞/踩、纠正、“记住/别再”；关联任务与 Run。实现：迁移 0010 `feedback`（id/workspace/task/run/kind/comment/created_by/created_at/state/processed_at/metadata，workspace 级联、task 删除 SET NULL，索引 workspace+created_at/task）；`FeedbackKind up/down/correction/remember/forget`、`FeedbackState new/linked/processed/dismissed`、`FeedbackId fb_` 与 `FeedbackRecorded/FeedbackUpdated` 事件；`feedback.create/list/update`（create 为 task.write+controller、list task.read、update 本地+controller），服务端生成 created_by/时间并校验 task/run 归属，审计仅含 id/kind/task_id/state 不含 comment；CLI `sbot feedback add/list`；Web 任务卡 👍/👎/Correct/Remember/Don't do this again + 评论弹窗 + 最近反馈/本地 Processed/Dismiss；L2/L3 未实现，见 [ADR-0048](../adr/0048-feedback-capture.md)。
 - [ ] **M2-L2 候选生成**：转为记忆/策略/技能候选；不静默改硬规则；用户确认后生效。
 - [ ] **M2-L3 回归评测**：反馈回归集；变更前后对比；可撤销。
 - [ ] **M2-L4 反馈可追踪**：来源、处理状态、影响范围。
@@ -757,3 +758,4 @@ S0 决策冻结
 | v0.35 | 2026-12-04 | M2 成本控制台：task/workspace/model/tool/day 维度、UTC 日/月预算与告警横幅、`cost.budget.get/set`、CSV/JSON 导出与审计、Settings Cost 卡（ADR-0045）；全量 workspace 64 个 test result 绿、Web logic 55 测试；勾选项 92、未勾选 232，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-M3/M4 及其余 M2/M3 |
 | v0.36 | 2026-12-04 | M2 工作区导出/清除：可移植 JSON 清单（无事件/审计/向量/秘密）、精确名称确认的彻底清除（触发器事务内重建、最后工作区自动重建）、CLI/Web Danger Zone、隐私矩阵更新（ADR-0046）；全量 workspace 64 个 test result 绿、Web logic 58 测试；勾选项 93、未勾选 231，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-M4 及其余 M2/M3 |
 | v0.37 | 2026-12-04 | M2 运维 UI：`#/ops` 汇总健康/成本预算/Provider/Watchdog 诊断/导出快捷入口、分区错误隔离、Settings 审计导出卡与 `?focus=` 锚点（ADR-0047）；全量 workspace 64 个 test result 绿、Web logic 61 测试；勾选项 94、未勾选 230，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与其余 M2/M3 |
+| v0.38 | 2026-12-04 | M2 反馈入口：迁移 0010 `feedback`、FeedbackKind/State/Id、create/list/update RPC/CLI/Web 任务反馈卡、审计不含 comment（ADR-0048）；全量 workspace 64 个 test result 绿、Web logic 62 测试；勾选项 95、未勾选 229，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-L2/L3 及其余 M2/M3 |

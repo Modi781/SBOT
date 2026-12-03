@@ -1,4 +1,5 @@
 import {
+  FEEDBACK_KINDS,
   INBOX_GROUPS,
   INBOX_GROUP_LABELS,
   OFFLINE_QUEUE_KEY,
@@ -16,6 +17,9 @@ import {
   diagnosticsConfirmOptions,
   enqueueOfflineCommand,
   eventKindToPushMethod,
+  feedbackKindLabel,
+  feedbackKindView,
+  feedbackStateLabel,
   formatCost,
   formatDuration,
   formatJson,
@@ -2375,6 +2379,7 @@ function renderTaskScreen(taskId) {
   if (isCurrent && Array.isArray(detail.artifacts) && detail.artifacts.length) {
     nodes.push(renderTaskArtifacts(detail.artifacts));
   }
+  if (isCurrent) nodes.push(renderTaskFeedback(task, detail.feedback));
   if (isCurrent) nodes.push(renderTaskReport(detail));
   nodes.push(renderTimeline(taskId, detail));
   nodes.push(renderMessageForm(task));
@@ -2495,6 +2500,185 @@ function openTaskExportDialog(task) {
     } finally {
       if (dialog.modal.isConnected) setBusy(exportButton, false);
     }
+  }
+}
+
+function renderTaskFeedback(task, feedback) {
+  const items = Array.isArray(feedback) ? feedback : [];
+  const active = items.filter((item) => item.state === "new" || item.state === "linked");
+  const actions = el(
+    "div",
+    { class: "feedback-actions", role: "group", "aria-label": "Record feedback" },
+    FEEDBACK_KINDS.map((kind) =>
+      button(
+        `${kind.icon} ${kind.label}`,
+        (event) => {
+          if (kind.requiresComment) {
+            openFeedbackDialog(task, kind);
+            return;
+          }
+          submitFeedback(task, kind, "", event.currentTarget);
+        },
+        {
+          size: "sm",
+          variant: kind.value === "up" ? "primary" : kind.value === "down" ? "danger" : "quiet",
+          title: kind.hint,
+        },
+      ),
+    ),
+  );
+  return el(
+    "section",
+    { class: "card mt-3" },
+    el(
+      "div",
+      { class: "row" },
+      el("h2", { class: "section-title", text: "Feedback" }),
+      badge(`${items.length} recent`, "mono"),
+    ),
+    el("p", {
+      class: "card-sub",
+      text: "Capture what worked or what should change. This records intent only; nothing changes rules or memory automatically.",
+    }),
+    actions,
+    active.length && !state.isLocal
+      ? el("div", {
+          class: "small-note mt-2",
+          text: "Marking feedback processed or dismissed is available from the local console.",
+        })
+      : null,
+    items.length
+      ? el("div", { class: "statelist mt-3" }, items.map(renderFeedbackRow))
+      : el("div", { class: "small-note mt-3", text: "No feedback for this task yet." }),
+  );
+}
+
+function renderFeedbackRow(item) {
+  const kind = feedbackKindView(item.kind);
+  const active = item.state === "new" || item.state === "linked";
+  const actions = [];
+  if (state.isLocal && active) {
+    actions.push(
+      button("Processed", (event) => updateFeedbackState(item, "processed", event.currentTarget), {
+        size: "sm",
+      }),
+      button("Dismiss", (event) => updateFeedbackState(item, "dismissed", event.currentTarget), {
+        size: "sm",
+        variant: "quiet",
+      }),
+    );
+  }
+  return el(
+    "div",
+    { class: "feedback-row" },
+    el(
+      "div",
+      { class: "row" },
+      badge(`${kind.icon} ${kind.label}`, "mono"),
+      badge(feedbackStateLabel(item.state), "badge-state"),
+      el("span", { class: "spacer" }),
+      el("span", {
+        class: "small-note",
+        text: `${item.created_by || "unknown"} · ${formatRelativeTime(item.created_at)}`,
+      }),
+    ),
+    item.comment ? el("p", { class: "feedback-comment", text: item.comment }) : null,
+    actions.length ? el("div", { class: "card-actions mt-2" }, actions) : null,
+  );
+}
+
+function feedbackPayload(task, kind, comment) {
+  const payload = {
+    workspace_id: state.workspaceId,
+    task_id: task.id,
+    kind: kind.value,
+    metadata: { surface: "web" },
+  };
+  const text = String(comment || "").trim();
+  if (text) payload.comment = text;
+  return payload;
+}
+
+function mergeFeedback(created) {
+  if (!created || !state.taskDetail || state.taskDetail.task?.id !== created.task_id) return;
+  const list = Array.isArray(state.taskDetail.feedback) ? state.taskDetail.feedback : [];
+  state.taskDetail.feedback = [created, ...list.filter((item) => item.id !== created.id)];
+}
+
+async function submitFeedback(task, kind, comment, btn) {
+  if (btn) setBusy(btn, true);
+  try {
+    const result = await client.rpc("feedback.create", feedbackPayload(task, kind, comment));
+    mergeFeedback(result?.feedback);
+    setNotice(`Recorded feedback: ${kind.label}.`);
+    renderAll({ force: true });
+  } catch (error) {
+    if (btn?.isConnected) setBusy(btn, false);
+    reportError(error);
+  }
+}
+
+function openFeedbackDialog(task, kind) {
+  const input = textareaField({
+    placeholder: kind.hint,
+    rows: 4,
+    maxlength: 8000,
+    ariaLabel: `${kind.label} comment`,
+  });
+  const submit = button(
+    "Submit",
+    async () => {
+      setBusy(submit, true);
+      try {
+        const result = await client.rpc(
+          "feedback.create",
+          feedbackPayload(task, kind, input.value),
+        );
+        const created = result?.feedback;
+        closeModal();
+        mergeFeedback(created);
+        setNotice(`Recorded feedback: ${kind.label}.`);
+        renderAll({ force: true });
+      } catch (error) {
+        setBusy(submit, false);
+        reportError(error);
+      }
+    },
+    { variant: "primary" },
+  );
+  openModal({
+    title: kind.label,
+    subtitle: kind.hint,
+    body: el(
+      "div",
+      {},
+      field("Comment", input, "Optional. Stored with this feedback record only."),
+      el("div", {
+        class: "small-note mt-2",
+        text: "No rule or memory changes until this feedback is reviewed in a later workflow.",
+      }),
+    ),
+    foot: [button("Cancel", () => closeModal(), { variant: "quiet" }), submit],
+  });
+}
+
+async function updateFeedbackState(item, nextState, btn) {
+  setBusy(btn, true);
+  try {
+    const result = await client.rpc("feedback.update", {
+      feedback_id: item.id,
+      state: nextState,
+    });
+    const updated = result?.feedback;
+    if (updated && state.taskDetail && state.taskDetail.task?.id === item.task_id) {
+      const list = Array.isArray(state.taskDetail.feedback) ? state.taskDetail.feedback : [];
+      state.taskDetail.feedback = list.map((entry) => (entry.id === updated.id ? updated : entry));
+    }
+    setNotice(nextState === "dismissed" ? "Feedback dismissed." : "Feedback marked processed.");
+    renderAll({ force: true });
+  } catch (error) {
+    setBusy(btn, false);
+    reportError(error);
   }
 }
 
@@ -8691,7 +8875,20 @@ async function loadTaskDetail(taskId) {
     cap: MAX_TIMELINE,
   });
   state.eventsByTask[taskId] = merged;
-  state.taskDetail = { ...data, events: merged };
+  let feedback = [];
+  try {
+    const result = await client.rpc("feedback.list", {
+      workspace_id: state.workspaceId,
+      task_id: taskId,
+      limit: 50,
+    });
+    feedback = Array.isArray(result?.feedback) ? result.feedback : [];
+  } catch (error) {
+    // An older daemon may not expose feedback yet; the task screen still works.
+    const info = extractInfo(error);
+    if (info.authRequired) throw error;
+  }
+  state.taskDetail = { ...data, events: merged, feedback };
   mergeTask(data.task);
   state.timelineVisible[taskId] = state.timelineVisible[taskId] || TIMELINE_PAGE;
 }

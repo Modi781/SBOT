@@ -315,6 +315,31 @@ impl SbotClient {
         self.call(methods::EMAIL_DRAFT_CANCEL, &params).await
     }
 
+    /// `feedback.create`. Captures a rating, correction or remember/forget
+    /// signal; the server fills creator, timestamp and processing state.
+    pub async fn create_feedback(
+        &self,
+        params: FeedbackCreateParams,
+    ) -> Result<FeedbackResult, ClientError> {
+        self.call(methods::FEEDBACK_CREATE, &params).await
+    }
+
+    /// `feedback.list`. Newest first; `task_id` filters one task.
+    pub async fn list_feedback(
+        &self,
+        params: FeedbackListParams,
+    ) -> Result<FeedbackListResult, ClientError> {
+        self.call(methods::FEEDBACK_LIST, &params).await
+    }
+
+    /// `feedback.update` (local-only). Marks feedback processed or dismissed.
+    pub async fn update_feedback(
+        &self,
+        params: FeedbackUpdateParams,
+    ) -> Result<FeedbackResult, ClientError> {
+        self.call(methods::FEEDBACK_UPDATE, &params).await
+    }
+
     /// `device.register`.
     pub async fn register_device(
         &self,

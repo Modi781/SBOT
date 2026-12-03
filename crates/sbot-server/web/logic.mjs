@@ -936,6 +936,86 @@ export function canRetryTask(state) {
 }
 
 /**
+ * Feedback capture choices surfaced on the task screen.
+ *
+ * `correction`, `remember` and `forget` open a comment dialog; `up`/`down` are
+ * one-tap signals. Nothing here mutates policy or memory.
+ */
+export const FEEDBACK_KINDS = Object.freeze([
+  Object.freeze({
+    value: "up",
+    icon: "👍",
+    label: "Good",
+    hint: "This outcome worked",
+    requiresComment: false,
+  }),
+  Object.freeze({
+    value: "down",
+    icon: "👎",
+    label: "Bad",
+    hint: "This outcome missed",
+    requiresComment: false,
+  }),
+  Object.freeze({
+    value: "correction",
+    icon: "✏️",
+    label: "Correct",
+    hint: "What should have happened instead?",
+    requiresComment: true,
+  }),
+  Object.freeze({
+    value: "remember",
+    icon: "📌",
+    label: "Remember this",
+    hint: "What should SBOT remember next time?",
+    requiresComment: true,
+  }),
+  Object.freeze({
+    value: "forget",
+    icon: "🚫",
+    label: "Don't do this again",
+    hint: "What should SBOT stop doing?",
+    requiresComment: true,
+  }),
+]);
+
+export const FEEDBACK_KIND_KEYS = Object.freeze(FEEDBACK_KINDS.map((kind) => kind.value));
+
+const FEEDBACK_KIND_BY_VALUE = new Map(
+  FEEDBACK_KINDS.map((kind) => [kind.value, kind]),
+);
+
+/** Look up a feedback choice; unknown values degrade to a safe label. */
+export function feedbackKindView(value) {
+  const key = String(value ?? "");
+  return (
+    FEEDBACK_KIND_BY_VALUE.get(key) || {
+      value: key || "unknown",
+      icon: "•",
+      label: key || "Unknown",
+      hint: "",
+      requiresComment: false,
+    }
+  );
+}
+
+export function feedbackKindLabel(value) {
+  return feedbackKindView(value).label;
+}
+
+const FEEDBACK_STATE_LABELS = Object.freeze({
+  new: "New",
+  linked: "Linked",
+  processed: "Processed",
+  dismissed: "Dismissed",
+});
+
+export function feedbackStateLabel(value) {
+  const key = String(value ?? "");
+  return FEEDBACK_STATE_LABELS[key] || (key || "Unknown");
+}
+
+/**
  * Summarize a `task.stop_all` result for the inline status/toast.
  * @param {{stopped?: string[], failed?: {task_id?: string, error?: string}[]}} result
  */

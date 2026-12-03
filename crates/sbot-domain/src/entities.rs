@@ -6,8 +6,8 @@ use serde_json::Value;
 
 use crate::ids::{
     ApprovalId, ArtifactId, ChannelId, ContextPackId, DelegationId, DeviceId, EmailDraftId,
-    MemoryId, NotificationId, OutboxId, ProjectId, ReceiptId, RunId, TaskId, ThreadId, TriggerId,
-    WorkspaceId,
+    FeedbackId, MemoryId, NotificationId, OutboxId, ProjectId, ReceiptId, RunId, TaskId, ThreadId,
+    TriggerId, WorkspaceId,
 };
 use crate::risk::{AutonomyLevel, NotificationCategory, Priority, RiskLevel};
 use crate::state::{ApprovalState, ChannelState, RunState, TaskState, ThreadState};
@@ -281,6 +281,98 @@ pub struct Run {
     pub started_at: DateTime<Utc>,
     pub ended_at: Option<DateTime<Utc>>,
     pub report: Option<TaskReport>,
+}
+
+/// User signal captured from a task/run outcome.
+///
+/// Feedback is append-only intent, not a policy or memory mutation. L2/L3
+/// consume it later to propose candidates and evaluate regressions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedbackKind {
+    Up,
+    Down,
+    Correction,
+    Remember,
+    Forget,
+}
+
+impl FeedbackKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Up => "up",
+            Self::Down => "down",
+            Self::Correction => "correction",
+            Self::Remember => "remember",
+            Self::Forget => "forget",
+        }
+    }
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Some(match value {
+            "up" => Self::Up,
+            "down" => Self::Down,
+            "correction" => Self::Correction,
+            "remember" => Self::Remember,
+            "forget" => Self::Forget,
+            _ => return None,
+        })
+    }
+}
+
+/// Processing state for captured feedback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedbackState {
+    /// Captured without a task/run link.
+    New,
+    /// Captured with a task and/or run link.
+    Linked,
+    /// Reviewed by the controller (L2/L3 hook point).
+    Processed,
+    /// Reviewed and intentionally discarded; the record remains.
+    Dismissed,
+}
+
+impl FeedbackState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Linked => "linked",
+            Self::Processed => "processed",
+            Self::Dismissed => "dismissed",
+        }
+    }
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Some(match value {
+            "new" => Self::New,
+            "linked" => Self::Linked,
+            "processed" => Self::Processed,
+            "dismissed" => Self::Dismissed,
+            _ => return None,
+        })
+    }
+}
+
+/// One captured feedback record (`feedback`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Feedback {
+    pub id: FeedbackId,
+    pub workspace_id: WorkspaceId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<TaskId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<RunId>,
+    pub kind: FeedbackKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+    pub state: FeedbackState,
+    pub processed_at: Option<DateTime<Utc>>,
+    #[serde(default = "default_metadata")]
+    pub metadata: Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1019,5 +1111,57 @@ mod tests {
         let decoded: ContextPack = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded, pack);
         assert_eq!(pack.sources[1].label(), "https://example.com/article");
+    }
+
+    #[test]
+    fn feedback_round_trips_with_snake_case_wire_values() {
+        let feedback = Feedback {
+            id: FeedbackId::new(),
+            workspace_id: WorkspaceId::new(),
+            task_id: Some(TaskId::new()),
+            run_id: Some(RunId::new()),
+            kind: FeedbackKind::Correction,
+            comment: Some("Use the staging bucket".to_owned()),
+            created_by: "alice".to_owned(),
+            created_at: crate::now(),
+            state: FeedbackState::Linked,
+            processed_at: None,
+            metadata: serde_json::json!({"source": "web"}),
+        };
+        assert!(feedback.id.to_string().starts_with("fb_"));
+        let encoded = serde_json::to_value(&feedback).unwrap();
+        assert_eq!(encoded["kind"], "correction");
+        assert_eq!(encoded["state"], "linked");
+        assert_eq!(encoded["metadata"]["source"], "web");
+        let decoded: Feedback = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, feedback);
+
+        for kind in [
+            FeedbackKind::Up,
+            FeedbackKind::Down,
+            FeedbackKind::Correction,
+            FeedbackKind::Remember,
+            FeedbackKind::Forget,
+        ] {
+            assert_eq!(FeedbackKind::from_wire(kind.as_str()), Some(kind));
+            assert_eq!(
+                serde_json::to_string(&kind).unwrap(),
+                format!("\"{}\"", kind.as_str())
+            );
+        }
+        for state in [
+            FeedbackState::New,
+            FeedbackState::Linked,
+            FeedbackState::Processed,
+            FeedbackState::Dismissed,
+        ] {
+            assert_eq!(FeedbackState::from_wire(state.as_str()), Some(state));
+            assert_eq!(
+                serde_json::to_string(&state).unwrap(),
+                format!("\"{}\"", state.as_str())
+            );
+        }
+        assert_eq!(FeedbackKind::from_wire("maybe"), None);
+        assert_eq!(FeedbackState::from_wire("done"), None);
     }
 }

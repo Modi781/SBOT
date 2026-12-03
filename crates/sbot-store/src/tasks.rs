@@ -32,7 +32,7 @@ pub(crate) fn fetch_task(conn: &Connection, id: TaskId) -> Result<Task, StoreErr
     })
 }
 
-fn fetch_run(conn: &Connection, id: RunId) -> Result<Run, StoreError> {
+pub(crate) fn fetch_run(conn: &Connection, id: RunId) -> Result<Run, StoreError> {
     codec::query_opt(
         conn,
         &format!("SELECT {RUN_COLUMNS} FROM runs WHERE id = ?1"),

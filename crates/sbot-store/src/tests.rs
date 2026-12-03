@@ -6,11 +6,11 @@ use sbot_domain::{
     ActionRequest, Approval, ApprovalDecision, ApprovalDelegation, ApprovalState, Artifact,
     Channel, ChannelKind, ContextPack, ContextPackId, ContextPackState, ContextSource,
     ContextSourceKind, DelegationId, DelegationScope, DelegationState, Device, DeviceStatus,
-    EmailDraft, EmailDraftState, EventKind, Mandate, MemberRole, MemberStatus, Memory, MemoryKind,
-    MemoryScope, MemorySource, MemoryState, MemoryTier, Notification, NotificationCategory,
-    NotificationState, OutboxEntry, OutboxState, Receipt, RiskLevel, Run, RunState, Sensitivity,
-    Task, TaskReport, TaskState, Thread, Trigger, TriggerContent, TriggerDisposition, UndoState,
-    Workspace, WorkspaceId, WorkspaceMember,
+    EmailDraft, EmailDraftState, EventKind, Feedback, FeedbackId, FeedbackKind, FeedbackState,
+    Mandate, MemberRole, MemberStatus, Memory, MemoryKind, MemoryScope, MemorySource, MemoryState,
+    MemoryTier, Notification, NotificationCategory, NotificationState, OutboxEntry, OutboxState,
+    Receipt, RiskLevel, Run, RunState, Sensitivity, Task, TaskReport, TaskState, Thread, Trigger,
+    TriggerContent, TriggerDisposition, UndoState, Workspace, WorkspaceId, WorkspaceMember,
 };
 use serde_json::json;
 
@@ -242,6 +242,7 @@ async fn open_applies_migration_and_persists() {
             "receipts",
             "context_packs",
             "memory_versions",
+            "feedback",
             "events",
             "audit_log",
             "audit_anchors",
@@ -329,6 +330,59 @@ async fn migration_0006_adds_supersede_columns_to_existing_db() {
         version >= 6,
         "expected at least migration 0006, got {version}"
     );
+    drop(store);
+}
+
+#[tokio::test]
+async fn migration_0010_adds_feedback_table_to_existing_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy-feedback.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (
+                 version    INTEGER PRIMARY KEY,
+                 applied_at INTEGER NOT NULL
+             );",
+        )
+        .unwrap();
+        for (version, sql) in [
+            (1_i64, crate::MIGRATION_0001),
+            (2, crate::MIGRATION_0002),
+            (3, crate::MIGRATION_0003),
+            (4, crate::MIGRATION_0004),
+            (5, crate::MIGRATION_0005),
+            (6, crate::MIGRATION_0006),
+            (7, crate::MIGRATION_0007),
+            (8, crate::MIGRATION_0008),
+            (9, crate::MIGRATION_0009),
+        ] {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, 0)",
+                [version],
+            )
+            .unwrap();
+        }
+    }
+
+    // Reopening applies migration 10 and creates the feedback projection.
+    let store = Store::open(&path).unwrap();
+    let conn = Connection::open(&path).unwrap();
+    let found: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'feedback'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(found, 1, "migration 0010 must create the feedback table");
+    let version: i64 = conn
+        .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(version, 10);
     drop(store);
 }
 
@@ -3022,7 +3076,7 @@ async fn integrity_check_reports_ok_and_schema_version() {
     assert_eq!(report.foreign_key_violations, 0);
     // Migrations are forward-only and the expected head grows over time.
     assert!(
-        report.schema_version >= 4,
+        report.schema_version >= 10,
         "schema version should include every embedded migration: {report:?}"
     );
     assert!(report.ok);
@@ -3875,4 +3929,211 @@ async fn events_since_is_ordered_and_duplicate_free() {
     assert_eq!(later.len(), events.len() - (baseline + 10));
     assert_eq!(later[0].seq, events[baseline + 10].seq);
     assert!(later.iter().all(|event| event.seq > cursor));
+}
+
+#[tokio::test]
+async fn feedback_create_list_and_update_emit_events() {
+    let store = Store::open_in_memory().unwrap();
+    let default_workspace = store.get_or_create_default_workspace().await.unwrap();
+    let other_workspace = store.create_workspace(workspace()).await.unwrap();
+    let task = task(default_workspace.id, None);
+    let task_id = task.id;
+    let run = run(task_id);
+    let run_id = run.id;
+    let (_, stored_run) = store
+        .create_task_with_run(task, run)
+        .await
+        .expect("task and run");
+    assert_eq!(stored_run.id, run_id);
+
+    let baseline = store
+        .events_since(default_workspace.id, 0, 100)
+        .await
+        .unwrap()
+        .len();
+    let feedback = Feedback {
+        id: FeedbackId::new(),
+        workspace_id: default_workspace.id,
+        task_id: Some(task_id),
+        run_id: Some(run_id),
+        kind: FeedbackKind::Correction,
+        comment: Some("Use the staging bucket".to_owned()),
+        created_by: "alice".to_owned(),
+        created_at: now_ms(),
+        state: FeedbackState::Linked,
+        processed_at: None,
+        metadata: json!({"source": "web"}),
+    };
+    let created = store.create_feedback(feedback.clone()).await.unwrap();
+    assert_eq!(created, feedback);
+
+    let events = store
+        .events_since(default_workspace.id, 0, 100)
+        .await
+        .unwrap();
+    assert_eq!(events.len(), baseline + 1);
+    let recorded = events.last().unwrap();
+    assert_eq!(recorded.kind, EventKind::FeedbackRecorded);
+    assert_eq!(recorded.aggregate_id, created.id.to_string());
+    assert_eq!(recorded.payload["kind"], "correction");
+    assert_eq!(recorded.payload["comment"], "Use the staging bucket");
+
+    // Newest first and filtered by task.
+    let second = Feedback {
+        id: FeedbackId::new(),
+        workspace_id: default_workspace.id,
+        task_id: None,
+        run_id: None,
+        kind: FeedbackKind::Up,
+        comment: None,
+        created_by: "bob".to_owned(),
+        created_at: now_ms() + Duration::milliseconds(5),
+        state: FeedbackState::New,
+        processed_at: None,
+        metadata: json!({}),
+    };
+    store.create_feedback(second.clone()).await.unwrap();
+    let all = store
+        .list_feedback(default_workspace.id, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].id, second.id);
+    assert_eq!(all[1].id, created.id);
+    let by_task = store
+        .list_feedback(default_workspace.id, Some(task_id), 10)
+        .await
+        .unwrap();
+    assert_eq!(by_task, vec![created.clone()]);
+
+    // Workspace isolation: another workspace never sees either record.
+    assert!(
+        store
+            .list_feedback(other_workspace.id, None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // State updates append a second event with the same aggregate id.
+    let processed_at = now_ms() + Duration::seconds(3);
+    let processed = store
+        .update_feedback_state(created.id, FeedbackState::Processed, Some(processed_at))
+        .await
+        .unwrap();
+    assert_eq!(processed.state, FeedbackState::Processed);
+    assert_eq!(processed.processed_at, Some(processed_at));
+    assert_eq!(processed.comment, created.comment);
+    let events = store
+        .events_since(default_workspace.id, 0, 100)
+        .await
+        .unwrap();
+    let updated = events.last().unwrap();
+    assert_eq!(updated.kind, EventKind::FeedbackUpdated);
+    assert_eq!(updated.aggregate_id, created.id.to_string());
+    assert_eq!(updated.payload["state"], "processed");
+    assert_eq!(
+        store.get_feedback(created.id).await.unwrap(),
+        Some(processed)
+    );
+}
+
+#[tokio::test]
+async fn feedback_rejects_unknown_or_cross_workspace_links() {
+    let store = Store::open_in_memory().unwrap();
+    let default_workspace = store.get_or_create_default_workspace().await.unwrap();
+    let other = store.create_workspace(workspace()).await.unwrap();
+    let other_task = task(other.id, None);
+    let other_task_id = other_task.id;
+    store
+        .create_task_with_run(other_task, run(other_task_id))
+        .await
+        .expect("other task");
+
+    let missing = Feedback {
+        id: FeedbackId::new(),
+        workspace_id: default_workspace.id,
+        task_id: Some(sbot_domain::TaskId::new()),
+        run_id: None,
+        kind: FeedbackKind::Down,
+        comment: None,
+        created_by: "alice".to_owned(),
+        created_at: now_ms(),
+        state: FeedbackState::Linked,
+        processed_at: None,
+        metadata: json!({}),
+    };
+    assert!(matches!(
+        store.create_feedback(missing).await.unwrap_err(),
+        StoreError::NotFound { kind: "task", .. }
+    ));
+
+    let cross_workspace = Feedback {
+        id: FeedbackId::new(),
+        workspace_id: default_workspace.id,
+        task_id: Some(other_task_id),
+        run_id: None,
+        kind: FeedbackKind::Down,
+        comment: None,
+        created_by: "alice".to_owned(),
+        created_at: now_ms(),
+        state: FeedbackState::Linked,
+        processed_at: None,
+        metadata: json!({}),
+    };
+    assert!(matches!(
+        store.create_feedback(cross_workspace).await.unwrap_err(),
+        StoreError::Conflict(_)
+    ));
+
+    let unknown_run = Feedback {
+        id: FeedbackId::new(),
+        workspace_id: default_workspace.id,
+        task_id: None,
+        run_id: Some(sbot_domain::RunId::new()),
+        kind: FeedbackKind::Forget,
+        comment: None,
+        created_by: "alice".to_owned(),
+        created_at: now_ms(),
+        state: FeedbackState::New,
+        processed_at: None,
+        metadata: json!({}),
+    };
+    assert!(matches!(
+        store.create_feedback(unknown_run).await.unwrap_err(),
+        StoreError::NotFound { kind: "run", .. }
+    ));
+
+    assert!(matches!(
+        store
+            .update_feedback_state(FeedbackId::new(), FeedbackState::Processed, None)
+            .await
+            .unwrap_err(),
+        StoreError::NotFound {
+            kind: "feedback",
+            ..
+        }
+    ));
+
+    // Nothing was inserted and no feedback events were emitted.
+    assert!(
+        store
+            .list_feedback(default_workspace.id, None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let feedback_events = store
+        .events_since(other.id, 0, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event.kind,
+                EventKind::FeedbackRecorded | EventKind::FeedbackUpdated
+            )
+        })
+        .count();
+    assert_eq!(feedback_events, 0);
 }

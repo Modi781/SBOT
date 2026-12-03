@@ -83,6 +83,12 @@ pub enum Command {
         command: EmailCommand,
     },
 
+    /// Capture and inspect feedback (ratings, corrections, remember/forget).
+    Feedback {
+        #[command(subcommand)]
+        command: FeedbackCommand,
+    },
+
     /// Stop every non-terminal task in the workspace.
     StopAll,
 
@@ -504,6 +510,31 @@ pub enum EmailCommand {
         draft_id: String,
         #[arg(long)]
         reason: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FeedbackCommand {
+    /// Record feedback for a task.
+    Add {
+        task_id: String,
+        /// Feedback kind: up, down, correction, remember or forget.
+        #[arg(long, default_value = "up")]
+        kind: String,
+        /// Optional explanation; stored with the record.
+        #[arg(long)]
+        comment: Option<String>,
+        /// Optional run id inside the task.
+        #[arg(long)]
+        run: Option<String>,
+    },
+    /// List captured feedback, newest first.
+    List {
+        /// Restrict to one task.
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
     },
 }
 
@@ -1455,5 +1486,65 @@ mod tests {
         }
         assert!(Cli::try_parse_from(["sbot", "audit", "prune"]).is_err());
         assert!(Cli::try_parse_from(["sbot", "audit", "export"]).is_err());
+    }
+
+    #[test]
+    fn feedback_add_and_list_parse() {
+        let cli = Cli::try_parse_from([
+            "sbot",
+            "feedback",
+            "add",
+            "task_01J8Z9V6R6A0M2N4P6Q8S0T2V0",
+            "--kind",
+            "correction",
+            "--comment",
+            "Use staging",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Feedback {
+                command:
+                    FeedbackCommand::Add {
+                        task_id,
+                        kind,
+                        comment,
+                        run,
+                    },
+            } => {
+                assert_eq!(task_id, "task_01J8Z9V6R6A0M2N4P6Q8S0T2V0");
+                assert_eq!(kind, "correction");
+                assert_eq!(comment.as_deref(), Some("Use staging"));
+                assert!(run.is_none());
+            }
+            _ => panic!("expected feedback add"),
+        }
+
+        let cli = Cli::try_parse_from(["sbot", "feedback", "add", "task_x"]).unwrap();
+        match cli.command {
+            Command::Feedback {
+                command: FeedbackCommand::Add { kind, .. },
+            } => assert_eq!(kind, "up"),
+            _ => panic!("expected feedback add"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "sbot",
+            "feedback",
+            "list",
+            "--task",
+            "task_01J8Z9V6R6A0M2N4P6Q8S0T2V0",
+            "--limit",
+            "5",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Feedback {
+                command: FeedbackCommand::List { task, limit },
+            } => {
+                assert_eq!(task.as_deref(), Some("task_01J8Z9V6R6A0M2N4P6Q8S0T2V0"));
+                assert_eq!(limit, 5);
+            }
+            _ => panic!("expected feedback list"),
+        }
     }
 }

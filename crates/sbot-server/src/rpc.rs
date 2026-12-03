@@ -21,10 +21,10 @@ use sbot_channels::OutboundMessage;
 use sbot_domain::{
     ApprovalDecision, ApprovalDelegation, ApprovalId, ContextPack, ContextPackId, ContextPackState,
     ContextSource, ContextSourceKind, DelegationId, DelegationScope, DelegationState, Device,
-    DeviceStatus, DomainError, EmailDraft, EmailDraftId, EmailDraftState, MemberStatus, Memory,
-    MemoryId, MemoryKind, MemoryScope, MemorySource, MemoryState, MemoryTier, Notification,
-    NotificationCategory, NotificationId, NotificationState, Priority, RiskLevel, Sensitivity,
-    TaskId, Workspace, WorkspaceId, WorkspaceMember,
+    DeviceStatus, DomainError, EmailDraft, EmailDraftId, EmailDraftState, Feedback, FeedbackId,
+    FeedbackState, MemberStatus, Memory, MemoryId, MemoryKind, MemoryScope, MemorySource,
+    MemoryState, MemoryTier, Notification, NotificationCategory, NotificationId, NotificationState,
+    Priority, RiskLevel, Sensitivity, TaskId, Workspace, WorkspaceId, WorkspaceMember,
 };
 use sbot_engine::{
     AttentionGate, CreateTaskRequest, EngineError, TaskDetail, build_brief, group_inbox,
@@ -190,6 +190,11 @@ async fn enforce_id_scope(
     {
         ensure_workspace_scope(bound, draft.workspace_id)?;
     }
+    if let Some(id) = id_param::<FeedbackId>(map, "feedback_id")
+        && let Some(feedback) = state.store.get_feedback(id).await.map_err(store_error)?
+    {
+        ensure_workspace_scope(bound, feedback.workspace_id)?;
+    }
     Ok(())
 }
 
@@ -234,12 +239,15 @@ fn required_capability(method: &str) -> Option<&'static str> {
         | methods::WATCHDOG_DIAGNOSE
         | methods::PRIVACY_STATUS
         | methods::HEALTH_STATUS
-        | methods::HEALTH_TEST => Some("task.read"),
+        | methods::HEALTH_TEST
+        | methods::FEEDBACK_LIST => Some("task.read"),
         methods::TASK_CREATE
         | methods::TASK_SEND
         | methods::TASK_PAUSE
         | methods::TASK_RESUME
         | methods::TASK_RETRY
+        | methods::FEEDBACK_CREATE
+        | methods::FEEDBACK_UPDATE
         | methods::EMAIL_DRAFT_CANCEL => Some("task.write"),
         methods::TASK_STOP | methods::TASK_STOP_ALL => Some("task.stop"),
         methods::APPROVAL_RESPOND | methods::APPROVAL_BATCH_RESPOND => Some("approval.respond"),
@@ -271,6 +279,8 @@ fn requires_controller(method: &str) -> bool {
             | methods::TASK_PAUSE
             | methods::TASK_RESUME
             | methods::TASK_RETRY
+            | methods::FEEDBACK_CREATE
+            | methods::FEEDBACK_UPDATE
             | methods::APPROVAL_RESPOND
             | methods::APPROVAL_BATCH_RESPOND
             | methods::APPROVAL_SECOND_CODE
@@ -336,6 +346,7 @@ fn is_local_only(method: &str) -> bool {
             | methods::MEMORY_REVIEW
             | methods::MEMORY_EXPORT
             | methods::MEMORY_IMPORT
+            | methods::FEEDBACK_UPDATE
             | methods::CONTEXT_PACK_CREATE
             | methods::CONTEXT_PACK_UPDATE
             | methods::CONTEXT_PACK_DELETE
@@ -1370,6 +1381,148 @@ async fn handle(
                 )
                 .await;
             encode(EmailDraftResult { draft: cancelled })
+        }
+        methods::FEEDBACK_CREATE => {
+            let params: FeedbackCreateParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let mut task_id = params.task_id;
+
+            // A run link is resolved first so feedback cannot reference a run
+            // from another workspace, and an explicit task must agree with it.
+            if let Some(run_id) = params.run_id {
+                let run = state
+                    .store
+                    .get_run(run_id)
+                    .await
+                    .map_err(store_error)?
+                    .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "run_not_found"))?;
+                let run_task = state
+                    .store
+                    .get_task(run.task_id)
+                    .await
+                    .map_err(store_error)?
+                    .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "task_not_found"))?;
+                if run_task.workspace_id != workspace_id {
+                    return Err(RpcError::new(app_codes::NOT_FOUND, "run_not_found"));
+                }
+                if let Some(given) = task_id
+                    && given != run.task_id
+                {
+                    return Err(RpcError::new(app_codes::BAD_PARAMS, "run_task_mismatch"));
+                }
+                task_id = Some(run.task_id);
+            }
+            if let Some(id) = task_id {
+                let task = state
+                    .store
+                    .get_task(id)
+                    .await
+                    .map_err(store_error)?
+                    .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "task_not_found"))?;
+                if task.workspace_id != workspace_id {
+                    return Err(RpcError::new(app_codes::NOT_FOUND, "task_not_found"));
+                }
+            }
+            let comment = params
+                .comment
+                .map(|text| text.trim().to_owned())
+                .filter(|text| !text.is_empty());
+            if comment
+                .as_deref()
+                .is_some_and(|text| text.chars().count() > 8_000)
+            {
+                return Err(RpcError::new(app_codes::BAD_PARAMS, "comment_too_long"));
+            }
+            if !params.metadata.is_object() {
+                return Err(RpcError::new(app_codes::BAD_PARAMS, "invalid_metadata"));
+            }
+            let feedback = Feedback {
+                id: FeedbackId::new(),
+                workspace_id,
+                task_id,
+                run_id: params.run_id,
+                kind: params.kind,
+                comment,
+                created_by: context.principal_id.clone(),
+                created_at: Utc::now(),
+                state: if task_id.is_some() || params.run_id.is_some() {
+                    FeedbackState::Linked
+                } else {
+                    FeedbackState::New
+                },
+                processed_at: None,
+                metadata: params.metadata,
+            };
+            let feedback = state
+                .store
+                .create_feedback(feedback)
+                .await
+                .map_err(store_error)?;
+            // Audit metadata only: the comment body may contain user content
+            // and is deliberately excluded from the tamper-evident chain.
+            if let Err(error) = state
+                .store
+                .append_audit(
+                    workspace_id,
+                    &context.principal_id,
+                    "feedback_recorded",
+                    &feedback.id.to_string(),
+                    json!({
+                        "feedback_id": feedback.id,
+                        "kind": feedback.kind,
+                        "task_id": feedback.task_id,
+                    }),
+                )
+                .await
+            {
+                tracing::error!(error = %error, "failed to record the feedback audit entry");
+            }
+            encode(FeedbackResult { feedback })
+        }
+        methods::FEEDBACK_LIST => {
+            let params: FeedbackListParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let feedback = state
+                .store
+                .list_feedback(workspace_id, params.task_id, params.limit)
+                .await
+                .map_err(store_error)?;
+            encode(FeedbackListResult { feedback })
+        }
+        methods::FEEDBACK_UPDATE => {
+            let params: FeedbackUpdateParams = parse_params(request)?;
+            let processed_at = matches!(
+                params.state,
+                FeedbackState::Processed | FeedbackState::Dismissed
+            )
+            .then(Utc::now);
+            let feedback = state
+                .store
+                .update_feedback_state(params.feedback_id, params.state, processed_at)
+                .await
+                .map_err(store_error)?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, feedback.workspace_id)?;
+            }
+            if let Err(error) = state
+                .store
+                .append_audit(
+                    feedback.workspace_id,
+                    &context.principal_id,
+                    "feedback_updated",
+                    &feedback.id.to_string(),
+                    json!({
+                        "feedback_id": feedback.id,
+                        "kind": feedback.kind,
+                        "task_id": feedback.task_id,
+                        "state": feedback.state,
+                    }),
+                )
+                .await
+            {
+                tracing::error!(error = %error, "failed to record the feedback audit entry");
+            }
+            encode(FeedbackResult { feedback })
         }
         methods::DEVICE_LIST => {
             let params: DeviceListParams = parse_params(request)?;
@@ -4345,6 +4498,99 @@ mod tests {
             max_risk: None,
             pairing_key: None,
         }
+    }
+
+    #[tokio::test]
+    async fn feedback_capture_is_controller_only_and_audits_without_comment() {
+        let state = test_state().await;
+        let workspace = state
+            .store
+            .get_or_create_default_workspace()
+            .await
+            .unwrap()
+            .id;
+        let task_id = seed_task(&state.store, workspace, TaskState::Done, "Feedback me").await;
+        let local = AuthContext::local();
+
+        let response = call(
+            &state,
+            &local,
+            methods::FEEDBACK_CREATE,
+            json!({
+                "task_id": task_id,
+                "kind": "correction",
+                "comment": "Use the staging bucket",
+                "metadata": {"surface": "web"}
+            }),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result = response.result.unwrap();
+        assert_eq!(result["feedback"]["kind"], "correction");
+        assert_eq!(result["feedback"]["state"], "linked");
+        assert_eq!(result["feedback"]["created_by"], "local");
+        let feedback_id = result["feedback"]["id"].as_str().unwrap().to_owned();
+
+        // Viewers may read but never submit or update feedback.
+        let viewer = AuthContext {
+            capabilities: vec!["task.read".to_owned()],
+            ..remote_read_context()
+        };
+        let response = call(
+            &state,
+            &viewer,
+            methods::FEEDBACK_LIST,
+            json!({"task_id": task_id}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        assert_eq!(response.result.unwrap()["feedback"][0]["id"], feedback_id);
+
+        let response = call(
+            &state,
+            &viewer,
+            methods::FEEDBACK_CREATE,
+            json!({"task_id": task_id, "kind": "up"}),
+        )
+        .await;
+        let error = response.error.unwrap();
+        assert_eq!(error.code, app_codes::POLICY_DENIED);
+        assert_eq!(error.message, "capability_denied");
+
+        let response = call(
+            &state,
+            &remote_task_context(),
+            methods::FEEDBACK_UPDATE,
+            json!({"feedback_id": feedback_id, "state": "processed"}),
+        )
+        .await;
+        let error = response.error.unwrap();
+        assert_eq!(error.code, app_codes::POLICY_DENIED);
+        assert_eq!(error.message, "local_only");
+
+        let response = call(
+            &state,
+            &local,
+            methods::FEEDBACK_UPDATE,
+            json!({"feedback_id": feedback_id, "state": "dismissed"}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        assert_eq!(response.result.unwrap()["feedback"]["state"], "dismissed");
+
+        // Audit entries name the record and kind but never the comment body.
+        let entries = state.store.list_audit(workspace, 20).await.unwrap();
+        let recorded = entries
+            .iter()
+            .find(|entry| entry.action == "feedback_recorded")
+            .expect("feedback_recorded audit");
+        assert_eq!(recorded.detail["kind"], "correction");
+        assert!(!recorded.detail.to_string().contains("staging"));
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.action == "feedback_updated")
+        );
     }
 
     #[tokio::test]

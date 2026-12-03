@@ -102,6 +102,7 @@ id_type!(ContextPackId, "ctx_");
 id_type!(DelegationId, "dlg_");
 id_type!(OutboxId, "out_");
 id_type!(EmailDraftId, "emd_");
+id_type!(FeedbackId, "fb_");
 id_type!(SessionId, "ses_");
 id_type!(EventId, "");
 

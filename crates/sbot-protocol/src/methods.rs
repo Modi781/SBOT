@@ -66,6 +66,13 @@ pub const EMAIL_DRAFT_REJECT: &str = "email.draft.reject";
 /// Cancel a draft in any non-terminal state, including a queued delivery.
 pub const EMAIL_DRAFT_CANCEL: &str = "email.draft.cancel";
 
+/// Capture user feedback (rating, correction, remember/forget).
+pub const FEEDBACK_CREATE: &str = "feedback.create";
+/// List captured feedback, optionally for one task.
+pub const FEEDBACK_LIST: &str = "feedback.list";
+/// Local-only: mark feedback processed or dismissed.
+pub const FEEDBACK_UPDATE: &str = "feedback.update";
+
 pub const MEMORY_LIST: &str = "memory.list";
 pub const MEMORY_SEARCH: &str = "memory.search";
 /// Search task history or return a one-hop episode chain.

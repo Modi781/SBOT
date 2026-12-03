@@ -20,10 +20,10 @@ use clap::Parser;
 use sbot_client::{ClientConfig, ClientError, SbotClient, new_idempotency_key};
 use sbot_domain::{
     Approval, ApprovalDecision, ApprovalDelegation, ApprovalId, ApprovalState, AutonomyLevel,
-    ContextPack, ContextPackId, ContextSource, ContextSourceKind, DelegationScope, MemberRole,
-    Memory, MemoryId, MemoryKind, MemoryState, MemoryTier, Notification, NotificationId,
-    NotificationState, Receipt, RiskLevel, TaskId, TaskReport, TaskState, WorkspaceId,
-    WorkspaceMember,
+    ContextPack, ContextPackId, ContextSource, ContextSourceKind, DelegationScope, FeedbackKind,
+    MemberRole, Memory, MemoryId, MemoryKind, MemoryState, MemoryTier, Notification,
+    NotificationId, NotificationState, Receipt, RiskLevel, TaskId, TaskReport, TaskState,
+    WorkspaceId, WorkspaceMember,
 };
 use sbot_protocol::methods;
 use sbot_protocol::params::*;
@@ -32,8 +32,8 @@ use serde_json::{Value, json};
 
 use crate::cli::{
     AuditCommand, Cli, Command, ContextCommand, DelegationCommand, DeviceCommand,
-    DiagnosticsCommand, EmailCommand, InboxCommand, MemberCommand, MemoryCommand, ReceiptCommand,
-    TaskCommand, WatchdogCommand, WorkspaceCommand,
+    DiagnosticsCommand, EmailCommand, FeedbackCommand, InboxCommand, MemberCommand, MemoryCommand,
+    ReceiptCommand, TaskCommand, WatchdogCommand, WorkspaceCommand,
 };
 use crate::render::RenderedEvent;
 
@@ -218,6 +218,7 @@ async fn dispatch(ctx: Ctx, command: Command) -> anyhow::Result<()> {
         }
         Command::Task { command } => cmd_task(&ctx, command).await,
         Command::Email { command } => cmd_email(&ctx, command).await,
+        Command::Feedback { command } => cmd_feedback(&ctx, command).await,
         Command::StopAll => cmd_stop_all(&ctx).await,
         Command::Approve {
             approval_id,
@@ -2286,6 +2287,92 @@ async fn cmd_email(ctx: &Ctx, command: EmailCommand) -> anyhow::Result<()> {
             Ok(())
         }
     }
+}
+
+async fn cmd_feedback(ctx: &Ctx, command: FeedbackCommand) -> anyhow::Result<()> {
+    match command {
+        FeedbackCommand::Add {
+            task_id,
+            kind,
+            comment,
+            run,
+        } => {
+            let task_id = parse_task_id(&task_id)?;
+            let kind = parse_feedback_kind(&kind)?;
+            let run_id = run
+                .as_deref()
+                .map(|raw| {
+                    raw.parse()
+                        .map_err(|error| anyhow!("invalid run id `{raw}`: {error}"))
+                })
+                .transpose()?;
+            let result = ctx
+                .client
+                .create_feedback(FeedbackCreateParams {
+                    workspace_id: ctx.workspace,
+                    task_id: Some(task_id),
+                    run_id,
+                    kind,
+                    comment,
+                    metadata: json!({"source": "cli"}),
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Recorded feedback {} ({}) for task {} [{}]",
+                result.feedback.id,
+                result.feedback.kind.as_str(),
+                task_id,
+                result.feedback.state.as_str()
+            );
+            Ok(())
+        }
+        FeedbackCommand::List { task, limit } => {
+            let task_id = task.as_deref().map(parse_task_id).transpose()?;
+            let result = ctx
+                .client
+                .list_feedback(FeedbackListParams {
+                    workspace_id: ctx.workspace,
+                    task_id,
+                    limit,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            if result.feedback.is_empty() {
+                println!("No feedback.");
+                return Ok(());
+            }
+            let now = Utc::now();
+            println!(
+                "{:<28} {:<12} {:<10} {:<12} {:>10}  COMMENT",
+                "ID", "KIND", "STATE", "BY", "WHEN"
+            );
+            for feedback in result.feedback {
+                println!(
+                    "{:<28} {:<12} {:<10} {:<12} {:>10}  {}",
+                    feedback.id,
+                    feedback.kind.as_str(),
+                    feedback.state.as_str(),
+                    render::truncate(&feedback.created_by, 12),
+                    render::format_relative(feedback.created_at, now),
+                    render::truncate(feedback.comment.as_deref().unwrap_or("-"), 60)
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn parse_feedback_kind(value: &str) -> anyhow::Result<FeedbackKind> {
+    FeedbackKind::from_wire(&value.trim().to_ascii_lowercase()).ok_or_else(|| {
+        anyhow!("invalid feedback kind `{value}` (up, down, correction, remember, forget)")
+    })
 }
 
 fn parse_email_draft_id(value: &str) -> anyhow::Result<sbot_domain::EmailDraftId> {
