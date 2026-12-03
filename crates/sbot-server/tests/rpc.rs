@@ -758,6 +758,46 @@ async fn task_create_maps_to_engine_and_lists_from_store() {
 }
 
 #[tokio::test]
+async fn memory_episodes_search_and_chain_use_task_history() {
+    let harness = harness().await;
+    let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 5012)));
+    let (_, _, created) = rpc_call(
+        &harness,
+        rpc_body(
+            "task.create",
+            json!({"title": "Deploy analytics", "input": "deploy analytics"}),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    let task_id = created["result"]["task"]["id"].as_str().unwrap().to_owned();
+
+    let (status, _, search) = rpc_call(
+        &harness,
+        rpc_body("memory.episodes", json!({"query": "deploy"})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let episodes = search["result"]["episodes"].as_array().unwrap();
+    assert_eq!(episodes.len(), 1);
+    assert_eq!(episodes[0]["task_id"], task_id);
+
+    let (status, _, chain) = rpc_call(
+        &harness,
+        rpc_body("memory.episodes", json!({"task_id": task_id})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(chain["result"]["episodes"][0]["task_id"], task_id);
+    assert_eq!(chain["result"]["runs"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn email_draft_is_queued_only_after_approval() {
     let harness = harness().await;
     let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 5011)));

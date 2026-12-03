@@ -565,6 +565,30 @@ pub struct MemorySearchResult {
     pub memories: Vec<sbot_domain::Memory>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MemoryEpisodesParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<sbot_domain::ThreadId>,
+    #[serde(default)]
+    pub task_id: Option<sbot_domain::TaskId>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryEpisodesResult {
+    /// Search hits, or the chain's primary episode when `task_id` is set.
+    pub episodes: Vec<Value>,
+    #[serde(default)]
+    pub runs: Vec<sbot_domain::Run>,
+    #[serde(default)]
+    pub related: Vec<Value>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryCreateParams {
     #[serde(default)]

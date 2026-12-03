@@ -7,6 +7,7 @@
 
 pub mod archive;
 pub mod embeddings;
+pub mod episodes;
 pub mod vectors;
 
 pub use embeddings::{

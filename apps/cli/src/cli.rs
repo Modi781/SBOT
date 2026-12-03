@@ -252,6 +252,17 @@ pub enum MemoryCommand {
     },
     /// Search memories.
     Search { query: String },
+    /// Search task history or show a task's episode chain.
+    Episodes {
+        /// Search text over task titles, goals and report summaries.
+        query: Option<String>,
+        #[arg(long)]
+        thread: Option<String>,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
     /// Create a memory (user-confirmed, active).
     Create {
         title: String,
@@ -1052,6 +1063,29 @@ mod tests {
                 command: EmailCommand::Approve { draft_id, .. },
             } => assert_eq!(draft_id, "emd_1"),
             _ => panic!("expected email draft approve"),
+        }
+    }
+
+    #[test]
+    fn memory_episodes_parse() {
+        let cli =
+            Cli::try_parse_from(["sbot", "memory", "episodes", "deploy", "--limit", "5"]).unwrap();
+        match cli.command {
+            Command::Memory {
+                command:
+                    MemoryCommand::Episodes {
+                        query,
+                        limit,
+                        task,
+                        thread,
+                    },
+            } => {
+                assert_eq!(query.as_deref(), Some("deploy"));
+                assert_eq!(limit, 5);
+                assert!(task.is_none());
+                assert!(thread.is_none());
+            }
+            _ => panic!("expected memory episodes"),
         }
     }
 

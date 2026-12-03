@@ -115,9 +115,10 @@ fn required_capability(method: &str) -> Option<&'static str> {
         methods::RECEIPT_UNDO => Some("receipt.undo"),
         methods::DEVICE_LIST => Some("device.read"),
         methods::EMAIL_DRAFT_LIST => Some("task.read"),
-        methods::MEMORY_LIST | methods::MEMORY_SEARCH | methods::MEMORY_VERSIONS => {
-            Some("memory.read")
-        }
+        methods::MEMORY_LIST
+        | methods::MEMORY_SEARCH
+        | methods::MEMORY_VERSIONS
+        | methods::MEMORY_EPISODES => Some("memory.read"),
         methods::SETTINGS_GET => Some("settings.read"),
         _ => None,
     }
@@ -987,6 +988,44 @@ async fn handle(
                 .map_err(store_error)?;
             memories.truncate(params.limit);
             encode(MemorySearchResult { memories })
+        }
+        methods::MEMORY_EPISODES => {
+            let params: MemoryEpisodesParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let service = sbot_memory::episodes::EpisodicMemory::new(Arc::clone(&state.store));
+            if let Some(task_id) = params.task_id {
+                let chain = service
+                    .chain(task_id)
+                    .await
+                    .map_err(store_error)?
+                    .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "task_not_found"))?;
+                let episodes = episode_values(&[chain.task])?;
+                let related = episode_values(&chain.related)?;
+                encode(MemoryEpisodesResult {
+                    episodes,
+                    runs: chain.runs,
+                    related,
+                })
+            } else {
+                let hits = service
+                    .search(
+                        workspace_id,
+                        &sbot_memory::episodes::EpisodeSearch {
+                            query: params.query,
+                            thread_id: params.thread_id,
+                            task_id: None,
+                            limit: params.limit,
+                            include_terminal: None,
+                        },
+                    )
+                    .await
+                    .map_err(store_error)?;
+                encode(MemoryEpisodesResult {
+                    episodes: episode_values(&hits)?,
+                    runs: Vec::new(),
+                    related: Vec::new(),
+                })
+            }
         }
         methods::MEMORY_VERSIONS => {
             let params: MemoryVersionsParams = parse_params(request)?;
@@ -2152,6 +2191,14 @@ fn default_endpoint(bind: SocketAddr, tls: bool) -> String {
 }
 
 /// Reject empty, overlong or header-injecting email header values.
+fn episode_values(episodes: &[sbot_memory::episodes::Episode]) -> Result<Vec<Value>, RpcError> {
+    Ok(serde_json::to_value(episodes)
+        .map_err(|_| RpcError::new(app_codes::INTERNAL, "internal_error"))?
+        .as_array()
+        .cloned()
+        .unwrap_or_default())
+}
+
 fn valid_email_header(value: &str) -> bool {
     let value = value.trim();
     !value.is_empty() && value.len() <= 900 && !value.contains(['\r', '\n'])

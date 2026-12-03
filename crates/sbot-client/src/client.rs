@@ -501,6 +501,14 @@ impl SbotClient {
         self.call(methods::MEMORY_SEARCH, &params).await
     }
 
+    /// `memory.episodes`.
+    pub async fn memory_episodes(
+        &self,
+        params: MemoryEpisodesParams,
+    ) -> Result<MemoryEpisodesResult, ClientError> {
+        self.call(methods::MEMORY_EPISODES, &params).await
+    }
+
     /// `memory.create`.
     pub async fn create_memory(
         &self,

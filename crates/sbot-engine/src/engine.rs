@@ -1955,6 +1955,19 @@ impl Engine {
         .and_then(|result| result.injection_block());
 
         let (pack_block, citations) = self.load_task_context(&task).await;
+        // Episodic recall is advisory and bounded; failure never blocks a run.
+        let episodes = tokio::time::timeout(
+            RECALL_TIMEOUT,
+            sbot_memory::episodes::episode_context(
+                Arc::clone(&self.deps.store),
+                task.workspace_id,
+                &format!("{} {}", task.title, input),
+                5,
+            ),
+        )
+        .await
+        .ok()
+        .flatten();
         let trust = self.task_trust(&task).await;
         let mut messages = vec![
             ChatMessage::system(self.system_prompt(
@@ -1962,6 +1975,7 @@ impl Engine {
                 trust,
                 recalled.as_deref(),
                 pack_block.as_deref(),
+                episodes.as_deref(),
             )),
             ChatMessage::user(input.clone()),
         ];
@@ -2337,6 +2351,7 @@ impl Engine {
         trust: SourceTrust,
         memory: Option<&str>,
         context: Option<&str>,
+        episodes: Option<&str>,
     ) -> String {
         let mut prompt = String::from(
             "You are SBOT, a persistent local agent. Execute the task, use tools when needed, \
@@ -2376,6 +2391,11 @@ impl Engine {
             prompt.push('\n');
         }
         if let Some(block) = context {
+            prompt.push('\n');
+            prompt.push_str(block);
+            prompt.push('\n');
+        }
+        if let Some(block) = episodes {
             prompt.push('\n');
             prompt.push_str(block);
             prompt.push('\n');

@@ -1623,6 +1623,63 @@ async fn cmd_memory(ctx: &Ctx, command: MemoryCommand) -> anyhow::Result<()> {
             print_memories(&result.memories, Utc::now());
             Ok(())
         }
+        MemoryCommand::Episodes {
+            query,
+            thread,
+            task,
+            limit,
+        } => {
+            let thread_id = match thread {
+                Some(value) => Some(
+                    value
+                        .parse()
+                        .map_err(|_| anyhow!("invalid thread id `{value}`"))?,
+                ),
+                None => None,
+            };
+            let task_id = match task {
+                Some(value) => Some(
+                    value
+                        .parse()
+                        .map_err(|_| anyhow!("invalid task id `{value}`"))?,
+                ),
+                None => None,
+            };
+            let result = ctx
+                .client
+                .memory_episodes(MemoryEpisodesParams {
+                    workspace_id: ctx.workspace,
+                    query,
+                    thread_id,
+                    task_id,
+                    limit: Some(limit),
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!("Episodes ({})", result.episodes.len());
+            for episode in &result.episodes {
+                println!(
+                    "  {}  {}  {:?}  {}",
+                    episode["task_id"], episode["created_at"], episode["state"], episode["title"]
+                );
+                if let Some(summary) = episode["summary"].as_str() {
+                    println!("    {}", summary.chars().take(160).collect::<String>());
+                }
+            }
+            if !result.related.is_empty() {
+                println!("Related in the same thread ({})", result.related.len());
+                for episode in &result.related {
+                    println!(
+                        "  {}  {:?}  {}",
+                        episode["task_id"], episode["state"], episode["title"]
+                    );
+                }
+            }
+            Ok(())
+        }
         MemoryCommand::Create {
             title,
             content,

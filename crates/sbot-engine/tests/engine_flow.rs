@@ -762,6 +762,49 @@ async fn capability_routing_selects_an_online_device_and_rejects_missing_capabil
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn episodic_history_is_injected_into_the_next_task_prompt() {
+    let provider = Arc::new(MockProvider::scripted(vec![
+        vec![
+            CompletionEvent::TextDelta("deployed the analytics service".to_owned()),
+            CompletionEvent::Done,
+        ],
+        vec![
+            CompletionEvent::TextDelta("second task done".to_owned()),
+            CompletionEvent::Done,
+        ],
+    ]));
+    let harness = build_harness(provider.clone(), "mock").await;
+    let first = harness
+        .engine
+        .create_task(request("Deploy analytics", "Deploy analytics service"))
+        .await
+        .expect("first");
+    wait_task_state(&harness.store, first.task.id, TaskState::Done).await;
+
+    let second = harness
+        .engine
+        .create_task(request("Deploy analytics again", "Deploy analytics twice"))
+        .await
+        .expect("second");
+    wait_task_state(&harness.store, second.task.id, TaskState::Done).await;
+
+    let requests = provider.requests();
+    let system = requests
+        .iter()
+        .flat_map(|request| request.messages.iter())
+        .filter(|message| message.role == ChatRole::System)
+        .map(|message| message.content_text().to_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(system.contains("Past episodes"), "{system}");
+    assert!(
+        system.contains("deployed the analytics service"),
+        "{system}"
+    );
+    assert!(system.contains(&first.task.id.to_string()), "{system}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn engine_metrics_track_runs_tools_and_tokens() {
     let provider = Arc::new(MockProvider::scripted(vec![
         vec![

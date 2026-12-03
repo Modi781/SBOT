@@ -60,6 +60,8 @@ pub const EMAIL_DRAFT_REJECT: &str = "email.draft.reject";
 
 pub const MEMORY_LIST: &str = "memory.list";
 pub const MEMORY_SEARCH: &str = "memory.search";
+/// Search task history or return a one-hop episode chain.
+pub const MEMORY_EPISODES: &str = "memory.episodes";
 pub const MEMORY_UPDATE: &str = "memory.update";
 pub const MEMORY_DELETE: &str = "memory.delete";
 pub const MEMORY_CREATE: &str = "memory.create";
