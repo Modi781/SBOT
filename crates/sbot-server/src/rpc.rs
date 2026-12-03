@@ -24,8 +24,9 @@ use sbot_domain::{
     DeviceStatus, DomainError, EmailDraft, EmailDraftId, EmailDraftState, Feedback, FeedbackId,
     FeedbackState, MemberStatus, Memory, MemoryId, MemoryKind, MemoryScope, MemorySource,
     MemoryState, MemoryTier, Notification, NotificationCategory, NotificationId, NotificationState,
-    Priority, RiskLevel, Sensitivity, Subscription, SubscriptionId, SubscriptionState, TaskId,
-    Watch, WatchId, Workspace, WorkspaceId, WorkspaceMember,
+    Priority, Project, ProjectId, ProjectStatus, RiskLevel, Sensitivity, Subscription,
+    SubscriptionId, SubscriptionState, TaskId, Watch, WatchId, Workspace, WorkspaceId,
+    WorkspaceMember,
 };
 use sbot_engine::{
     AttentionGate, CreateTaskRequest, EngineError, TaskDetail, build_brief, group_inbox,
@@ -210,6 +211,11 @@ async fn enforce_id_scope(
     {
         ensure_workspace_scope(bound, watch.workspace_id)?;
     }
+    if let Some(id) = id_param::<ProjectId>(map, "project_id")
+        && let Some(project) = state.store.get_project(id).await.map_err(store_error)?
+    {
+        ensure_workspace_scope(bound, project.workspace_id)?;
+    }
     Ok(())
 }
 
@@ -259,7 +265,11 @@ fn required_capability(method: &str) -> Option<&'static str> {
         | methods::SUBSCRIPTIONS_LIST
         | methods::WATCHES_LIST
         | methods::WATCHES_TEST
-        | methods::WATCHES_HITS => Some("task.read"),
+        | methods::WATCHES_HITS
+        | methods::PROJECTS_LIST
+        | methods::PROJECTS_GET
+        | methods::PROJECTS_TASKS
+        | methods::PROJECTS_ITEMS => Some("task.read"),
         methods::TASK_CREATE
         | methods::TASK_SEND
         | methods::TASK_PAUSE
@@ -273,6 +283,11 @@ fn required_capability(method: &str) -> Option<&'static str> {
         | methods::WATCHES_CREATE
         | methods::WATCHES_UPDATE
         | methods::WATCHES_DELETE
+        | methods::PROJECTS_CREATE
+        | methods::PROJECTS_UPDATE
+        | methods::PROJECTS_ARCHIVE
+        | methods::PROJECTS_RESTORE
+        | methods::PROJECTS_DELETE
         | methods::EMAIL_DRAFT_CANCEL => Some("task.write"),
         methods::TASK_STOP | methods::TASK_STOP_ALL => Some("task.stop"),
         methods::APPROVAL_RESPOND | methods::APPROVAL_BATCH_RESPOND => Some("approval.respond"),
@@ -312,6 +327,11 @@ fn requires_controller(method: &str) -> bool {
             | methods::WATCHES_CREATE
             | methods::WATCHES_UPDATE
             | methods::WATCHES_DELETE
+            | methods::PROJECTS_CREATE
+            | methods::PROJECTS_UPDATE
+            | methods::PROJECTS_ARCHIVE
+            | methods::PROJECTS_RESTORE
+            | methods::PROJECTS_DELETE
             | methods::APPROVAL_RESPOND
             | methods::APPROVAL_BATCH_RESPOND
             | methods::APPROVAL_SECOND_CODE
@@ -383,6 +403,7 @@ fn is_local_only(method: &str) -> bool {
             | methods::WATCHES_CREATE
             | methods::WATCHES_UPDATE
             | methods::WATCHES_DELETE
+            | methods::PROJECTS_DELETE
             | methods::CONTEXT_PACK_CREATE
             | methods::CONTEXT_PACK_UPDATE
             | methods::CONTEXT_PACK_DELETE
@@ -603,11 +624,32 @@ async fn handle(
         methods::TASK_CREATE => {
             let params: TaskCreateParams = parse_params(request)?;
             let workspace_id = resolve_workspace(state, params.workspace_id).await?;
-            // The token ceiling covers the effective task risk: an omitted
-            // risk_ceiling falls back to the engine default rather than
-            // slipping past a lower token cap.
+            // Project policy fills omitted values before the token ceiling is
+            // checked, so a low-capability token cannot inherit a higher
+            // project risk ceiling without being rejected.
+            let project = match params.project_id {
+                Some(project_id) => Some(
+                    state
+                        .store
+                        .get_project(project_id)
+                        .await
+                        .map_err(store_error)?
+                        .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "project_not_found"))?,
+                ),
+                None => None,
+            };
+            if let Some(project) = &project
+                && project.workspace_id != workspace_id
+            {
+                return Err(RpcError::new(app_codes::NOT_FOUND, "project_not_found"));
+            }
             let risk = params
                 .risk_ceiling
+                .or_else(|| {
+                    project
+                        .as_ref()
+                        .and_then(|project| project.policy.risk_ceiling)
+                })
                 .unwrap_or(state.engine.default_risk_ceiling());
             enforce_risk_ceiling(context, risk)?;
             let device = params
@@ -631,6 +673,7 @@ async fn handle(
                     ),
                     thread_id: None,
                     context_pack_id: params.context_pack_id,
+                    project_id: params.project_id,
                     model: params.model,
                     device,
                     required_capabilities: params.required_capabilities,
@@ -1894,6 +1937,220 @@ async fn handle(
                 .await
                 .map_err(store_error)?;
             encode(WatchHitsResult { hits })
+        }
+        methods::PROJECTS_CREATE => {
+            let params: ProjectCreateParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let name = params.name.trim();
+            if name.is_empty() {
+                return Err(RpcError::new(app_codes::BAD_PARAMS, "name_required"));
+            }
+            let now = Utc::now();
+            let project = Project {
+                id: ProjectId::new(),
+                workspace_id,
+                name: name.to_owned(),
+                goal: params.goal,
+                status: ProjectStatus::Active,
+                policy: params.policy,
+                members: params.members,
+                created_by: context.principal_id.clone(),
+                created_at: now,
+                updated_at: now,
+            };
+            let project = state
+                .store
+                .create_project(project)
+                .await
+                .map_err(store_error)?;
+            if let Err(error) = state
+                .store
+                .append_audit(
+                    workspace_id,
+                    &context.principal_id,
+                    "project_created",
+                    &project.id.to_string(),
+                    json!({
+                        "project_id": project.id,
+                        "name": project.name,
+                        "goal": project.goal,
+                        "members": project.members,
+                        "policy": project.policy,
+                    }),
+                )
+                .await
+            {
+                tracing::error!(error = %error, "failed to record the project audit entry");
+            }
+            encode(ProjectResult { project })
+        }
+        methods::PROJECTS_LIST => {
+            let params: ProjectListParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let projects = state
+                .store
+                .list_projects(workspace_id, params.status, params.limit)
+                .await
+                .map_err(store_error)?;
+            encode(ProjectListResult { projects })
+        }
+        methods::PROJECTS_GET => {
+            let params: ProjectIdParams = parse_params(request)?;
+            let project = state
+                .store
+                .get_project(params.project_id)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "project_not_found"))?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, project.workspace_id)?;
+            }
+            let items = state
+                .store
+                .list_project_items(project.id, None)
+                .await
+                .map_err(store_error)?;
+            encode(ProjectGetResult { project, items })
+        }
+        methods::PROJECTS_UPDATE => {
+            let params: ProjectUpdateParams = parse_params(request)?;
+            let project = state
+                .store
+                .update_project(
+                    params.project_id,
+                    params.name,
+                    params.goal,
+                    params.policy,
+                    params.members,
+                )
+                .await
+                .map_err(store_error)?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, project.workspace_id)?;
+            }
+            if let Err(error) = state
+                .store
+                .append_audit(
+                    project.workspace_id,
+                    &context.principal_id,
+                    "project_updated",
+                    &project.id.to_string(),
+                    json!({
+                        "project_id": project.id,
+                        "name": project.name,
+                        "goal": project.goal,
+                        "members": project.members,
+                        "policy": project.policy,
+                    }),
+                )
+                .await
+            {
+                tracing::error!(error = %error, "failed to record the project audit entry");
+            }
+            encode(ProjectResult { project })
+        }
+        methods::PROJECTS_ARCHIVE | methods::PROJECTS_RESTORE => {
+            let params: ProjectIdParams = parse_params(request)?;
+            let status = if request.method == methods::PROJECTS_ARCHIVE {
+                ProjectStatus::Archived
+            } else {
+                ProjectStatus::Active
+            };
+            let project = state
+                .store
+                .set_project_status(params.project_id, status)
+                .await
+                .map_err(store_error)?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, project.workspace_id)?;
+            }
+            let action = match status {
+                ProjectStatus::Archived => "project_archived",
+                ProjectStatus::Active => "project_restored",
+            };
+            if let Err(error) = state
+                .store
+                .append_audit(
+                    project.workspace_id,
+                    &context.principal_id,
+                    action,
+                    &project.id.to_string(),
+                    json!({
+                        "project_id": project.id,
+                        "name": project.name,
+                        "status": project.status,
+                    }),
+                )
+                .await
+            {
+                tracing::error!(error = %error, "failed to record the project audit entry");
+            }
+            encode(ProjectResult { project })
+        }
+        methods::PROJECTS_DELETE => {
+            let params: ProjectIdParams = parse_params(request)?;
+            let project = state
+                .store
+                .delete_project(params.project_id)
+                .await
+                .map_err(store_error)?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, project.workspace_id)?;
+            }
+            if let Err(error) = state
+                .store
+                .append_audit(
+                    project.workspace_id,
+                    &context.principal_id,
+                    "project_deleted",
+                    &project.id.to_string(),
+                    json!({
+                        "project_id": project.id,
+                        "name": project.name,
+                        "status": project.status,
+                    }),
+                )
+                .await
+            {
+                tracing::error!(error = %error, "failed to record the project audit entry");
+            }
+            encode(ProjectResult { project })
+        }
+        methods::PROJECTS_TASKS => {
+            let params: ProjectTasksParams = parse_params(request)?;
+            let project = state
+                .store
+                .get_project(params.project_id)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "project_not_found"))?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, project.workspace_id)?;
+            }
+            let tasks = state
+                .store
+                .list_tasks_by_project(project.id, params.limit)
+                .await
+                .map_err(store_error)?;
+            encode(ProjectTasksResult { tasks })
+        }
+        methods::PROJECTS_ITEMS => {
+            let params: ProjectItemsParams = parse_params(request)?;
+            let project = state
+                .store
+                .get_project(params.project_id)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "project_not_found"))?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, project.workspace_id)?;
+            }
+            let items = state
+                .store
+                .list_project_items(project.id, params.kind)
+                .await
+                .map_err(store_error)?;
+            encode(ProjectItemsResult { items })
         }
         methods::DEVICE_LIST => {
             let params: DeviceListParams = parse_params(request)?;
@@ -4583,6 +4840,7 @@ mod tests {
             mandate: Mandate::for_task("Seed goal", "tester"),
             policy_version: 1,
             device_id: None,
+            project_id: None,
             memory_mode: Default::default(),
             created_at,
             ended_at: Some(created_at),
@@ -4962,6 +5220,179 @@ mod tests {
                 .iter()
                 .any(|entry| entry.action == "feedback_updated")
         );
+    }
+
+    #[tokio::test]
+    async fn projects_crud_archive_restore_delete_auth_and_audit() {
+        let state = test_state().await;
+        let workspace = state
+            .store
+            .get_or_create_default_workspace()
+            .await
+            .unwrap()
+            .id;
+        let local = AuthContext::local();
+
+        let response = call(
+            &state,
+            &local,
+            methods::PROJECTS_CREATE,
+            json!({
+                "name": " Release 2.0 ",
+                "goal": "ship projects",
+                "policy": {"autonomy": "L3", "risk_ceiling": "R1", "memory_scope": "project"},
+                "members": ["alice", "alice", "bob"]
+            }),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result = response.result.unwrap();
+        assert_eq!(result["project"]["name"], "Release 2.0");
+        assert_eq!(result["project"]["status"], "active");
+        assert_eq!(result["project"]["created_by"], "local");
+        assert_eq!(result["project"]["policy"]["autonomy"], "L3");
+        assert_eq!(result["project"]["members"], json!(["alice", "bob"]));
+        let project_id = result["project"]["id"].as_str().unwrap().to_owned();
+
+        // Names are unique per workspace.
+        let response = call(
+            &state,
+            &local,
+            methods::PROJECTS_CREATE,
+            json!({"name": "Release 2.0"}),
+        )
+        .await;
+        assert_eq!(response.error.unwrap().code, app_codes::CONFLICT);
+        let response = call(
+            &state,
+            &local,
+            methods::PROJECTS_CREATE,
+            json!({"name": "   "}),
+        )
+        .await;
+        assert_eq!(response.error.unwrap().code, app_codes::BAD_PARAMS);
+
+        // Viewers may read but never create or mutate.
+        let viewer = AuthContext {
+            capabilities: vec!["task.read".to_owned()],
+            ..remote_read_context()
+        };
+        let response = call(&state, &viewer, methods::PROJECTS_LIST, json!({})).await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        assert_eq!(response.result.unwrap()["projects"][0]["id"], project_id);
+        let response = call(
+            &state,
+            &viewer,
+            methods::PROJECTS_GET,
+            json!({"project_id": project_id}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let response = call(
+            &state,
+            &viewer,
+            methods::PROJECTS_CREATE,
+            json!({"name": "Viewer project"}),
+        )
+        .await;
+        assert_eq!(response.error.unwrap().code, app_codes::POLICY_DENIED);
+
+        // Remote controllers may mutate projects (no local-only gate).
+        let controller = remote_task_context();
+        let response = call(
+            &state,
+            &controller,
+            methods::PROJECTS_UPDATE,
+            json!({
+                "project_id": project_id,
+                "name": "Release 2.1",
+                "goal": "",
+                "members": ["carol"]
+            }),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let updated = response.result.unwrap();
+        assert_eq!(updated["project"]["name"], "Release 2.1");
+        assert!(updated["project"].get("goal").is_none());
+        assert_eq!(updated["project"]["members"], json!(["carol"]));
+
+        for (method, expected) in [
+            (methods::PROJECTS_ARCHIVE, "archived"),
+            (methods::PROJECTS_RESTORE, "active"),
+        ] {
+            let response = call(
+                &state,
+                &controller,
+                method,
+                json!({"project_id": project_id}),
+            )
+            .await;
+            assert!(response.error.is_none(), "{:?}", response.error);
+            assert_eq!(response.result.unwrap()["project"]["status"], expected);
+        }
+        let response = call(
+            &state,
+            &local,
+            methods::PROJECTS_TASKS,
+            json!({"project_id": project_id}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        assert_eq!(response.result.unwrap()["tasks"], json!([]));
+        let response = call(
+            &state,
+            &local,
+            methods::PROJECTS_ITEMS,
+            json!({"project_id": project_id}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        assert_eq!(response.result.unwrap()["items"], json!([]));
+
+        // Deletion is destructive and stays local-only even for a controller.
+        let response = call(
+            &state,
+            &controller,
+            methods::PROJECTS_DELETE,
+            json!({"project_id": project_id}),
+        )
+        .await;
+        let error = response.error.unwrap();
+        assert_eq!(error.code, app_codes::POLICY_DENIED);
+        assert_eq!(error.message, "local_only");
+
+        let response = call(
+            &state,
+            &local,
+            methods::PROJECTS_DELETE,
+            json!({"project_id": project_id}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        assert_eq!(response.result.unwrap()["project"]["id"], project_id);
+        let response = call(
+            &state,
+            &local,
+            methods::PROJECTS_GET,
+            json!({"project_id": project_id}),
+        )
+        .await;
+        assert_eq!(response.error.unwrap().code, app_codes::NOT_FOUND);
+
+        let entries = state.store.list_audit(workspace, 50).await.unwrap();
+        for action in [
+            "project_created",
+            "project_updated",
+            "project_archived",
+            "project_restored",
+            "project_deleted",
+        ] {
+            assert!(
+                entries.iter().any(|entry| entry.action == action),
+                "missing audit entry {action}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -6334,6 +6765,7 @@ mod tests {
             mandate: Mandate::for_task("approve the action", "tester"),
             policy_version: 1,
             device_id: None,
+            project_id: None,
             memory_mode: Default::default(),
             created_at,
             ended_at: None,

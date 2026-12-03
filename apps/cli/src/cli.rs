@@ -47,12 +47,14 @@ pub enum Command {
         /// Optional short title (defaults to the first line of the prompt).
         #[arg(long)]
         title: Option<String>,
-        /// Autonomy level L0-L4 (default L2).
-        #[arg(long, default_value = "L2")]
-        autonomy: String,
-        /// Risk ceiling R0-R3 (default R2).
-        #[arg(long, default_value = "R2")]
-        risk_ceiling: String,
+        /// Autonomy level L0-L4 (default L2, or the project policy when
+        /// `--project` is set and this flag is omitted).
+        #[arg(long)]
+        autonomy: Option<String>,
+        /// Risk ceiling R0-R3 (default R2, or the project policy when
+        /// `--project` is set and this flag is omitted).
+        #[arg(long)]
+        risk_ceiling: Option<String>,
         /// Model or role override for this task (e.g. `worker`,
         /// `openai/gpt-4o`). Defaults to the configured worker model.
         #[arg(long)]
@@ -66,6 +68,9 @@ pub enum Command {
         /// Memory mode: inherit (default), read_only, off or ephemeral.
         #[arg(long, default_value = "inherit")]
         memory: String,
+        /// Attribute the task to an active project (`prj_...`).
+        #[arg(long)]
+        project: Option<String>,
         /// Do not follow the run; print the task id and exit.
         #[arg(long)]
         detach: bool,
@@ -99,6 +104,12 @@ pub enum Command {
     Watches {
         #[command(subcommand)]
         command: WatchCommand,
+    },
+
+    /// Projects: goals grouping tasks and related items.
+    Projects {
+        #[command(subcommand)]
+        command: ProjectCommand,
     },
 
     /// Stop every non-terminal task in the workspace.
@@ -649,6 +660,50 @@ pub enum WatchCommand {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum ProjectCommand {
+    /// List projects, most recently updated first.
+    List {
+        /// Only active or archived projects.
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Create a project; its name is unique per workspace.
+    Create {
+        name: String,
+        #[arg(long)]
+        goal: Option<String>,
+        /// Default autonomy for tasks that omit one (L0-L4).
+        #[arg(long)]
+        autonomy: Option<String>,
+        /// Default risk ceiling for tasks that omit one (R0-R3).
+        #[arg(long)]
+        risk_ceiling: Option<String>,
+        /// Memory scope hint stored for M2-G2 (e.g. project).
+        #[arg(long)]
+        memory_scope: Option<String>,
+        /// Member user id (repeatable).
+        #[arg(long = "member")]
+        members: Vec<String>,
+    },
+    /// Show a project, its policy and its attribution rows.
+    Show { project_id: String },
+    /// Archive a project; archived projects reject new tasks.
+    Archive { project_id: String },
+    /// Restore an archived project.
+    Restore { project_id: String },
+    /// Permanently delete a project; tasks keep their history.
+    Delete { project_id: String },
+    /// List tasks attributed to a project.
+    Tasks {
+        project_id: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum MemberCommand {
     /// List workspace members.
     List,
@@ -755,8 +810,10 @@ mod tests {
                 ..
             } => {
                 assert_eq!(prompt, "do the thing");
-                assert_eq!(autonomy, "L2");
-                assert_eq!(risk_ceiling, "R2");
+                // Defaults are applied at execution time so `--project` can
+                // leave the values to the project policy.
+                assert!(autonomy.is_none());
+                assert!(risk_ceiling.is_none());
                 assert!(!detach);
             }
             _ => panic!("expected run command"),
@@ -1862,5 +1919,174 @@ mod tests {
         }
 
         assert!(Cli::try_parse_from(["sbot", "watches", "add", "--action", "notify"]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod project_tests {
+    use super::*;
+
+    #[test]
+    fn run_accepts_project_and_optional_policy_flags() {
+        let cli = Cli::try_parse_from([
+            "sbot",
+            "run",
+            "--project",
+            "prj_01J8Z9V6R6A0M2N4P6Q8S0T2V0",
+            "do it",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Run {
+                autonomy,
+                risk_ceiling,
+                project,
+                ..
+            } => {
+                assert!(autonomy.is_none());
+                assert!(risk_ceiling.is_none());
+                assert_eq!(project.as_deref(), Some("prj_01J8Z9V6R6A0M2N4P6Q8S0T2V0"));
+            }
+            _ => panic!("expected run"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "sbot",
+            "run",
+            "--autonomy",
+            "L3",
+            "--risk-ceiling",
+            "R1",
+            "do it",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Run {
+                autonomy,
+                risk_ceiling,
+                project,
+                ..
+            } => {
+                assert_eq!(autonomy.as_deref(), Some("L3"));
+                assert_eq!(risk_ceiling.as_deref(), Some("R1"));
+                assert!(project.is_none());
+            }
+            _ => panic!("expected run"),
+        }
+    }
+
+    #[test]
+    fn project_commands_parse() {
+        let cli =
+            Cli::try_parse_from(["sbot", "projects", "list", "--status", "archived"]).unwrap();
+        match cli.command {
+            Command::Projects {
+                command: ProjectCommand::List { status, limit },
+            } => {
+                assert_eq!(status.as_deref(), Some("archived"));
+                assert_eq!(limit, 50);
+            }
+            _ => panic!("expected projects list"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "sbot",
+            "projects",
+            "create",
+            "Release 2.0",
+            "--goal",
+            "ship",
+            "--autonomy",
+            "L3",
+            "--risk-ceiling",
+            "R1",
+            "--memory-scope",
+            "project",
+            "--member",
+            "alice",
+            "--member",
+            "bob",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Projects {
+                command:
+                    ProjectCommand::Create {
+                        name,
+                        goal,
+                        autonomy,
+                        risk_ceiling,
+                        memory_scope,
+                        members,
+                    },
+            } => {
+                assert_eq!(name, "Release 2.0");
+                assert_eq!(goal.as_deref(), Some("ship"));
+                assert_eq!(autonomy.as_deref(), Some("L3"));
+                assert_eq!(risk_ceiling.as_deref(), Some("R1"));
+                assert_eq!(memory_scope.as_deref(), Some("project"));
+                assert_eq!(members, vec!["alice", "bob"]);
+            }
+            _ => panic!("expected projects create"),
+        }
+
+        for (action, expected) in [
+            ("show", "show"),
+            ("archive", "archive"),
+            ("restore", "restore"),
+            ("delete", "delete"),
+        ] {
+            let cli =
+                Cli::try_parse_from(["sbot", "projects", action, "prj_01J8Z9V6R6A0M2N4P6Q8S0T2V0"])
+                    .unwrap();
+            match (cli.command, expected) {
+                (
+                    Command::Projects {
+                        command: ProjectCommand::Show { project_id },
+                    },
+                    "show",
+                )
+                | (
+                    Command::Projects {
+                        command: ProjectCommand::Archive { project_id },
+                    },
+                    "archive",
+                )
+                | (
+                    Command::Projects {
+                        command: ProjectCommand::Restore { project_id },
+                    },
+                    "restore",
+                )
+                | (
+                    Command::Projects {
+                        command: ProjectCommand::Delete { project_id },
+                    },
+                    "delete",
+                ) => assert_eq!(project_id, "prj_01J8Z9V6R6A0M2N4P6Q8S0T2V0"),
+                _ => panic!("expected projects {expected}"),
+            }
+        }
+
+        let cli = Cli::try_parse_from([
+            "sbot",
+            "projects",
+            "tasks",
+            "prj_01J8Z9V6R6A0M2N4P6Q8S0T2V0",
+            "--limit",
+            "5",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Projects {
+                command: ProjectCommand::Tasks { project_id, limit },
+            } => {
+                assert_eq!(project_id, "prj_01J8Z9V6R6A0M2N4P6Q8S0T2V0");
+                assert_eq!(limit, 5);
+            }
+            _ => panic!("expected projects tasks"),
+        }
+
+        assert!(Cli::try_parse_from(["sbot", "projects", "create"]).is_err());
     }
 }

@@ -37,6 +37,10 @@ pub struct CreateTaskRequest {
     /// Optional context pack attached to the new task and injected into the run.
     #[serde(default)]
     pub context_pack_id: Option<ContextPackId>,
+    /// Attribute the task to an active project in the same workspace. The
+    /// project policy supplies autonomy/risk defaults for omitted values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<sbot_domain::ProjectId>,
     /// Per-task model override: a role name (`router`, `worker`, `utility`,
     /// `judge`) or a `provider/model` reference. Absent keeps the configured
     /// worker model.

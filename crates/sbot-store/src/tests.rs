@@ -4,15 +4,16 @@ use chrono::Duration;
 use rusqlite::{Connection, params};
 use sbot_domain::{
     ActionRequest, Approval, ApprovalDecision, ApprovalDelegation, ApprovalState, Artifact,
-    Channel, ChannelKind, ContextPack, ContextPackId, ContextPackState, ContextSource,
-    ContextSourceKind, DelegationId, DelegationScope, DelegationState, Device, DeviceStatus,
-    EmailDraft, EmailDraftState, EventKind, Feedback, FeedbackId, FeedbackKind, FeedbackState,
-    Mandate, MemberRole, MemberStatus, Memory, MemoryKind, MemoryScope, MemorySource, MemoryState,
-    MemoryTier, Notification, NotificationCategory, NotificationState, OutboxEntry, OutboxState,
-    Receipt, RiskLevel, Run, RunState, Sensitivity, Subscription, SubscriptionId, SubscriptionKind,
-    SubscriptionState, Task, TaskReport, TaskState, Thread, Trigger, TriggerContent,
-    TriggerDisposition, UndoState, Watch, WatchAction, WatchCondition, WatchHit, WatchHitId,
-    WatchId, WatchOutcome, Workspace, WorkspaceId, WorkspaceMember,
+    AutonomyLevel, Channel, ChannelKind, ContextPack, ContextPackId, ContextPackState,
+    ContextSource, ContextSourceKind, DelegationId, DelegationScope, DelegationState, Device,
+    DeviceStatus, EmailDraft, EmailDraftState, EventKind, Feedback, FeedbackId, FeedbackKind,
+    FeedbackState, Mandate, MemberRole, MemberStatus, Memory, MemoryKind, MemoryScope,
+    MemorySource, MemoryState, MemoryTier, Notification, NotificationCategory, NotificationState,
+    OutboxEntry, OutboxState, Project, ProjectId, ProjectItem, ProjectItemKind, ProjectPolicy,
+    ProjectStatus, Receipt, RiskLevel, Run, RunState, Sensitivity, Subscription, SubscriptionId,
+    SubscriptionKind, SubscriptionState, Task, TaskReport, TaskState, Thread, Trigger,
+    TriggerContent, TriggerDisposition, UndoState, Watch, WatchAction, WatchCondition, WatchHit,
+    WatchHitId, WatchId, WatchOutcome, Workspace, WorkspaceId, WorkspaceMember,
 };
 use serde_json::json;
 
@@ -54,9 +55,29 @@ fn task(workspace_id: WorkspaceId, thread_id: Option<sbot_domain::ThreadId>) -> 
         mandate: Mandate::for_task("investigate the incident", "user"),
         policy_version: 1,
         device_id: None,
+        project_id: None,
         memory_mode: Default::default(),
         created_at: now_ms(),
         ended_at: None,
+    }
+}
+
+fn project(workspace_id: WorkspaceId, name: &str) -> Project {
+    Project {
+        id: ProjectId::new(),
+        workspace_id,
+        name: name.to_owned(),
+        goal: Some(format!("goal for {name}")),
+        status: ProjectStatus::Active,
+        policy: ProjectPolicy {
+            autonomy: Some(AutonomyLevel::L3),
+            risk_ceiling: Some(RiskLevel::R1),
+            memory_scope: Some("project".to_owned()),
+        },
+        members: vec!["alice".to_owned(), "bob".to_owned()],
+        created_by: "alice".to_owned(),
+        created_at: now_ms(),
+        updated_at: now_ms(),
     }
 }
 
@@ -249,6 +270,8 @@ async fn open_applies_migration_and_persists() {
             "subscriptions",
             "watches",
             "watch_hits",
+            "projects",
+            "project_items",
             "events",
             "audit_log",
             "audit_anchors",
@@ -388,7 +411,7 @@ async fn migration_0010_adds_feedback_table_to_existing_db() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 12);
+    assert_eq!(version, 13);
     drop(store);
 }
 
@@ -456,7 +479,7 @@ async fn migration_0011_renames_internal_bindings_and_adds_user_subscriptions() 
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 12);
+    assert_eq!(version, 13);
     drop(store);
 }
 
@@ -524,7 +547,85 @@ async fn migration_0012_adds_watch_tables_to_existing_db() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 12);
+    assert_eq!(version, 13);
+    drop(store);
+}
+
+#[tokio::test]
+async fn migration_0013_adds_projects_and_task_project_id_to_existing_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy-projects.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (
+                 version    INTEGER PRIMARY KEY,
+                 applied_at INTEGER NOT NULL
+             );",
+        )
+        .unwrap();
+        for (version, sql) in [
+            (1_i64, crate::MIGRATION_0001),
+            (2, crate::MIGRATION_0002),
+            (3, crate::MIGRATION_0003),
+            (4, crate::MIGRATION_0004),
+            (5, crate::MIGRATION_0005),
+            (6, crate::MIGRATION_0006),
+            (7, crate::MIGRATION_0007),
+            (8, crate::MIGRATION_0008),
+            (9, crate::MIGRATION_0009),
+            (10, crate::MIGRATION_0010),
+            (11, crate::MIGRATION_0011),
+            (12, crate::MIGRATION_0012),
+        ] {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, 0)",
+                [version],
+            )
+            .unwrap();
+        }
+    }
+
+    // Reopening applies migration 13: project tables and tasks.project_id.
+    let store = Store::open(&path).unwrap();
+    let conn = Connection::open(&path).unwrap();
+    for table in ["projects", "project_items"] {
+        let found: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = ?1",
+                [table],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(found, 1, "migration 0013 must create {table}");
+    }
+    let columns: Vec<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(tasks)").unwrap();
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1)).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    assert!(
+        columns.iter().any(|name| name == "project_id"),
+        "missing tasks.project_id: {columns:?}"
+    );
+    let columns: Vec<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(project_items)").unwrap();
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1)).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    for expected in ["project_id", "workspace_id", "kind", "item_id"] {
+        assert!(
+            columns.iter().any(|name| name == expected),
+            "missing column {expected}: {columns:?}"
+        );
+    }
+    let version: i64 = conn
+        .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(version, 13);
     drop(store);
 }
 
@@ -561,7 +662,10 @@ async fn event_seq_is_workspace_monotonic_and_ordered() {
     assert_eq!(store.latest_seq(ws.id).await.unwrap(), 4);
 
     // A second workspace starts its own sequence at 1.
-    let other = store.create_workspace(workspace()).await.unwrap();
+    let other = store
+        .create_workspace(crate::tests::workspace())
+        .await
+        .unwrap();
     assert_eq!(store.latest_seq(other.id).await.unwrap(), 1);
     let _ = channel;
 }
@@ -3218,7 +3322,7 @@ async fn integrity_check_reports_ok_and_schema_version() {
     assert_eq!(report.foreign_key_violations, 0);
     // Migrations are forward-only and the expected head grows over time.
     assert!(
-        report.schema_version >= 11,
+        report.schema_version >= 13,
         "schema version should include every embedded migration: {report:?}"
     );
     assert!(report.ok);
@@ -4855,5 +4959,354 @@ async fn watch_hits_track_cooldown_order_and_cascade() {
             .await
             .unwrap()
             .is_some()
+    );
+}
+
+#[tokio::test]
+async fn project_crud_unique_name_status_and_delete() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, _thread) = seed(&store).await;
+    let first = project(workspace.id, "Release 2.0");
+    let created = store.create_project(first.clone()).await.unwrap();
+    assert_eq!(created, first);
+    assert_eq!(
+        store.get_project(first.id).await.unwrap(),
+        Some(first.clone())
+    );
+
+    // Names are unique per workspace, not globally.
+    assert!(matches!(
+        store
+            .create_project(project(workspace.id, "Release 2.0"))
+            .await
+            .unwrap_err(),
+        StoreError::Conflict(_)
+    ));
+    assert!(matches!(
+        store
+            .create_project(Project {
+                name: "   ".to_owned(),
+                ..project(workspace.id, "unused")
+            })
+            .await
+            .unwrap_err(),
+        StoreError::Validation(_)
+    ));
+    let other = store
+        .create_workspace(crate::tests::workspace())
+        .await
+        .unwrap();
+    assert!(
+        store
+            .create_project(project(other.id, "Release 2.0"))
+            .await
+            .is_ok()
+    );
+
+    let updated = store
+        .update_project(
+            first.id,
+            Some("Release 2.1".to_owned()),
+            Some("new goal".to_owned()),
+            Some(ProjectPolicy {
+                autonomy: Some(AutonomyLevel::L1),
+                risk_ceiling: Some(RiskLevel::R0),
+                memory_scope: Some("  project  ".to_owned()),
+            }),
+            Some(vec!["carol".to_owned(), "carol".to_owned()]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.name, "Release 2.1");
+    assert_eq!(updated.goal.as_deref(), Some("new goal"));
+    assert_eq!(updated.policy.autonomy, Some(AutonomyLevel::L1));
+    assert_eq!(updated.policy.memory_scope.as_deref(), Some("project"));
+    assert_eq!(updated.members, vec!["carol".to_owned()]);
+
+    // An empty goal clears it; omitted fields keep their values.
+    let cleared = store
+        .update_project(first.id, None, Some(String::new()), None, None)
+        .await
+        .unwrap();
+    assert!(cleared.goal.is_none());
+    assert_eq!(cleared.name, "Release 2.1");
+
+    let archived = store
+        .set_project_status(first.id, ProjectStatus::Archived)
+        .await
+        .unwrap();
+    assert_eq!(archived.status, ProjectStatus::Archived);
+    assert!(matches!(
+        store
+            .set_project_status(first.id, ProjectStatus::Archived)
+            .await
+            .unwrap_err(),
+        StoreError::InvalidTransition { .. }
+    ));
+    let active = store
+        .list_projects(workspace.id, Some(ProjectStatus::Active), 10)
+        .await
+        .unwrap();
+    assert!(active.is_empty());
+    let archived_list = store
+        .list_projects(workspace.id, Some(ProjectStatus::Archived), 10)
+        .await
+        .unwrap();
+    assert_eq!(archived_list.len(), 1);
+    assert_eq!(archived_list[0].id, first.id);
+
+    let restored = store
+        .set_project_status(first.id, ProjectStatus::Active)
+        .await
+        .unwrap();
+    assert_eq!(restored.status, ProjectStatus::Active);
+    assert!(matches!(
+        store
+            .set_project_status(first.id, ProjectStatus::Active)
+            .await
+            .unwrap_err(),
+        StoreError::InvalidTransition { .. }
+    ));
+
+    let deleted = store.delete_project(first.id).await.unwrap();
+    assert_eq!(deleted.id, first.id);
+    assert!(store.get_project(first.id).await.unwrap().is_none());
+    assert!(matches!(
+        store.delete_project(first.id).await.unwrap_err(),
+        StoreError::NotFound { .. }
+    ));
+
+    let kinds = store
+        .events_since(workspace.id, 0, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|event| event.kind)
+        .collect::<Vec<_>>();
+    for expected in [
+        EventKind::ProjectCreated,
+        EventKind::ProjectUpdated,
+        EventKind::ProjectArchived,
+        EventKind::ProjectRestored,
+        EventKind::ProjectDeleted,
+    ] {
+        assert!(kinds.contains(&expected), "missing {expected:?}: {kinds:?}");
+    }
+}
+
+#[tokio::test]
+async fn project_items_are_unique_and_queryable() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, _thread) = seed(&store).await;
+    let first = store
+        .create_project(project(workspace.id, "First"))
+        .await
+        .unwrap();
+    let second = store
+        .create_project(project(workspace.id, "Second"))
+        .await
+        .unwrap();
+    let task_id = sbot_domain::TaskId::new();
+
+    let item_id = task_id.to_string();
+    let mut item = ProjectItem::new(
+        first.id,
+        workspace.id,
+        ProjectItemKind::Task,
+        item_id.clone(),
+    );
+    item.created_at = now_ms();
+    let stored = store.add_project_item(item.clone()).await.unwrap();
+    assert_eq!(stored, item);
+    assert!(matches!(
+        store.add_project_item(item.clone()).await.unwrap_err(),
+        StoreError::Conflict(_)
+    ));
+    let other_item = store
+        .add_project_item(ProjectItem::new(
+            second.id,
+            workspace.id,
+            ProjectItemKind::Task,
+            item_id.clone(),
+        ))
+        .await
+        .unwrap();
+    let decision = store
+        .add_project_item(ProjectItem::new(
+            first.id,
+            workspace.id,
+            ProjectItemKind::Decision,
+            "decision-1",
+        ))
+        .await
+        .unwrap();
+
+    let all = store.list_project_items(first.id, None).await.unwrap();
+    assert_eq!(all.len(), 2);
+    let tasks = store
+        .list_project_items(first.id, Some(ProjectItemKind::Task))
+        .await
+        .unwrap();
+    assert_eq!(tasks, vec![item.clone()]);
+
+    let projects = store
+        .projects_for_item(workspace.id, ProjectItemKind::Task, &item_id)
+        .await
+        .unwrap();
+    let ids = projects
+        .iter()
+        .map(|project| project.id)
+        .collect::<Vec<_>>();
+    assert!(ids.contains(&first.id) && ids.contains(&second.id));
+    assert!(
+        store
+            .projects_for_item(workspace.id, ProjectItemKind::Artifact, &item_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // A project/workspace mismatch is rejected before writing.
+    let foreign_workspace = store
+        .create_workspace(crate::tests::workspace())
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .add_project_item(ProjectItem::new(
+                first.id,
+                foreign_workspace.id,
+                ProjectItemKind::Thread,
+                "thread-1",
+            ))
+            .await
+            .unwrap_err(),
+        StoreError::Validation(_)
+    ));
+
+    let removed = store
+        .remove_project_item(first.id, ProjectItemKind::Task, &item_id)
+        .await
+        .unwrap();
+    assert_eq!(removed.id, item.id);
+    assert!(matches!(
+        store
+            .remove_project_item(first.id, ProjectItemKind::Task, &item_id)
+            .await
+            .unwrap_err(),
+        StoreError::NotFound { .. }
+    ));
+    assert_eq!(
+        store.list_project_items(first.id, None).await.unwrap(),
+        vec![decision]
+    );
+    let _ = other_item;
+}
+
+#[tokio::test]
+async fn task_project_id_persists_lists_isolates_and_cascades() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, _thread) = seed(&store).await;
+    let first = store
+        .create_project(project(workspace.id, "First"))
+        .await
+        .unwrap();
+    let second = store
+        .create_project(project(workspace.id, "Second"))
+        .await
+        .unwrap();
+
+    let mut first_task = task(workspace.id, None);
+    first_task.project_id = Some(first.id);
+    let first_task_id = first_task.id;
+    store
+        .create_task_with_run(first_task, run(first_task_id))
+        .await
+        .unwrap();
+    let mut second_task = task(workspace.id, None);
+    second_task.project_id = Some(second.id);
+    let second_task_id = second_task.id;
+    store
+        .create_task_with_run(second_task, run(second_task_id))
+        .await
+        .unwrap();
+    let loose = task(workspace.id, None);
+    let loose_id = loose.id;
+    store
+        .create_task_with_run(loose, run(loose_id))
+        .await
+        .unwrap();
+
+    let stored = store.get_task(first_task_id).await.unwrap().unwrap();
+    assert_eq!(stored.project_id, Some(first.id));
+    assert!(
+        store
+            .get_task(loose_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .project_id
+            .is_none()
+    );
+
+    let first_tasks = store.list_tasks_by_project(first.id, 10).await.unwrap();
+    assert_eq!(first_tasks.len(), 1);
+    assert_eq!(first_tasks[0].id, first_task_id);
+    let second_tasks = store.list_tasks_by_project(second.id, 10).await.unwrap();
+    assert_eq!(second_tasks.len(), 1);
+    assert_eq!(second_tasks[0].id, second_task_id);
+
+    // Task creation attributes a task item automatically.
+    let items = store
+        .list_project_items(first.id, Some(ProjectItemKind::Task))
+        .await
+        .unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|item| item.item_id == first_task_id.to_string())
+    );
+
+    // A task cannot be attributed to a project in another workspace.
+    let other = store
+        .create_workspace(crate::tests::workspace())
+        .await
+        .unwrap();
+    let mut cross = task(other.id, None);
+    cross.project_id = Some(first.id);
+    let cross_id = cross.id;
+    assert!(matches!(
+        store
+            .create_task_with_run(cross, run(cross_id))
+            .await
+            .unwrap_err(),
+        StoreError::Validation(_)
+    ));
+
+    // Deleting the project cascades items and detaches tasks without deleting them.
+    store.delete_project(first.id).await.unwrap();
+    assert!(
+        store
+            .list_project_items(first.id, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .list_tasks_by_project(first.id, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let detached = store.get_task(first_task_id).await.unwrap().unwrap();
+    assert!(detached.project_id.is_none());
+    assert_eq!(
+        store
+            .list_tasks_by_project(second.id, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
     );
 }

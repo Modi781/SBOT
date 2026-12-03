@@ -420,6 +420,78 @@ impl SbotClient {
         self.call(methods::WATCHES_HITS, &params).await
     }
 
+    /// `projects.create`. The server fills the creator and timestamps.
+    pub async fn create_project(
+        &self,
+        params: ProjectCreateParams,
+    ) -> Result<ProjectResult, ClientError> {
+        self.call(methods::PROJECTS_CREATE, &params).await
+    }
+
+    /// `projects.list`. Newest update first; `status` filters active/archived.
+    pub async fn list_projects(
+        &self,
+        params: ProjectListParams,
+    ) -> Result<ProjectListResult, ClientError> {
+        self.call(methods::PROJECTS_LIST, &params).await
+    }
+
+    /// `projects.get`. Returns the aggregate and its attribution rows.
+    pub async fn get_project(
+        &self,
+        params: ProjectIdParams,
+    ) -> Result<ProjectGetResult, ClientError> {
+        self.call(methods::PROJECTS_GET, &params).await
+    }
+
+    /// `projects.update`. Replaces only the supplied fields.
+    pub async fn update_project(
+        &self,
+        params: ProjectUpdateParams,
+    ) -> Result<ProjectResult, ClientError> {
+        self.call(methods::PROJECTS_UPDATE, &params).await
+    }
+
+    /// `projects.archive`. Rejects new tasks while archived.
+    pub async fn archive_project(
+        &self,
+        params: ProjectIdParams,
+    ) -> Result<ProjectResult, ClientError> {
+        self.call(methods::PROJECTS_ARCHIVE, &params).await
+    }
+
+    /// `projects.restore`. Reopens an archived project.
+    pub async fn restore_project(
+        &self,
+        params: ProjectIdParams,
+    ) -> Result<ProjectResult, ClientError> {
+        self.call(methods::PROJECTS_RESTORE, &params).await
+    }
+
+    /// `projects.delete` (local-only). Tasks keep their history; item rows cascade.
+    pub async fn delete_project(
+        &self,
+        params: ProjectIdParams,
+    ) -> Result<ProjectResult, ClientError> {
+        self.call(methods::PROJECTS_DELETE, &params).await
+    }
+
+    /// `projects.tasks`. Tasks attributed to one project, newest first.
+    pub async fn list_project_tasks(
+        &self,
+        params: ProjectTasksParams,
+    ) -> Result<ProjectTasksResult, ClientError> {
+        self.call(methods::PROJECTS_TASKS, &params).await
+    }
+
+    /// `projects.items`. Attribution rows, optionally filtered by kind.
+    pub async fn list_project_items(
+        &self,
+        params: ProjectItemsParams,
+    ) -> Result<ProjectItemsResult, ClientError> {
+        self.call(methods::PROJECTS_ITEMS, &params).await
+    }
+
     /// `device.register`.
     pub async fn register_device(
         &self,

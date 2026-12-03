@@ -95,6 +95,25 @@ pub const WATCHES_TEST: &str = "watches.test";
 /// List recorded watch evaluations, newest first.
 pub const WATCHES_HITS: &str = "watches.hits";
 
+/// Create a project aggregate (controller only).
+pub const PROJECTS_CREATE: &str = "projects.create";
+/// List projects in a workspace, optionally filtered by status.
+pub const PROJECTS_LIST: &str = "projects.list";
+/// Read one project plus its attribution rows.
+pub const PROJECTS_GET: &str = "projects.get";
+/// Replace selected project fields (controller only).
+pub const PROJECTS_UPDATE: &str = "projects.update";
+/// Archive an active project; new tasks are then rejected (controller only).
+pub const PROJECTS_ARCHIVE: &str = "projects.archive";
+/// Restore an archived project (controller only).
+pub const PROJECTS_RESTORE: &str = "projects.restore";
+/// Local-only: permanently delete a project; tasks keep history, items cascade.
+pub const PROJECTS_DELETE: &str = "projects.delete";
+/// List tasks attributed to a project.
+pub const PROJECTS_TASKS: &str = "projects.tasks";
+/// List a project's attribution rows, optionally filtered by kind.
+pub const PROJECTS_ITEMS: &str = "projects.items";
+
 pub const MEMORY_LIST: &str = "memory.list";
 pub const MEMORY_SEARCH: &str = "memory.search";
 /// Search task history or return a one-hop episode chain.

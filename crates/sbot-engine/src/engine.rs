@@ -23,10 +23,10 @@ use sbot_domain::{
     Approval, ApprovalDecision, ApprovalId, ApprovalState, Artifact, ArtifactId, AutonomyLevel,
     Channel, ChannelId, ChannelKind, ContextPackState, DeviceId, DeviceStatus, EventEnvelope,
     EventKind, Mandate, MemoryState, Notification, NotificationCategory, NotificationId,
-    NotificationState, Receipt, ReceiptAction, ReceiptId, RiskLevel, Run, RunId, RunState, Task,
-    TaskId, TaskReport, TaskState, Thread, ThreadId, Trigger, TriggerContent, TriggerDisposition,
-    TriggerId, UndoState, Watch, WatchAction, WatchHit, WatchHitId, WatchOutcome, WorkspaceId, now,
-    validate_text,
+    NotificationState, ProjectStatus, Receipt, ReceiptAction, ReceiptId, RiskLevel, Run, RunId,
+    RunState, Task, TaskId, TaskReport, TaskState, Thread, ThreadId, Trigger, TriggerContent,
+    TriggerDisposition, TriggerId, UndoState, Watch, WatchAction, WatchHit, WatchHitId,
+    WatchOutcome, WorkspaceId, now, validate_text,
 };
 use sbot_memory::MemoryPort;
 use sbot_model::{
@@ -1404,6 +1404,7 @@ impl Engine {
                             idempotency_key: Some(format!("watch:{}", hit_id)),
                             thread_id: Some(trigger.thread_id),
                             context_pack_id: None,
+                            project_id: None,
                             model: None,
                             device: None,
                             required_capabilities: Vec::new(),
@@ -1675,6 +1676,31 @@ impl Engine {
         let run_model = self.resolve_run_model(request.model.as_deref())?;
         let workspace_id = self.resolve_workspace(request.workspace_id).await?;
         tracing::Span::current().record("workspace_id", tracing::field::display(workspace_id));
+        // A project must exist in the same workspace and stay active; archived
+        // projects are read-only and reject new work.
+        let project = match request.project_id {
+            Some(project_id) => {
+                let project = self
+                    .deps
+                    .store
+                    .get_project(project_id)
+                    .await
+                    .map_err(map_store_error)?
+                    .ok_or_else(|| EngineError::NotFound(format!("project {project_id}")))?;
+                if project.workspace_id != workspace_id {
+                    return Err(EngineError::Validation(format!(
+                        "project {project_id} belongs to another workspace"
+                    )));
+                }
+                if project.status != ProjectStatus::Active {
+                    return Err(EngineError::Validation(format!(
+                        "project {project_id} is archived"
+                    )));
+                }
+                Some(project)
+            }
+            None => None,
+        };
         let context_pack_id = request.context_pack_id;
         if let Some(pack_id) = context_pack_id {
             let pack = self
@@ -1781,8 +1807,21 @@ impl Engine {
             }
         }
 
-        let autonomy = request.autonomy.unwrap_or(self.config.autonomy);
-        let risk_ceiling = request.risk_ceiling.unwrap_or(self.config.risk_ceiling);
+        // Project policy fills only values the request omitted. An explicit
+        // task autonomy or risk ceiling always wins.
+        let autonomy = request
+            .autonomy
+            .or_else(|| project.as_ref().and_then(|project| project.policy.autonomy))
+            .unwrap_or(self.config.autonomy);
+        let risk_ceiling = request
+            .risk_ceiling
+            .or_else(|| {
+                project
+                    .as_ref()
+                    .and_then(|project| project.policy.risk_ceiling)
+            })
+            .unwrap_or(self.config.risk_ceiling);
+        let project_id = project.as_ref().map(|project| project.id);
         let created_at = now();
         let task = Task {
             id: TaskId::new(),
@@ -1801,6 +1840,7 @@ impl Engine {
             },
             policy_version: self.deps.policy.version(),
             device_id,
+            project_id,
             memory_mode: request.memory_mode.unwrap_or_default(),
             created_at,
             ended_at: None,
@@ -1903,6 +1943,7 @@ impl Engine {
                 "title": task.title,
                 "device_id": device_id,
                 "device_online": device_online,
+                "project_id": project_id,
             }),
         )
         .await;
@@ -4596,6 +4637,23 @@ impl EngineApi for Engine {
             )));
         }
 
+        // A retry is new work, so an archived project rejects it just like
+        // create_task. A deleted project has already nulled the original row.
+        if let Some(project_id) = original.project_id {
+            let project = self
+                .deps
+                .store
+                .get_project(project_id)
+                .await
+                .map_err(map_store_error)?
+                .ok_or_else(|| EngineError::NotFound(format!("project {project_id}")))?;
+            if project.status != ProjectStatus::Active {
+                return Err(EngineError::Validation(format!(
+                    "project {project_id} is archived"
+                )));
+            }
+        }
+
         let created_at = now();
         let new_task_id = TaskId::new();
         let new_run_id = RunId::new();
@@ -4621,6 +4679,7 @@ impl EngineApi for Engine {
             title,
             state: TaskState::Proposed,
             device_id: original.device_id,
+            project_id: original.project_id,
             memory_mode: original.memory_mode,
             mandate: Mandate {
                 goal: original.mandate.goal.clone(),
@@ -4688,6 +4747,7 @@ impl EngineApi for Engine {
                 "task_id": task.id,
                 "run_id": run.id,
                 "title": task.title,
+                "project_id": task.project_id,
             }),
         )
         .await;
@@ -4978,6 +5038,7 @@ impl EngineApi for Engine {
                 idempotency_key: Some(format!("trigger:{}", trigger.id)),
                 thread_id: Some(thread.id),
                 context_pack_id: None,
+                project_id: None,
                 model: None,
                 device: None,
                 required_capabilities: Vec::new(),
@@ -5734,6 +5795,7 @@ mod recovery_tests {
             mandate: Mandate::for_task("finish the interrupted work", "test"),
             policy_version: 1,
             device_id: None,
+            project_id: None,
             memory_mode: Default::default(),
             created_at,
             ended_at: None,

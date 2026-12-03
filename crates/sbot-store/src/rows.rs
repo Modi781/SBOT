@@ -3,8 +3,8 @@
 use rusqlite::Row;
 use sbot_domain::{
     Approval, ApprovalDelegation, Artifact, Channel, ContextPack, Device, EventEnvelope, EventKind,
-    Memory, Notification, OutboxEntry, Receipt, Run, Task, Thread, Trigger, Workspace,
-    WorkspaceMember,
+    Memory, Notification, OutboxEntry, Project, ProjectItem, Receipt, Run, Task, Thread, Trigger,
+    Workspace, WorkspaceMember,
 };
 
 use crate::codec;
@@ -82,6 +82,7 @@ pub(crate) fn task(row: &Row<'_>) -> Result<Task, StoreError> {
     let mandate_json: String = row.get("mandate_json")?;
     let policy_version: i64 = row.get("policy_version")?;
     let device_id: Option<String> = row.get("device_id")?;
+    let project_id: Option<String> = row.get("project_id")?;
     let memory_mode: String = row.get("memory_mode")?;
     Ok(Task {
         id: codec::parse_id(&id, "task")?,
@@ -92,9 +93,44 @@ pub(crate) fn task(row: &Row<'_>) -> Result<Task, StoreError> {
         mandate: codec::from_json(&mandate_json, "task.mandate")?,
         policy_version: codec::to_u64(policy_version, "task.policy_version")?,
         device_id: codec::parse_opt_id(device_id, "device")?,
+        project_id: codec::parse_opt_id(project_id, "project")?,
         memory_mode: codec::decode_wire(&memory_mode, "task.memory_mode")?,
         created_at: codec::time(row.get("created_at")?),
         ended_at: codec::opt_time(row.get("ended_at")?),
+    })
+}
+
+pub(crate) fn project(row: &Row<'_>) -> Result<Project, StoreError> {
+    let id: String = row.get("id")?;
+    let workspace_id: String = row.get("workspace_id")?;
+    let status: String = row.get("status")?;
+    let policy_json: String = row.get("policy_json")?;
+    let members_json: String = row.get("members_json")?;
+    Ok(Project {
+        id: codec::parse_id(&id, "project")?,
+        workspace_id: codec::parse_id(&workspace_id, "workspace")?,
+        name: row.get("name")?,
+        goal: row.get("goal")?,
+        status: codec::decode_wire(&status, "project.status")?,
+        policy: codec::from_json(&policy_json, "project.policy")?,
+        members: codec::from_json(&members_json, "project.members")?,
+        created_by: row.get("created_by")?,
+        created_at: codec::time(row.get("created_at")?),
+        updated_at: codec::time(row.get("updated_at")?),
+    })
+}
+
+pub(crate) fn project_item(row: &Row<'_>) -> Result<ProjectItem, StoreError> {
+    let project_id: String = row.get("project_id")?;
+    let workspace_id: String = row.get("workspace_id")?;
+    let kind: String = row.get("kind")?;
+    Ok(ProjectItem {
+        id: row.get("id")?,
+        project_id: codec::parse_id(&project_id, "project")?,
+        workspace_id: codec::parse_id(&workspace_id, "workspace")?,
+        kind: codec::decode_wire(&kind, "project_item.kind")?,
+        item_id: row.get("item_id")?,
+        created_at: codec::time(row.get("created_at")?),
     })
 }
 

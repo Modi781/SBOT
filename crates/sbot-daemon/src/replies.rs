@@ -563,6 +563,7 @@ mod tests {
             mandate: Mandate::for_task("summarize the budget", "user"),
             policy_version: 1,
             device_id: None,
+            project_id: None,
             memory_mode: Default::default(),
             created_at: now,
             ended_at: None,

@@ -1069,6 +1069,91 @@ export function subscriptionStateLabel(value) {
   return SUBSCRIPTION_STATE_LABELS[key] || (key || "Unknown");
 }
 
+export const PROJECT_STATUSES = Object.freeze(["active", "archived"]);
+export const PROJECT_AUTONOMY_LEVELS = Object.freeze(["L0", "L1", "L2", "L3", "L4"]);
+export const PROJECT_RISK_LEVELS = Object.freeze(["R0", "R1", "R2", "R3"]);
+export const PROJECT_NAME_MAX = 200;
+export const PROJECT_GOAL_MAX = 8000;
+export const PROJECT_MEMBERS_MAX = 100;
+
+const PROJECT_STATUS_LABELS = Object.freeze({
+  active: "Active",
+  archived: "Archived",
+});
+
+export function projectStatusLabel(value) {
+  const key = String(value ?? "").trim().toLowerCase();
+  return PROJECT_STATUS_LABELS[key] || (key || "Unknown");
+}
+
+/**
+ * Human summary of the defaults a project policy applies to tasks that omit
+ * autonomy or risk. Empty policy reads as "No defaults".
+ */
+export function projectPolicySummary(policy) {
+  const input = policy && typeof policy === "object" ? policy : {};
+  const parts = [];
+  const autonomy = String(input.autonomy ?? "").trim();
+  if (autonomy) parts.push(`autonomy ${autonomy}`);
+  const risk = String(input.risk_ceiling ?? "").trim();
+  if (risk) parts.push(`risk ${risk}`);
+  const memory = String(input.memory_scope ?? "").trim();
+  if (memory) parts.push(`memory ${memory}`);
+  return parts.length ? parts.join(" · ") : "No defaults";
+}
+
+/** Keep only well-formed projects matching `status` (`all` keeps everything). */
+export function filterProjects(items, status = "all") {
+  const list = Array.isArray(items) ? items : [];
+  const wanted = String(status ?? "all").trim().toLowerCase();
+  return list.filter((item) => {
+    if (!item || typeof item !== "object") return false;
+    if (typeof item.id !== "string" || !item.id.trim()) return false;
+    if (wanted === "all") return true;
+    return String(item.status ?? "").trim().toLowerCase() === wanted;
+  });
+}
+
+/** Validate the project create form before sending it. */
+export function validateProjectDraft(draft = {}) {
+  const input = draft && typeof draft === "object" ? draft : {};
+  const name = String(input.name ?? "").trim();
+  if (!name) return "Project name is required.";
+  if (name.length > PROJECT_NAME_MAX) {
+    return `Project name must be ${PROJECT_NAME_MAX} characters or fewer.`;
+  }
+  const goal = String(input.goal ?? "").trim();
+  if (goal.length > PROJECT_GOAL_MAX) {
+    return `Goal must be ${PROJECT_GOAL_MAX} characters or fewer.`;
+  }
+  const autonomy = String(input.autonomy ?? "").trim();
+  if (autonomy && !PROJECT_AUTONOMY_LEVELS.includes(autonomy)) {
+    return "Autonomy must be L0-L4.";
+  }
+  const risk = String(input.risk_ceiling ?? "").trim();
+  if (risk && !PROJECT_RISK_LEVELS.includes(risk)) {
+    return "Risk ceiling must be R0-R3.";
+  }
+  const memory = String(input.memory_scope ?? "").trim();
+  if (memory.length > 64) return "Memory scope must be 64 characters or fewer.";
+  const members = Array.isArray(input.members) ? input.members : [];
+  if (members.length > PROJECT_MEMBERS_MAX) {
+    return `A project can have at most ${PROJECT_MEMBERS_MAX} members.`;
+  }
+  return null;
+}
+
+/** Parse a comma/newline separated member list into unique user ids. */
+export function parseProjectMembers(value) {
+  const text = Array.isArray(value) ? value.join(",") : String(value ?? "");
+  const out = [];
+  for (const part of text.split(/[,;\n]+/)) {
+    const member = part.trim();
+    if (member && !out.includes(member)) out.push(member);
+  }
+  return out;
+}
+
 /**
  * Keep only well-formed subscription views matching `state` (`all` keeps
  * everything). Rows without an id are ignored so corrupted responses cannot

@@ -18,8 +18,9 @@ use sbot_domain::{
     Approval, ApprovalDecision, ApprovalState, Artifact, ArtifactId, AutonomyLevel, ContextPack,
     ContextPackId, ContextPackState, ContextSource, ContextSourceKind, Device, DeviceId,
     DeviceStatus, EventKind, Mandate, Memory, MemoryId, MemoryKind, MemoryScope, MemorySource,
-    MemoryState, MemoryTier, Notification, NotificationCategory, Receipt, ReceiptAction, RiskLevel,
-    Run, RunId, RunState, Sensitivity, Task, TaskId, TaskState, UndoState, Workspace, WorkspaceId,
+    MemoryState, MemoryTier, Notification, NotificationCategory, Project, ProjectId,
+    ProjectItemKind, ProjectPolicy, ProjectStatus, Receipt, ReceiptAction, RiskLevel, Run, RunId,
+    RunState, Sensitivity, Task, TaskId, TaskState, UndoState, Workspace, WorkspaceId,
 };
 use sbot_engine::{CreateTaskRequest, Engine, EngineApi, EngineConfig, EngineDeps};
 use sbot_memory::{MemoryPort, MemoryService, MemorySettings, StoreMemoryRepository};
@@ -144,6 +145,7 @@ fn request(title: &str, input: &str) -> CreateTaskRequest {
         model: None,
         device: None,
         required_capabilities: Vec::new(),
+        project_id: None,
         memory_mode: None,
     }
 }
@@ -535,6 +537,181 @@ async fn retry_inherits_the_previous_run_model() {
         "a retry must inherit the previous run's model"
     );
     let _ = harness.engine.stop_task(retried.task.id).await;
+}
+
+fn project_fixture(workspace: WorkspaceId, name: &str) -> Project {
+    let now = Utc::now();
+    Project {
+        id: ProjectId::new(),
+        workspace_id: workspace,
+        name: name.to_owned(),
+        goal: Some("project goal".to_owned()),
+        status: ProjectStatus::Active,
+        policy: ProjectPolicy {
+            autonomy: Some(AutonomyLevel::L3),
+            risk_ceiling: Some(RiskLevel::R1),
+            memory_scope: Some("project".to_owned()),
+        },
+        members: vec!["alice".to_owned()],
+        created_by: "alice".to_owned(),
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_task_inherits_project_policy_and_attributes_the_task() {
+    let provider = Arc::new(MockProvider::scripted(vec![
+        vec![
+            CompletionEvent::TextDelta("done".to_owned()),
+            CompletionEvent::Done,
+        ],
+        vec![
+            CompletionEvent::TextDelta("done".to_owned()),
+            CompletionEvent::Done,
+        ],
+    ]));
+    let harness = build_harness(provider, "mock").await;
+    let project = harness
+        .store
+        .create_project(project_fixture(harness.workspace, "Inherited"))
+        .await
+        .expect("project");
+
+    let mut create = request("Project task", "Do project work");
+    create.project_id = Some(project.id);
+    let created = harness.engine.create_task(create).await.expect("create");
+    assert_eq!(created.task.project_id, Some(project.id));
+    assert_eq!(
+        created.task.mandate.autonomy,
+        AutonomyLevel::L3,
+        "an omitted autonomy inherits the project policy"
+    );
+    assert_eq!(
+        created.task.mandate.risk_ceiling,
+        RiskLevel::R1,
+        "an omitted risk ceiling inherits the project policy"
+    );
+
+    // Explicit request values always win over the project policy.
+    let mut explicit = request("Explicit task", "Do explicit work");
+    explicit.project_id = Some(project.id);
+    explicit.autonomy = Some(AutonomyLevel::L0);
+    explicit.risk_ceiling = Some(RiskLevel::R3);
+    let explicit = harness.engine.create_task(explicit).await.expect("create");
+    assert_eq!(explicit.task.mandate.autonomy, AutonomyLevel::L0);
+    assert_eq!(explicit.task.mandate.risk_ceiling, RiskLevel::R3);
+
+    let tasks = harness
+        .store
+        .list_tasks_by_project(project.id, 10)
+        .await
+        .expect("project tasks");
+    let ids = tasks.iter().map(|task| task.id).collect::<Vec<_>>();
+    assert!(ids.contains(&created.task.id));
+    assert!(ids.contains(&explicit.task.id));
+    let items = harness
+        .store
+        .list_project_items(project.id, Some(ProjectItemKind::Task))
+        .await
+        .expect("project items");
+    assert!(
+        items
+            .iter()
+            .any(|item| item.item_id == created.task.id.to_string())
+    );
+
+    let _ = harness.engine.stop_task(created.task.id).await;
+    let _ = harness.engine.stop_task(explicit.task.id).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archived_project_rejects_new_tasks_and_retry_inherits_project() {
+    let provider: Arc<dyn ModelProvider> = Arc::new(SlowProvider {
+        delay: Duration::from_secs(5),
+    });
+    let harness = build_harness(provider, "slow").await;
+    let project = harness
+        .store
+        .create_project(project_fixture(harness.workspace, "Lifecycle"))
+        .await
+        .expect("project");
+
+    let mut create = request("Project lifecycle", "Do lifecycle work");
+    create.project_id = Some(project.id);
+    let created = harness.engine.create_task(create).await.expect("create");
+    harness
+        .engine
+        .stop_task(created.task.id)
+        .await
+        .expect("stop");
+
+    let retried = harness
+        .engine
+        .retry_task(created.task.id)
+        .await
+        .expect("retry");
+    assert_eq!(
+        retried.task.project_id,
+        Some(project.id),
+        "a retry inherits the original project"
+    );
+    let _ = harness.engine.stop_task(retried.task.id).await;
+
+    harness
+        .store
+        .set_project_status(project.id, ProjectStatus::Archived)
+        .await
+        .expect("archive");
+    let mut blocked = request("Archived", "Should fail");
+    blocked.project_id = Some(project.id);
+    let error = harness.engine.create_task(blocked).await.unwrap_err();
+    assert!(
+        matches!(error, sbot_engine::EngineError::Validation(_)),
+        "archived projects reject new tasks: {error:?}"
+    );
+
+    let archived_task = Task {
+        id: TaskId::new(),
+        workspace_id: harness.workspace,
+        thread_id: None,
+        title: "Archived project task".to_owned(),
+        state: TaskState::Failed,
+        mandate: Mandate::for_task("archived", "user"),
+        policy_version: 1,
+        device_id: None,
+        project_id: Some(project.id),
+        memory_mode: Default::default(),
+        created_at: Utc::now(),
+        ended_at: Some(Utc::now()),
+    };
+    let archived_task_id = archived_task.id;
+    harness
+        .store
+        .create_task_with_run(
+            archived_task,
+            Run {
+                id: RunId::new(),
+                task_id: archived_task_id,
+                state: RunState::Failed,
+                model: None,
+                started_at: Utc::now(),
+                ended_at: Some(Utc::now()),
+                report: None,
+            },
+        )
+        .await
+        .expect("seed archived project task");
+    // The store allows seeding for history; the engine rejects the retry.
+    let error = harness
+        .engine
+        .retry_task(archived_task_id)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, sbot_engine::EngineError::Validation(_)),
+        "retrying into an archived project is rejected: {error:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1181,6 +1358,7 @@ async fn stop_all_stops_running_tasks_skips_terminal_and_is_idempotent() {
         mandate: Mandate::for_task("already done", "tester"),
         policy_version: 1,
         device_id: None,
+        project_id: None,
         memory_mode: Default::default(),
         created_at: ended_at,
         ended_at: Some(ended_at),

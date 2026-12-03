@@ -2,17 +2,18 @@
 
 use rusqlite::{Connection, params};
 use sbot_domain::{
-    Approval, ApprovalDecision, ApprovalId, ApprovalState, Artifact, EventKind, Run, RunId,
-    RunState, Task, TaskId, TaskReport, TaskState, WorkspaceId,
+    Approval, ApprovalDecision, ApprovalId, ApprovalState, Artifact, EventKind, ProjectItem,
+    ProjectItemKind, Run, RunId, RunState, Task, TaskId, TaskReport, TaskState, WorkspaceId,
 };
 use serde_json::json;
 
 use crate::codec;
+use crate::projects::{fetch_project, insert_project_item_tx};
 use crate::rows;
 use crate::{Store, StoreError, append_event_tx};
 
 const TASK_COLUMNS: &str = "id, workspace_id, thread_id, title, state, mandate_json, \
-                            policy_version, device_id, memory_mode, created_at, ended_at";
+                            policy_version, device_id, project_id, memory_mode, created_at, ended_at";
 const RUN_COLUMNS: &str = "id, task_id, state, model, started_at, ended_at, report_json";
 const APPROVAL_COLUMNS: &str = "id, workspace_id, task_id, run_id, action_json, risk,
      policy_rule_id, state, requested_at, expires_at, decided_at, decided_by, delegation_id,
@@ -83,12 +84,20 @@ impl Store {
             ..run
         };
         self.with_write(|conn| {
+            if let Some(project_id) = task.project_id {
+                let project = fetch_project(conn, project_id)?;
+                if project.workspace_id != task.workspace_id {
+                    return Err(StoreError::Validation(format!(
+                        "project {project_id} belongs to another workspace"
+                    )));
+                }
+            }
             let mandate_json = codec::to_json(&task.mandate, "task.mandate")?;
             conn.execute(
                 "INSERT INTO tasks
                      (id, workspace_id, thread_id, title, state, mandate_json,
-                      policy_version, device_id, memory_mode, created_at, ended_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                      policy_version, device_id, project_id, memory_mode, created_at, ended_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     task.id.as_str(),
                     task.workspace_id.as_str(),
@@ -98,6 +107,7 @@ impl Store {
                     mandate_json,
                     codec::to_i64(task.policy_version, "task.policy_version")?,
                     task.device_id.map(|id| id.as_str()),
+                    task.project_id.map(|id| id.as_str()),
                     codec::wire(&task.memory_mode)?,
                     codec::millis(task.created_at),
                     codec::opt_millis(task.ended_at),
@@ -145,6 +155,17 @@ impl Store {
                 task.id.as_str(),
                 codec::to_value(&task, "task")?,
             )?;
+            // Task attribution is part of the same transaction so a task with
+            // `project_id` always has its project item row.
+            if let Some(project_id) = task.project_id {
+                let item = ProjectItem::new(
+                    project_id,
+                    task.workspace_id,
+                    ProjectItemKind::Task,
+                    task.id.as_str(),
+                );
+                insert_project_item_tx(conn, &item)?;
+            }
             append_event_tx(
                 conn,
                 task.workspace_id,

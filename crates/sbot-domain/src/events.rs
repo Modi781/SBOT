@@ -125,6 +125,13 @@ event_kinds! {
     WatchUpdated => "watch_updated",
     WatchDeleted => "watch_deleted",
     WatchHit => "watch_hit",
+    ProjectCreated => "project_created",
+    ProjectUpdated => "project_updated",
+    ProjectArchived => "project_archived",
+    ProjectRestored => "project_restored",
+    ProjectDeleted => "project_deleted",
+    ProjectItemAdded => "project_item_added",
+    ProjectItemRemoved => "project_item_removed",
     WatchdogAlert => "watchdog_alert",
     AuditRecorded => "audit_recorded",
 }

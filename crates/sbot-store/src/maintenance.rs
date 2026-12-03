@@ -51,7 +51,7 @@ pub struct ProjectionRebuildReport {
 }
 
 const TASK_COLUMNS: &str = "id, workspace_id, thread_id, title, state, mandate_json, \
-                            policy_version, device_id, memory_mode, created_at, ended_at";
+                            policy_version, device_id, project_id, memory_mode, created_at, ended_at";
 const RUN_COLUMNS: &str = "id, task_id, state, model, started_at, ended_at, report_json";
 
 #[derive(Debug, Deserialize)]
@@ -447,6 +447,20 @@ where
 
 fn repair_task(conn: &Connection, projected: &ProjectedTask) -> Result<bool, StoreError> {
     let expected = &projected.task;
+    // A project may have been deleted after the task_created event. The
+    // foreign key nulls `tasks.project_id`; a rebuild must not resurrect a
+    // dangling reference and fail the whole projection repair.
+    let project_id = match expected.project_id {
+        Some(id) => {
+            let exists: i64 = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
+                params![id.as_str()],
+                |row| row.get(0),
+            )?;
+            (exists != 0).then_some(id)
+        }
+        None => None,
+    };
     let current = codec::query_opt(
         conn,
         &format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?1"),
@@ -465,8 +479,8 @@ fn repair_task(conn: &Connection, projected: &ProjectedTask) -> Result<bool, Sto
             conn.execute(
                 "INSERT INTO tasks
                      (id, workspace_id, thread_id, title, state, mandate_json,
-                      policy_version, device_id, memory_mode, created_at, ended_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                      policy_version, device_id, project_id, memory_mode, created_at, ended_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     expected.id.as_str(),
                     expected.workspace_id.as_str(),
@@ -476,6 +490,7 @@ fn repair_task(conn: &Connection, projected: &ProjectedTask) -> Result<bool, Sto
                     mandate_json,
                     codec::to_i64(expected.policy_version, "task.policy_version")?,
                     expected.device_id.map(|id| id.as_str()),
+                    project_id.map(|id| id.as_str()),
                     codec::wire(&expected.memory_mode)?,
                     codec::millis(expected.created_at),
                     codec::opt_millis(ended_at),
@@ -495,6 +510,7 @@ fn repair_task(conn: &Connection, projected: &ProjectedTask) -> Result<bool, Sto
                 && current.mandate == expected.mandate
                 && current.policy_version == expected.policy_version
                 && current.device_id == expected.device_id
+                && current.project_id == project_id
                 && current.memory_mode == expected.memory_mode
                 && current.created_at == expected.created_at
                 && current.workspace_id == expected.workspace_id
@@ -512,7 +528,7 @@ fn repair_task(conn: &Connection, projected: &ProjectedTask) -> Result<bool, Sto
                 "UPDATE tasks
                  SET workspace_id = ?2, thread_id = ?3, title = ?4, state = ?5,
                      mandate_json = ?6, policy_version = ?7, device_id = ?8,
-                     memory_mode = ?9, created_at = ?10, ended_at = ?11
+                     project_id = ?9, memory_mode = ?10, created_at = ?11, ended_at = ?12
                  WHERE id = ?1",
                 params![
                     expected.id.as_str(),
@@ -523,6 +539,7 @@ fn repair_task(conn: &Connection, projected: &ProjectedTask) -> Result<bool, Sto
                     mandate_json,
                     codec::to_i64(expected.policy_version, "task.policy_version")?,
                     expected.device_id.map(|id| id.as_str()),
+                    project_id.map(|id| id.as_str()),
                     codec::wire(&expected.memory_mode)?,
                     codec::millis(expected.created_at),
                     codec::opt_millis(ended_at),

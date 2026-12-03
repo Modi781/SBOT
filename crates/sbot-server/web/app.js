@@ -23,7 +23,9 @@ import {
   feedbackKindLabel,
   feedbackKindView,
   feedbackStateLabel,
+  filterProjects,
   filterSubscriptions,
+  parseProjectMembers,
   formatCost,
   formatDuration,
   formatJson,
@@ -50,6 +52,8 @@ import {
   parseContextSourceRows,
   parseRpcError,
   privacyStatusView,
+  projectPolicySummary,
+  projectStatusLabel,
   safeJsonParse,
   sliceTimeline,
   stopAllSummary,
@@ -58,6 +62,7 @@ import {
   suggestTaskExportPath,
   taskActions,
   truncate,
+  validateProjectDraft,
   validateSubscriptionDraft,
   watchActionLabel,
   watchConditionSummary,
@@ -83,10 +88,13 @@ const WATCH_HITS_LIMIT = 100;
 const WATCH_TERM_MAX = 32;
 const WATCH_TERM_LENGTH_MAX = 200;
 const WATCH_NAME_MAX = 200;
+const PROJECT_LIST_LIMIT = 500;
+const PROJECT_TASKS_LIMIT = 100;
 
 const NAV_ITEMS = [
   { key: "inbox", label: "Inbox", glyph: "In", href: "#/inbox" },
   { key: "tasks", label: "Tasks", glyph: "Tk", href: "#/tasks" },
+  { key: "projects", label: "Projects", glyph: "Pj", href: "#/projects" },
   { key: "approvals", label: "Approvals", glyph: "Ap", href: "#/approvals" },
   { key: "receipts", label: "Receipts", glyph: "Rc", href: "#/receipts" },
   { key: "context-packs", label: "Context", glyph: "Cp", href: "#/context-packs" },
@@ -186,6 +194,11 @@ let state = {
   subscriptionFilter: "all",
 
   watches: [],
+
+  projects: [],
+  projectsError: null,
+  projectDetail: null,
+  projectFilter: "active",
 
   diagnosticsPath: "",
   diagnosticsExport: null,
@@ -948,6 +961,7 @@ function parseRoute() {
   const [head, id] = parts;
   if (head === "inbox") return { name: "inbox", id: null, query };
   if (head === "tasks") return id ? { name: "task", id, query } : { name: "tasks", id: null, query };
+  if (head === "projects") return id ? { name: "project", id, query } : { name: "projects", id: null, query };
   if (head === "approvals") return { name: "approvals", id: null, query };
   if (head === "receipts") return id ? { name: "receipt", id, query } : { name: "receipts", id: null, query };
   if (head === "context-packs") {
@@ -967,6 +981,7 @@ function parseRoute() {
 
 function routeKey(route = state.route) {
   if (route.name === "task") return "tasks";
+  if (route.name === "project") return "projects";
   if (route.name === "receipt") return "receipts";
   if (route.name === "context-pack") return "context-packs";
   return route.name;
@@ -1586,6 +1601,12 @@ function renderCurrentScreen() {
     case "task":
       nodes = renderTaskScreen(route.id);
       break;
+    case "projects":
+      nodes = renderProjectsScreen();
+      break;
+    case "project":
+      nodes = renderProjectScreen(route.id);
+      break;
     case "approvals":
       nodes = renderApprovalsScreen();
       break;
@@ -2023,33 +2044,39 @@ function renderTaskCreatePanel() {
   const autonomy = el(
     "select",
     { class: "select", name: "autonomy" },
-    ["L0", "L1", "L2", "L3", "L4"].map((level) =>
-      el("option", {
-        value: level,
-        text:
-          level === "L0"
-            ? "L0 · observe"
-            : level === "L1"
-              ? "L1 · suggest"
-              : level === "L2"
-                ? "L2 · act with approval"
-                : level === "L3"
-                  ? "L3 · act within policy"
-                  : "L4 · autonomous",
-        selected: level === "L2",
-      }),
-    ),
+    [
+      el("option", { value: "", text: "Project / engine default" }),
+      ...["L0", "L1", "L2", "L3", "L4"].map((level) =>
+        el("option", {
+          value: level,
+          text:
+            level === "L0"
+              ? "L0 · observe"
+              : level === "L1"
+                ? "L1 · suggest"
+                : level === "L2"
+                  ? "L2 · act with approval"
+                  : level === "L3"
+                    ? "L3 · act within policy"
+                    : "L4 · autonomous",
+          selected: level === "L2",
+        }),
+      ),
+    ],
   );
   const risk = el(
     "select",
     { class: "select", name: "risk_ceiling" },
-    ["R0", "R1", "R2", "R3"].map((level) =>
-      el("option", {
-        value: level,
-        text: formatRisk(level).label,
-        selected: level === "R2",
-      }),
-    ),
+    [
+      el("option", { value: "", text: "Project / engine default" }),
+      ...["R0", "R1", "R2", "R3"].map((level) =>
+        el("option", {
+          value: level,
+          text: formatRisk(level).label,
+          selected: level === "R2",
+        }),
+      ),
+    ],
   );
   const memory = el(
     "select",
@@ -2100,6 +2127,41 @@ function renderTaskCreatePanel() {
       ? el("span", { class: "field-hint", text: `Context packs unavailable: ${state.contextPacksError}` })
       : null,
   );
+  const activeProjects = state.projects.filter((project) => project?.status === "active");
+  const projectSelect = el(
+    "select",
+    { class: "select", name: "project_id", disabled: !activeProjects.length },
+    [
+      el("option", {
+        value: "",
+        text: activeProjects.length ? "No project" : "No active projects",
+      }),
+      ...activeProjects.map((project) =>
+        el("option", { value: project.id, text: `${project.name || project.id}` }),
+      ),
+    ],
+  );
+  projectSelect.addEventListener("change", () => {
+    // An empty value lets the project policy (or the engine default) decide.
+    if (projectSelect.value) {
+      autonomy.value = "";
+      risk.value = "";
+    } else {
+      autonomy.value = "L2";
+      risk.value = "R2";
+    }
+  });
+  const projectField = el(
+    "div",
+    { class: "field" },
+    el("span", { class: "field-label", text: "Project" }),
+    projectSelect,
+    el("span", {
+      class: "field-hint",
+      text: "Optional. Project policy fills autonomy and risk when you use the default option.",
+    }),
+    el("span", { class: "field-hint" }, el("a", { href: "#/projects", text: "Manage projects" })),
+  );
   const submit = button("Create task", null, { type: "submit", variant: "primary" });
   const form = el(
     "form",
@@ -2109,6 +2171,7 @@ function renderTaskCreatePanel() {
     field("Autonomy", autonomy, "L2 asks before acting; L4 runs unattended within policy."),
     field("Risk ceiling", risk, "R2/R3 actions still require approval."),
     field("Memory", memory, "Choose whether this task reads or saves long-term memory."),
+    el("div", { class: "span-all" }, projectField),
     el("div", { class: "span-all" }, packField),
     el("div", { class: "form-actions span-all" }, submit, formError),
   );
@@ -2128,9 +2191,10 @@ function renderTaskCreatePanel() {
         workspace_id: state.workspaceId || undefined,
         title: titleValue,
         input: inputValue,
-        autonomy: autonomy.value,
-        risk_ceiling: risk.value,
+        autonomy: autonomy.value || undefined,
+        risk_ceiling: risk.value || undefined,
         memory_mode: memory.value,
+        project_id: projectSelect.value || undefined,
         context_pack_id: packSelect.value || undefined,
       };
       const result = await client.rpc("task.create", params);
@@ -2185,6 +2249,17 @@ function taskDeviceChipValue(task) {
   );
 }
 
+function taskProjectChip(task) {
+  const projectId = task?.project_id;
+  if (!projectId) return null;
+  return el(
+    "a",
+    { class: "chip", href: projectHref(projectId), title: projectId },
+    el("span", { class: "chip-label", text: "project" }),
+    el("span", { text: projectName(projectId) }),
+  );
+}
+
 function renderTaskCard(task) {
   const cost = taskCostMicros(task);
   return el(
@@ -2209,6 +2284,7 @@ function renderTaskCard(task) {
         chip("source", task.mandate?.source || "web"),
         chip("thread", task.thread_id || "standalone"),
         chip("device", taskDeviceChipValue(task)),
+        taskProjectChip(task),
         el("span", {
           class: "chip",
           text: formatRelativeTime(task.created_at),
@@ -2403,6 +2479,7 @@ function renderTaskScreen(taskId) {
         chip("source", task.mandate?.source || "web"),
         chip("thread", task.thread_id || "standalone"),
         chip("device", taskDeviceChipValue(task)),
+        taskProjectChip(task),
         el("span", { class: "chip", text: `created ${formatTimestamp(task.created_at)}` }),
       ),
       task.mandate?.goal ? el("p", { class: "card-sub", text: task.mandate.goal }) : null,
@@ -5385,6 +5462,469 @@ function openMemoryRollbackDialog(memory, version) {
       error,
     ],
     foot: [button("Cancel", () => closeModal(), { variant: "quiet" }), rollback],
+  });
+}
+
+/* ------------------------------------------------------------- projects */
+
+function projectHref(id) {
+  return `#/projects/${encodeURIComponent(id)}`;
+}
+
+function projectById(id) {
+  return state.projects.find((project) => project?.id === id) || null;
+}
+
+function projectName(id) {
+  return projectById(id)?.name || id || "project";
+}
+
+function projectStatusBadge(project) {
+  const status = String(project?.status || "active").toLowerCase();
+  return badge(
+    projectStatusLabel(status),
+    status === "archived" ? "badge-muted" : "badge-ok",
+    status === "archived"
+      ? "Archived projects are read-only and reject new tasks"
+      : "Active projects accept new tasks",
+  );
+}
+
+function renderProjectCard(project) {
+  const goal = String(project?.goal || "").trim();
+  return el(
+    "div",
+    { role: "listitem" },
+    el(
+      "a",
+      { class: "task-card", href: projectHref(project.id) },
+      el(
+        "div",
+        { class: "task-card-top" },
+        el("span", { class: "task-title", text: project.name || project.id }),
+        projectStatusBadge(project),
+      ),
+      goal ? el("p", { class: "card-sub", text: goal }) : null,
+      el(
+        "div",
+        { class: "task-meta" },
+        badge(projectPolicySummary(project.policy), "mono"),
+        chip("members", String(Array.isArray(project.members) ? project.members.length : 0)),
+        el("span", {
+          class: "chip",
+          text: `updated ${formatRelativeTime(project.updated_at || project.created_at)}`,
+        }),
+      ),
+    ),
+  );
+}
+
+function renderProjectsScreen() {
+  const create = button("Create project", () => openProjectEditor(), {
+    variant: "primary",
+    size: "sm",
+    title: "Group tasks under one goal",
+  });
+  const nodes = [
+    screenHead(
+      "Work",
+      "Projects",
+      "Goals that group tasks, policy defaults and project members. Archived projects stay readable but reject new tasks.",
+      [
+        button(
+          "Refresh",
+          async (event) => {
+            const btn = event.currentTarget;
+            setBusy(btn, true);
+            try {
+              await loadRoute({ quiet: true, forceRender: true });
+              setNotice("Projects refreshed.");
+            } finally {
+              setBusy(btn, false);
+            }
+          },
+          { size: "sm", variant: "quiet" },
+        ),
+        create,
+      ],
+    ),
+  ];
+  nodes.push(...screenAlerts());
+  if (loadingOrError(nodes, state.projects.length > 0)) return nodes;
+  if (state.projectsError) {
+    nodes.push(errorBlock({ message: state.projectsError }, () => loadRoute({ quiet: true })));
+  }
+
+  const filter = state.projectFilter || "active";
+  const rows = filterProjects(state.projects, filter);
+  nodes.push(
+    el(
+      "div",
+      { class: "card card--flat row watch-toolbar" },
+      el(
+        "label",
+        { class: "row" },
+        el("span", { class: "field-label", text: "Status" }),
+        el(
+          "select",
+          {
+            class: "select",
+            "aria-label": "Filter projects by status",
+            onChange: (event) => {
+              state.projectFilter = event.target.value;
+              renderAll({ force: true });
+            },
+          },
+          [
+            ["active", "Active"],
+            ["archived", "Archived"],
+            ["all", "All"],
+          ].map(([value, label]) =>
+            el("option", {
+              value,
+              text: label,
+              selected: value === filter,
+            }),
+          ),
+        ),
+      ),
+      el("span", { class: "spacer" }),
+      el("span", {
+        class: "small-note",
+        text: `${rows.length} of ${state.projects.length} project${state.projects.length === 1 ? "" : "s"}`,
+      }),
+    ),
+  );
+
+  if (!state.projects.length) {
+    nodes.push(
+      emptyBlock(
+        "No projects yet",
+        "Create a project to group related tasks, set default autonomy and risk, and keep an archived read-only history.",
+        [create],
+      ),
+    );
+    return nodes;
+  }
+  if (!rows.length) {
+    nodes.push(
+      emptyBlock(
+        `No ${filter} projects`,
+        filter === "active"
+          ? "Every project is archived. Restore one or create a new project."
+          : "No project matches this filter.",
+        [create],
+      ),
+    );
+    return nodes;
+  }
+  const sorted = rows.slice().sort((a, b) => {
+    const at = Date.parse(a?.updated_at || a?.created_at || "") || 0;
+    const bt = Date.parse(b?.updated_at || b?.created_at || "") || 0;
+    if (bt !== at) return bt - at;
+    return String(a?.id || "").localeCompare(String(b?.id || ""));
+  });
+  nodes.push(
+    el("div", { class: "task-list", role: "list" }, sorted.map((project) => renderProjectCard(project))),
+  );
+  return nodes;
+}
+
+function renderProjectTasks(project, tasks) {
+  if (!tasks.length) {
+    return el("p", { class: "small-note", text: "No tasks in this project yet." });
+  }
+  return el(
+    "div",
+    { class: "task-list", role: "list" },
+    tasks.map((task) =>
+      el(
+        "div",
+        { role: "listitem" },
+        el(
+          "a",
+          { class: "task-card", href: taskHref(task.id) },
+          el(
+            "div",
+            { class: "task-card-top" },
+            el("span", { class: "task-title", text: task.title || task.id }),
+            stateBadge(task.state),
+          ),
+          el(
+            "div",
+            { class: "task-meta" },
+            riskBadge(task.mandate?.risk_ceiling),
+            badge(task.mandate?.autonomy || "L2", "mono"),
+            el("span", { class: "chip", text: formatRelativeTime(task.created_at) }),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+function renderProjectItems(items) {
+  if (!items.length) {
+    return el("p", { class: "small-note", text: "No attributed items yet. Tasks appear here automatically." });
+  }
+  return el(
+    "div",
+    { class: "task-meta" },
+    items.map((item) =>
+      el("span", {
+        class: "chip mono",
+        text: `${item.kind}: ${item.item_id}`,
+        title: item.id,
+      }),
+    ),
+  );
+}
+
+function renderProjectScreen(projectId) {
+  const cached = state.projectDetail?.project?.id === projectId ? state.projectDetail : null;
+  const project = cached?.project || projectById(projectId) || null;
+  const nodes = [
+    screenHead("Project", project?.name || projectId || "Project", project ? `Project ${project.id}` : "Loading project", [
+      el("a", { class: "btn btn-ghost btn-sm", href: "#/projects", text: "Back to projects" }),
+    ]),
+  ];
+  nodes.push(...screenAlerts());
+  if (loadingOrError(nodes, Boolean(project))) return nodes;
+  if (!project) {
+    nodes.push(emptyBlock("Project not found", "It may have been deleted, or the id is incorrect."));
+    return nodes;
+  }
+  if (!cached) {
+    nodes.push(loadingBlock("Loading project detail"));
+    return nodes;
+  }
+
+  const archived = String(project.status).toLowerCase() === "archived";
+  const actions = el(
+    "div",
+    { class: "task-actions" },
+    button(
+      archived ? "Restore" : "Archive",
+      async (event) => {
+        const btn = event.currentTarget;
+        setBusy(btn, true);
+        try {
+          await client.rpc(archived ? "projects.restore" : "projects.archive", {
+            project_id: project.id,
+          });
+          setNotice(archived ? "Project restored." : "Project archived; new tasks are rejected.");
+          await loadRoute({ quiet: true, forceRender: true });
+        } catch (error) {
+          setBusy(btn, false);
+          reportError(error);
+        }
+      },
+      {
+        size: "sm",
+        variant: archived ? "primary" : "quiet",
+        title: archived ? "Reopen this project" : "Keep history but reject new tasks",
+      },
+    ),
+    button(
+      "Delete",
+      async (event) => {
+        const btn = event.currentTarget;
+        const confirmed = await confirmDialog({
+          title: "Delete this project?",
+          body: "The project and its item links are removed. Tasks keep their history but lose the project attribution.",
+          confirmLabel: "Delete project",
+          danger: true,
+        });
+        if (!confirmed) return;
+        setBusy(btn, true);
+        try {
+          await client.rpc("projects.delete", { project_id: project.id });
+          setNotice("Project deleted.");
+          state.projectDetail = null;
+          navigate("#/projects");
+        } catch (error) {
+          setBusy(btn, false);
+          reportError(error);
+        }
+      },
+      {
+        size: "sm",
+        variant: "danger",
+        disabled: !state.isLocal,
+        title: state.isLocal
+          ? "Permanently delete this project"
+          : "Deleting projects is local-only",
+      },
+    ),
+    state.isLocal ? null : localOnlyTag(),
+  );
+
+  nodes.push(
+    el(
+      "div",
+      { class: "task-detail-head" },
+      el(
+        "div",
+        { class: "task-detail-meta" },
+        projectStatusBadge(project),
+        badge(projectPolicySummary(project.policy), "mono"),
+        el("span", { class: "chip", text: `${project.members?.length || 0} member(s)` }),
+        el("span", { class: "chip", text: `created by ${project.created_by}` }),
+        el("span", { class: "chip", text: `updated ${formatTimestamp(project.updated_at)}` }),
+      ),
+      project.goal ? el("p", { class: "card-sub", text: project.goal }) : null,
+      actions,
+    ),
+  );
+
+  nodes.push(
+    el(
+      "div",
+      { class: "card" },
+      el("div", { class: "card-body" },
+        el("div", { class: "card-title", text: "Policy defaults" }),
+        el("p", {
+          class: "small-note",
+          text: "These values apply only when a task omits autonomy or risk. Explicit task values always win; memory scope is reserved for M2-G2.",
+        }),
+        el("div", { class: "task-meta" },
+          badge(`autonomy ${project.policy?.autonomy || "inherit"}`, "mono"),
+          badge(`risk ${project.policy?.risk_ceiling || "inherit"}`, "mono"),
+          badge(`memory ${project.policy?.memory_scope || "-"}`, "mono"),
+        ),
+        el("div", { class: "card-title mt-3", text: "Members" }),
+        project.members?.length
+          ? el("div", { class: "task-meta" }, project.members.map((member) => chip("member", member)))
+          : el("p", { class: "small-note", text: "No members. Members are user ids for M2." }),
+      ),
+    ),
+  );
+
+  nodes.push(
+    el(
+      "div",
+      { class: "card" },
+      el("div", { class: "card-body" },
+        el("div", { class: "card-title", text: "Tasks" }),
+        renderProjectTasks(project, cached.tasks || []),
+      ),
+    ),
+  );
+  nodes.push(
+    el(
+      "div",
+      { class: "card" },
+      el("div", { class: "card-body" },
+        el("div", { class: "card-title", text: "Items" }),
+        renderProjectItems(cached.items || []),
+      ),
+    ),
+  );
+  return nodes;
+}
+
+function openProjectEditor() {
+  const formError = el("div", { class: "field-error", role: "alert" });
+  const name = inputField({ placeholder: "Release 2.0", required: true, name: "name", maxlength: 200 });
+  const goal = textareaField({ placeholder: "Ship the project aggregate and migration.", name: "goal", rows: 3, maxlength: 8000 });
+  const autonomy = el(
+    "select",
+    { class: "select", name: "autonomy" },
+    [
+      el("option", { value: "", text: "Use engine default" }),
+      ...["L0", "L1", "L2", "L3", "L4"].map((level) =>
+        el("option", { value: level, text: `${level} · project default` }),
+      ),
+    ],
+  );
+  const risk = el(
+    "select",
+    { class: "select", name: "risk_ceiling" },
+    [
+      el("option", { value: "", text: "Use engine default" }),
+      ...["R0", "R1", "R2", "R3"].map((level) =>
+        el("option", { value: level, text: `${formatRisk(level).label} · project default` }),
+      ),
+    ],
+  );
+  const memoryScope = inputField({
+    placeholder: "project (reserved for M2-G2)",
+    name: "memory_scope",
+    maxlength: 64,
+  });
+  const members = inputField({
+    placeholder: "alice, bob",
+    name: "members",
+  });
+  const submit = button("Create project", () => submitProject(), { variant: "primary" });
+  const form = el(
+    "form",
+    { class: "form-grid", novalidate: true },
+    el("div", { class: "span-all" }, field("Name", name, "Unique within this workspace.")),
+    el("div", { class: "span-all" }, field("Goal", goal, "Optional context shown on the project page.")),
+    field("Default autonomy", autonomy, "Applied only when a task creation request omits autonomy."),
+    field("Default risk ceiling", risk, "Applied only when a task creation request omits risk."),
+    field("Memory scope", memoryScope, "Stored for project memory partitioning in M2-G2."),
+    field("Members", members, "Comma separated user ids; no new role system in M2."),
+    el("div", { class: "form-actions span-all" }, submit, formError),
+  );
+  const submitProject = async () => {
+    formError.textContent = "";
+    const memberList = parseProjectMembers(members.value);
+    const error = validateProjectDraft({
+      name: name.value,
+      goal: goal.value,
+      autonomy: autonomy.value,
+      risk_ceiling: risk.value,
+      memory_scope: memoryScope.value,
+      members: memberList,
+    });
+    if (error) {
+      formError.textContent = error;
+      name.focus();
+      return;
+    }
+    setBusy(submit, true);
+    try {
+      const policy = {};
+      if (autonomy.value) policy.autonomy = autonomy.value;
+      if (risk.value) policy.risk_ceiling = risk.value;
+      if (memoryScope.value.trim()) policy.memory_scope = memoryScope.value.trim();
+      const result = await client.rpc("projects.create", {
+        workspace_id: state.workspaceId || undefined,
+        name: name.value.trim(),
+        goal: goal.value.trim() || undefined,
+        policy,
+        members: memberList,
+      });
+      const project = result?.project;
+      closeModal();
+      if (project) {
+        state.projects = [project, ...state.projects.filter((item) => item.id !== project.id)];
+        state.projectDetail = null;
+        setNotice(`Project “${project.name}” created.`);
+        navigate(projectHref(project.id));
+      } else {
+        await loadRoute({ quiet: true, forceRender: true });
+      }
+    } catch (error) {
+      const info = extractInfo(error);
+      if (info.authRequired) return;
+      formError.textContent = info.localOnly
+        ? `${info.message} Projects are available only to the controlling client.`
+        : info.message;
+      setBusy(submit, false);
+    }
+  };
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    submitProject();
+  });
+  openModal({
+    title: "Create a project",
+    subtitle: "A project groups tasks under one goal and can supply policy defaults.",
+    body: form,
+    foot: [button("Cancel", () => closeModal(), { variant: "quiet" }), submit],
   });
 }
 
@@ -10131,6 +10671,12 @@ async function loadForRoute(route) {
     case "task":
       await loadTaskDetail(route.id);
       break;
+    case "projects":
+      await loadProjects();
+      break;
+    case "project":
+      await loadProjectDetail(route.id);
+      break;
     case "approvals":
       await loadApprovals();
       break;
@@ -10197,12 +10743,16 @@ async function loadInbox() {
 
 async function loadTasks() {
   requireWorkspace();
-  const [taskResult, packResult] = await Promise.allSettled([
+  const [taskResult, packResult, projectResult] = await Promise.allSettled([
     client.rpc("task.list", { workspace_id: state.workspaceId, limit: 100 }),
     client.rpc("context_pack.list", { workspace_id: state.workspaceId }),
+    client.rpc("projects.list", { workspace_id: state.workspaceId, limit: PROJECT_LIST_LIMIT }),
   ]);
   if (taskResult.status === "rejected") throw taskResult.reason;
   state.tasks = Array.isArray(taskResult.value?.tasks) ? taskResult.value.tasks : [];
+  if (projectResult.status === "fulfilled") {
+    state.projects = Array.isArray(projectResult.value?.projects) ? projectResult.value.projects : [];
+  }
   if (packResult.status === "fulfilled") {
     state.contextPacks = Array.isArray(packResult.value?.context_packs)
       ? packResult.value.context_packs
@@ -10236,6 +10786,18 @@ async function loadTaskDetail(taskId) {
     feedback = Array.isArray(result?.feedback) ? result.feedback : [];
   } catch (error) {
     // An older daemon may not expose feedback yet; the task screen still works.
+    const info = extractInfo(error);
+    if (info.authRequired) throw error;
+  }
+  // Project names are decorative on the task screen; never fail the page for
+  // an older daemon or a read-only token that cannot list projects.
+  try {
+    const result = await client.rpc("projects.list", {
+      workspace_id: state.workspaceId,
+      limit: PROJECT_LIST_LIMIT,
+    });
+    state.projects = Array.isArray(result?.projects) ? result.projects : state.projects;
+  } catch (error) {
     const info = extractInfo(error);
     if (info.authRequired) throw error;
   }
@@ -10382,6 +10944,50 @@ async function loadWatches() {
     limit: WATCH_LIST_LIMIT,
   });
   state.watches = Array.isArray(result?.watches) ? result.watches : [];
+}
+
+async function loadProjects() {
+  requireWorkspace();
+  const result = await client.rpc("projects.list", {
+    workspace_id: state.workspaceId,
+    limit: PROJECT_LIST_LIMIT,
+  });
+  state.projects = Array.isArray(result?.projects) ? result.projects : [];
+  state.projectsError = null;
+}
+
+async function loadProjectDetail(projectId) {
+  requireWorkspace();
+  if (!projectId) {
+    throw new ClientError({
+      message: "Missing project id.",
+      kind: "bad_params",
+      localOnly: false,
+      authRequired: false,
+    });
+  }
+  const [detail, tasks] = await Promise.all([
+    client.rpc("projects.get", { project_id: projectId }),
+    client.rpc("projects.tasks", { project_id: projectId, limit: PROJECT_TASKS_LIMIT }),
+  ]);
+  const project = detail?.project || null;
+  if (!project) {
+    throw new ClientError({
+      code: 40401,
+      kind: "not_found",
+      message: "Project not found.",
+      localOnly: false,
+      authRequired: false,
+    });
+  }
+  state.projectDetail = {
+    project,
+    items: Array.isArray(detail?.items) ? detail.items : [],
+    tasks: Array.isArray(tasks?.tasks) ? tasks.tasks : [],
+  };
+  const index = state.projects.findIndex((item) => item.id === project.id);
+  if (index >= 0) state.projects[index] = project;
+  else state.projects.push(project);
 }
 
 async function loadDevices() {

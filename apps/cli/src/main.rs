@@ -22,9 +22,9 @@ use sbot_domain::{
     Approval, ApprovalDecision, ApprovalDelegation, ApprovalId, ApprovalState, AutonomyLevel,
     ChannelKind, ContextPack, ContextPackId, ContextSource, ContextSourceKind, DelegationScope,
     FeedbackKind, MemberRole, Memory, MemoryId, MemoryKind, MemoryState, MemoryTier, Notification,
-    NotificationId, NotificationState, Receipt, RiskLevel, SubscriptionKind, SubscriptionState,
-    TaskId, TaskReport, TaskState, WatchAction, WatchCondition, WatchId, WorkspaceId,
-    WorkspaceMember,
+    NotificationId, NotificationState, ProjectId, ProjectPolicy, ProjectStatus, Receipt, RiskLevel,
+    SubscriptionKind, SubscriptionState, TaskId, TaskReport, TaskState, WatchAction,
+    WatchCondition, WatchId, WorkspaceId, WorkspaceMember,
 };
 use sbot_protocol::methods;
 use sbot_protocol::params::*;
@@ -34,8 +34,8 @@ use serde_json::{Value, json};
 use crate::cli::{
     AuditCommand, Cli, Command, ContextCommand, DelegationCommand, DeviceCommand,
     DiagnosticsCommand, EmailCommand, FeedbackCommand, InboxCommand, MemberCommand, MemoryCommand,
-    ReceiptCommand, SubscriptionCommand, TaskCommand, WatchCommand, WatchdogCommand,
-    WorkspaceCommand,
+    ProjectCommand, ReceiptCommand, SubscriptionCommand, TaskCommand, WatchCommand,
+    WatchdogCommand, WorkspaceCommand,
 };
 use crate::render::RenderedEvent;
 
@@ -60,8 +60,12 @@ async fn run() -> anyhow::Result<()> {
         ..
     } = &cli.command
     {
-        parse_autonomy(autonomy)?;
-        parse_risk(risk_ceiling)?;
+        if let Some(autonomy) = autonomy {
+            parse_autonomy(autonomy)?;
+        }
+        if let Some(risk_ceiling) = risk_ceiling {
+            parse_risk(risk_ceiling)?;
+        }
     }
 
     let explicit_workspace = match cli.workspace.as_deref() {
@@ -200,6 +204,7 @@ async fn dispatch(ctx: Ctx, command: Command) -> anyhow::Result<()> {
             device,
             capabilities,
             memory,
+            project,
             detach,
         } => {
             cmd_run(
@@ -213,6 +218,7 @@ async fn dispatch(ctx: Ctx, command: Command) -> anyhow::Result<()> {
                     device,
                     capabilities,
                     memory,
+                    project,
                 },
                 detach,
             )
@@ -223,6 +229,7 @@ async fn dispatch(ctx: Ctx, command: Command) -> anyhow::Result<()> {
         Command::Feedback { command } => cmd_feedback(&ctx, command).await,
         Command::Subscriptions { command } => cmd_subscriptions(&ctx, command).await,
         Command::Watches { command } => cmd_watches(&ctx, command).await,
+        Command::Projects { command } => cmd_projects(&ctx, command).await,
         Command::StopAll => cmd_stop_all(&ctx).await,
         Command::Approve {
             approval_id,
@@ -272,14 +279,15 @@ struct RunOverrides {
     device: Option<String>,
     capabilities: Vec<String>,
     memory: String,
+    project: Option<String>,
 }
 
 async fn cmd_run(
     ctx: &Ctx,
     prompt: String,
     title: Option<String>,
-    autonomy: String,
-    risk_ceiling: String,
+    autonomy: Option<String>,
+    risk_ceiling: Option<String>,
     overrides: RunOverrides,
     detach: bool,
 ) -> anyhow::Result<()> {
@@ -288,9 +296,28 @@ async fn cmd_run(
         device,
         capabilities,
         memory,
+        project,
     } = overrides;
-    let autonomy = parse_autonomy(&autonomy)?;
-    let risk = parse_risk(&risk_ceiling)?;
+    let project_id = match project {
+        Some(value) => Some(
+            value
+                .parse::<ProjectId>()
+                .map_err(|_| anyhow!("invalid project id `{value}`"))?,
+        ),
+        None => None,
+    };
+    // Without a project the CLI keeps its documented L2/R2 defaults. With a
+    // project, omitted flags stay None so the project policy can apply.
+    let autonomy = match autonomy {
+        Some(raw) => Some(parse_autonomy(&raw)?),
+        None if project_id.is_some() => None,
+        None => Some(AutonomyLevel::L2),
+    };
+    let risk = match risk_ceiling {
+        Some(raw) => Some(parse_risk(&raw)?),
+        None if project_id.is_some() => None,
+        None => Some(RiskLevel::R2),
+    };
     let memory_mode = match memory.trim().to_ascii_lowercase().as_str() {
         "inherit" => sbot_domain::MemorySessionMode::Inherit,
         "read_only" | "readonly" => sbot_domain::MemorySessionMode::ReadOnly,
@@ -315,10 +342,11 @@ async fn cmd_run(
         workspace_id: ctx.workspace,
         title,
         input: prompt,
-        autonomy: Some(autonomy),
-        risk_ceiling: Some(risk),
+        autonomy,
+        risk_ceiling: risk,
         idempotency_key: Some(new_idempotency_key()),
         context_pack_id: None,
+        project_id,
         model,
         device,
         required_capabilities: capabilities,
@@ -2721,6 +2749,214 @@ async fn cmd_watches(ctx: &Ctx, command: WatchCommand) -> anyhow::Result<()> {
             Ok(())
         }
     }
+}
+
+async fn cmd_projects(ctx: &Ctx, command: ProjectCommand) -> anyhow::Result<()> {
+    match command {
+        ProjectCommand::List { status, limit } => {
+            let status = status.as_deref().map(parse_project_status).transpose()?;
+            let result = ctx
+                .client
+                .list_projects(ProjectListParams {
+                    workspace_id: ctx.workspace,
+                    status,
+                    limit,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            if result.projects.is_empty() {
+                println!("No projects.");
+                return Ok(());
+            }
+            let now = Utc::now();
+            println!(
+                "{:<28} {:<10} {:<18} {:>7} {:<6} NAME",
+                "ID", "STATUS", "UPDATED", "MEMBERS", "RISK"
+            );
+            for project in result.projects {
+                println!(
+                    "{:<28} {:<10} {:<18} {:>7} {:<6} {}",
+                    project.id,
+                    project.status.as_str(),
+                    render::format_relative(project.updated_at, now),
+                    project.members.len(),
+                    project
+                        .policy
+                        .risk_ceiling
+                        .map(|risk| risk.to_string())
+                        .unwrap_or_else(|| "-".to_owned()),
+                    render::truncate(&project.name, 48)
+                );
+            }
+            Ok(())
+        }
+        ProjectCommand::Create {
+            name,
+            goal,
+            autonomy,
+            risk_ceiling,
+            memory_scope,
+            members,
+        } => {
+            let policy = ProjectPolicy {
+                autonomy: autonomy.as_deref().map(parse_autonomy).transpose()?,
+                risk_ceiling: risk_ceiling.as_deref().map(parse_risk).transpose()?,
+                memory_scope,
+            };
+            let result = ctx
+                .client
+                .create_project(ProjectCreateParams {
+                    workspace_id: ctx.workspace,
+                    name,
+                    goal,
+                    policy,
+                    members,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Created project {} ({} · {})",
+                result.project.id,
+                result.project.name,
+                result.project.status.as_str()
+            );
+            Ok(())
+        }
+        ProjectCommand::Show { project_id } => {
+            let project_id = parse_project_id(&project_id)?;
+            let result = ctx
+                .client
+                .get_project(ProjectIdParams { project_id })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            let project = &result.project;
+            println!("Project {} [{}]", project.id, project.status.as_str());
+            println!("  name:    {}", project.name);
+            if let Some(goal) = &project.goal {
+                println!("  goal:    {goal}");
+            }
+            println!(
+                "  members: {}",
+                if project.members.is_empty() {
+                    "-".to_owned()
+                } else {
+                    project.members.join(", ")
+                }
+            );
+            println!(
+                "  policy:  autonomy={} risk={} memory_scope={}",
+                project
+                    .policy
+                    .autonomy
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "inherit".to_owned()),
+                project
+                    .policy
+                    .risk_ceiling
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "inherit".to_owned()),
+                project.policy.memory_scope.as_deref().unwrap_or("-")
+            );
+            if result.items.is_empty() {
+                println!("  items:   none");
+            } else {
+                println!("  items:");
+                for item in result.items {
+                    println!(
+                        "    {:<13} {} ({})",
+                        item.kind.as_str(),
+                        item.item_id,
+                        item.id
+                    );
+                }
+            }
+            Ok(())
+        }
+        ProjectCommand::Archive { project_id } => set_project_status(ctx, &project_id, true).await,
+        ProjectCommand::Restore { project_id } => set_project_status(ctx, &project_id, false).await,
+        ProjectCommand::Delete { project_id } => {
+            let project_id = parse_project_id(&project_id)?;
+            let result = ctx
+                .client
+                .delete_project(ProjectIdParams { project_id })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Deleted project {} ({}); tasks keep their history",
+                result.project.id, result.project.name
+            );
+            Ok(())
+        }
+        ProjectCommand::Tasks { project_id, limit } => {
+            let project_id = parse_project_id(&project_id)?;
+            let result = ctx
+                .client
+                .list_project_tasks(ProjectTasksParams { project_id, limit })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            if result.tasks.is_empty() {
+                println!("No tasks in this project.");
+                return Ok(());
+            }
+            let now = Utc::now();
+            println!("{:<28} {:<14} {:<40} CREATED", "ID", "STATE", "TITLE");
+            for task in result.tasks {
+                println!(
+                    "{:<28} {:<14} {:<40} {}",
+                    task.id,
+                    render::state_badge(task.state),
+                    render::truncate(&task.title, 40),
+                    render::format_relative(task.created_at, now)
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn set_project_status(ctx: &Ctx, raw_id: &str, archive: bool) -> anyhow::Result<()> {
+    let project_id = parse_project_id(raw_id)?;
+    let params = ProjectIdParams { project_id };
+    let result = if archive {
+        ctx.client.archive_project(params).await
+    } else {
+        ctx.client.restore_project(params).await
+    }
+    .ctx(&ctx.server)?;
+    if ctx.out.json {
+        return ctx.out.result(&result);
+    }
+    println!(
+        "Project {} is now {}",
+        result.project.id,
+        result.project.status.as_str()
+    );
+    Ok(())
+}
+
+fn parse_project_id(raw: &str) -> anyhow::Result<ProjectId> {
+    raw.parse()
+        .map_err(|error| anyhow!("invalid project id `{raw}`: {error}"))
+}
+
+fn parse_project_status(value: &str) -> anyhow::Result<ProjectStatus> {
+    ProjectStatus::from_wire(&value.trim().to_ascii_lowercase())
+        .ok_or_else(|| anyhow!("invalid project status `{value}` (active, archived)"))
 }
 
 fn parse_watch_id(raw: &str) -> anyhow::Result<WatchId> {

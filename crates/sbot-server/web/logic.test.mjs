@@ -28,6 +28,7 @@ import {
   feedbackKindLabel,
   feedbackKindView,
   feedbackStateLabel,
+  filterProjects,
   filterSubscriptions,
   formatBytes,
   formatCost,
@@ -53,8 +54,11 @@ import {
   opsProviderRows,
   opsWatchdogAlerts,
   parseContextSourceRows,
+  parseProjectMembers,
   parseRpcError,
   privacyStatusView,
+  projectPolicySummary,
+  projectStatusLabel,
   safeJsonParse,
   sliceTimeline,
   sortInboxByNeed,
@@ -66,6 +70,7 @@ import {
   taskActions,
   truncate,
   validateContextSourceDraft,
+  validateProjectDraft,
   validateSubscriptionDraft,
   watchActionLabel,
   watchConditionSummary,
@@ -1528,4 +1533,85 @@ test("watchActionLabel and watchHitLabel label known values and pass through unk
   assert.equal(watchHitLabel("cooldown"), "cooldown");
   assert.equal(watchHitLabel("__proto__"), "__proto__");
   assert.equal(watchHitLabel(undefined), "Unknown");
+});
+
+test("project helpers label status and summarize policy defaults", () => {
+  assert.equal(projectStatusLabel("active"), "Active");
+  assert.equal(projectStatusLabel(" ARCHIVED "), "Archived");
+  assert.equal(projectStatusLabel("deleted"), "deleted");
+  assert.equal(projectStatusLabel(""), "Unknown");
+  assert.equal(projectStatusLabel(null), "Unknown");
+
+  assert.equal(projectPolicySummary({}), "No defaults");
+  assert.equal(projectPolicySummary(null), "No defaults");
+  assert.equal(
+    projectPolicySummary({ autonomy: "L3", risk_ceiling: "R1", memory_scope: "project" }),
+    "autonomy L3 · risk R1 · memory project",
+  );
+  assert.equal(projectPolicySummary({ risk_ceiling: "R0" }), "risk R0");
+  assert.equal(projectPolicySummary({ autonomy: "  " }), "No defaults");
+});
+
+test("filterProjects keeps well-formed rows and respects status", () => {
+  const rows = [
+    { id: "prj_a", status: "active" },
+    { id: "prj_b", status: "archived" },
+    { id: "", status: "active" },
+    { status: "active" },
+    null,
+    "prj_c",
+  ];
+  assert.deepEqual(
+    filterProjects(rows, "all").map((row) => row.id),
+    ["prj_a", "prj_b"],
+  );
+  assert.deepEqual(
+    filterProjects(rows, "active").map((row) => row.id),
+    ["prj_a"],
+  );
+  assert.deepEqual(
+    filterProjects(rows, "archived").map((row) => row.id),
+    ["prj_b"],
+  );
+  assert.deepEqual(filterProjects("not an array"), []);
+});
+
+test("validateProjectDraft enforces names, policy enums and member bounds", () => {
+  assert.equal(validateProjectDraft({ name: "Release 2.0" }), null);
+  assert.equal(validateProjectDraft({ name: "  " }), "Project name is required.");
+  assert.equal(
+    validateProjectDraft({ name: "x".repeat(201) }),
+    "Project name must be 200 characters or fewer.",
+  );
+  assert.equal(
+    validateProjectDraft({ name: "ok", goal: "x".repeat(8001) }),
+    "Goal must be 8000 characters or fewer.",
+  );
+  assert.equal(
+    validateProjectDraft({ name: "ok", autonomy: "L9" }),
+    "Autonomy must be L0-L4.",
+  );
+  assert.equal(
+    validateProjectDraft({ name: "ok", risk_ceiling: "R9" }),
+    "Risk ceiling must be R0-R3.",
+  );
+  assert.equal(
+    validateProjectDraft({ name: "ok", memory_scope: "x".repeat(65) }),
+    "Memory scope must be 64 characters or fewer.",
+  );
+  assert.equal(
+    validateProjectDraft({ name: "ok", members: Array.from({ length: 101 }, (_, i) => `u${i}`) }),
+    "A project can have at most 100 members.",
+  );
+  assert.equal(
+    validateProjectDraft({ name: "ok", autonomy: "L3", risk_ceiling: "R1", members: ["alice"] }),
+    null,
+  );
+});
+
+test("parseProjectMembers trims, splits and deduplicates user ids", () => {
+  assert.deepEqual(parseProjectMembers("alice, bob; alice\ncarol"), ["alice", "bob", "carol"]);
+  assert.deepEqual(parseProjectMembers(["alice", " bob ", "alice"]), ["alice", "bob"]);
+  assert.deepEqual(parseProjectMembers("   , ; \n"), []);
+  assert.deepEqual(parseProjectMembers(null), []);
 });

@@ -133,6 +133,7 @@ fn request(title: &str, input: &str) -> CreateTaskRequest {
         model: None,
         device: None,
         required_capabilities: Vec::new(),
+        project_id: None,
         memory_mode: None,
     }
 }
@@ -204,6 +205,7 @@ async fn core_crash_recovery_cancels_interrupted_work() {
         mandate: Mandate::for_task("deploy the service", "user"),
         policy_version: 1,
         device_id: None,
+        project_id: None,
         memory_mode: Default::default(),
         created_at: Utc::now(),
         ended_at: None,

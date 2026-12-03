@@ -7,10 +7,11 @@ use serde_json::Value;
 use sbot_domain::{
     Approval, ApprovalDecision, ApprovalDelegation, Artifact, AutonomyLevel, ChannelKind,
     ContextPack, ContextPackId, ContextSource, DelegationId, DelegationScope, EventEnvelope,
-    Feedback, FeedbackId, FeedbackKind, FeedbackState, MemberRole, Memory, Notification, Receipt,
-    RiskLevel, Run, RunState, Subscription, SubscriptionId, SubscriptionKind, SubscriptionState,
-    Task, TaskId, TaskState, Thread, ThreadId, Trigger, Watch, WatchAction, WatchCondition,
-    WatchId, Workspace, WorkspaceId, WorkspaceMember,
+    Feedback, FeedbackId, FeedbackKind, FeedbackState, MemberRole, Memory, Notification, Project,
+    ProjectId, ProjectItem, ProjectItemKind, ProjectPolicy, ProjectStatus, Receipt, RiskLevel, Run,
+    RunState, Subscription, SubscriptionId, SubscriptionKind, SubscriptionState, Task, TaskId,
+    TaskState, Thread, ThreadId, Trigger, Watch, WatchAction, WatchCondition, WatchId, Workspace,
+    WorkspaceId, WorkspaceMember,
 };
 
 fn default_limit() -> usize {
@@ -148,6 +149,10 @@ pub struct TaskCreateParams {
     /// Optional context pack to attach and inject into the run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_pack_id: Option<ContextPackId>,
+    /// Attribute the task to an active project; its policy fills omitted
+    /// autonomy and risk-ceiling values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<sbot_domain::ProjectId>,
     /// Per-task model override: a role name or a `provider/model` reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -844,6 +849,91 @@ pub struct WatchListResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WatchHitsResult {
     pub hits: Vec<sbot_domain::WatchHit>,
+}
+
+/// Create a project. The server fills the creator and timestamps.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectCreateParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    #[serde(default)]
+    pub policy: ProjectPolicy,
+    #[serde(default)]
+    pub members: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectListParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<ProjectStatus>,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectIdParams {
+    pub project_id: ProjectId,
+}
+
+/// Replace selected project fields. Absent fields keep their current value;
+/// an empty `goal` string clears the goal.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectUpdateParams {
+    pub project_id: ProjectId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<ProjectPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub members: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectTasksParams {
+    pub project_id: ProjectId,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectItemsParams {
+    pub project_id: ProjectId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ProjectItemKind>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectResult {
+    pub project: Project,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectListResult {
+    pub projects: Vec<Project>,
+}
+
+/// Project detail: the aggregate plus its attribution rows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectGetResult {
+    pub project: Project,
+    pub items: Vec<ProjectItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectTasksResult {
+    pub tasks: Vec<Task>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectItemsResult {
+    pub items: Vec<ProjectItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2051,6 +2141,88 @@ mod tests {
         );
         let encoded = serde_json::to_value(&params).unwrap();
         assert_eq!(encoded["memory_mode"], "read_only");
+    }
+
+    #[test]
+    fn task_create_params_accept_project() {
+        let project_id = ProjectId::new();
+        let params: TaskCreateParams = serde_json::from_str(&format!(
+            r#"{{"title":"t","input":"i","project_id":"{project_id}"}}"#
+        ))
+        .unwrap();
+        assert_eq!(params.project_id, Some(project_id));
+
+        let legacy: TaskCreateParams =
+            serde_json::from_str(r#"{"title":"t","input":"i"}"#).unwrap();
+        assert!(legacy.project_id.is_none());
+    }
+
+    #[test]
+    fn project_params_and_results_round_trip() {
+        let project_id = ProjectId::new();
+        let create: ProjectCreateParams = serde_json::from_str(
+            r#"{"name":"Release 2.0","goal":"ship","policy":{"autonomy":"L3","risk_ceiling":"R1","memory_scope":"project"},"members":["alice"]}"#,
+        )
+        .unwrap();
+        assert_eq!(create.policy.autonomy, Some(AutonomyLevel::L3));
+        assert_eq!(create.policy.risk_ceiling, Some(RiskLevel::R1));
+        assert_eq!(create.members, vec!["alice"]);
+
+        let defaults: ProjectCreateParams = serde_json::from_str(r#"{"name":"Bare"}"#).unwrap();
+        assert!(defaults.goal.is_none());
+        assert!(defaults.policy.is_empty());
+        assert!(defaults.members.is_empty());
+
+        let update: ProjectUpdateParams =
+            serde_json::from_str(&format!(r#"{{"project_id":"{project_id}","goal":""}}"#)).unwrap();
+        assert_eq!(update.project_id, project_id);
+        assert_eq!(update.goal.as_deref(), Some(""));
+
+        for status in [ProjectStatus::Active, ProjectStatus::Archived] {
+            let list: ProjectListParams = serde_json::from_value(serde_json::json!({
+                "status": status.as_str(),
+            }))
+            .unwrap();
+            assert_eq!(list.status, Some(status));
+        }
+
+        let project = Project {
+            id: project_id,
+            workspace_id: WorkspaceId::new(),
+            name: "Release 2.0".to_owned(),
+            goal: Some("ship".to_owned()),
+            status: ProjectStatus::Active,
+            policy: ProjectPolicy {
+                autonomy: Some(AutonomyLevel::L2),
+                risk_ceiling: Some(RiskLevel::R2),
+                memory_scope: None,
+            },
+            members: vec!["alice".to_owned()],
+            created_by: "alice".to_owned(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let encoded = serde_json::to_value(ProjectResult {
+            project: project.clone(),
+        })
+        .unwrap();
+        let decoded: ProjectResult = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.project, project);
+
+        let item = ProjectItem::new(
+            project_id,
+            project.workspace_id,
+            ProjectItemKind::Task,
+            TaskId::new().as_str(),
+        );
+        let encoded = serde_json::to_value(ProjectGetResult {
+            project,
+            items: vec![item.clone()],
+        })
+        .unwrap();
+        let decoded: ProjectGetResult = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.items, vec![item]);
+        assert_eq!(decoded.items[0].kind, ProjectItemKind::Task);
     }
 
     #[test]

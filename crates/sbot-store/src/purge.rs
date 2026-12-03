@@ -158,6 +158,8 @@ fn purge_task_tx(conn: &Connection, task_id: TaskId) -> Result<TaskPurgeReport, 
                OR aggregate_id IN (SELECT value FROM json_each(?4))
                OR aggregate_id IN (SELECT value FROM json_each(?5))
                OR json_extract(payload_json, '$.task_id') = ?2
+               OR (kind = 'project_item_added'
+                   AND json_extract(payload_json, '$.item_id') = ?2)
            )",
         params![
             workspace_id.as_str(),
@@ -172,6 +174,14 @@ fn purge_task_tx(conn: &Connection, task_id: TaskId) -> Result<TaskPurgeReport, 
     conn.execute(
         "DELETE FROM notifications
          WHERE workspace_id = ?2 AND json_extract(payload_json, '$.task_id') = ?1",
+        params![task_id.as_str(), workspace_id.as_str()],
+    )?;
+
+    // Attribution rows for the purged task must not outlive it; other item
+    // kinds are project metadata and stay.
+    conn.execute(
+        "DELETE FROM project_items
+         WHERE workspace_id = ?2 AND kind = 'task' AND item_id = ?1",
         params![task_id.as_str(), workspace_id.as_str()],
     )?;
 

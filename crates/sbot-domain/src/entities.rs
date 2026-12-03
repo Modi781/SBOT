@@ -245,6 +245,9 @@ pub struct Task {
     /// Device this task is bound to, when it must execute on one machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_id: Option<DeviceId>,
+    /// Project this task belongs to, when created under one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
     /// Per-task memory policy (H11).
     #[serde(default)]
     pub memory_mode: MemorySessionMode,
@@ -1095,6 +1098,7 @@ mod tests {
             mandate: Mandate::for_task("research", "user"),
             policy_version: 1,
             device_id: None,
+            project_id: None,
             memory_mode: Default::default(),
             created_at: crate::now(),
             ended_at: None,
@@ -1102,6 +1106,45 @@ mod tests {
         let encoded = serde_json::to_string(&task).unwrap();
         let decoded: Task = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, task);
+        assert!(!encoded.contains("\"project_id\""));
+        assert_eq!(decoded.project_id, None);
+    }
+
+    #[test]
+    fn task_project_id_defaults_and_round_trips() {
+        let project_id = ProjectId::new();
+        let task = Task {
+            id: TaskId::new(),
+            workspace_id: WorkspaceId::new(),
+            thread_id: None,
+            title: "Project task".to_owned(),
+            state: TaskState::Proposed,
+            mandate: Mandate::for_task("project work", "user"),
+            policy_version: 1,
+            device_id: None,
+            project_id: Some(project_id),
+            memory_mode: Default::default(),
+            created_at: crate::now(),
+            ended_at: None,
+        };
+        let encoded = serde_json::to_value(&task).unwrap();
+        assert_eq!(encoded["project_id"], project_id.to_string());
+        let decoded: Task = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.project_id, Some(project_id));
+
+        let bare: Task = serde_json::from_value(serde_json::json!({
+            "id": TaskId::new(),
+            "workspace_id": WorkspaceId::new(),
+            "thread_id": null,
+            "title": "Legacy task",
+            "state": "proposed",
+            "mandate": Mandate::for_task("legacy", "user"),
+            "policy_version": 1,
+            "created_at": crate::now(),
+            "ended_at": null,
+        }))
+        .unwrap();
+        assert_eq!(bare.project_id, None);
     }
 
     #[test]
