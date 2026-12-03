@@ -35,6 +35,14 @@ pub const MEMORY_SEARCH: &str = "memory.search";
 pub const MEMORY_UPDATE: &str = "memory.update";
 pub const MEMORY_DELETE: &str = "memory.delete";
 pub const MEMORY_CREATE: &str = "memory.create";
+/// List a memory's immutable version history (`memory.read`).
+pub const MEMORY_VERSIONS: &str = "memory.versions";
+/// Local-only: explicit user-confirmed promotion to core memory.
+pub const MEMORY_PROMOTE: &str = "memory.promote";
+/// Local-only: restore a historical snapshot as a new version.
+pub const MEMORY_ROLLBACK: &str = "memory.rollback";
+/// Local-only: approve or reject a candidate memory.
+pub const MEMORY_REVIEW: &str = "memory.review";
 /// Local-only: export workspace memories to a `.sbotmem` archive.
 pub const MEMORY_EXPORT: &str = "memory.export";
 /// Local-only: import a `.sbotmem` archive into a workspace.

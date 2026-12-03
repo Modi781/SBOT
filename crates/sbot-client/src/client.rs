@@ -359,6 +359,38 @@ impl SbotClient {
         self.call(methods::MEMORY_DELETE, &params).await
     }
 
+    /// `memory.versions` (requires `memory.read`).
+    pub async fn memory_versions(
+        &self,
+        params: MemoryVersionsParams,
+    ) -> Result<MemoryVersionsResult, ClientError> {
+        self.call(methods::MEMORY_VERSIONS, &params).await
+    }
+
+    /// `memory.promote` (local-only).
+    pub async fn promote_memory(
+        &self,
+        params: MemoryPromoteParams,
+    ) -> Result<MemoryPromoteResult, ClientError> {
+        self.call(methods::MEMORY_PROMOTE, &params).await
+    }
+
+    /// `memory.review` (local-only).
+    pub async fn review_memory(
+        &self,
+        params: MemoryReviewParams,
+    ) -> Result<MemoryReviewResult, ClientError> {
+        self.call(methods::MEMORY_REVIEW, &params).await
+    }
+
+    /// `memory.rollback` (local-only).
+    pub async fn rollback_memory(
+        &self,
+        params: MemoryRollbackParams,
+    ) -> Result<MemoryRollbackResult, ClientError> {
+        self.call(methods::MEMORY_ROLLBACK, &params).await
+    }
+
     /// `memory.export` (local-only).
     pub async fn memory_export(
         &self,

@@ -7,6 +7,7 @@ use sbot_domain::{
 };
 
 use crate::codec;
+use crate::memories::MemoryVersion;
 use crate::{AuditEntry, StoreError};
 
 pub(crate) fn workspace(row: &Row<'_>) -> Result<Workspace, StoreError> {
@@ -264,6 +265,27 @@ pub(crate) fn memory(row: &Row<'_>) -> Result<Memory, StoreError> {
         pinned: row.get::<_, i64>("pinned")? != 0,
         created_at: codec::time(row.get("created_at")?),
         updated_at: codec::time(row.get("updated_at")?),
+    })
+}
+
+pub(crate) fn memory_version(row: &Row<'_>) -> Result<MemoryVersion, StoreError> {
+    let tier: String = row.get("tier")?;
+    let kind: String = row.get("kind")?;
+    let state: String = row.get("state")?;
+    Ok(MemoryVersion {
+        id: row.get("id")?,
+        version: row.get("version")?,
+        title: row.get("title")?,
+        content: row.get("content")?,
+        tier: codec::decode_wire(&tier, "memory_version.tier")?,
+        kind: codec::decode_wire(&kind, "memory_version.kind")?,
+        state: codec::decode_wire(&state, "memory_version.state")?,
+        confidence: row.get::<_, f64>("confidence")? as f32,
+        pinned: row.get::<_, i64>("pinned")? != 0,
+        source_ref: row.get("source_ref")?,
+        edited_by: row.get("edited_by")?,
+        reason: row.get("reason")?,
+        created_at: codec::time(row.get("created_at")?),
     })
 }
 

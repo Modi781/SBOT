@@ -205,6 +205,7 @@ async fn open_applies_migration_and_persists() {
             "notifications",
             "receipts",
             "context_packs",
+            "memory_versions",
             "events",
             "audit_log",
             "memories_fts",
@@ -1155,4 +1156,247 @@ async fn context_pack_crud_attach_and_workspace_isolation() {
         .await
         .unwrap_err();
     assert!(matches!(wrong_task, StoreError::Validation(_)));
+}
+
+async fn memory_version_count(store: &Store, memory_id: sbot_domain::MemoryId) -> i64 {
+    store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM memory_versions WHERE memory_id = ?1",
+                [memory_id.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(StoreError::from)
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn memory_insert_records_initial_version() {
+    let store = Store::open_in_memory().unwrap();
+    let ws = store.create_workspace(workspace()).await.unwrap();
+    let mem = memory(
+        ws.id,
+        "Style",
+        "Use USD",
+        MemoryState::Active,
+        MemoryTier::Core,
+    );
+    store.insert_memory(mem.clone()).await.unwrap();
+
+    let versions = store.list_memory_versions(mem.id, 10).await.unwrap();
+    assert_eq!(versions.len(), 1);
+    assert_eq!(versions[0].version, 1);
+    assert_eq!(versions[0].title, "Style");
+    assert_eq!(versions[0].content, "Use USD");
+    assert_eq!(versions[0].tier, MemoryTier::Core);
+    assert_eq!(versions[0].state, MemoryState::Active);
+    assert_eq!(versions[0].edited_by, "user");
+    assert!(versions[0].reason.is_none());
+    assert!(versions[0].source_ref.as_deref() == Some("test"));
+
+    let fetched = store.get_memory_version(mem.id, 1).await.unwrap();
+    assert_eq!(fetched.id, versions[0].id);
+}
+
+#[tokio::test]
+async fn memory_noop_update_does_not_append_a_version() {
+    let store = Store::open_in_memory().unwrap();
+    let ws = store.create_workspace(workspace()).await.unwrap();
+    let mem = memory(
+        ws.id,
+        "Region",
+        "EMEA",
+        MemoryState::Active,
+        MemoryTier::Semantic,
+    );
+    store.insert_memory(mem.clone()).await.unwrap();
+
+    let unchanged = store.get_memory(mem.id).await.unwrap().unwrap();
+    store.update_memory(unchanged).await.unwrap();
+    assert_eq!(memory_version_count(&store, mem.id).await, 1);
+
+    // Changes outside the versioned field set (scope/sensitivity/source_ref)
+    // do not create versions either.
+    let mut unversioned = store.get_memory(mem.id).await.unwrap().unwrap();
+    unversioned.scope_id = "another-scope".to_owned();
+    unversioned.sensitivity = Sensitivity::Secret;
+    unversioned.source_ref = Some("other".to_owned());
+    store.update_memory(unversioned).await.unwrap();
+    assert_eq!(memory_version_count(&store, mem.id).await, 1);
+}
+
+#[tokio::test]
+async fn memory_updates_append_versions_newest_first() {
+    let store = Store::open_in_memory().unwrap();
+    let ws = store.create_workspace(workspace()).await.unwrap();
+    let mem = memory(
+        ws.id,
+        "Report",
+        "daily",
+        MemoryState::Candidate,
+        MemoryTier::Semantic,
+    );
+    store.insert_memory(mem.clone()).await.unwrap();
+
+    let mut updated = store.get_memory(mem.id).await.unwrap().unwrap();
+    updated.title = "Report cadence".to_owned();
+    updated.content = "weekly".to_owned();
+    store
+        .update_memory_audited(updated, "user", Some("correct cadence".to_owned()))
+        .await
+        .unwrap();
+
+    let mut archived = store.get_memory(mem.id).await.unwrap().unwrap();
+    archived.state = MemoryState::Archived;
+    store.update_memory(archived).await.unwrap();
+
+    let versions = store.list_memory_versions(mem.id, 10).await.unwrap();
+    assert_eq!(versions.len(), 3);
+    assert_eq!(
+        versions.iter().map(|v| v.version).collect::<Vec<_>>(),
+        vec![3, 2, 1]
+    );
+    assert_eq!(versions[1].title, "Report cadence");
+    assert_eq!(versions[1].content, "weekly");
+    assert_eq!(versions[1].edited_by, "user");
+    assert_eq!(versions[1].reason.as_deref(), Some("correct cadence"));
+    assert_eq!(versions[0].state, MemoryState::Archived);
+    assert_eq!(versions[2].state, MemoryState::Candidate);
+
+    // Limits apply to the newest versions.
+    let limited = store.list_memory_versions(mem.id, 1).await.unwrap();
+    assert_eq!(limited.len(), 1);
+    assert_eq!(limited[0].version, 3);
+}
+
+#[tokio::test]
+async fn memory_rollback_restores_snapshot_and_appends_version() {
+    let store = Store::open_in_memory().unwrap();
+    let ws = store.create_workspace(workspace()).await.unwrap();
+    let mem = memory(
+        ws.id,
+        "Release",
+        "v1",
+        MemoryState::Active,
+        MemoryTier::Semantic,
+    );
+    store.insert_memory(mem.clone()).await.unwrap();
+
+    let mut changed = store.get_memory(mem.id).await.unwrap().unwrap();
+    changed.title = "Release plan".to_owned();
+    changed.content = "v2".to_owned();
+    changed.state = MemoryState::Archived;
+    changed.pinned = true;
+    changed.confidence = 0.4;
+    store.update_memory(changed).await.unwrap();
+
+    let restored = store
+        .rollback_memory(mem.id, 1, "user", Some("revert accidental edit".to_owned()))
+        .await
+        .unwrap();
+    assert_eq!(restored.title, "Release");
+    assert_eq!(restored.content, "v1");
+    assert_eq!(restored.state, MemoryState::Active);
+    assert!(!restored.pinned);
+    assert_eq!(restored.confidence, 0.9);
+    assert!(restored.updated_at >= mem.updated_at);
+
+    let stored = store.get_memory(mem.id).await.unwrap().unwrap();
+    assert_eq!(stored.title, "Release");
+    assert_eq!(stored.content, "v1");
+
+    let versions = store.list_memory_versions(mem.id, 10).await.unwrap();
+    assert_eq!(versions.len(), 3);
+    assert_eq!(versions[0].version, 3);
+    assert_eq!(versions[0].title, "Release");
+    assert_eq!(versions[0].edited_by, "user");
+    assert_eq!(
+        versions[0].reason.as_deref(),
+        Some("revert accidental edit")
+    );
+    // History is preserved.
+    assert_eq!(versions[1].version, 2);
+    assert_eq!(versions[1].content, "v2");
+    assert_eq!(versions[2].version, 1);
+}
+
+#[tokio::test]
+async fn memory_version_lookup_and_rollback_reject_mismatches() {
+    let store = Store::open_in_memory().unwrap();
+    let ws = store.create_workspace(workspace()).await.unwrap();
+    let first = memory(
+        ws.id,
+        "First",
+        "one",
+        MemoryState::Active,
+        MemoryTier::Semantic,
+    );
+    let second = memory(
+        ws.id,
+        "Second",
+        "two",
+        MemoryState::Active,
+        MemoryTier::Semantic,
+    );
+    store.insert_memory(first.clone()).await.unwrap();
+    store.insert_memory(second.clone()).await.unwrap();
+
+    let mut changed = store.get_memory(first.id).await.unwrap().unwrap();
+    changed.content = "one, revised".to_owned();
+    store.update_memory(changed).await.unwrap();
+
+    // Version 2 exists for `first`, not for `second`.
+    assert!(matches!(
+        store.get_memory_version(second.id, 2).await.unwrap_err(),
+        StoreError::NotFound {
+            kind: "memory_version",
+            ..
+        }
+    ));
+    assert!(matches!(
+        store
+            .rollback_memory(second.id, 2, "user", None)
+            .await
+            .unwrap_err(),
+        StoreError::NotFound {
+            kind: "memory_version",
+            ..
+        }
+    ));
+    assert!(matches!(
+        store
+            .rollback_memory(first.id, 0, "user", None)
+            .await
+            .unwrap_err(),
+        StoreError::Validation(_)
+    ));
+    assert_eq!(memory_version_count(&store, second.id).await, 1);
+}
+
+#[tokio::test]
+async fn deleting_a_memory_cascades_its_versions() {
+    let store = Store::open_in_memory().unwrap();
+    let ws = store.create_workspace(workspace()).await.unwrap();
+    let mem = memory(
+        ws.id,
+        "Temporary",
+        "remove me",
+        MemoryState::Active,
+        MemoryTier::Semantic,
+    );
+    store.insert_memory(mem.clone()).await.unwrap();
+
+    let mut changed = store.get_memory(mem.id).await.unwrap().unwrap();
+    changed.content = "updated before delete".to_owned();
+    store.update_memory(changed).await.unwrap();
+    assert_eq!(memory_version_count(&store, mem.id).await, 2);
+
+    store.delete_memory(mem.id).await.unwrap();
+    assert_eq!(memory_version_count(&store, mem.id).await, 0);
+    assert!(matches!(
+        store.list_memory_versions(mem.id, 10).await.unwrap_err(),
+        StoreError::NotFound { kind: "memory", .. }
+    ));
 }

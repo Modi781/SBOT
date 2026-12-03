@@ -1536,6 +1536,117 @@ async fn cmd_memory(ctx: &Ctx, command: MemoryCommand) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        MemoryCommand::Versions { memory_id, limit } => {
+            let memory_id = parse_memory_id(&memory_id)?;
+            let result = ctx
+                .client
+                .memory_versions(MemoryVersionsParams { memory_id, limit })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            if result.versions.is_empty() {
+                println!("No versions.");
+                return Ok(());
+            }
+            let now = Utc::now();
+            for version in &result.versions {
+                println!(
+                    "v{}  [{}]  {}/{}{}  by {}  {} ({})",
+                    version.version,
+                    version.state.as_str(),
+                    version.tier.as_str(),
+                    version.kind.as_str(),
+                    if version.pinned { "  pinned" } else { "" },
+                    version.edited_by,
+                    render::format_timestamp(version.created_at),
+                    render::format_relative(version.created_at, now)
+                );
+                if let Some(reason) = &version.reason {
+                    println!("  reason: {reason}");
+                }
+                println!("  {}", version.title);
+            }
+            Ok(())
+        }
+        MemoryCommand::Promote { memory_id } => {
+            let memory_id = parse_memory_id(&memory_id)?;
+            let result = ctx
+                .client
+                .promote_memory(MemoryPromoteParams {
+                    memory_id,
+                    actor: None,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!("Promoted memory {} to core (pinned).", result.memory.id);
+            Ok(())
+        }
+        MemoryCommand::Review {
+            memory_id,
+            approve,
+            reject,
+        } => {
+            let approve = match (approve, reject) {
+                (true, false) => true,
+                (false, true) => false,
+                _ => bail!("specify --approve or --reject"),
+            };
+            let memory_id = parse_memory_id(&memory_id)?;
+            let result = ctx
+                .client
+                .review_memory(MemoryReviewParams {
+                    memory_id,
+                    approve,
+                    actor: None,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "{} memory {} ({}).",
+                if approve { "Approved" } else { "Rejected" },
+                result.memory.id,
+                result.memory.state.as_str()
+            );
+            Ok(())
+        }
+        MemoryCommand::Rollback {
+            memory_id,
+            version,
+            reason,
+        } => {
+            if version < 1 {
+                bail!("version must be greater than zero");
+            }
+            let memory_id = parse_memory_id(&memory_id)?;
+            let result = ctx
+                .client
+                .rollback_memory(MemoryRollbackParams {
+                    memory_id,
+                    version,
+                    actor: None,
+                    reason,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Rolled back memory {} to v{} (now {}).",
+                result.memory.id,
+                version,
+                result.memory.state.as_str()
+            );
+            Ok(())
+        }
         MemoryCommand::Export {
             path,
             include_secret,

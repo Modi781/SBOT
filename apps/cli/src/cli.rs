@@ -219,6 +219,32 @@ pub enum MemoryCommand {
         #[arg(long)]
         archive: bool,
     },
+    /// Show a memory's version history (newest first).
+    Versions {
+        memory_id: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Promote a memory to core (requires a source reference).
+    Promote { memory_id: String },
+    /// Approve or reject a candidate memory.
+    Review {
+        memory_id: String,
+        /// Approve the candidate (moves it to active).
+        #[arg(long, conflicts_with = "reject")]
+        approve: bool,
+        /// Reject the candidate (archives it).
+        #[arg(long, conflicts_with = "approve")]
+        reject: bool,
+    },
+    /// Restore a historical version (appends a new version).
+    Rollback {
+        memory_id: String,
+        version: i64,
+        /// Human-readable reason recorded in the new version.
+        #[arg(long)]
+        reason: Option<String>,
+    },
     /// Export memories to a `.sbotmem` archive.
     Export {
         /// Destination archive path.
@@ -559,6 +585,71 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn memory_versions_promote_review_and_rollback_parse() {
+        match memory_command(&["sbot", "memory", "versions", "mem_1"]) {
+            MemoryCommand::Versions { memory_id, limit } => {
+                assert_eq!(memory_id, "mem_1");
+                assert_eq!(limit, 50);
+            }
+            _ => panic!("expected memory versions"),
+        }
+
+        match memory_command(&["sbot", "memory", "promote", "mem_1"]) {
+            MemoryCommand::Promote { memory_id } => assert_eq!(memory_id, "mem_1"),
+            _ => panic!("expected memory promote"),
+        }
+
+        match memory_command(&["sbot", "memory", "review", "mem_1", "--approve"]) {
+            MemoryCommand::Review {
+                memory_id,
+                approve,
+                reject,
+            } => {
+                assert_eq!(memory_id, "mem_1");
+                assert!(approve);
+                assert!(!reject);
+            }
+            _ => panic!("expected memory review"),
+        }
+
+        match memory_command(&["sbot", "memory", "review", "mem_1", "--reject"]) {
+            MemoryCommand::Review {
+                approve, reject, ..
+            } => {
+                assert!(!approve);
+                assert!(reject);
+            }
+            _ => panic!("expected memory review"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["sbot", "memory", "review", "mem_1", "--approve", "--reject"])
+                .is_err()
+        );
+
+        match memory_command(&[
+            "sbot",
+            "memory",
+            "rollback",
+            "mem_1",
+            "2",
+            "--reason",
+            "revert bad edit",
+        ]) {
+            MemoryCommand::Rollback {
+                memory_id,
+                version,
+                reason,
+            } => {
+                assert_eq!(memory_id, "mem_1");
+                assert_eq!(version, 2);
+                assert_eq!(reason.as_deref(), Some("revert bad edit"));
+            }
+            _ => panic!("expected memory rollback"),
+        }
     }
 
     #[test]

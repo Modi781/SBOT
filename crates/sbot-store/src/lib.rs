@@ -37,6 +37,7 @@ mod tests;
 const MIGRATION_0001: &str = include_str!("../../../migrations/sqlite/0001_init.sql");
 const MIGRATION_0002: &str = include_str!("../../../migrations/sqlite/0002_memory_vectors.sql");
 const MIGRATION_0003: &str = include_str!("../../../migrations/sqlite/0003_context_packs.sql");
+const MIGRATION_0004: &str = include_str!("../../../migrations/sqlite/0004_memory_versions.sql");
 
 /// Upper bound for embedding dimensions accepted by the store.
 ///
@@ -45,6 +46,7 @@ const MIGRATION_0003: &str = include_str!("../../../migrations/sqlite/0003_conte
 /// embedding models (384/512/1024 dimensions).
 pub const MAX_VECTOR_DIM: usize = 8_192;
 
+pub use memories::MemoryVersion;
 pub use vectors::{VectorRecord, decode_embedding, encode_embedding};
 
 /// Errors surfaced by the store.
@@ -227,6 +229,7 @@ fn migrate(conn: &Connection) -> Result<(), StoreError> {
         (1_i64, MIGRATION_0001),
         (2, MIGRATION_0002),
         (3, MIGRATION_0003),
+        (4, MIGRATION_0004),
     ] {
         let applied = conn
             .query_row(

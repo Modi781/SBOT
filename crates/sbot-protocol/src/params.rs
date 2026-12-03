@@ -336,6 +336,82 @@ pub struct MemoryDeleteResult {
     pub deleted: bool,
 }
 
+/// One immutable memory snapshot as exposed on the wire.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryVersion {
+    pub id: String,
+    pub version: i64,
+    pub title: String,
+    pub content: String,
+    pub tier: sbot_domain::MemoryTier,
+    pub kind: sbot_domain::MemoryKind,
+    pub state: sbot_domain::MemoryState,
+    pub confidence: f32,
+    pub pinned: bool,
+    #[serde(default)]
+    pub source_ref: Option<String>,
+    pub edited_by: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryVersionsParams {
+    pub memory_id: sbot_domain::MemoryId,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryVersionsResult {
+    pub versions: Vec<MemoryVersion>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryPromoteParams {
+    pub memory_id: sbot_domain::MemoryId,
+    /// Actor recorded in the version history; defaults to the local user.
+    #[serde(default)]
+    pub actor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryPromoteResult {
+    pub memory: sbot_domain::Memory,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryRollbackParams {
+    pub memory_id: sbot_domain::MemoryId,
+    pub version: i64,
+    /// Actor recorded in the new version; defaults to the local user.
+    #[serde(default)]
+    pub actor: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryRollbackResult {
+    pub memory: sbot_domain::Memory,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryReviewParams {
+    pub memory_id: sbot_domain::MemoryId,
+    /// `true` approves the candidate, `false` rejects it.
+    pub approve: bool,
+    /// Actor recorded in the version history; defaults to the local user.
+    #[serde(default)]
+    pub actor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryReviewResult {
+    pub memory: sbot_domain::Memory,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -707,6 +783,80 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(params.context_pack_id, Some(id));
+    }
+
+    #[test]
+    fn memory_version_params_and_results_round_trip() {
+        let memory_id = sbot_domain::MemoryId::new();
+
+        let params: MemoryVersionsParams =
+            serde_json::from_str(&format!(r#"{{"memory_id": "{memory_id}"}}"#)).unwrap();
+        assert_eq!(params.memory_id, memory_id);
+        assert_eq!(params.limit, 100);
+
+        let version = MemoryVersion {
+            id: "mv_01J8Z9V6R6A0M2N4P6Q8S0T2V0".to_owned(),
+            version: 2,
+            title: "Style".to_owned(),
+            content: "Use Chinese".to_owned(),
+            tier: sbot_domain::MemoryTier::Core,
+            kind: sbot_domain::MemoryKind::Preference,
+            state: sbot_domain::MemoryState::Active,
+            confidence: 0.9,
+            pinned: true,
+            source_ref: Some("conv_1".to_owned()),
+            edited_by: "local".to_owned(),
+            reason: Some("promoted to core".to_owned()),
+            created_at: Utc::now(),
+        };
+        let result = MemoryVersionsResult {
+            versions: vec![version],
+        };
+        let decoded: MemoryVersionsResult =
+            serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap();
+        assert_eq!(decoded.versions.len(), 1);
+        assert_eq!(decoded.versions[0].version, 2);
+        assert_eq!(decoded.versions[0].tier, sbot_domain::MemoryTier::Core);
+        assert!(decoded.versions[0].pinned);
+        assert_eq!(
+            decoded.versions[0].reason.as_deref(),
+            Some("promoted to core")
+        );
+
+        let promote: MemoryPromoteParams =
+            serde_json::from_str(&format!(r#"{{"memory_id": "{memory_id}"}}"#)).unwrap();
+        assert!(promote.actor.is_none());
+
+        let rollback: MemoryRollbackParams = serde_json::from_str(&format!(
+            r#"{{"memory_id": "{memory_id}", "version": 1, "reason": "revert"}}"#
+        ))
+        .unwrap();
+        assert_eq!(rollback.version, 1);
+        assert!(rollback.actor.is_none());
+        assert_eq!(rollback.reason.as_deref(), Some("revert"));
+
+        let review: MemoryReviewParams = serde_json::from_str(&format!(
+            r#"{{"memory_id": "{memory_id}", "approve": false}}"#
+        ))
+        .unwrap();
+        assert!(!review.approve);
+        assert!(review.actor.is_none());
+
+        let update: MemoryReviewResult =
+            serde_json::from_str(&format!(r#"{{"memory": {}}}"#, memory_json(memory_id))).unwrap();
+        assert_eq!(update.memory.id, memory_id);
+    }
+
+    fn memory_json(memory_id: sbot_domain::MemoryId) -> String {
+        // Minimal valid Memory payload for result envelope tests.
+        format!(
+            r#"{{"id": "{memory_id}", "workspace_id": "ws_01J8Z9V6R6A0M2N4P6Q8S0T2V0",
+                "project_id": null, "scope": "workspace", "scope_id": "ws_01J8Z9V6R6A0M2N4P6Q8S0T2V0",
+                "tier": "semantic", "kind": "fact", "title": "t", "content": "c",
+                "source": "user", "source_ref": null, "confidence": 0.8,
+                "sensitivity": "internal", "state": "active",
+                "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"}}"#
+        )
     }
 
     #[test]

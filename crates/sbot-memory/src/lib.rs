@@ -13,6 +13,7 @@ pub use embeddings::{
     EmbeddingProvider, EmbeddingQuality, HashingEmbeddingProvider, ModelFileCheck, ModelManifest,
     VectorError, verify_model_file,
 };
+pub use sbot_store::MemoryVersion;
 pub use vectors::{HybridResult, MemoryVectorService, Source, VectorState, VectorStatus};
 
 use std::sync::Arc;
@@ -31,6 +32,8 @@ use sbot_domain::{
 pub enum MemoryError {
     #[error("memory repository unavailable: {0}")]
     Unavailable(String),
+    #[error("memory not found: {0}")]
+    NotFound(String),
     #[error("memory validation failed: {0}")]
     Validation(String),
 }
@@ -163,6 +166,56 @@ pub trait MemoryRepository: Send + Sync {
         state: MemoryState,
     ) -> Result<(), MemoryError>;
     async fn delete(&self, memory_id: MemoryId) -> Result<(), MemoryError>;
+
+    /// Fetch one memory. Repositories without single-row lookup can keep the
+    /// default; promote/review then surface `Unavailable`.
+    async fn get(&self, _memory_id: MemoryId) -> Result<Option<Memory>, MemoryError> {
+        Err(MemoryError::Unavailable(
+            "memory lookup is not supported by this repository".to_owned(),
+        ))
+    }
+
+    /// Persist a full memory row (review/promote path).
+    async fn update(&self, _memory: Memory) -> Result<Memory, MemoryError> {
+        Err(MemoryError::Unavailable(
+            "memory update is not supported by this repository".to_owned(),
+        ))
+    }
+
+    /// Persist a full memory row and record who edited it. Repositories
+    /// without audit support fall back to [`MemoryRepository::update`].
+    async fn update_audited(
+        &self,
+        memory: Memory,
+        _edited_by: &str,
+        _reason: Option<&str>,
+    ) -> Result<Memory, MemoryError> {
+        self.update(memory).await
+    }
+
+    /// List version snapshots newest first.
+    async fn list_versions(
+        &self,
+        _memory_id: MemoryId,
+        _limit: usize,
+    ) -> Result<Vec<MemoryVersion>, MemoryError> {
+        Err(MemoryError::Unavailable(
+            "memory versions are not supported by this repository".to_owned(),
+        ))
+    }
+
+    /// Restore a snapshot and append a new version.
+    async fn rollback(
+        &self,
+        _memory_id: MemoryId,
+        _version: i64,
+        _edited_by: &str,
+        _reason: Option<&str>,
+    ) -> Result<Memory, MemoryError> {
+        Err(MemoryError::Unavailable(
+            "memory rollback is not supported by this repository".to_owned(),
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -345,6 +398,103 @@ impl<R: MemoryRepository> MemoryService<R> {
             .await
     }
 
+    /// Explicit user-confirmed promotion to core memory.
+    ///
+    /// The memory must exist, carry a non-empty `source_ref` (provenance) and
+    /// currently be a candidate or active. Promotion sets tier `core`, state
+    /// `active`, pins it, and records `actor` in the version history.
+    pub async fn promote_to_core(
+        &self,
+        memory_id: MemoryId,
+        actor: &str,
+    ) -> Result<Memory, MemoryError> {
+        let actor = validate_actor(actor)?;
+        let mut memory = self.existing_memory(memory_id).await?;
+        if memory
+            .source_ref
+            .as_deref()
+            .is_none_or(|source| source.trim().is_empty())
+        {
+            return Err(MemoryError::Validation(
+                "core memory requires a source reference".to_owned(),
+            ));
+        }
+        if !matches!(memory.state, MemoryState::Candidate | MemoryState::Active) {
+            return Err(MemoryError::Validation(
+                "only candidate or active memories can be promoted to core".to_owned(),
+            ));
+        }
+        memory.tier = MemoryTier::Core;
+        memory.state = MemoryState::Active;
+        memory.pinned = true;
+        self.repository
+            .update_audited(memory, actor, Some("promoted to core"))
+            .await
+    }
+
+    /// Review a candidate: approve moves it to `active`, reject to `archived`.
+    /// Only `candidate` memories can be reviewed.
+    pub async fn review_candidate(
+        &self,
+        memory_id: MemoryId,
+        approve: bool,
+        actor: &str,
+    ) -> Result<Memory, MemoryError> {
+        let actor = validate_actor(actor)?;
+        let mut memory = self.existing_memory(memory_id).await?;
+        if memory.state != MemoryState::Candidate {
+            return Err(MemoryError::Validation(
+                "only candidate memories can be reviewed".to_owned(),
+            ));
+        }
+        let (state, reason) = if approve {
+            (MemoryState::Active, "candidate approved")
+        } else {
+            (MemoryState::Archived, "candidate rejected")
+        };
+        memory.state = state;
+        self.repository
+            .update_audited(memory, actor, Some(reason))
+            .await
+    }
+
+    /// Restore a historical version through the repository. Rollback appends a
+    /// new version; old snapshots stay available.
+    pub async fn rollback(
+        &self,
+        memory_id: MemoryId,
+        version: i64,
+        actor: &str,
+        reason: Option<&str>,
+    ) -> Result<Memory, MemoryError> {
+        let actor = validate_actor(actor)?;
+        if version < 1 {
+            return Err(MemoryError::Validation(
+                "version must be greater than zero".to_owned(),
+            ));
+        }
+        let reason = reason.map(str::trim).filter(|text| !text.is_empty());
+        self.repository
+            .rollback(memory_id, version, actor, reason)
+            .await
+    }
+
+    /// List version history for one memory, newest first.
+    pub async fn memory_versions(
+        &self,
+        memory_id: MemoryId,
+        limit: usize,
+    ) -> Result<Vec<MemoryVersion>, MemoryError> {
+        self.repository.list_versions(memory_id, limit).await
+    }
+
+    async fn existing_memory(&self, memory_id: MemoryId) -> Result<Memory, MemoryError> {
+        self.repository
+            .get(memory_id)
+            .await?
+            .ok_or_else(|| MemoryError::NotFound(format!("memory not found: {memory_id}")))
+    }
+
     /// Rule-based candidate extraction for task-end writes. The full model
     /// extractor can replace this behind the same `Candidate` shape.
     pub fn extract_candidates(&self, text: &str, source_ref: &str) -> Vec<Candidate> {
@@ -446,6 +596,73 @@ impl MemoryRepository for StoreMemoryRepository {
             .await
             .map_err(|err| MemoryError::Unavailable(err.to_string()))
     }
+
+    async fn get(&self, memory_id: MemoryId) -> Result<Option<Memory>, MemoryError> {
+        self.store.get_memory(memory_id).await.map_err(store_error)
+    }
+
+    async fn update(&self, memory: Memory) -> Result<Memory, MemoryError> {
+        self.store.update_memory(memory).await.map_err(store_error)
+    }
+
+    async fn update_audited(
+        &self,
+        memory: Memory,
+        edited_by: &str,
+        reason: Option<&str>,
+    ) -> Result<Memory, MemoryError> {
+        self.store
+            .update_memory_audited(memory, edited_by, reason.map(str::to_owned))
+            .await
+            .map_err(store_error)
+    }
+
+    async fn list_versions(
+        &self,
+        memory_id: MemoryId,
+        limit: usize,
+    ) -> Result<Vec<MemoryVersion>, MemoryError> {
+        self.store
+            .list_memory_versions(memory_id, limit)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn rollback(
+        &self,
+        memory_id: MemoryId,
+        version: i64,
+        edited_by: &str,
+        reason: Option<&str>,
+    ) -> Result<Memory, MemoryError> {
+        self.store
+            .rollback_memory(memory_id, version, edited_by, reason.map(str::to_owned))
+            .await
+            .map_err(store_error)
+    }
+}
+
+/// Map store failures onto memory errors without leaking memory bodies. The
+/// server translates `NotFound`/`Validation`/`Unavailable` to 40401/40001/50001.
+fn store_error(error: sbot_store::StoreError) -> MemoryError {
+    match &error {
+        sbot_store::StoreError::NotFound { .. } => MemoryError::NotFound(error.to_string()),
+        sbot_store::StoreError::Validation(_) | sbot_store::StoreError::Conflict(_) => {
+            MemoryError::Validation(error.to_string())
+        }
+        sbot_store::StoreError::InvalidTransition { .. } => {
+            MemoryError::Validation(error.to_string())
+        }
+        _ => MemoryError::Unavailable(error.to_string()),
+    }
+}
+
+fn validate_actor(actor: &str) -> Result<&str, MemoryError> {
+    let actor = actor.trim();
+    if actor.is_empty() {
+        return Err(MemoryError::Validation("actor is required".to_owned()));
+    }
+    Ok(actor)
 }
 
 pub type StoreMemoryService = MemoryService<StoreMemoryRepository>;

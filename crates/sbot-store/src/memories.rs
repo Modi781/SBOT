@@ -1,7 +1,9 @@
-//! Memory persistence, FTS5 search and core-memory listing.
+//! Memory persistence, FTS5 search, core-memory listing and version history.
 
+use chrono::{DateTime, Utc};
 use rusqlite::{Connection, params};
-use sbot_domain::{EventKind, Memory, MemoryId, MemoryState, WorkspaceId};
+use sbot_domain::{EventKind, Memory, MemoryId, MemoryKind, MemoryState, MemoryTier, WorkspaceId};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::codec;
@@ -11,6 +13,30 @@ use crate::{Store, StoreError, append_event_tx};
 const MEMORY_COLUMNS: &str = "id, workspace_id, project_id, scope_type, scope_id, tier, kind,
      title, content, search_text, content_hash, confidence, sensitivity, state, pinned,
      source_type, source_ref, created_at, updated_at";
+
+const VERSION_COLUMNS: &str = "id, version, title, content, tier, kind, state, confidence,
+     pinned, source_ref, edited_by, reason, created_at";
+
+/// One immutable snapshot of a memory's reviewable fields.
+///
+/// Versions are append-only: updates create a new row and rollback restores a
+/// snapshot by writing a new version, so history is never rewritten.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryVersion {
+    pub id: String,
+    pub version: i64,
+    pub title: String,
+    pub content: String,
+    pub tier: MemoryTier,
+    pub kind: MemoryKind,
+    pub state: MemoryState,
+    pub confidence: f32,
+    pub pinned: bool,
+    pub source_ref: Option<String>,
+    pub edited_by: String,
+    pub reason: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
 
 fn fetch_memory(conn: &Connection, id: MemoryId) -> Result<Memory, StoreError> {
     codec::query_opt(
@@ -23,6 +49,124 @@ fn fetch_memory(conn: &Connection, id: MemoryId) -> Result<Memory, StoreError> {
         kind: "memory",
         id: id.to_string(),
     })
+}
+
+fn fetch_memory_version(
+    conn: &Connection,
+    memory_id: MemoryId,
+    version: i64,
+) -> Result<MemoryVersion, StoreError> {
+    fetch_memory_version_with_workspace(conn, memory_id, version).map(|(_, version)| version)
+}
+
+fn fetch_memory_version_with_workspace(
+    conn: &Connection,
+    memory_id: MemoryId,
+    version: i64,
+) -> Result<(String, MemoryVersion), StoreError> {
+    let found = codec::query_opt(
+        conn,
+        &format!(
+            "SELECT workspace_id, {VERSION_COLUMNS} FROM memory_versions
+             WHERE memory_id = ?1 AND version = ?2"
+        ),
+        params![memory_id.as_str(), version],
+        |row| {
+            let workspace_id: String = row.get("workspace_id")?;
+            rows::memory_version(row).map(|version| (workspace_id, version))
+        },
+    )?;
+    found.ok_or_else(|| StoreError::NotFound {
+        kind: "memory_version",
+        id: format!("{memory_id}@{version}"),
+    })
+}
+
+fn next_version(conn: &Connection, memory_id: MemoryId) -> Result<i64, StoreError> {
+    let max: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM memory_versions WHERE memory_id = ?1",
+        params![memory_id.as_str()],
+        |row| row.get(0),
+    )?;
+    Ok(max.saturating_add(1))
+}
+
+fn insert_version_row(
+    conn: &Connection,
+    memory: &Memory,
+    version: i64,
+    edited_by: &str,
+    reason: Option<&str>,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO memory_versions
+             (id, memory_id, workspace_id, version, title, content, tier, kind, state,
+              confidence, pinned, source_ref, edited_by, reason, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        params![
+            format!("mv_{}", ulid::Ulid::new()),
+            memory.id.as_str(),
+            memory.workspace_id.as_str(),
+            version,
+            &memory.title,
+            &memory.content,
+            codec::wire(&memory.tier)?,
+            codec::wire(&memory.kind)?,
+            codec::wire(&memory.state)?,
+            f64::from(memory.confidence),
+            i64::from(memory.pinned),
+            &memory.source_ref,
+            edited_by,
+            reason,
+            codec::millis(codec::now_millis()),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Write the mutable memory columns shared by update and rollback.
+fn write_memory_fields(conn: &Connection, memory: &Memory) -> Result<(), StoreError> {
+    let search_text = format!("{}\n{}", memory.title, memory.content);
+    let content_hash = codec::sha256_hex(memory.content.as_bytes());
+    conn.execute(
+        "UPDATE memories
+         SET project_id = ?2, scope_type = ?3, scope_id = ?4, tier = ?5, kind = ?6,
+             title = ?7, content = ?8, search_text = ?9, content_hash = ?10,
+             confidence = ?11, sensitivity = ?12, state = ?13, pinned = ?14,
+             source_type = ?15, source_ref = ?16, updated_at = ?17
+         WHERE id = ?1",
+        params![
+            memory.id.as_str(),
+            memory.project_id.map(|id| id.as_str()),
+            codec::wire(&memory.scope)?,
+            &memory.scope_id,
+            codec::wire(&memory.tier)?,
+            codec::wire(&memory.kind)?,
+            &memory.title,
+            &memory.content,
+            search_text,
+            content_hash,
+            f64::from(memory.confidence),
+            codec::wire(&memory.sensitivity)?,
+            codec::wire(&memory.state)?,
+            i64::from(memory.pinned),
+            codec::wire(&memory.source)?,
+            &memory.source_ref,
+            codec::millis(memory.updated_at),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Fields whose change appends a new version.
+fn versioned_fields_changed(left: &Memory, right: &Memory) -> bool {
+    left.title != right.title
+        || left.content != right.content
+        || left.tier != right.tier
+        || left.kind != right.kind
+        || left.state != right.state
+        || left.confidence != right.confidence
+        || left.pinned != right.pinned
 }
 
 /// Build a safe FTS5 prefix query from arbitrary user input.
@@ -110,6 +254,7 @@ impl Store {
                 ],
             )
             .map_err(|err| codec::conflict(err, format!("memory already exists: {}", memory.id)))?;
+            insert_version_row(conn, &memory, 1, memory.source.as_str(), None)?;
             append_event_tx(
                 conn,
                 memory.workspace_id,
@@ -167,8 +312,28 @@ impl Store {
     }
 
     /// Replace the mutable fields of an existing memory and emit `memory_updated`.
+    ///
+    /// A new version row is appended only when a versioned field actually
+    /// changes; `edited_by` is recorded as `system`.
     pub async fn update_memory(&self, memory: Memory) -> Result<Memory, StoreError> {
-        self.with_write(|conn| {
+        self.update_memory_audited(memory, "system", None).await
+    }
+
+    /// Update a memory and attribute the change to `edited_by`.
+    ///
+    /// Review/promote/rollback paths use this to keep an accurate audit trail
+    /// in `memory_versions`; history rows are never deleted.
+    pub async fn update_memory_audited(
+        &self,
+        memory: Memory,
+        edited_by: impl Into<String>,
+        reason: Option<String>,
+    ) -> Result<Memory, StoreError> {
+        let edited_by = edited_by.into();
+        if edited_by.trim().is_empty() {
+            return Err(StoreError::Validation("edited_by is required".to_owned()));
+        }
+        self.with_write(move |conn| {
             let existing = fetch_memory(conn, memory.id)?;
             if existing.workspace_id != memory.workspace_id {
                 return Err(StoreError::Conflict(format!(
@@ -183,35 +348,11 @@ impl Store {
                 updated_at,
                 ..memory
             };
-            let search_text = format!("{}\n{}", updated.title, updated.content);
-            let content_hash = codec::sha256_hex(updated.content.as_bytes());
-            conn.execute(
-                "UPDATE memories
-                 SET project_id = ?2, scope_type = ?3, scope_id = ?4, tier = ?5, kind = ?6,
-                     title = ?7, content = ?8, search_text = ?9, content_hash = ?10,
-                     confidence = ?11, sensitivity = ?12, state = ?13, pinned = ?14,
-                     source_type = ?15, source_ref = ?16, updated_at = ?17
-                 WHERE id = ?1",
-                params![
-                    updated.id.as_str(),
-                    updated.project_id.map(|id| id.as_str()),
-                    codec::wire(&updated.scope)?,
-                    &updated.scope_id,
-                    codec::wire(&updated.tier)?,
-                    codec::wire(&updated.kind)?,
-                    &updated.title,
-                    &updated.content,
-                    search_text,
-                    content_hash,
-                    f64::from(updated.confidence),
-                    codec::wire(&updated.sensitivity)?,
-                    codec::wire(&updated.state)?,
-                    i64::from(updated.pinned),
-                    codec::wire(&updated.source)?,
-                    &updated.source_ref,
-                    codec::millis(updated.updated_at),
-                ],
-            )?;
+            write_memory_fields(conn, &updated)?;
+            if versioned_fields_changed(&existing, &updated) {
+                let version = next_version(conn, updated.id)?;
+                insert_version_row(conn, &updated, version, &edited_by, reason.as_deref())?;
+            }
             append_event_tx(
                 conn,
                 updated.workspace_id,
@@ -220,6 +361,98 @@ impl Store {
                 codec::to_value(&updated, "memory")?,
             )?;
             Ok(updated)
+        })
+        .await
+    }
+
+    /// List versions for a memory, newest first.
+    pub async fn list_memory_versions(
+        &self,
+        memory_id: MemoryId,
+        limit: usize,
+    ) -> Result<Vec<MemoryVersion>, StoreError> {
+        let limit = codec::sql_limit(limit);
+        self.with_read(|conn| {
+            // Surface a missing memory as `NotFound` instead of an empty list.
+            fetch_memory(conn, memory_id)?;
+            codec::query_vec(
+                conn,
+                &format!(
+                    "SELECT {VERSION_COLUMNS} FROM memory_versions
+                     WHERE memory_id = ?1
+                     ORDER BY version DESC
+                     LIMIT ?2"
+                ),
+                params![memory_id.as_str(), limit],
+                rows::memory_version,
+            )
+        })
+        .await
+    }
+
+    /// Fetch a single snapshot of a memory.
+    pub async fn get_memory_version(
+        &self,
+        memory_id: MemoryId,
+        version: i64,
+    ) -> Result<MemoryVersion, StoreError> {
+        self.with_read(|conn| fetch_memory_version(conn, memory_id, version))
+            .await
+    }
+
+    /// Restore a historical snapshot and append a new version.
+    ///
+    /// The snapshot must belong to `memory_id` and its recorded workspace must
+    /// match the memory's workspace. Version history is preserved: rollback is
+    /// itself a new version attributed to `edited_by`.
+    pub async fn rollback_memory(
+        &self,
+        memory_id: MemoryId,
+        version: i64,
+        edited_by: impl Into<String>,
+        reason: Option<String>,
+    ) -> Result<Memory, StoreError> {
+        if version < 1 {
+            return Err(StoreError::Validation(
+                "version must be greater than zero".to_owned(),
+            ));
+        }
+        let edited_by = edited_by.into();
+        if edited_by.trim().is_empty() {
+            return Err(StoreError::Validation("edited_by is required".to_owned()));
+        }
+        self.with_write(move |conn| {
+            let current = fetch_memory(conn, memory_id)?;
+            let (snapshot_workspace, snapshot) =
+                fetch_memory_version_with_workspace(conn, memory_id, version)?;
+            if snapshot_workspace != current.workspace_id.as_str() {
+                return Err(StoreError::Conflict(format!(
+                    "version {version} of memory {memory_id} belongs to another workspace"
+                )));
+            }
+            let restored = Memory {
+                title: snapshot.title,
+                content: snapshot.content,
+                tier: snapshot.tier,
+                kind: snapshot.kind,
+                state: snapshot.state,
+                confidence: snapshot.confidence,
+                pinned: snapshot.pinned,
+                source_ref: snapshot.source_ref,
+                updated_at: codec::now_millis(),
+                ..current
+            };
+            write_memory_fields(conn, &restored)?;
+            let next = next_version(conn, memory_id)?;
+            insert_version_row(conn, &restored, next, &edited_by, reason.as_deref())?;
+            append_event_tx(
+                conn,
+                restored.workspace_id,
+                EventKind::MemoryUpdated,
+                restored.id.as_str(),
+                codec::to_value(&restored, "memory")?,
+            )?;
+            Ok(restored)
         })
         .await
     }

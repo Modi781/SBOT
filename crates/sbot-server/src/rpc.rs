@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path};
+use std::sync::Arc;
 
 use chrono::Utc;
 use serde::de::DeserializeOwned;
@@ -22,6 +23,7 @@ use sbot_engine::{AttentionGate, CreateTaskRequest, EngineError, build_brief, gr
 use sbot_memory::archive::{
     ArchiveError, ExportOptions, ImportMode, ImportOptions, MemoryArchiveService,
 };
+use sbot_memory::{MemoryError, MemoryService, MemorySettings, StoreMemoryRepository};
 use sbot_protocol::params::*;
 use sbot_protocol::{
     INVALID_PARAMS, INVALID_REQUEST, JSONRPC_VERSION, METHOD_NOT_FOUND, Request, Response,
@@ -75,8 +77,13 @@ fn authorize_method(context: &AuthContext, method: &str) -> Result<(), RpcError>
         | methods::BRIEF_GET => require(context, "task.read"),
         methods::DEVICE_LIST => require(context, "device.read"),
         methods::DEVICE_REVOKE => local_only(context),
-        methods::MEMORY_LIST | methods::MEMORY_SEARCH => require(context, "memory.read"),
+        methods::MEMORY_LIST | methods::MEMORY_SEARCH | methods::MEMORY_VERSIONS => {
+            require(context, "memory.read")
+        }
         methods::MEMORY_CREATE | methods::MEMORY_UPDATE | methods::MEMORY_DELETE => {
+            local_only(context)
+        }
+        methods::MEMORY_PROMOTE | methods::MEMORY_ROLLBACK | methods::MEMORY_REVIEW => {
             local_only(context)
         }
         methods::MEMORY_EXPORT | methods::MEMORY_IMPORT => local_only(context),
@@ -454,6 +461,54 @@ async fn handle(
                 .map_err(store_error)?;
             memories.truncate(params.limit);
             encode(MemorySearchResult { memories })
+        }
+        methods::MEMORY_VERSIONS => {
+            let params: MemoryVersionsParams = parse_params(request)?;
+            if params.limit == 0 {
+                return Err(RpcError::new(app_codes::BAD_PARAMS, "invalid_params"));
+            }
+            let versions = state
+                .store
+                .list_memory_versions(params.memory_id, params.limit.min(1_000))
+                .await
+                .map_err(store_error)?;
+            encode(MemoryVersionsResult {
+                versions: versions.into_iter().map(memory_version).collect(),
+            })
+        }
+        methods::MEMORY_PROMOTE => {
+            let params: MemoryPromoteParams = parse_params(request)?;
+            let actor = memory_actor(params.actor)?;
+            let memory = memory_service(state)
+                .promote_to_core(params.memory_id, &actor)
+                .await
+                .map_err(memory_error)?;
+            encode(MemoryPromoteResult { memory })
+        }
+        methods::MEMORY_REVIEW => {
+            let params: MemoryReviewParams = parse_params(request)?;
+            let actor = memory_actor(params.actor)?;
+            let memory = memory_service(state)
+                .review_candidate(params.memory_id, params.approve, &actor)
+                .await
+                .map_err(memory_error)?;
+            encode(MemoryReviewResult { memory })
+        }
+        methods::MEMORY_ROLLBACK => {
+            let params: MemoryRollbackParams = parse_params(request)?;
+            if params.version < 1 {
+                return Err(RpcError::new(app_codes::BAD_PARAMS, "invalid_params"));
+            }
+            let actor = memory_actor(params.actor)?;
+            let reason = params
+                .reason
+                .map(|text| text.trim().to_owned())
+                .filter(|text| !text.is_empty());
+            let memory = memory_service(state)
+                .rollback(params.memory_id, params.version, &actor, reason.as_deref())
+                .await
+                .map_err(memory_error)?;
+            encode(MemoryRollbackResult { memory })
         }
         methods::MEMORY_CREATE => {
             let params: MemoryCreateParams = parse_params(request)?;
@@ -1087,6 +1142,53 @@ fn engine_error(error: EngineError) -> RpcError {
     RpcError::new(error.code(), message)
 }
 
+fn memory_service(state: &ServerState) -> MemoryService<StoreMemoryRepository> {
+    MemoryService::new(
+        Arc::new(StoreMemoryRepository::new(state.store.clone())),
+        MemorySettings::default(),
+    )
+}
+
+/// Actor recorded in memory version history. Local mutation methods default to
+/// `local`; an explicitly supplied actor must be non-empty.
+fn memory_actor(actor: Option<String>) -> Result<String, RpcError> {
+    match actor {
+        None => Ok("local".to_owned()),
+        Some(actor) if !actor.trim().is_empty() => Ok(actor.trim().to_owned()),
+        Some(_) => Err(RpcError::new(app_codes::BAD_PARAMS, "invalid_params")),
+    }
+}
+
+fn memory_version(version: sbot_store::MemoryVersion) -> MemoryVersion {
+    MemoryVersion {
+        id: version.id,
+        version: version.version,
+        title: version.title,
+        content: version.content,
+        tier: version.tier,
+        kind: version.kind,
+        state: version.state,
+        confidence: version.confidence,
+        pinned: version.pinned,
+        source_ref: version.source_ref,
+        edited_by: version.edited_by,
+        reason: version.reason,
+        created_at: version.created_at,
+    }
+}
+
+/// Review/promote/rollback failures never contain memory bodies.
+fn memory_error(error: MemoryError) -> RpcError {
+    match &error {
+        MemoryError::NotFound(_) => RpcError::new(app_codes::NOT_FOUND, "not_found"),
+        MemoryError::Validation(_) => RpcError::new(app_codes::BAD_PARAMS, "invalid_params"),
+        MemoryError::Unavailable(_) => {
+            tracing::error!(error = %error, "memory operation failed");
+            RpcError::new(app_codes::INTERNAL, "internal_error")
+        }
+    }
+}
+
 fn store_error(error: StoreError) -> RpcError {
     match error {
         StoreError::NotFound { .. } => RpcError::new(app_codes::NOT_FOUND, "not_found"),
@@ -1175,5 +1277,334 @@ fn pairing_error(error: PairingError) -> RpcError {
         PairingError::InvalidToken => RpcError::new(app_codes::UNAUTHENTICATED, "invalid_token"),
         PairingError::Revoked => RpcError::new(app_codes::INVALID_TRANSITION, "pairing_revoked"),
         PairingError::TooManyAttempts => RpcError::new(app_codes::RATE_LIMITED, "rate_limited"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use sbot_domain::EventEnvelope;
+    use sbot_protocol::RequestId;
+
+    struct NoopEngine;
+
+    #[async_trait]
+    impl sbot_engine::EngineApi for NoopEngine {
+        async fn create_task(
+            &self,
+            _request: sbot_engine::CreateTaskRequest,
+        ) -> Result<sbot_engine::CreatedTask, sbot_engine::EngineError> {
+            unimplemented!("memory RPC tests never create tasks")
+        }
+
+        async fn send_task(
+            &self,
+            _task_id: sbot_domain::TaskId,
+            _message: String,
+        ) -> Result<(), sbot_engine::EngineError> {
+            unimplemented!("memory RPC tests never send tasks")
+        }
+
+        async fn stop_task(
+            &self,
+            _task_id: sbot_domain::TaskId,
+        ) -> Result<sbot_domain::Task, sbot_engine::EngineError> {
+            unimplemented!("memory RPC tests never stop tasks")
+        }
+
+        async fn pause_task(
+            &self,
+            _task_id: sbot_domain::TaskId,
+        ) -> Result<sbot_domain::Task, sbot_engine::EngineError> {
+            unimplemented!("memory RPC tests never pause tasks")
+        }
+
+        async fn resume_task(
+            &self,
+            _task_id: sbot_domain::TaskId,
+        ) -> Result<sbot_domain::Task, sbot_engine::EngineError> {
+            unimplemented!("memory RPC tests never resume tasks")
+        }
+
+        async fn submit_inbound(
+            &self,
+            _event: sbot_engine::InboundEvent,
+        ) -> Result<sbot_engine::InboundOutcome, sbot_engine::EngineError> {
+            unimplemented!("memory RPC tests never submit inbound events")
+        }
+
+        async fn respond_approval(
+            &self,
+            _approval_id: sbot_domain::ApprovalId,
+            _decision: sbot_domain::ApprovalDecision,
+            _decided_by: Option<String>,
+            _second_code: Option<String>,
+        ) -> Result<sbot_engine::ApprovalOutcome, sbot_engine::EngineError> {
+            unimplemented!("memory RPC tests never respond to approvals")
+        }
+
+        async fn undo_receipt(
+            &self,
+            _task_id: sbot_domain::TaskId,
+            _action_index: Option<usize>,
+        ) -> Result<sbot_engine::UndoOutcome, sbot_engine::EngineError> {
+            unimplemented!("memory RPC tests never undo receipts")
+        }
+
+        async fn approval_second_code(
+            &self,
+            _approval_id: sbot_domain::ApprovalId,
+        ) -> Result<sbot_engine::SecondCode, sbot_engine::EngineError> {
+            unimplemented!("memory RPC tests never request second codes")
+        }
+
+        async fn task_detail(
+            &self,
+            _task_id: sbot_domain::TaskId,
+        ) -> Result<sbot_engine::TaskDetail, sbot_engine::EngineError> {
+            unimplemented!("memory RPC tests never read task details")
+        }
+
+        async fn watchdog_status(
+            &self,
+        ) -> Result<sbot_engine::WatchdogSnapshot, sbot_engine::EngineError> {
+            unimplemented!("memory RPC tests never read watchdog status")
+        }
+
+        fn subscribe(&self) -> tokio::sync::broadcast::Receiver<EventEnvelope> {
+            let (sender, receiver) = tokio::sync::broadcast::channel(1);
+            drop(sender);
+            receiver
+        }
+    }
+
+    async fn test_state() -> Arc<ServerState> {
+        let store = Arc::new(sbot_store::Store::open_in_memory().unwrap());
+        store.get_or_create_default_workspace().await.unwrap();
+        let config =
+            crate::server::ServerConfig::new("127.0.0.1:8787".parse().unwrap(), "test-token");
+        Arc::new(ServerState::from_config(
+            store,
+            Arc::new(NoopEngine),
+            &config,
+        ))
+    }
+
+    fn memory_fixture(
+        workspace_id: WorkspaceId,
+        state: MemoryState,
+        source_ref: Option<&str>,
+    ) -> Memory {
+        let now = Utc::now();
+        Memory {
+            id: MemoryId::new(),
+            workspace_id,
+            project_id: None,
+            scope: MemoryScope::Workspace,
+            scope_id: workspace_id.to_string(),
+            tier: MemoryTier::Semantic,
+            kind: MemoryKind::Fact,
+            title: "Timestamp style".to_owned(),
+            content: "Always render UTC timestamps".to_owned(),
+            source: MemorySource::Native,
+            source_ref: source_ref.map(str::to_owned),
+            confidence: 0.8,
+            sensitivity: Sensitivity::Internal,
+            state,
+            pinned: false,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    async fn call(
+        state: &ServerState,
+        context: &AuthContext,
+        method: &str,
+        params: Value,
+    ) -> Response {
+        dispatch(
+            state,
+            context.clone(),
+            Request::new(RequestId::string("test"), method, params),
+        )
+        .await
+    }
+
+    fn remote_read_context() -> AuthContext {
+        AuthContext {
+            principal_id: "phone".to_owned(),
+            local: false,
+            sid: Some("sid_test".to_owned()),
+            capabilities: vec!["memory.read".to_owned()],
+            expires_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn review_promote_versions_and_rollback_use_the_store() {
+        let state = test_state().await;
+        let workspace = state.store.get_or_create_default_workspace().await.unwrap();
+        let candidate = memory_fixture(workspace.id, MemoryState::Candidate, Some("conv_1"));
+        let memory_id = candidate.id;
+        state.store.insert_memory(candidate).await.unwrap();
+        let local = AuthContext::local();
+
+        let reviewed = call(
+            &state,
+            &local,
+            methods::MEMORY_REVIEW,
+            json!({"memory_id": memory_id, "approve": true}),
+        )
+        .await;
+        assert!(reviewed.error.is_none(), "{:?}", reviewed.error);
+        let reviewed = reviewed.result.unwrap();
+        assert_eq!(reviewed["memory"]["state"], "active");
+
+        let promoted = call(
+            &state,
+            &local,
+            methods::MEMORY_PROMOTE,
+            json!({"memory_id": memory_id, "actor": "alice"}),
+        )
+        .await;
+        assert!(promoted.error.is_none(), "{:?}", promoted.error);
+        let promoted = promoted.result.unwrap();
+        assert_eq!(promoted["memory"]["tier"], "core");
+        assert_eq!(promoted["memory"]["state"], "active");
+        assert_eq!(promoted["memory"]["pinned"], true);
+
+        let versions = call(
+            &state,
+            &local,
+            methods::MEMORY_VERSIONS,
+            json!({"memory_id": memory_id}),
+        )
+        .await;
+        assert!(versions.error.is_none(), "{:?}", versions.error);
+        let versions = versions.result.unwrap();
+        let list = versions["versions"].as_array().unwrap();
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0]["version"], 3);
+        assert_eq!(list[0]["edited_by"], "alice");
+        assert_eq!(list[0]["reason"], "promoted to core");
+        assert_eq!(list[2]["state"], "candidate");
+        // Version payloads carry metadata only; no unexpected fields leak.
+        assert!(list[0].get("workspace_id").is_none());
+
+        let rolled_back = call(
+            &state,
+            &local,
+            methods::MEMORY_ROLLBACK,
+            json!({"memory_id": memory_id, "version": 1, "reason": "undo"}),
+        )
+        .await;
+        assert!(rolled_back.error.is_none(), "{:?}", rolled_back.error);
+        let rolled_back = rolled_back.result.unwrap();
+        assert_eq!(rolled_back["memory"]["state"], "candidate");
+        assert_eq!(rolled_back["memory"]["tier"], "semantic");
+
+        let versions = call(
+            &state,
+            &local,
+            methods::MEMORY_VERSIONS,
+            json!({"memory_id": memory_id}),
+        )
+        .await;
+        let versions = versions.result.unwrap();
+        assert_eq!(versions["versions"].as_array().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn versions_allow_remote_read_but_mutations_are_local_only() {
+        let state = test_state().await;
+        let workspace = state.store.get_or_create_default_workspace().await.unwrap();
+        let memory = memory_fixture(workspace.id, MemoryState::Active, Some("conv_1"));
+        let memory_id = memory.id;
+        state.store.insert_memory(memory).await.unwrap();
+        let remote = remote_read_context();
+
+        let versions = call(
+            &state,
+            &remote,
+            methods::MEMORY_VERSIONS,
+            json!({"memory_id": memory_id}),
+        )
+        .await;
+        assert!(versions.error.is_none(), "{:?}", versions.error);
+        let versions = versions.result.unwrap();
+        assert_eq!(versions["versions"].as_array().unwrap().len(), 1);
+
+        for (method, params) in [
+            (methods::MEMORY_PROMOTE, json!({"memory_id": memory_id})),
+            (
+                methods::MEMORY_ROLLBACK,
+                json!({"memory_id": memory_id, "version": 1}),
+            ),
+            (
+                methods::MEMORY_REVIEW,
+                json!({"memory_id": memory_id, "approve": true}),
+            ),
+        ] {
+            let response = call(&state, &remote, method, params).await;
+            let error = response.error.unwrap();
+            assert_eq!(error.code, app_codes::POLICY_DENIED);
+            assert_eq!(error.message, "local_only");
+        }
+    }
+
+    #[tokio::test]
+    async fn promote_validates_provenance_and_unknown_memories() {
+        let state = test_state().await;
+        let workspace = state.store.get_or_create_default_workspace().await.unwrap();
+        let local = AuthContext::local();
+
+        let unprovenanced = memory_fixture(workspace.id, MemoryState::Active, None);
+        let unprovenanced_id = unprovenanced.id;
+        state.store.insert_memory(unprovenanced).await.unwrap();
+        let response = call(
+            &state,
+            &local,
+            methods::MEMORY_PROMOTE,
+            json!({"memory_id": unprovenanced_id}),
+        )
+        .await;
+        let error = response.error.unwrap();
+        assert_eq!(error.code, app_codes::BAD_PARAMS);
+        assert_eq!(error.message, "invalid_params");
+        assert!(error.data.is_none());
+
+        let missing = MemoryId::new();
+        let response = call(
+            &state,
+            &local,
+            methods::MEMORY_PROMOTE,
+            json!({"memory_id": missing}),
+        )
+        .await;
+        assert_eq!(response.error.unwrap().code, app_codes::NOT_FOUND);
+
+        let response = call(
+            &state,
+            &local,
+            methods::MEMORY_VERSIONS,
+            json!({"memory_id": missing}),
+        )
+        .await;
+        assert_eq!(response.error.unwrap().code, app_codes::NOT_FOUND);
+
+        // Version zero is rejected before touching the store.
+        let active = memory_fixture(workspace.id, MemoryState::Active, Some("conv_1"));
+        let active_id = active.id;
+        state.store.insert_memory(active).await.unwrap();
+        let response = call(
+            &state,
+            &local,
+            methods::MEMORY_ROLLBACK,
+            json!({"memory_id": active_id, "version": 0}),
+        )
+        .await;
+        assert_eq!(response.error.unwrap().code, app_codes::BAD_PARAMS);
     }
 }
