@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use sbot_domain::RiskLevel;
 
 use crate::builtin::{
+    BrowserClickTool, BrowserExtractTool, BrowserNavigateTool, BrowserScreenshotTool,
     CalendarDeleteTool, CalendarReadTool, CalendarUpcomingTool, CalendarWriteTool, DocxReadTool,
     DocxWriteTool, FsListTool, FsReadTool, FsRestoreTool, FsWriteTool, GitAddTool, GitCommitTool,
     GitDiffTool, GitLogTool, GitShowTool, GitStatusTool, HttpRequestTool, PdfReadTool,
@@ -61,7 +62,11 @@ impl ToolRegistry {
             .register(GitLogTool)
             .register(GitShowTool)
             .register(GitAddTool)
-            .register(GitCommitTool);
+            .register(GitCommitTool)
+            .register(BrowserNavigateTool::new())
+            .register(BrowserExtractTool::new())
+            .register(BrowserScreenshotTool::new())
+            .register(BrowserClickTool::new());
         registry
     }
 

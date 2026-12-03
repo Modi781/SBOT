@@ -1,6 +1,6 @@
 //! Tool runtime: async tool trait, registry, workspace path sandbox and the
-//! built-in tool set (`fs.*`, `shell.exec`, `http.request`, and the
-//! `docx/xlsx/pptx/pdf` document tools).
+//! built-in tool set (`fs.*`, `shell.exec`, `http.request`, the `browser.*`
+//! CDP tools, and the `docx/xlsx/pptx/pdf` document tools).
 //!
 //! Risk classification is intentionally deterministic and colocated with each
 //! tool's [`Tool::risk`] implementation. The policy layer consumes the returned
@@ -23,13 +23,15 @@ pub mod tool;
 pub mod types;
 
 pub use builtin::{
-    CalendarDeleteTool, CalendarEvent, CalendarReadTool, CalendarReminder, CalendarUpcomingTool,
-    CalendarWriteTool, DEFAULT_CALENDAR_PATH, DocxReadTool, DocxWriteTool, FsListTool, FsReadTool,
-    FsRestoreTool, FsWriteTool, GitAddTool, GitCommitTool, GitDiffTool, GitLogTool, GitShowTool,
-    GitStatusTool, HttpRequestTool, MAX_TIMERS, PdfReadTool, PdfWriteTool, PptxReadTool,
-    PptxWriteTool, ShellExecTool, TIMER_FILE, Timer, TimerCancelTool, TimerCreateTool,
-    TimerListTool, TimerStore, XlsxReadTool, XlsxWriteTool, classify_shell_command,
-    due_calendar_reminders, due_timers, mark_fired, parse_ics, read_calendar_file, upcoming_events,
+    BrowserClickTool, BrowserExtractTool, BrowserNavigateTool, BrowserScreenshotTool, BrowserTools,
+    CDP_URL_ENV, CalendarDeleteTool, CalendarEvent, CalendarReadTool, CalendarReminder,
+    CalendarUpcomingTool, CalendarWriteTool, DEFAULT_CALENDAR_PATH, DEFAULT_CDP_URL, DocxReadTool,
+    DocxWriteTool, FsListTool, FsReadTool, FsRestoreTool, FsWriteTool, GitAddTool, GitCommitTool,
+    GitDiffTool, GitLogTool, GitShowTool, GitStatusTool, HttpRequestTool, MAX_TIMERS, PdfReadTool,
+    PdfWriteTool, PptxReadTool, PptxWriteTool, RESTORE_TOOL, ShellExecTool, TIMER_FILE, Timer,
+    TimerCancelTool, TimerCreateTool, TimerListTool, TimerStore, XlsxReadTool, XlsxWriteTool,
+    classify_shell_command, due_calendar_reminders, due_timers, mark_fired, parse_ics,
+    read_calendar_file, upcoming_events,
 };
 pub use context::{DEFAULT_TOOL_TIMEOUT, ToolContext, ToolContextBuilder};
 pub use error::ToolError;

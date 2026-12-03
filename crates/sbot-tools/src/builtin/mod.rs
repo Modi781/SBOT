@@ -1,5 +1,6 @@
 //! Built-in tools and shared helpers.
 
+mod browser;
 mod calendar;
 mod documents;
 mod fs;
@@ -15,6 +16,10 @@ use serde_json::Value;
 
 use crate::error::ToolError;
 
+pub use browser::{
+    BrowserClickTool, BrowserExtractTool, BrowserNavigateTool, BrowserScreenshotTool, BrowserTools,
+    CDP_URL_ENV, DEFAULT_CDP_URL, RESTORE_TOOL,
+};
 pub use calendar::{
     CalendarDeleteTool, CalendarEvent, CalendarReadTool, CalendarReminder, CalendarUpcomingTool,
     CalendarWriteTool, DEFAULT_CALENDAR_PATH, due_calendar_reminders, parse_ics,
