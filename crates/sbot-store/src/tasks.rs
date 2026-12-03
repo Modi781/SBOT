@@ -8,7 +8,7 @@ use sbot_domain::{
 use serde_json::json;
 
 use crate::codec;
-use crate::projects::{fetch_project, insert_project_item_tx};
+use crate::projects::{fetch_project, insert_project_item_if_absent_tx, insert_project_item_tx};
 use crate::rows;
 use crate::{Store, StoreError, append_event_tx};
 
@@ -165,6 +165,18 @@ impl Store {
                     task.id.as_str(),
                 );
                 insert_project_item_tx(conn, &item)?;
+                // A project task's thread belongs to the same project. This row
+                // is part of the task-creation transaction so the attribution
+                // cannot be skipped by a crash between writes.
+                if let Some(thread_id) = task.thread_id {
+                    let item = ProjectItem::new(
+                        project_id,
+                        task.workspace_id,
+                        ProjectItemKind::Thread,
+                        thread_id.as_str(),
+                    );
+                    insert_project_item_if_absent_tx(conn, &item)?;
+                }
             }
             append_event_tx(
                 conn,

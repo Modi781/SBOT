@@ -23,10 +23,10 @@ use sbot_domain::{
     Approval, ApprovalDecision, ApprovalId, ApprovalState, Artifact, ArtifactId, AutonomyLevel,
     Channel, ChannelId, ChannelKind, ContextPackState, DeviceId, DeviceStatus, EventEnvelope,
     EventKind, Mandate, MemoryState, Notification, NotificationCategory, NotificationId,
-    NotificationState, ProjectStatus, Receipt, ReceiptAction, ReceiptId, RiskLevel, Run, RunId,
-    RunState, Task, TaskId, TaskReport, TaskState, Thread, ThreadId, Trigger, TriggerContent,
-    TriggerDisposition, TriggerId, UndoState, Watch, WatchAction, WatchHit, WatchHitId,
-    WatchOutcome, WorkspaceId, now, validate_text,
+    NotificationState, ProjectItemKind, ProjectStatus, Receipt, ReceiptAction, ReceiptId,
+    RiskLevel, Run, RunId, RunState, Task, TaskId, TaskReport, TaskState, Thread, ThreadId,
+    Trigger, TriggerContent, TriggerDisposition, TriggerId, UndoState, Watch, WatchAction,
+    WatchHit, WatchHitId, WatchOutcome, WorkspaceId, now, validate_text,
 };
 use sbot_memory::MemoryPort;
 use sbot_model::{
@@ -1871,6 +1871,27 @@ impl Engine {
                 .attach_context_pack_to_task(pack_id, task.id)
                 .await
                 .map_err(map_store_error)?;
+            // Attribution is best-effort: the task and its pack are already
+            // committed, so a failed item row must not fail task creation.
+            if let Some(project_id) = task.project_id
+                && let Err(err) = self
+                    .deps
+                    .store
+                    .add_project_item_if_project(
+                        project_id,
+                        workspace_id,
+                        ProjectItemKind::ContextPack,
+                        pack_id.as_str(),
+                    )
+                    .await
+            {
+                tracing::warn!(
+                    error = %err,
+                    project = %project_id,
+                    context_pack = %pack_id,
+                    "failed to attribute the context pack to the project"
+                );
+            }
         }
         let task = self
             .deps
@@ -2439,12 +2460,14 @@ impl Engine {
                     let memory = Arc::clone(&self.deps.memory);
                     let model = model.to_owned();
                     let workspace_id = task.workspace_id;
+                    let project_id = task.project_id;
                     tokio::spawn(async move {
                         crate::memory_extract::extract_with_model(
                             gateway,
                             memory,
                             model,
                             workspace_id,
+                            project_id,
                             source_ref,
                             text,
                             fallback,
@@ -2454,8 +2477,16 @@ impl Engine {
                 }
                 None => {
                     for candidate in fallback {
-                        let memory =
-                            candidate.into_memory(task.workspace_id, MemoryState::Candidate);
+                        let memory = match task.project_id {
+                            Some(project_id) => candidate.into_project_memory(
+                                task.workspace_id,
+                                project_id,
+                                MemoryState::Candidate,
+                            ),
+                            None => {
+                                candidate.into_memory(task.workspace_id, MemoryState::Candidate)
+                            }
+                        };
                         if let Err(err) = self.deps.memory.remember(memory).await {
                             tracing::debug!(error = %err, "memory candidate not persisted");
                         }
@@ -2508,8 +2539,9 @@ impl Engine {
         let recalled = if task.memory_mode.allows_recall() {
             tokio::time::timeout(
                 RECALL_TIMEOUT,
-                self.deps.memory.recall(
+                self.deps.memory.recall_scoped(
                     task.workspace_id,
+                    task.project_id,
                     &format!("{} {}", task.title, input),
                     self.config.memory_budget_tokens,
                 ),
@@ -3299,8 +3331,29 @@ impl Engine {
                 metadata: json!({ "action_index": *action_index, "target": output.affected }),
                 created_at: now(),
             };
-            if let Err(err) = self.deps.store.create_artifact(artifact).await {
-                tracing::warn!(error = %err, "failed to record undo artifact");
+            match self.deps.store.create_artifact(artifact).await {
+                Ok(artifact) => {
+                    if let Some(project_id) = task.project_id
+                        && let Err(err) = self
+                            .deps
+                            .store
+                            .add_project_item_if_project(
+                                project_id,
+                                task.workspace_id,
+                                ProjectItemKind::Artifact,
+                                artifact.id.as_str(),
+                            )
+                            .await
+                    {
+                        tracing::warn!(
+                            error = %err,
+                            project = %project_id,
+                            artifact = %artifact.id,
+                            "failed to attribute the artifact to the project"
+                        );
+                    }
+                }
+                Err(err) => tracing::warn!(error = %err, "failed to record undo artifact"),
             }
         }
 
@@ -3443,6 +3496,27 @@ impl Engine {
             .create_approval(approval)
             .await
             .map_err(map_store_error)?;
+        // The approval is committed; item attribution is best-effort and must
+        // not turn a pending decision into a failed run.
+        if let Some(project_id) = task.project_id
+            && let Err(err) = self
+                .deps
+                .store
+                .add_project_item_if_project(
+                    project_id,
+                    task.workspace_id,
+                    ProjectItemKind::Decision,
+                    approval.id.as_str(),
+                )
+                .await
+        {
+            tracing::warn!(
+                error = %err,
+                project = %project_id,
+                approval = %approval.id,
+                "failed to attribute the approval decision to the project"
+            );
+        }
         EngineMetrics::add(&self.metrics.approvals_requested, 1);
         self.audit(
             task.workspace_id,

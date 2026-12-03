@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use sbot_domain::{MemoryKind, MemoryScope, MemoryState, MemoryTier, Sensitivity, WorkspaceId};
+use sbot_domain::{
+    MemoryKind, MemoryScope, MemoryState, MemoryTier, ProjectId, Sensitivity, WorkspaceId,
+};
 use sbot_memory::{Candidate, MemoryPort, redact_secrets};
 use sbot_model::{ChatMessage, CompletionRequest, Gateway};
 
@@ -51,11 +53,13 @@ struct ExtractedFact {
 /// rule-based candidates) is persisted instead. A successfully parsed empty
 /// array means the model found no durable memory and is not treated as an
 /// error.
+#[allow(clippy::too_many_arguments)]
 pub async fn extract_with_model(
     gateway: Arc<Gateway>,
     memory: Arc<dyn MemoryPort>,
     model: String,
     workspace_id: WorkspaceId,
+    project_id: Option<ProjectId>,
     source_ref: String,
     text: String,
     fallback: Vec<Candidate>,
@@ -81,7 +85,7 @@ pub async fn extract_with_model(
         Some(candidates) => (candidates, false),
         None => (fallback, true),
     };
-    let count = persist_candidates(memory.as_ref(), workspace_id, candidates).await;
+    let count = persist_candidates(memory.as_ref(), workspace_id, project_id, candidates).await;
     tracing::info!(
         model = %model,
         count,
@@ -169,11 +173,17 @@ fn clip(text: &str, max_chars: usize) -> String {
 async fn persist_candidates(
     memory: &dyn MemoryPort,
     workspace_id: WorkspaceId,
+    project_id: Option<ProjectId>,
     candidates: Vec<Candidate>,
 ) -> usize {
     let mut persisted = 0;
     for candidate in candidates.into_iter().take(MAX_EXTRACTED) {
-        let row = candidate.into_memory(workspace_id, MemoryState::Candidate);
+        let row = match project_id {
+            Some(project_id) => {
+                candidate.into_project_memory(workspace_id, project_id, MemoryState::Candidate)
+            }
+            None => candidate.into_memory(workspace_id, MemoryState::Candidate),
+        };
         match memory.remember(row).await {
             Ok(_) => persisted += 1,
             Err(error) => tracing::debug!(error = %error, "memory candidate not persisted"),

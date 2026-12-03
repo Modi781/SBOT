@@ -715,6 +715,77 @@ async fn archived_project_rejects_new_tasks_and_retry_inherits_project() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_task_attributes_its_context_pack() {
+    let provider: Arc<dyn ModelProvider> = Arc::new(SlowProvider {
+        delay: Duration::from_secs(5),
+    });
+    let harness = build_harness(provider, "slow").await;
+    let project = harness
+        .store
+        .create_project(project_fixture(harness.workspace, "Packed"))
+        .await
+        .expect("project");
+    let pack = harness
+        .store
+        .create_context_pack(ContextPack {
+            id: ContextPackId::new(),
+            workspace_id: harness.workspace,
+            task_id: None,
+            name: Some("Project pack".to_owned()),
+            sources: Vec::new(),
+            state: ContextPackState::Active,
+            created_at: Utc::now(),
+        })
+        .await
+        .expect("context pack");
+
+    let mut create = request("Packed task", "Use the project pack");
+    create.project_id = Some(project.id);
+    create.context_pack_id = Some(pack.id);
+    let created = harness.engine.create_task(create).await.expect("create");
+    let items = harness
+        .store
+        .list_project_items(project.id, Some(ProjectItemKind::ContextPack))
+        .await
+        .expect("project items");
+    assert!(
+        items.iter().any(|item| item.item_id == pack.id.to_string()),
+        "the attached context pack must be attributed: {items:?}"
+    );
+    let _ = harness.engine.stop_task(created.task.id).await;
+
+    // A workspace task attaches the pack but creates no project item.
+    let workspace_pack = harness
+        .store
+        .create_context_pack(ContextPack {
+            id: ContextPackId::new(),
+            workspace_id: harness.workspace,
+            task_id: None,
+            name: Some("Workspace pack".to_owned()),
+            sources: Vec::new(),
+            state: ContextPackState::Active,
+            created_at: Utc::now(),
+        })
+        .await
+        .expect("workspace pack");
+    let mut create = request("Workspace task", "Use the workspace pack");
+    create.context_pack_id = Some(workspace_pack.id);
+    let created = harness.engine.create_task(create).await.expect("create");
+    let items = harness
+        .store
+        .list_project_items(project.id, None)
+        .await
+        .expect("project items");
+    assert!(
+        !items
+            .iter()
+            .any(|item| item.item_id == workspace_pack.id.to_string()),
+        "a workspace task must not attribute its pack: {items:?}"
+    );
+    let _ = harness.engine.stop_task(created.task.id).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tool_path_executes_and_records_receipt_action() {
     let provider = Arc::new(MockProvider::scripted(vec![
         vec![
@@ -2911,10 +2982,49 @@ async fn model_extraction_persists_model_candidates() {
     let candidate = wait_memory_candidate(&harness.store, task.workspace_id, "eu-west-1").await;
     assert_eq!(candidate.state, MemoryState::Candidate);
     assert_eq!(candidate.kind, MemoryKind::Fact);
+    assert_eq!(candidate.scope, MemoryScope::Workspace);
+    assert_eq!(candidate.project_id, None);
     assert_eq!(candidate.source.as_str(), "native");
     let expected_ref = task.id.to_string();
     assert_eq!(candidate.source_ref.as_deref(), Some(expected_ref.as_str()));
     assert!((candidate.confidence - 0.9).abs() < 0.01);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_extraction_writes_project_partition_for_project_tasks() {
+    let provider = Arc::new(MockProvider::scripted(vec![
+        vec![
+            CompletionEvent::TextDelta("done".to_owned()),
+            CompletionEvent::Done,
+        ],
+        vec![
+            CompletionEvent::TextDelta(
+                r#"[{"title":"Deploy region","content":"The deploy region is eu-west-2.","kind":"fact","confidence":0.9}]"#
+                    .to_owned(),
+            ),
+            CompletionEvent::Done,
+        ],
+    ]));
+    let harness = build_harness_with(provider, "mock", |config| {
+        config.memory_extraction_model = Some("mock/test".to_owned());
+    })
+    .await;
+    let project = harness
+        .store
+        .create_project(project_fixture(harness.workspace, "Extracted"))
+        .await
+        .expect("project");
+
+    let mut create = request("Deploy", "The deploy region is eu-west-2.");
+    create.project_id = Some(project.id);
+    let created = harness.engine.create_task(create).await.expect("create");
+    let task = wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+
+    let candidate = wait_memory_candidate(&harness.store, task.workspace_id, "eu-west-2").await;
+    assert_eq!(candidate.state, MemoryState::Candidate);
+    assert_eq!(candidate.scope, MemoryScope::Project);
+    assert_eq!(candidate.project_id, Some(project.id));
+    assert_eq!(candidate.scope_id, project.id.to_string());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

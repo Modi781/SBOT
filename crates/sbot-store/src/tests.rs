@@ -1319,6 +1319,136 @@ async fn memory_fts_supports_chinese_and_english_prefix_search() {
 }
 
 #[tokio::test]
+async fn project_memories_are_partitioned_from_workspace_recall() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, _thread) = seed(&store).await;
+    let project = store
+        .create_project(project(workspace.id, "Atlas"))
+        .await
+        .unwrap();
+    let other_project = store
+        .create_project(crate::tests::project(workspace.id, "Borealis"))
+        .await
+        .unwrap();
+
+    let mut project_memory = memory(
+        workspace.id,
+        "Atlas deploy window",
+        "PROJECT-ATLAS deploys on Friday",
+        MemoryState::Active,
+        MemoryTier::Semantic,
+    );
+    project_memory.project_id = Some(project.id);
+    project_memory.scope = MemoryScope::Project;
+    project_memory.scope_id = project.id.to_string();
+    let mut project_core = memory(
+        workspace.id,
+        "Atlas staging policy",
+        "PROJECT-ATLAS always uses staging",
+        MemoryState::Active,
+        MemoryTier::Core,
+    );
+    project_core.project_id = Some(project.id);
+    project_core.scope = MemoryScope::Project;
+    project_core.scope_id = project.id.to_string();
+    let mut other_memory = memory(
+        workspace.id,
+        "Atlas other project",
+        "PROJECT-ATLAS belongs to Borealis",
+        MemoryState::Active,
+        MemoryTier::Semantic,
+    );
+    other_memory.project_id = Some(other_project.id);
+    other_memory.scope = MemoryScope::Project;
+    other_memory.scope_id = other_project.id.to_string();
+    let workspace_memory = memory(
+        workspace.id,
+        "Atlas workspace note",
+        "PROJECT-ATLAS is a workspace fact",
+        MemoryState::Active,
+        MemoryTier::Semantic,
+    );
+    let workspace_core = memory(
+        workspace.id,
+        "Workspace core",
+        "always answer in Chinese",
+        MemoryState::Active,
+        MemoryTier::Core,
+    );
+    for memory in [
+        &project_memory,
+        &project_core,
+        &other_memory,
+        &workspace_memory,
+        &workspace_core,
+    ] {
+        store.insert_memory(memory.clone()).await.unwrap();
+    }
+
+    let all = store
+        .list_project_memories(workspace.id, project.id, None)
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 2);
+    assert!(
+        all.iter()
+            .all(|memory| memory.project_id == Some(project.id))
+    );
+    let active = store
+        .list_project_memories(workspace.id, project.id, Some(&[MemoryState::Active]))
+        .await
+        .unwrap();
+    assert_eq!(active.len(), 2);
+    assert!(
+        store
+            .list_project_memories(workspace.id, project.id, Some(&[MemoryState::Archived]))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Another workspace cannot see the project partition even with the id.
+    let other_workspace = store
+        .create_workspace(crate::tests::workspace())
+        .await
+        .unwrap();
+    assert!(
+        store
+            .list_project_memories(other_workspace.id, project.id, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Project search stays inside the project; workspace search excludes it.
+    let project_hits = store
+        .search_project_memories(workspace.id, project.id, "PROJECT-ATLAS", 10)
+        .await
+        .unwrap();
+    let project_ids = project_hits
+        .iter()
+        .map(|memory| memory.id)
+        .collect::<Vec<_>>();
+    assert!(project_ids.contains(&project_memory.id));
+    assert!(project_ids.contains(&project_core.id));
+    assert!(!project_ids.contains(&other_memory.id));
+
+    let workspace_hits = store
+        .search_workspace_memories(workspace.id, "PROJECT-ATLAS", 10)
+        .await
+        .unwrap();
+    assert_eq!(workspace_hits.len(), 1);
+    assert_eq!(workspace_hits[0].id, workspace_memory.id);
+
+    let workspace_core_hits = store
+        .list_workspace_core_memories(workspace.id)
+        .await
+        .unwrap();
+    assert_eq!(workspace_core_hits.len(), 1);
+    assert_eq!(workspace_core_hits[0].id, workspace_core.id);
+}
+
+#[tokio::test]
 async fn delete_memory_cascades_optional_vector_table() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vectors.db");
@@ -5308,5 +5438,170 @@ async fn task_project_id_persists_lists_isolates_and_cascades() {
             .unwrap()
             .len(),
         1
+    );
+}
+
+#[tokio::test]
+async fn project_task_attribution_rows_and_purge_cleanup() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, thread) = seed(&store).await;
+    let project = store
+        .create_project(project(workspace.id, "Attribution"))
+        .await
+        .unwrap();
+
+    let mut project_task = task(workspace.id, Some(thread.id));
+    project_task.project_id = Some(project.id);
+    project_task.state = TaskState::Failed;
+    project_task.ended_at = Some(now_ms());
+    let task_id = project_task.id;
+    let run = run(task_id);
+    let run_id = run.id;
+    store.create_task_with_run(project_task, run).await.unwrap();
+
+    // Task and thread attribution are written with the task row.
+    let items = store.list_project_items(project.id, None).await.unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|item| item.kind == ProjectItemKind::Task && item.item_id == task_id.to_string())
+    );
+    assert!(
+        items
+            .iter()
+            .any(|item| item.kind == ProjectItemKind::Thread
+                && item.item_id == thread.id.to_string())
+    );
+
+    let pack = store
+        .create_context_pack(ContextPack {
+            id: ContextPackId::new(),
+            workspace_id: workspace.id,
+            task_id: None,
+            name: Some("Project pack".to_owned()),
+            sources: Vec::new(),
+            state: ContextPackState::Active,
+            created_at: now_ms(),
+        })
+        .await
+        .unwrap();
+    let item = store
+        .add_project_item_if_project(
+            project.id,
+            workspace.id,
+            ProjectItemKind::ContextPack,
+            pack.id.as_str(),
+        )
+        .await
+        .unwrap()
+        .expect("context pack item");
+    assert_eq!(item.kind, ProjectItemKind::ContextPack);
+    assert!(
+        store
+            .add_project_item_if_project(
+                project.id,
+                workspace.id,
+                ProjectItemKind::ContextPack,
+                pack.id.as_str(),
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "item attribution is idempotent"
+    );
+
+    let artifact = store
+        .create_artifact(Artifact {
+            id: sbot_domain::ArtifactId::new(),
+            task_id,
+            kind: "undo".to_owned(),
+            uri: "backup.txt".to_owned(),
+            metadata: json!({"action_index": 0}),
+            created_at: now_ms(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        store
+            .add_project_item_if_project(
+                project.id,
+                workspace.id,
+                ProjectItemKind::Artifact,
+                artifact.id.as_str(),
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let approval = store
+        .create_approval(approval(workspace.id, task_id, run_id))
+        .await
+        .unwrap();
+    assert!(
+        store
+            .add_project_item_if_project(
+                project.id,
+                workspace.id,
+                ProjectItemKind::Decision,
+                approval.id.as_str(),
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let items = store.list_project_items(project.id, None).await.unwrap();
+    assert_eq!(items.len(), 5);
+    for kind in [
+        ProjectItemKind::Task,
+        ProjectItemKind::Thread,
+        ProjectItemKind::Artifact,
+        ProjectItemKind::ContextPack,
+        ProjectItemKind::Decision,
+    ] {
+        assert!(
+            items.iter().any(|item| item.kind == kind),
+            "missing {kind:?} item"
+        );
+    }
+
+    // A workspace task creates no project attribution even with a thread.
+    let workspace_task = task(workspace.id, Some(thread.id));
+    let workspace_task_id = workspace_task.id;
+    store
+        .create_task_with_run(workspace_task, crate::tests::run(workspace_task_id))
+        .await
+        .unwrap();
+    let items = store.list_project_items(project.id, None).await.unwrap();
+    assert!(
+        !items
+            .iter()
+            .any(|item| item.item_id == workspace_task_id.to_string())
+    );
+
+    // Purging the task removes its task/artifact/decision rows and events;
+    // thread and context-pack rows are project metadata and stay.
+    store.purge_task(task_id).await.unwrap();
+    let remaining = store.list_project_items(project.id, None).await.unwrap();
+    let kinds = remaining.iter().map(|item| item.kind).collect::<Vec<_>>();
+    assert_eq!(kinds.len(), 2);
+    assert!(kinds.contains(&ProjectItemKind::Thread));
+    assert!(kinds.contains(&ProjectItemKind::ContextPack));
+    assert!(!kinds.contains(&ProjectItemKind::Task));
+    assert!(!kinds.contains(&ProjectItemKind::Artifact));
+    assert!(!kinds.contains(&ProjectItemKind::Decision));
+    let events = store.events_since(workspace.id, 0, 1_000).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .filter(|event| event.kind == EventKind::ProjectItemAdded)
+            .all(|event| event.payload["item_id"] != json!(artifact.id.as_str()))
+    );
+    assert!(
+        events
+            .iter()
+            .filter(|event| event.kind == EventKind::ProjectItemAdded)
+            .all(|event| event.payload["item_id"] != json!(approval.id.as_str()))
     );
 }

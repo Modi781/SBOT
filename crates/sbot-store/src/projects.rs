@@ -83,6 +83,40 @@ pub(crate) fn insert_project_item_tx(
     Ok(())
 }
 
+/// Insert one project item row only when `(project_id, kind, item_id)` is new.
+///
+/// Returns `false` when the row already exists, so best-effort attribution can
+/// be retried without error and without duplicating the event.
+pub(crate) fn insert_project_item_if_absent_tx(
+    conn: &Connection,
+    item: &ProjectItem,
+) -> Result<bool, StoreError> {
+    let inserted = conn.execute(
+        "INSERT OR IGNORE INTO project_items
+             (id, project_id, workspace_id, kind, item_id, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            &item.id,
+            item.project_id.as_str(),
+            item.workspace_id.as_str(),
+            codec::wire(&item.kind)?,
+            &item.item_id,
+            codec::millis(item.created_at),
+        ],
+    )?;
+    if inserted == 0 {
+        return Ok(false);
+    }
+    append_event_tx(
+        conn,
+        item.workspace_id,
+        EventKind::ProjectItemAdded,
+        item.id.clone(),
+        codec::to_value(item, "project_item")?,
+    )?;
+    Ok(true)
+}
+
 fn normalize_members(members: Vec<String>) -> Result<Vec<String>, StoreError> {
     let mut out = Vec::new();
     for member in members {
@@ -420,6 +454,48 @@ impl Store {
             }
             insert_project_item_tx(conn, &item)?;
             Ok(item)
+        })
+        .await
+    }
+
+    /// Best-effort item attribution used by task-adjacent writes.
+    ///
+    /// The project must exist in `workspace_id`; an existing
+    /// `(project_id, kind, item_id)` row is left untouched and `None` is
+    /// returned. A missing project is still an error so a caller modeling a
+    /// project task cannot silently lose attribution, but callers on the task
+    /// hot path log and continue instead of failing the task.
+    pub async fn add_project_item_if_project(
+        &self,
+        project_id: ProjectId,
+        workspace_id: WorkspaceId,
+        kind: ProjectItemKind,
+        item_id: impl Into<String>,
+    ) -> Result<Option<ProjectItem>, StoreError> {
+        let item_id = item_id.into();
+        if item_id.trim().is_empty() {
+            return Err(StoreError::Validation(
+                "project_item.item_id must not be empty".to_owned(),
+            ));
+        }
+        let item = ProjectItem::new(project_id, workspace_id, kind, item_id);
+        let item = ProjectItem {
+            created_at: codec::truncate(item.created_at),
+            ..item
+        };
+        self.with_write(move |conn| {
+            let project = fetch_project(conn, item.project_id)?;
+            if project.workspace_id != item.workspace_id {
+                return Err(StoreError::Validation(format!(
+                    "project {} belongs to another workspace",
+                    item.project_id
+                )));
+            }
+            if insert_project_item_if_absent_tx(conn, &item)? {
+                Ok(Some(item))
+            } else {
+                Ok(None)
+            }
         })
         .await
     }

@@ -25,8 +25,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use sbot_domain::{
-    Memory, MemoryId, MemoryKind, MemoryScope, MemorySource, MemoryState, MemoryTier, Sensitivity,
-    WorkspaceId,
+    Memory, MemoryId, MemoryKind, MemoryScope, MemorySource, MemoryState, MemoryTier, ProjectId,
+    Sensitivity, WorkspaceId,
 };
 
 #[derive(Debug, Error)]
@@ -112,6 +112,22 @@ pub trait MemoryPort: Send + Sync {
         query: &str,
         budget_tokens: usize,
     ) -> RecallResult;
+
+    /// Recall for a task, optionally partitioned to a project.
+    ///
+    /// The default keeps implementing ports workspace-only; the SQLite-backed
+    /// service unions workspace memories with the project partition.
+    async fn recall_scoped(
+        &self,
+        workspace_id: WorkspaceId,
+        project: Option<ProjectId>,
+        query: &str,
+        budget_tokens: usize,
+    ) -> RecallResult {
+        let _ = project;
+        self.recall(workspace_id, query, budget_tokens).await
+    }
+
     async fn remember(&self, memory: Memory) -> Result<Memory, MemoryError>;
     async fn forget(&self, memory_id: MemoryId) -> Result<(), MemoryError>;
     async fn archive(&self, memory_id: MemoryId) -> Result<(), MemoryError>;
@@ -128,6 +144,28 @@ impl<R: MemoryRepository + 'static> MemoryPort for MemoryService<R> {
         budget_tokens: usize,
     ) -> RecallResult {
         MemoryService::recall(self, workspace_id, query, budget_tokens).await
+    }
+
+    async fn recall_scoped(
+        &self,
+        workspace_id: WorkspaceId,
+        project: Option<ProjectId>,
+        query: &str,
+        budget_tokens: usize,
+    ) -> RecallResult {
+        match project {
+            Some(project_id) => {
+                MemoryService::recall_for_project(
+                    self,
+                    workspace_id,
+                    project_id,
+                    query,
+                    budget_tokens,
+                )
+                .await
+            }
+            None => MemoryService::recall(self, workspace_id, query, budget_tokens).await,
+        }
     }
 
     async fn remember(&self, memory: Memory) -> Result<Memory, MemoryError> {
@@ -160,6 +198,29 @@ pub trait MemoryRepository: Send + Sync {
         query: &str,
         limit: usize,
     ) -> Result<Vec<Memory>, MemoryError>;
+
+    /// List memories partitioned to one project. Repositories without project
+    /// partitions return an empty list.
+    async fn list_project(
+        &self,
+        _workspace_id: WorkspaceId,
+        _project_id: ProjectId,
+        _states: Option<&[MemoryState]>,
+    ) -> Result<Vec<Memory>, MemoryError> {
+        Ok(Vec::new())
+    }
+
+    /// Search active memories in one project partition.
+    async fn search_project(
+        &self,
+        _workspace_id: WorkspaceId,
+        _project_id: ProjectId,
+        _query: &str,
+        _limit: usize,
+    ) -> Result<Vec<Memory>, MemoryError> {
+        Ok(Vec::new())
+    }
+
     async fn insert(&self, memory: Memory) -> Result<Memory, MemoryError>;
     async fn update_state(
         &self,
@@ -452,6 +513,98 @@ impl<R: MemoryRepository> MemoryService<R> {
         result
     }
 
+    /// Recall for a project task: workspace memories plus the project
+    /// partition.
+    ///
+    /// Core entries from both partitions share the core budget; retrieved
+    /// entries share the recall budget. Duplicates are removed by id so a
+    /// workspace memory that also appears in the project partition is injected
+    /// once. Project core entries are placed in `core`, project retrievals in
+    /// `relevant`. Any repository failure degrades to the entries collected so
+    /// far and sets `degraded`, never failing the task.
+    pub async fn recall_for_project(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        query: &str,
+        budget_tokens: usize,
+    ) -> RecallResult {
+        let settings = self.settings();
+        let mut result = RecallResult::default();
+        if !settings.can_recall() {
+            return result;
+        }
+
+        if settings.can_inject_core() {
+            let core_limit = settings.core_budget_tokens.min(budget_tokens);
+            let mut used = 0usize;
+            match self.repository.list_core(workspace_id).await {
+                Ok(memories) => {
+                    for memory in memories {
+                        if !push_core(&mut result, memory, &mut used, core_limit) {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => result.degraded = true,
+            }
+            let active_states = [MemoryState::Active];
+            match self
+                .repository
+                .list_project(workspace_id, project_id, Some(&active_states))
+                .await
+            {
+                Ok(memories) => {
+                    for memory in memories {
+                        if memory.tier != MemoryTier::Core {
+                            continue;
+                        }
+                        if !push_core(&mut result, memory, &mut used, core_limit) {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => result.degraded = true,
+            }
+        }
+
+        if settings.recall && !query.trim().is_empty() {
+            let recall_limit = settings.recall_budget_tokens.min(budget_tokens);
+            let mut used = result
+                .core
+                .iter()
+                .map(|entry| estimate_tokens(&entry.memory.content))
+                .sum::<usize>();
+            match self.repository.search(workspace_id, query, 16).await {
+                Ok(memories) => {
+                    for memory in memories {
+                        if !push_relevant(&mut result, memory, &mut used, recall_limit, "workspace")
+                        {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => result.degraded = true,
+            }
+            match self
+                .repository
+                .search_project(workspace_id, project_id, query, 16)
+                .await
+            {
+                Ok(memories) => {
+                    for memory in memories {
+                        if !push_relevant(&mut result, memory, &mut used, recall_limit, "project") {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => result.degraded = true,
+            }
+        }
+
+        result
+    }
+
     /// Insert a user-confirmed long-term memory. Candidate/tool-derived content
     /// must not be promoted directly; callers set the source and state.
     pub async fn remember(&self, memory: Memory) -> Result<Memory, MemoryError> {
@@ -461,6 +614,7 @@ impl<R: MemoryRepository> MemoryService<R> {
             ));
         }
         validate_memory(&memory)?;
+        validate_memory_scope(&memory)?;
         self.repository.insert(memory).await
     }
 
@@ -722,7 +876,7 @@ impl StoreMemoryRepository {
 impl MemoryRepository for StoreMemoryRepository {
     async fn list_core(&self, workspace_id: WorkspaceId) -> Result<Vec<Memory>, MemoryError> {
         self.store
-            .list_core_memories(workspace_id)
+            .list_workspace_core_memories(workspace_id)
             .await
             .map_err(|err| MemoryError::Unavailable(err.to_string()))
     }
@@ -734,7 +888,32 @@ impl MemoryRepository for StoreMemoryRepository {
         limit: usize,
     ) -> Result<Vec<Memory>, MemoryError> {
         self.store
-            .search_memories(workspace_id, query, limit)
+            .search_workspace_memories(workspace_id, query, limit)
+            .await
+            .map_err(|err| MemoryError::Unavailable(err.to_string()))
+    }
+
+    async fn list_project(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        states: Option<&[MemoryState]>,
+    ) -> Result<Vec<Memory>, MemoryError> {
+        self.store
+            .list_project_memories(workspace_id, project_id, states)
+            .await
+            .map_err(|err| MemoryError::Unavailable(err.to_string()))
+    }
+
+    async fn search_project(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<Memory>, MemoryError> {
+        self.store
+            .search_project_memories(workspace_id, project_id, query, limit)
             .await
             .map_err(|err| MemoryError::Unavailable(err.to_string()))
     }
@@ -910,6 +1089,83 @@ impl Candidate {
             updated_at: now,
         }
     }
+
+    /// Convert a candidate into a memory partitioned to `project_id`.
+    ///
+    /// This overrides any scope parsed from the candidate: extracted content
+    /// from a project task belongs to that project, never to the whole
+    /// workspace.
+    pub fn into_project_memory(
+        self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        state: MemoryState,
+    ) -> Memory {
+        let mut memory = self.into_memory(workspace_id, state);
+        memory.project_id = Some(project_id);
+        memory.scope = MemoryScope::Project;
+        memory.scope_id = project_id.to_string();
+        memory
+    }
+}
+
+/// Append one core entry. Returns `false` when the budget is exhausted so the
+/// caller stops iterating; skipped entries do not end the loop.
+fn push_core(result: &mut RecallResult, memory: Memory, used: &mut usize, limit: usize) -> bool {
+    if !is_recallable(&memory) || memory.tier != MemoryTier::Core {
+        return true;
+    }
+    if result.core.iter().any(|entry| entry.memory.id == memory.id) {
+        return true;
+    }
+    let cost = estimate_tokens(&memory.content);
+    if used.saturating_add(cost) > limit {
+        result.truncated = true;
+        return false;
+    }
+    *used = used.saturating_add(cost);
+    result.core.push(RecalledMemory {
+        why: "core memory".to_owned(),
+        memory,
+    });
+    true
+}
+
+/// Append one retrieved entry, deduplicating against core and prior relevant
+/// entries. Returns `false` when the budget is exhausted.
+fn push_relevant(
+    result: &mut RecallResult,
+    memory: Memory,
+    used: &mut usize,
+    limit: usize,
+    partition: &str,
+) -> bool {
+    if !is_recallable(&memory) || memory.tier == MemoryTier::Core {
+        return true;
+    }
+    if result.core.iter().any(|entry| entry.memory.id == memory.id)
+        || result
+            .relevant
+            .iter()
+            .any(|entry| entry.memory.id == memory.id)
+    {
+        return true;
+    }
+    let cost = estimate_tokens(&memory.content);
+    if used.saturating_add(cost) > limit {
+        result.truncated = true;
+        return false;
+    }
+    *used = used.saturating_add(cost);
+    result.relevant.push(RecalledMemory {
+        why: format!(
+            "matched {partition} query, confidence {:.2}, {}",
+            memory.confidence,
+            memory.kind.as_str()
+        ),
+        memory,
+    });
+    true
 }
 
 pub fn estimate_tokens(text: &str) -> usize {
@@ -937,6 +1193,36 @@ fn validate_memory(memory: &Memory) -> Result<(), MemoryError> {
         return Err(MemoryError::Validation(
             "core memory requires a source reference".to_owned(),
         ));
+    }
+    Ok(())
+}
+
+/// Enforce the scope/project partition invariant.
+///
+/// A project memory's `project_id` must be present and must match `scope_id`.
+/// A workspace, user or session memory must not carry a project id: that field
+/// is the partition key for project recall.
+fn validate_memory_scope(memory: &Memory) -> Result<(), MemoryError> {
+    match memory.scope {
+        MemoryScope::Project => {
+            let Some(project_id) = memory.project_id else {
+                return Err(MemoryError::Validation(
+                    "project-scoped memory requires project_id".to_owned(),
+                ));
+            };
+            if memory.scope_id != project_id.to_string() {
+                return Err(MemoryError::Validation(
+                    "project-scoped memory requires scope_id to match project_id".to_owned(),
+                ));
+            }
+        }
+        MemoryScope::Workspace | MemoryScope::User | MemoryScope::Session => {
+            if memory.project_id.is_some() {
+                return Err(MemoryError::Validation(
+                    "only project-scoped memories may carry project_id".to_owned(),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -1009,7 +1295,11 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|m| m.workspace_id == workspace_id && m.tier == MemoryTier::Core)
+                .filter(|m| {
+                    m.workspace_id == workspace_id
+                        && m.tier == MemoryTier::Core
+                        && m.project_id.is_none()
+                })
                 .cloned()
                 .collect())
         }
@@ -1027,6 +1317,50 @@ mod tests {
                 .iter()
                 .filter(|m| {
                     m.workspace_id == workspace_id
+                        && m.project_id.is_none()
+                        && m.state == MemoryState::Active
+                        && (m.content.contains(query) || m.title.contains(query))
+                })
+                .take(limit)
+                .cloned()
+                .collect())
+        }
+
+        async fn list_project(
+            &self,
+            workspace_id: WorkspaceId,
+            project_id: ProjectId,
+            states: Option<&[MemoryState]>,
+        ) -> Result<Vec<Memory>, MemoryError> {
+            Ok(self
+                .memories
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| {
+                    m.workspace_id == workspace_id
+                        && m.project_id == Some(project_id)
+                        && states.is_none_or(|states| states.contains(&m.state))
+                })
+                .cloned()
+                .collect())
+        }
+
+        async fn search_project(
+            &self,
+            workspace_id: WorkspaceId,
+            project_id: ProjectId,
+            query: &str,
+            limit: usize,
+        ) -> Result<Vec<Memory>, MemoryError> {
+            Ok(self
+                .memories
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| {
+                    m.workspace_id == workspace_id
+                        && m.project_id == Some(project_id)
                         && m.state == MemoryState::Active
                         && (m.content.contains(query) || m.title.contains(query))
                 })
@@ -1155,6 +1489,160 @@ mod tests {
             },
         );
         assert!(service.recall(workspace, "core", 1_000).await.is_empty());
+    }
+
+    fn project_memory(
+        workspace: WorkspaceId,
+        project: ProjectId,
+        tier: MemoryTier,
+        state: MemoryState,
+        content: &str,
+    ) -> Memory {
+        let mut memory = memory(workspace, tier, content);
+        memory.project_id = Some(project);
+        memory.scope = MemoryScope::Project;
+        memory.scope_id = project.to_string();
+        memory.state = state;
+        memory.pinned = tier == MemoryTier::Core;
+        memory
+    }
+
+    #[tokio::test]
+    async fn project_recall_unions_workspace_and_project_partitions() {
+        let workspace = WorkspaceId::new();
+        let project = ProjectId::new();
+        let other_project = ProjectId::new();
+        let repo = Arc::new(MockRepo::default());
+        repo.insert(memory(workspace, MemoryTier::Core, "workspace core rule"))
+            .await
+            .unwrap();
+        repo.insert(memory(
+            workspace,
+            MemoryTier::Semantic,
+            "shared pricing fact",
+        ))
+        .await
+        .unwrap();
+        let project_core = project_memory(
+            workspace,
+            project,
+            MemoryTier::Core,
+            MemoryState::Active,
+            "project core policy",
+        );
+        let project_fact = project_memory(
+            workspace,
+            project,
+            MemoryTier::Semantic,
+            MemoryState::Active,
+            "project pricing fact",
+        );
+        let foreign = project_memory(
+            workspace,
+            other_project,
+            MemoryTier::Semantic,
+            MemoryState::Active,
+            "foreign project pricing fact",
+        );
+        for memory in [&project_core, &project_fact, &foreign] {
+            repo.insert(memory.clone()).await.unwrap();
+        }
+        let service = MemoryService::new(repo, MemorySettings::default());
+
+        let result = service
+            .recall_for_project(workspace, project, "pricing", 4_000)
+            .await;
+        let core_ids = result
+            .core
+            .iter()
+            .map(|entry| entry.memory.id)
+            .collect::<Vec<_>>();
+        let relevant_ids = result
+            .relevant
+            .iter()
+            .map(|entry| entry.memory.id)
+            .collect::<Vec<_>>();
+        assert!(core_ids.contains(&project_core.id));
+        assert_eq!(relevant_ids.len(), 2);
+        assert!(relevant_ids.contains(&project_fact.id));
+        assert!(!relevant_ids.contains(&foreign.id));
+
+        // The plain workspace recall excludes both project partitions.
+        let workspace_result = service.recall(workspace, "pricing", 4_000).await;
+        assert!(
+            workspace_result
+                .relevant
+                .iter()
+                .all(|entry| entry.memory.project_id.is_none())
+        );
+        let other_result = service
+            .recall_for_project(workspace, other_project, "pricing", 4_000)
+            .await;
+        assert!(
+            other_result
+                .relevant
+                .iter()
+                .all(|entry| entry.memory.id != project_fact.id)
+        );
+    }
+
+    #[test]
+    fn candidate_into_project_memory_sets_partition_fields() {
+        let workspace = WorkspaceId::new();
+        let project = ProjectId::new();
+        let candidate = Candidate {
+            title: "Deploy region".to_owned(),
+            content: "Deploy region is eu-west-1".to_owned(),
+            kind: MemoryKind::Fact,
+            scope: MemoryScope::Workspace,
+            confidence: 0.8,
+            source_ref: "task_1".to_owned(),
+            sensitivity: Sensitivity::Internal,
+            tier: MemoryTier::Semantic,
+        };
+        let memory = candidate.into_project_memory(workspace, project, MemoryState::Candidate);
+        assert_eq!(memory.project_id, Some(project));
+        assert_eq!(memory.scope, MemoryScope::Project);
+        assert_eq!(memory.scope_id, project.to_string());
+        assert_eq!(memory.state, MemoryState::Candidate);
+    }
+
+    #[tokio::test]
+    async fn remember_rejects_scope_project_mismatches() {
+        let workspace = WorkspaceId::new();
+        let project = ProjectId::new();
+        let repo = Arc::new(MockRepo::default());
+        let service = MemoryService::new(repo, MemorySettings::default());
+
+        let mut missing = memory(workspace, MemoryTier::Semantic, "project fact");
+        missing.scope = MemoryScope::Project;
+        missing.scope_id = project.to_string();
+        assert!(matches!(
+            service.remember(missing).await,
+            Err(MemoryError::Validation(_))
+        ));
+
+        let mut mismatched = memory(workspace, MemoryTier::Semantic, "project fact");
+        mismatched.scope = MemoryScope::Project;
+        mismatched.project_id = Some(project);
+        mismatched.scope_id = "another-project".to_owned();
+        assert!(matches!(
+            service.remember(mismatched).await,
+            Err(MemoryError::Validation(_))
+        ));
+
+        let mut leaked = memory(workspace, MemoryTier::Semantic, "workspace fact");
+        leaked.project_id = Some(project);
+        assert!(matches!(
+            service.remember(leaked).await,
+            Err(MemoryError::Validation(_))
+        ));
+
+        let mut valid = memory(workspace, MemoryTier::Semantic, "project fact");
+        valid.scope = MemoryScope::Project;
+        valid.project_id = Some(project);
+        valid.scope_id = project.to_string();
+        assert!(service.remember(valid).await.is_ok());
     }
 
     #[tokio::test]

@@ -113,6 +113,8 @@ pub const PROJECTS_DELETE: &str = "projects.delete";
 pub const PROJECTS_TASKS: &str = "projects.tasks";
 /// List a project's attribution rows, optionally filtered by kind.
 pub const PROJECTS_ITEMS: &str = "projects.items";
+/// One project overview: aggregate, tasks, attributed items, memories, counts.
+pub const PROJECTS_OVERVIEW: &str = "projects.overview";
 
 pub const MEMORY_LIST: &str = "memory.list";
 pub const MEMORY_SEARCH: &str = "memory.search";

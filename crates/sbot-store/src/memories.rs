@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, params};
 use sbot_domain::{
     EventKind, Memory, MemoryConflict, MemoryId, MemoryKind, MemoryScope, MemoryState, MemoryTier,
-    WorkspaceId,
+    ProjectId, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -321,6 +321,51 @@ impl Store {
                      ORDER BY updated_at DESC, id DESC"
                 ),
                 params![workspace_id.as_str()],
+                rows::memory,
+            ),
+        })
+        .await
+    }
+
+    /// List memories partitioned to one project.
+    ///
+    /// `workspace_id` and `project_id` are both part of the predicate so a
+    /// project-scoped query cannot cross either boundary. `states` filters the
+    /// lifecycle state; `None` returns every state (the recall path passes
+    /// `active` explicitly).
+    pub async fn list_project_memories(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        states: Option<&[MemoryState]>,
+    ) -> Result<Vec<Memory>, StoreError> {
+        let states_json = match states {
+            Some(states) => {
+                let names = states.iter().map(MemoryState::as_str).collect::<Vec<_>>();
+                Some(codec::to_json(&names, "memory.states")?)
+            }
+            None => None,
+        };
+        self.with_read(move |conn| match states_json {
+            Some(states_json) => codec::query_vec(
+                conn,
+                &format!(
+                    "SELECT {MEMORY_COLUMNS} FROM memories
+                     WHERE workspace_id = ?1 AND project_id = ?2
+                       AND state IN (SELECT value FROM json_each(?3))
+                     ORDER BY updated_at DESC, id DESC"
+                ),
+                params![workspace_id.as_str(), project_id.as_str(), states_json],
+                rows::memory,
+            ),
+            None => codec::query_vec(
+                conn,
+                &format!(
+                    "SELECT {MEMORY_COLUMNS} FROM memories
+                     WHERE workspace_id = ?1 AND project_id = ?2
+                     ORDER BY updated_at DESC, id DESC"
+                ),
+                params![workspace_id.as_str(), project_id.as_str()],
                 rows::memory,
             ),
         })
@@ -662,6 +707,102 @@ impl Store {
                  ORDER BY bm25(memories_fts), m.updated_at DESC, m.id DESC
                  LIMIT ?3",
                 params![match_query, workspace_id.as_str(), limit],
+                rows::memory,
+            )
+        })
+        .await
+    }
+
+    /// Full-text search active workspace-scoped memories.
+    ///
+    /// Unlike [`Store::search_memories`] this excludes project partitions;
+    /// recall for a plain workspace task must not leak project-only knowledge.
+    pub async fn search_workspace_memories(
+        &self,
+        workspace_id: WorkspaceId,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<Memory>, StoreError> {
+        let Some(match_query) = fts_prefix_query(query) else {
+            return Ok(Vec::new());
+        };
+        let limit = codec::sql_limit(limit);
+        self.with_read(|conn| {
+            codec::query_vec(
+                conn,
+                "SELECT m.*
+                 FROM memories_fts
+                 JOIN memories m ON m.rowid = memories_fts.rowid
+                 WHERE memories_fts MATCH ?1
+                   AND m.workspace_id = ?2
+                   AND m.state = 'active'
+                   AND m.scope_type = 'workspace'
+                   AND m.project_id IS NULL
+                 ORDER BY bm25(memories_fts), m.updated_at DESC, m.id DESC
+                 LIMIT ?3",
+                params![match_query, workspace_id.as_str(), limit],
+                rows::memory,
+            )
+        })
+        .await
+    }
+
+    /// Full-text search active memories partitioned to one project.
+    pub async fn search_project_memories(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<Memory>, StoreError> {
+        let Some(match_query) = fts_prefix_query(query) else {
+            return Ok(Vec::new());
+        };
+        let limit = codec::sql_limit(limit);
+        self.with_read(|conn| {
+            codec::query_vec(
+                conn,
+                "SELECT m.*
+                 FROM memories_fts
+                 JOIN memories m ON m.rowid = memories_fts.rowid
+                 WHERE memories_fts MATCH ?1
+                   AND m.workspace_id = ?2
+                   AND m.project_id = ?3
+                   AND m.state = 'active'
+                   AND m.scope_type = 'project'
+                 ORDER BY bm25(memories_fts), m.updated_at DESC, m.id DESC
+                 LIMIT ?4",
+                params![
+                    match_query,
+                    workspace_id.as_str(),
+                    project_id.as_str(),
+                    limit
+                ],
+                rows::memory,
+            )
+        })
+        .await
+    }
+
+    /// List active core-tier workspace-scoped memories for prompt injection.
+    ///
+    /// Project core memories are listed separately by
+    /// [`Store::list_project_memories`] so a workspace task never receives a
+    /// project partition.
+    pub async fn list_workspace_core_memories(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Vec<Memory>, StoreError> {
+        self.with_read(|conn| {
+            codec::query_vec(
+                conn,
+                &format!(
+                    "SELECT {MEMORY_COLUMNS} FROM memories
+                     WHERE workspace_id = ?1 AND tier = 'core' AND state = 'active'
+                       AND scope_type = 'workspace' AND project_id IS NULL
+                     ORDER BY pinned DESC, updated_at DESC, id DESC"
+                ),
+                params![workspace_id.as_str()],
                 rows::memory,
             )
         })

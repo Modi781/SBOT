@@ -937,6 +937,66 @@ pub struct ProjectItemsResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectOverviewParams {
+    pub project_id: ProjectId,
+}
+
+/// Attributed item ids grouped by [`ProjectItemKind`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectItemIds {
+    #[serde(default)]
+    pub task: Vec<String>,
+    #[serde(default)]
+    pub thread: Vec<String>,
+    #[serde(default)]
+    pub artifact: Vec<String>,
+    #[serde(default)]
+    pub context_pack: Vec<String>,
+    #[serde(default)]
+    pub decision: Vec<String>,
+}
+
+impl ProjectItemIds {
+    pub fn push(&mut self, kind: ProjectItemKind, item_id: String) {
+        match kind {
+            ProjectItemKind::Task => self.task.push(item_id),
+            ProjectItemKind::Thread => self.thread.push(item_id),
+            ProjectItemKind::Artifact => self.artifact.push(item_id),
+            ProjectItemKind::ContextPack => self.context_pack.push(item_id),
+            ProjectItemKind::Decision => self.decision.push(item_id),
+        }
+    }
+}
+
+/// Aggregate sizes returned with a project overview.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectOverviewCounts {
+    pub tasks: usize,
+    pub items: usize,
+    pub memories: usize,
+}
+
+/// One project overview.
+///
+/// `project` already carries policy, members and status; the top-level copies
+/// keep the overview self-describing for clients that render sections without
+/// reading the aggregate first. Tasks are bounded by the server (200), items
+/// and memories have their own defensive caps.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectOverviewResult {
+    pub project: Project,
+    pub policy: ProjectPolicy,
+    pub members: Vec<String>,
+    pub status: ProjectStatus,
+    pub tasks: Vec<Task>,
+    pub items: Vec<ProjectItem>,
+    pub items_by_kind: ProjectItemIds,
+    pub memories: Vec<Memory>,
+    pub counts: ProjectOverviewCounts,
+    pub generated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairedClient {
     pub sid: String,
     pub name: String,
@@ -2223,6 +2283,34 @@ mod tests {
         let decoded: ProjectGetResult = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded.items, vec![item]);
         assert_eq!(decoded.items[0].kind, ProjectItemKind::Task);
+    }
+
+    #[test]
+    fn project_overview_params_and_item_grouping_round_trip() {
+        let project_id = ProjectId::new();
+        let params: ProjectOverviewParams =
+            serde_json::from_str(&format!(r#"{{"project_id":"{project_id}"}}"#)).unwrap();
+        assert_eq!(params.project_id, project_id);
+
+        let mut ids = ProjectItemIds::default();
+        ids.push(ProjectItemKind::Task, "task_1".to_owned());
+        ids.push(ProjectItemKind::Thread, "thr_1".to_owned());
+        ids.push(ProjectItemKind::Artifact, "art_1".to_owned());
+        ids.push(ProjectItemKind::ContextPack, "cp_1".to_owned());
+        ids.push(ProjectItemKind::Decision, "apr_1".to_owned());
+        let encoded = serde_json::to_value(&ids).unwrap();
+        assert_eq!(encoded["context_pack"], serde_json::json!(["cp_1"]));
+        let decoded: ProjectItemIds = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, ids);
+
+        let counts = ProjectOverviewCounts {
+            tasks: 1,
+            items: 5,
+            memories: 2,
+        };
+        let encoded = serde_json::to_value(counts).unwrap();
+        let decoded: ProjectOverviewCounts = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, counts);
     }
 
     #[test]

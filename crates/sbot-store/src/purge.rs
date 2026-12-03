@@ -124,6 +124,11 @@ fn purge_task_tx(conn: &Connection, task_id: TaskId) -> Result<TaskPurgeReport, 
         "SELECT id FROM approvals WHERE task_id = ?1 ORDER BY id",
         params![task_id.as_str()],
     )?;
+    let artifact_ids = id_column(
+        conn,
+        "SELECT id FROM artifacts WHERE task_id = ?1 ORDER BY id",
+        params![task_id.as_str()],
+    )?;
     let notification_ids = id_column(
         conn,
         "SELECT id FROM notifications
@@ -144,9 +149,17 @@ fn purge_task_tx(conn: &Connection, task_id: TaskId) -> Result<TaskPurgeReport, 
 
     let run_ids_json = serde_json::to_string(&run_ids)?;
     let approval_ids_json = serde_json::to_string(&approval_ids)?;
+    let artifact_ids_json = serde_json::to_string(&artifact_ids)?;
     // Notification events are removed too: their payload embeds the
     // notification title/body, which must not outlive the task data.
     let notification_ids_json = serde_json::to_string(&notification_ids)?;
+    // Project-item events for the task, its artifacts and its decisions carry
+    // only the attributed item id, so they are removed through one combined
+    // list.
+    let mut attributed_item_ids = vec![task_id.to_string()];
+    attributed_item_ids.extend(artifact_ids.iter().cloned());
+    attributed_item_ids.extend(approval_ids.iter().cloned());
+    let attributed_item_ids_json = serde_json::to_string(&attributed_item_ids)?;
 
     conn.execute_batch("DROP TRIGGER IF EXISTS events_immutable_delete")?;
     let events = conn.execute(
@@ -159,7 +172,8 @@ fn purge_task_tx(conn: &Connection, task_id: TaskId) -> Result<TaskPurgeReport, 
                OR aggregate_id IN (SELECT value FROM json_each(?5))
                OR json_extract(payload_json, '$.task_id') = ?2
                OR (kind = 'project_item_added'
-                   AND json_extract(payload_json, '$.item_id') = ?2)
+                   AND json_extract(payload_json, '$.item_id')
+                       IN (SELECT value FROM json_each(?6)))
            )",
         params![
             workspace_id.as_str(),
@@ -167,6 +181,7 @@ fn purge_task_tx(conn: &Connection, task_id: TaskId) -> Result<TaskPurgeReport, 
             run_ids_json,
             approval_ids_json,
             notification_ids_json,
+            attributed_item_ids_json,
         ],
     )?;
     conn.execute_batch(EVENTS_IMMUTABLE_DELETE)?;
@@ -177,12 +192,25 @@ fn purge_task_tx(conn: &Connection, task_id: TaskId) -> Result<TaskPurgeReport, 
         params![task_id.as_str(), workspace_id.as_str()],
     )?;
 
-    // Attribution rows for the purged task must not outlive it; other item
-    // kinds are project metadata and stay.
+    // Attribution rows for the purged task and its deleted executions
+    // (artifacts, decisions) must not outlive it; thread and context-pack rows
+    // are project metadata and stay.
     conn.execute(
         "DELETE FROM project_items
-         WHERE workspace_id = ?2 AND kind = 'task' AND item_id = ?1",
-        params![task_id.as_str(), workspace_id.as_str()],
+         WHERE workspace_id = ?4
+           AND (
+               (kind = 'task' AND item_id = ?1)
+               OR (kind = 'artifact'
+                   AND item_id IN (SELECT value FROM json_each(?2)))
+               OR (kind = 'decision'
+                   AND item_id IN (SELECT value FROM json_each(?3)))
+           )",
+        params![
+            task_id.as_str(),
+            artifact_ids_json,
+            approval_ids_json,
+            workspace_id.as_str(),
+        ],
     )?;
 
     let deleted = conn.execute("DELETE FROM tasks WHERE id = ?1", params![task_id.as_str()])?;

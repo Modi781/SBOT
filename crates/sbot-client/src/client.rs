@@ -492,6 +492,15 @@ impl SbotClient {
         self.call(methods::PROJECTS_ITEMS, &params).await
     }
 
+    /// `projects.overview`. Aggregate, bounded tasks, items by kind, project
+    /// memories and counts in one response.
+    pub async fn project_overview(
+        &self,
+        params: ProjectOverviewParams,
+    ) -> Result<ProjectOverviewResult, ClientError> {
+        self.call(methods::PROJECTS_OVERVIEW, &params).await
+    }
+
     /// `device.register`.
     pub async fn register_device(
         &self,

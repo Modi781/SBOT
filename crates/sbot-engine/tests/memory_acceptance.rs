@@ -12,8 +12,9 @@ use chrono::Utc;
 use tempfile::TempDir;
 
 use sbot_domain::{
-    ContextPack, ContextPackId, ContextPackState, ContextSource, ContextSourceKind, EventKind,
-    Memory, MemoryState, MemoryTier, Task, TaskId, TaskState, WorkspaceId,
+    AutonomyLevel, ContextPack, ContextPackId, ContextPackState, ContextSource, ContextSourceKind,
+    EventKind, Memory, MemoryScope, MemorySource, MemoryState, MemoryTier, Project, ProjectId,
+    ProjectPolicy, ProjectStatus, RiskLevel, Sensitivity, Task, TaskId, TaskState, WorkspaceId,
 };
 use sbot_engine::{CreateTaskRequest, Engine, EngineApi, EngineConfig, EngineDeps};
 use sbot_memory::{MemoryPort, MemoryService, MemorySettings, StoreMemoryRepository};
@@ -130,6 +131,83 @@ fn request(title: &str, input: &str) -> CreateTaskRequest {
         required_capabilities: Vec::new(),
         project_id: None,
         memory_mode: None,
+    }
+}
+
+fn project_fixture(workspace: WorkspaceId, name: &str) -> Project {
+    let now = Utc::now();
+    Project {
+        id: ProjectId::new(),
+        workspace_id: workspace,
+        name: name.to_owned(),
+        goal: Some(format!("{name} goal")),
+        status: ProjectStatus::Active,
+        policy: ProjectPolicy {
+            autonomy: Some(AutonomyLevel::L2),
+            risk_ceiling: Some(RiskLevel::R1),
+            memory_scope: Some("project".to_owned()),
+        },
+        members: Vec::new(),
+        created_by: "tester".to_owned(),
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+fn project_memory(
+    workspace: WorkspaceId,
+    project: ProjectId,
+    tier: MemoryTier,
+    title: &str,
+    content: &str,
+) -> Memory {
+    Memory {
+        id: sbot_domain::MemoryId::new(),
+        workspace_id: workspace,
+        project_id: Some(project),
+        scope: MemoryScope::Project,
+        scope_id: project.to_string(),
+        tier,
+        kind: sbot_domain::MemoryKind::Fact,
+        title: title.to_owned(),
+        content: content.to_owned(),
+        source: MemorySource::User,
+        source_ref: Some("seed".to_owned()),
+        confidence: 0.9,
+        sensitivity: Sensitivity::Internal,
+        state: MemoryState::Active,
+        pinned: tier == MemoryTier::Core,
+        superseded_by: None,
+        valid_from: Some(Utc::now()),
+        valid_to: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    }
+}
+
+async fn wait_project_candidate(
+    store: &Store,
+    workspace: WorkspaceId,
+    project: ProjectId,
+    needle: &str,
+) -> Memory {
+    let deadline = tokio::time::Instant::now() + WAIT_DEADLINE;
+    loop {
+        let candidates = store
+            .list_project_memories(workspace, project, Some(&[MemoryState::Candidate]))
+            .await
+            .expect("project candidates");
+        if let Some(candidate) = candidates
+            .into_iter()
+            .find(|memory| memory.content.contains(needle))
+        {
+            return candidate;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for a project candidate containing {needle}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -535,4 +613,185 @@ async fn candidate_review_and_core_promotion_are_operable() {
         system.contains("staging database"),
         "core memory content must reach an unrelated task: {system}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_memory_recall_is_partitioned_to_the_project() {
+    let provider = Arc::new(MockProvider::scripted(vec![
+        vec![
+            CompletionEvent::TextDelta("done".to_owned()),
+            CompletionEvent::Done,
+        ],
+        vec![
+            CompletionEvent::TextDelta("done".to_owned()),
+            CompletionEvent::Done,
+        ],
+        vec![
+            CompletionEvent::TextDelta("done".to_owned()),
+            CompletionEvent::Done,
+        ],
+    ]));
+    let harness = build_harness(provider.clone(), "mock").await;
+    let service = memory_service(&harness.store);
+    let project = harness
+        .store
+        .create_project(project_fixture(harness.workspace, "Atlas"))
+        .await
+        .expect("project");
+    let other_project = harness
+        .store
+        .create_project(project_fixture(harness.workspace, "Borealis"))
+        .await
+        .expect("other project");
+
+    let project_fact = project_memory(
+        harness.workspace,
+        project.id,
+        MemoryTier::Semantic,
+        "Atlas deploy window",
+        "PROJECT-ATLAS deploy window is Friday at noon.",
+    );
+    let project_core = project_memory(
+        harness.workspace,
+        project.id,
+        MemoryTier::Core,
+        "Atlas staging policy",
+        "PROJECT-ATLAS always uses the staging database.",
+    );
+    let other_fact = project_memory(
+        harness.workspace,
+        other_project.id,
+        MemoryTier::Semantic,
+        "Borealis note",
+        "PROJECT-ATLAS deploy window belongs to another project.",
+    );
+    let workspace_fact = Memory {
+        title: "Atlas workspace note".to_owned(),
+        content: "PROJECT-ATLAS deploy window is a workspace-wide fact.".to_owned(),
+        ..project_memory(
+            harness.workspace,
+            project.id,
+            MemoryTier::Semantic,
+            "seed",
+            "seed",
+        )
+    };
+    let workspace_fact = Memory {
+        project_id: None,
+        scope: MemoryScope::Workspace,
+        scope_id: harness.workspace.to_string(),
+        ..workspace_fact
+    };
+    for memory in [&project_fact, &project_core, &other_fact, &workspace_fact] {
+        service.remember(memory.clone()).await.expect("remember");
+    }
+
+    let query = "PROJECT-ATLAS deploy window";
+    let mut create = request("Atlas", query);
+    create.project_id = Some(project.id);
+    let created = harness.engine.create_task(create).await.expect("create");
+    wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+
+    let system = last_system_prompt(&provider);
+    assert!(
+        system.contains(&format!("<recall id=\"{}\"", project_fact.id)),
+        "project memory must be recalled for a project task: {system}"
+    );
+    assert!(
+        system.contains(&project_fact.content),
+        "project memory content must reach the prompt: {system}"
+    );
+    assert!(
+        system.contains(&format!("<core id=\"{}\"", project_core.id)),
+        "project core memory must stay in the core block: {system}"
+    );
+
+    // A task outside the project gets workspace memory, never the partition.
+    let created = harness
+        .engine
+        .create_task(request("Atlas", query))
+        .await
+        .expect("create workspace task");
+    wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+    let system = last_system_prompt(&provider);
+    assert!(
+        system.contains(&workspace_fact.content),
+        "workspace memory must remain visible: {system}"
+    );
+    assert!(
+        !system.contains(&project_fact.content),
+        "a workspace task must not receive project memory: {system}"
+    );
+    assert!(
+        !system.contains(&format!("id=\"{}\"", project_fact.id)),
+        "a workspace task must not receive the project memory id: {system}"
+    );
+    assert!(
+        !system.contains(&project_core.content),
+        "a workspace task must not receive project core memory: {system}"
+    );
+
+    // Another project is isolated even with a matching query.
+    let mut create = request("Atlas", query);
+    create.project_id = Some(other_project.id);
+    let created = harness.engine.create_task(create).await.expect("create");
+    wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+    let system = last_system_prompt(&provider);
+    assert!(
+        system.contains(&other_fact.content),
+        "the other project's own memory should be recalled: {system}"
+    );
+    assert!(
+        !system.contains(&project_fact.content),
+        "cross-project recall must stay isolated: {system}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_task_extraction_writes_project_scope() {
+    let provider = Arc::new(MockProvider::scripted(vec![
+        vec![
+            CompletionEvent::TextDelta("done".to_owned()),
+            CompletionEvent::Done,
+        ],
+        vec![
+            CompletionEvent::TextDelta("done".to_owned()),
+            CompletionEvent::Done,
+        ],
+    ]));
+    let harness = build_harness(provider, "mock").await;
+    let project = harness
+        .store
+        .create_project(project_fixture(harness.workspace, "Orion"))
+        .await
+        .expect("project");
+
+    let mut create = request("Orion budget", "Remember the ORION budget is 42 dollars.");
+    create.project_id = Some(project.id);
+    let created = harness.engine.create_task(create).await.expect("create");
+    wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+
+    let candidate =
+        wait_project_candidate(&harness.store, harness.workspace, project.id, "ORION").await;
+    assert_eq!(candidate.state, MemoryState::Candidate);
+    assert_eq!(candidate.scope, MemoryScope::Project);
+    assert_eq!(candidate.project_id, Some(project.id));
+    assert_eq!(candidate.scope_id, project.id.to_string());
+
+    // A workspace task still extracts into the workspace partition.
+    let created = harness
+        .engine
+        .create_task(request(
+            "Vega budget",
+            "Remember the VEGA budget is 9 dollars.",
+        ))
+        .await
+        .expect("create workspace task");
+    wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+
+    let candidate = wait_candidate(&harness.store, harness.workspace, "VEGA").await;
+    assert_eq!(candidate.state, MemoryState::Candidate);
+    assert_eq!(candidate.scope, MemoryScope::Workspace);
+    assert_eq!(candidate.project_id, None);
+    assert_eq!(candidate.scope_id, harness.workspace.to_string());
 }

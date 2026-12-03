@@ -269,7 +269,8 @@ fn required_capability(method: &str) -> Option<&'static str> {
         | methods::PROJECTS_LIST
         | methods::PROJECTS_GET
         | methods::PROJECTS_TASKS
-        | methods::PROJECTS_ITEMS => Some("task.read"),
+        | methods::PROJECTS_ITEMS
+        | methods::PROJECTS_OVERVIEW => Some("task.read"),
         methods::TASK_CREATE
         | methods::TASK_SEND
         | methods::TASK_PAUSE
@@ -2152,6 +2153,58 @@ async fn handle(
                 .map_err(store_error)?;
             encode(ProjectItemsResult { items })
         }
+        methods::PROJECTS_OVERVIEW => {
+            let params: ProjectOverviewParams = parse_params(request)?;
+            let project = state
+                .store
+                .get_project(params.project_id)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "project_not_found"))?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, project.workspace_id)?;
+            }
+            // Tasks are the primary overview content and are bounded to keep
+            // one response cheap. Items and memories have defensive caps.
+            let tasks = state
+                .store
+                .list_tasks_by_project(project.id, PROJECT_OVERVIEW_TASK_LIMIT)
+                .await
+                .map_err(store_error)?;
+            let mut items = state
+                .store
+                .list_project_items(project.id, None)
+                .await
+                .map_err(store_error)?;
+            items.truncate(PROJECT_OVERVIEW_ITEM_LIMIT);
+            let mut items_by_kind = ProjectItemIds::default();
+            for item in &items {
+                items_by_kind.push(item.kind, item.item_id.clone());
+            }
+            let mut memories = state
+                .store
+                .list_project_memories(project.workspace_id, project.id, None)
+                .await
+                .map_err(store_error)?;
+            memories.truncate(PROJECT_OVERVIEW_MEMORY_LIMIT);
+            let counts = ProjectOverviewCounts {
+                tasks: tasks.len(),
+                items: items.len(),
+                memories: memories.len(),
+            };
+            encode(ProjectOverviewResult {
+                policy: project.policy.clone(),
+                members: project.members.clone(),
+                status: project.status,
+                project,
+                tasks,
+                items,
+                items_by_kind,
+                memories,
+                counts,
+                generated_at: Utc::now(),
+            })
+        }
         methods::DEVICE_LIST => {
             let params: DeviceListParams = parse_params(request)?;
             let workspace_id = resolve_workspace(state, params.workspace_id).await?;
@@ -3503,6 +3556,11 @@ const WORKSPACE_EXPORT_TASK_LIMIT: usize = 5_000;
 /// Documented limitation embedded in every manifest.
 const WORKSPACE_EXPORT_NOTE: &str = "Portable inspection and partial-migration artifact. Raw events, audit entries, channel configuration/secrets and memory vectors are intentionally excluded. For a complete restorable snapshot use `sbotd --backup-to` and `sbotd --restore-from`.";
 
+/// Bounds for one `projects.overview` response.
+const PROJECT_OVERVIEW_TASK_LIMIT: usize = 200;
+const PROJECT_OVERVIEW_ITEM_LIMIT: usize = 1_000;
+const PROJECT_OVERVIEW_MEMORY_LIMIT: usize = 200;
+
 /// Assemble the portable manifest for `workspace.export`.
 ///
 /// Tasks are capped at [`WORKSPACE_EXPORT_TASK_LIMIT`]; child rows are exported
@@ -4676,9 +4734,10 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use sbot_domain::{
-        ActionRequest, Approval, ApprovalId, ApprovalState, Channel, ChannelKind, EventEnvelope,
-        Mandate, Receipt, ReceiptAction, ReceiptId, RiskLevel, Run as DomainRun, RunId, RunState,
-        Task, TaskReport, TaskState, UndoState, Workspace,
+        ActionRequest, Approval, ApprovalId, ApprovalState, Artifact, ArtifactId, AutonomyLevel,
+        Channel, ChannelKind, EventEnvelope, Mandate, ProjectItemKind, ProjectPolicy,
+        ProjectStatus, Receipt, ReceiptAction, ReceiptId, RiskLevel, Run as DomainRun, RunId,
+        RunState, Task, TaskReport, TaskState, UndoState, Workspace,
     };
     use sbot_engine::{Engine, EngineConfig, EngineDeps};
     use sbot_memory::MemoryPort;
@@ -5393,6 +5452,266 @@ mod tests {
                 "missing audit entry {action}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn project_overview_aggregates_and_enforces_workspace_scope() {
+        let state = test_state().await;
+        let workspace = state.store.get_or_create_default_workspace().await.unwrap();
+        let now = Utc::now();
+        let project = state
+            .store
+            .create_project(Project {
+                id: ProjectId::new(),
+                workspace_id: workspace.id,
+                name: "Overview".to_owned(),
+                goal: Some("aggregate the project".to_owned()),
+                status: ProjectStatus::Active,
+                policy: ProjectPolicy {
+                    autonomy: Some(AutonomyLevel::L2),
+                    risk_ceiling: Some(RiskLevel::R1),
+                    memory_scope: Some("project".to_owned()),
+                },
+                members: vec!["alice".to_owned()],
+                created_by: "local".to_owned(),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        let channel = state
+            .store
+            .ensure_channel(Channel {
+                id: sbot_domain::ChannelId::new(),
+                workspace_id: workspace.id,
+                kind: ChannelKind::Cli,
+                config: json!({}),
+                enabled: true,
+                read_position: None,
+                created_at: now,
+            })
+            .await
+            .unwrap();
+        let thread = state
+            .store
+            .get_or_create_thread(channel.id, "overview-thread", Some("Overview thread"))
+            .await
+            .unwrap();
+        let task = Task {
+            id: TaskId::new(),
+            workspace_id: workspace.id,
+            thread_id: Some(thread.id),
+            title: "Overview task".to_owned(),
+            state: TaskState::Done,
+            mandate: Mandate::for_task("overview", "tester"),
+            policy_version: 1,
+            device_id: None,
+            project_id: Some(project.id),
+            memory_mode: Default::default(),
+            created_at: now,
+            ended_at: Some(now),
+        };
+        let task_id = task.id;
+        let run = DomainRun {
+            id: RunId::new(),
+            task_id,
+            state: RunState::Completed,
+            model: None,
+            started_at: now,
+            ended_at: Some(now),
+            report: None,
+        };
+        let run_id = run.id;
+        state.store.create_task_with_run(task, run).await.unwrap();
+
+        let pack = state
+            .store
+            .create_context_pack(ContextPack {
+                id: ContextPackId::new(),
+                workspace_id: workspace.id,
+                task_id: None,
+                name: Some("Overview pack".to_owned()),
+                sources: Vec::new(),
+                state: ContextPackState::Active,
+                created_at: now,
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .add_project_item_if_project(
+                project.id,
+                workspace.id,
+                ProjectItemKind::ContextPack,
+                pack.id.as_str(),
+            )
+            .await
+            .unwrap();
+        let artifact = state
+            .store
+            .create_artifact(Artifact {
+                id: ArtifactId::new(),
+                task_id,
+                kind: "undo".to_owned(),
+                uri: "backup.txt".to_owned(),
+                metadata: json!({}),
+                created_at: now,
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .add_project_item_if_project(
+                project.id,
+                workspace.id,
+                ProjectItemKind::Artifact,
+                artifact.id.as_str(),
+            )
+            .await
+            .unwrap();
+        let approval = state
+            .store
+            .create_approval(Approval {
+                id: ApprovalId::new(),
+                workspace_id: workspace.id,
+                task_id,
+                run_id,
+                action: ActionRequest {
+                    tool: "fs.write".to_owned(),
+                    arguments: json!({"path": "notes.txt"}),
+                    summary: "write notes".to_owned(),
+                    impact: "local write".to_owned(),
+                    preview: None,
+                    reversible: true,
+                    compensator: Some("fs.restore".to_owned()),
+                    idempotency_key: format!("overview-{run_id}"),
+                },
+                risk: RiskLevel::R2,
+                policy_rule_id: None,
+                state: ApprovalState::Pending,
+                requested_at: now,
+                expires_at: now + chrono::Duration::minutes(5),
+                decided_at: None,
+                decided_by: None,
+                delegation_id: None,
+                decision: None,
+                second_confirmed: false,
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .add_project_item_if_project(
+                project.id,
+                workspace.id,
+                ProjectItemKind::Decision,
+                approval.id.as_str(),
+            )
+            .await
+            .unwrap();
+        let memory = Memory {
+            id: MemoryId::new(),
+            workspace_id: workspace.id,
+            project_id: Some(project.id),
+            scope: MemoryScope::Project,
+            scope_id: project.id.to_string(),
+            tier: MemoryTier::Semantic,
+            kind: MemoryKind::Fact,
+            title: "Overview fact".to_owned(),
+            content: "The overview fact is visible.".to_owned(),
+            source: MemorySource::User,
+            source_ref: Some("test".to_owned()),
+            confidence: 0.9,
+            sensitivity: Sensitivity::Internal,
+            state: MemoryState::Active,
+            pinned: false,
+            superseded_by: None,
+            valid_from: Some(now),
+            valid_to: None,
+            created_at: now,
+            updated_at: now,
+        };
+        state.store.insert_memory(memory.clone()).await.unwrap();
+
+        let local = AuthContext::local();
+        let response = call(
+            &state,
+            &local,
+            methods::PROJECTS_OVERVIEW,
+            json!({"project_id": project.id}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result = response.result.unwrap();
+        assert_eq!(result["project"]["id"], project.id.to_string());
+        assert_eq!(result["policy"]["autonomy"], "L2");
+        assert_eq!(result["status"], "active");
+        assert_eq!(result["members"], json!(["alice"]));
+        assert_eq!(result["tasks"][0]["id"], task_id.to_string());
+        assert_eq!(
+            result["items_by_kind"]["task"],
+            json!([task_id.to_string()])
+        );
+        assert_eq!(
+            result["items_by_kind"]["thread"],
+            json!([thread.id.to_string()])
+        );
+        assert_eq!(
+            result["items_by_kind"]["context_pack"],
+            json!([pack.id.to_string()])
+        );
+        assert_eq!(
+            result["items_by_kind"]["artifact"],
+            json!([artifact.id.to_string()])
+        );
+        assert_eq!(
+            result["items_by_kind"]["decision"],
+            json!([approval.id.to_string()])
+        );
+        assert_eq!(result["memories"][0]["id"], memory.id.to_string());
+        assert_eq!(result["memories"][0]["content"], memory.content);
+        assert_eq!(result["counts"]["tasks"], 1);
+        assert_eq!(result["counts"]["items"], 5);
+        assert_eq!(result["counts"]["memories"], 1);
+        assert!(result["generated_at"].as_str().is_some());
+
+        // A read-only viewer with task.read may inspect the overview.
+        let viewer = AuthContext {
+            capabilities: vec!["task.read".to_owned()],
+            ..remote_read_context()
+        };
+        let response = call(
+            &state,
+            &viewer,
+            methods::PROJECTS_OVERVIEW,
+            json!({"project_id": project.id}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+
+        // A token bound to another workspace is denied.
+        let other = state
+            .store
+            .create_workspace(Workspace {
+                id: WorkspaceId::new(),
+                name: "Other".to_owned(),
+                settings: json!({}),
+                created_at: now,
+            })
+            .await
+            .unwrap();
+        let bound = AuthContext {
+            workspace_id: Some(other.id),
+            ..viewer
+        };
+        let response = call(
+            &state,
+            &bound,
+            methods::PROJECTS_OVERVIEW,
+            json!({"project_id": project.id}),
+        )
+        .await;
+        assert_eq!(response.error.unwrap().code, app_codes::POLICY_DENIED);
     }
 
     #[tokio::test]
