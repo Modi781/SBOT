@@ -156,6 +156,77 @@ pub struct WatchdogSnapshot {
     pub alerts: Vec<Value>,
 }
 
+/// Trust classification of the content that started a task.
+///
+/// The label is carried into the system prompt so the model can distinguish
+/// user instructions from channel/tool data. It is deliberately coarse: the
+/// engine never has to trust a channel adapter's own claims.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceTrust {
+    /// Instructions typed by the local user (CLI, desktop, local API).
+    User,
+    /// Chat/email channel content (Feishu, email/IMAP, Telegram, Slack, ...).
+    Im,
+    /// Public web ingress (webhook, HTTP, URL fetch, browser).
+    Web,
+    /// Tool output shown back to the model.
+    Tool,
+}
+
+impl SourceTrust {
+    /// Canonical label embedded in prompts and persisted with triggers.
+    pub fn as_label(self) -> &'static str {
+        match self {
+            Self::User => "trusted:user",
+            Self::Im => "untrusted:im",
+            Self::Web => "untrusted:web",
+            Self::Tool => "tool:output",
+        }
+    }
+
+    /// Parse a canonical label (or the bare enum name) back into a trust.
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label.trim().to_ascii_lowercase().as_str() {
+            "trusted:user" | "user" => Some(Self::User),
+            "untrusted:im" | "im" => Some(Self::Im),
+            "untrusted:web" | "web" => Some(Self::Web),
+            "tool:output" | "tool" => Some(Self::Tool),
+            _ => None,
+        }
+    }
+}
+
+/// Conservative source-to-trust mapping for inbound events.
+///
+/// The supplied `source` wins; an empty source falls back to `metadata.source`.
+/// Anything unrecognised is treated as untrusted chat content rather than
+/// trusted instructions. Only `InboundEvent.trust` (set by a trusted caller)
+/// may override the mapping: `metadata` is often attacker-controlled, so a
+/// `metadata.trust` claim is deliberately ignored.
+pub fn default_trust_for_source(source: &str, metadata: &Value) -> SourceTrust {
+    let resolved = if source.trim().is_empty() {
+        metadata
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    } else {
+        source
+    };
+    let normalized = resolved.trim().to_ascii_lowercase();
+    let head = normalized
+        .split([':', '/'])
+        .next()
+        .unwrap_or(normalized.as_str());
+
+    match head {
+        "cli" | "desktop" | "local" => SourceTrust::User,
+        "feishu" | "feishu_long" | "email" | "imap" | "telegram" | "slack" => SourceTrust::Im,
+        "webhook" | "http" | "https" | "url" | "browser" => SourceTrust::Web,
+        _ => SourceTrust::Im,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InboundEvent {
     #[serde(default)]
@@ -168,6 +239,10 @@ pub struct InboundEvent {
     pub text: String,
     #[serde(default)]
     pub metadata: Value,
+    /// Caller-supplied provenance override. When absent the engine derives a
+    /// conservative label from `metadata.source` (or the channel).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<SourceTrust>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -307,4 +382,111 @@ pub trait EngineApi: Send + Sync {
     async fn task_detail(&self, task_id: TaskId) -> Result<TaskDetail, EngineError>;
     async fn watchdog_status(&self) -> Result<WatchdogSnapshot, EngineError>;
     fn subscribe(&self) -> broadcast::Receiver<EventEnvelope>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn canonical_labels_round_trip() {
+        assert_eq!(SourceTrust::User.as_label(), "trusted:user");
+        assert_eq!(SourceTrust::Im.as_label(), "untrusted:im");
+        assert_eq!(SourceTrust::Web.as_label(), "untrusted:web");
+        assert_eq!(SourceTrust::Tool.as_label(), "tool:output");
+
+        for trust in [
+            SourceTrust::User,
+            SourceTrust::Im,
+            SourceTrust::Web,
+            SourceTrust::Tool,
+        ] {
+            assert_eq!(SourceTrust::from_label(trust.as_label()), Some(trust));
+        }
+        assert_eq!(SourceTrust::from_label("bogus"), None);
+    }
+
+    #[test]
+    fn source_mapping_matrix_is_conservative() {
+        let none = Value::Null;
+        for source in ["cli", "desktop", "local", "CLI", "cli:main"] {
+            assert_eq!(
+                default_trust_for_source(source, &none),
+                SourceTrust::User,
+                "{source} should be trusted user input"
+            );
+        }
+        for source in [
+            "feishu",
+            "feishu_long",
+            "email",
+            "imap",
+            "telegram",
+            "slack",
+            "timer",
+            "unknown",
+            "",
+        ] {
+            assert_eq!(
+                default_trust_for_source(source, &none),
+                SourceTrust::Im,
+                "{source} should be untrusted chat content"
+            );
+        }
+        for source in ["webhook", "http", "https", "url", "browser"] {
+            assert_eq!(
+                default_trust_for_source(source, &none),
+                SourceTrust::Web,
+                "{source} should be untrusted web content"
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_source_is_a_fallback_and_metadata_trust_is_ignored() {
+        let metadata = json!({ "source": "feishu" });
+        assert_eq!(default_trust_for_source("", &metadata), SourceTrust::Im);
+        assert_eq!(
+            default_trust_for_source(
+                "webhook",
+                &json!({ "source": "cli", "trust": "trusted:user" })
+            ),
+            SourceTrust::Web,
+            "attacker-controlled metadata must not escalate trust"
+        );
+        assert_eq!(
+            default_trust_for_source("cli", &json!({ "trust": "tool:output" })),
+            SourceTrust::User,
+            "only InboundEvent.trust may override the source mapping"
+        );
+    }
+
+    #[test]
+    fn inbound_event_trust_defaults_for_backward_compatibility() {
+        let event: InboundEvent = serde_json::from_value(json!({
+            "channel": "cli",
+            "external_id": "msg-1",
+            "thread_external_id": "thread-1",
+            "text": "hello"
+        }))
+        .expect("legacy event deserializes");
+        assert_eq!(event.trust, None);
+
+        let explicit: InboundEvent = serde_json::from_value(json!({
+            "channel": "cli",
+            "external_id": "msg-1",
+            "thread_external_id": "thread-1",
+            "text": "hello",
+            "trust": "web"
+        }))
+        .expect("explicit trust deserializes");
+        assert_eq!(explicit.trust, Some(SourceTrust::Web));
+
+        let serialized = serde_json::to_value(event).expect("serialize");
+        assert!(
+            serialized.get("trust").is_none(),
+            "absent trust must not be serialized"
+        );
+    }
 }

@@ -203,7 +203,9 @@ async fn wait_notifications(
 }
 
 async fn wait_pending_approval(engine: &Engine, task_id: TaskId) -> Approval {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    // Generous bound: the full workspace suite runs many engine tests in
+    // parallel, so a 10s window is too tight on a loaded CI machine.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let detail = engine.task_detail(task_id).await.expect("task detail");
         if let Some(approval) = detail
@@ -222,7 +224,7 @@ async fn wait_pending_approval(engine: &Engine, task_id: TaskId) -> Approval {
 }
 
 async fn wait_tool_started(engine: &Engine, task_id: TaskId) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let detail = engine.task_detail(task_id).await.expect("task detail");
         if detail
@@ -779,7 +781,7 @@ async fn approval_approve_executes_tool_and_completes() {
             CompletionEvent::Done,
         ],
     ]));
-    let harness = build_harness(provider, "mock").await;
+    let harness = build_harness(provider.clone(), "mock").await;
 
     let created = harness
         .engine
@@ -814,6 +816,30 @@ async fn approval_approve_executes_tool_and_completes() {
             .iter()
             .any(|action| action.tool == "shell.exec"),
         "approved shell action must be recorded"
+    );
+
+    let requests = provider.requests();
+    let tool_message = requests
+        .iter()
+        .flat_map(|request| request.messages.iter())
+        .find(|message| message.role == ChatRole::Tool)
+        .expect("tool result message");
+    let content = tool_message.content_text();
+    assert!(
+        content.starts_with("tool:output\n"),
+        "tool results must carry the tool:output label, got {content:?}"
+    );
+    assert!(content.contains("hi"));
+    let system = requests
+        .iter()
+        .flat_map(|request| request.messages.iter())
+        .find(|message| message.role == ChatRole::System)
+        .expect("system prompt");
+    let system_text = system.content_text();
+    assert!(system_text.contains("Provenance"));
+    assert!(
+        system_text.contains("trusted:user"),
+        "a directly-created task is trusted user input"
     );
 }
 
@@ -1716,8 +1742,14 @@ fn watchdog_alert_actions(notifications: &[Notification]) -> Vec<String> {
         .collect()
 }
 
+/// Serializes timing-sensitive watchdog integration tests: they use very
+/// short thresholds and become unreliable when several run concurrently on a
+/// loaded test runner.
+static WATCHDOG_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watchdog_prompts_and_restarts_a_stalled_tool_run() {
+    let _watchdog_guard = WATCHDOG_TEST_LOCK.lock().await;
     let provider = Arc::new(MockProvider::scripted(vec![
         vec![
             CompletionEvent::ToolCall(shell_call("stall", "sleep 10")),
@@ -1801,6 +1833,7 @@ async fn watchdog_prompts_and_restarts_a_stalled_tool_run() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watchdog_terminates_a_stuck_run() {
+    let _watchdog_guard = WATCHDOG_TEST_LOCK.lock().await;
     let provider = Arc::new(MockProvider::scripted(vec![vec![
         CompletionEvent::ToolCall(shell_call("stuck", "sleep 10")),
         CompletionEvent::Done,
@@ -1862,6 +1895,7 @@ async fn watchdog_terminates_a_stuck_run() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn healthy_long_tool_is_not_killed_by_the_watchdog() {
+    let _watchdog_guard = WATCHDOG_TEST_LOCK.lock().await;
     let provider = Arc::new(MockProvider::scripted(vec![
         vec![
             CompletionEvent::ToolCall(shell_call("long", "sleep 0.4")),
@@ -1930,6 +1964,7 @@ async fn healthy_long_tool_is_not_killed_by_the_watchdog() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queue_backlog_alert_is_not_spammed() {
+    let _watchdog_guard = WATCHDOG_TEST_LOCK.lock().await;
     let provider = Arc::new(MockProvider::scripted(vec![
         vec![
             CompletionEvent::ToolCall(shell_call("backlog", "sleep 0.4")),
@@ -1993,6 +2028,7 @@ async fn queue_backlog_alert_is_not_spammed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repeated_model_errors_raise_an_infrastructure_alert() {
+    let _watchdog_guard = WATCHDOG_TEST_LOCK.lock().await;
     let gate = Arc::new(tokio::sync::Notify::new());
     let provider = Arc::new(FlakyProvider {
         calls: AtomicU32::new(0),

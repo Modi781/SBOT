@@ -347,6 +347,7 @@ fn spawn_email_ingress(
                         actor: event.actor,
                         text: event.text,
                         metadata: event.metadata,
+                        trust: None,
                     };
                     engine
                         .submit_inbound(inbound)

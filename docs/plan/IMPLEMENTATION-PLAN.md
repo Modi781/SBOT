@@ -42,6 +42,7 @@
 - 引擎：Run 循环、任务时间/Token/成本/工具调用预算、审批生命周期、策略优先级/L0–L4/R0–R3、能力令牌、收据/撤销、Router Eval + 线程直通、注意力预算/DND/摘要。
 - Watchdog：真实运行观测（最后工具开始时间、模型错误、队列积压、磁盘/内存）、Notify→Prompt→Restart→Terminate 分级、重启冷却与长任务宽限、异常通知/审计，见 [ADR-0019](../adr/0019-watchdog-hardening.md)。
 - 注意力：收件箱/打断预算/DND/摘要之外，新增每日/每周简报调度（本地时间可配）、通知入库与飞书/邮件 Outbox 投递、按日期幂等。
+- 安全：输入来源标签（trusted:user/untrusted:web/untrusted:im/tool:output）、非用户目标不进入 system prompt、回复脱敏、R2/R3/策略拒绝/诊断包一致的安全验收套件，见 [ADR-0020](../adr/0020-input-provenance-and-security-acceptance.md)。
 - 记忆：工作区/语义/core、候选审核、核心晋升、冲突评分与 supersede/validity、版本历史/回滚、`.sbotmem` 导入导出、上下文包 v0、FTS + 离线向量/质量切换/BM25 回退。
 - 信道：CLI、飞书长连接 + Webhook + 卡片审批 + 线程回复、通用 HMAC Webhook、IMAP 轮询（规则/只读/回复头/草稿）、SMTP。
 - 客户端/远程：CLI、Web 控制台（收件箱/任务/审批/回执/记忆/设备/设置/策略规则与模拟/上下文包/诊断/一键停止全部）、配对/TLS/Quick + Named Tunnel、WebSocket 同步、成员与审批委托、单控制端角色/只读观察者/控制权接管。
@@ -265,9 +266,9 @@ S0 决策冻结
 - [x] **M1-F4 审批生命周期**：创建 Approval → 暂停 Run → 通知桌面/手机 Web/飞书 → 批准/拒绝/修改后批准 → TTL 超时自动拒绝；拒绝/超时后 Run 与 Task 进入 `WaitingInput`，用户回复后继续，不自动取消；审批记录谁、何时、对什么、依据哪条策略。
 - [x] **M1-F5 短时能力令牌**：绑定工具、参数摘要、Run、过期时间；执行前再次校验令牌与策略版本；执行后审计。
 - [ ] **M1-F6 策略 UI**：原型 12；默认等级、规则列表、命中统计、审批人/委托、超时、可撤销性；基础命中预览（完整历史回放留 P2/M3）。已落地：`policy.get` 返回规则/效果/风险/审批人/进程内命中数，`policy.preview` 无副作用模拟（工具/风险/自治等级 → 决策/规则/TTL），设置页规则表 + 预览表单；待补：规则编辑、默认等级/委托/可撤销性展示。
-- [ ] **M1-F7 提示词注入基线**：来源标签 `trusted:user/untrusted:web/untrusted:im/tool:output`；指令层级；工具白名单与参数校验；外发敏感内容检查；红队回归集。
+- [x] **M1-F7 提示词注入基线**：来源标签 `trusted:user/untrusted:web/untrusted:im/tool:output`；指令层级；工具白名单与参数校验；外发敏感内容检查；红队回归集。实现：`SourceTrust` 从 CLI/飞书/邮件/Webhook 归一并持久化到 Trigger，显式覆盖优先；system prompt 声明信任层级，非用户来源的任务目标不进入 system prompt（仅作 user 数据）；工具结果标 `tool:output`；回复投递前脱敏 `cred://` 与常见 token 形态；注入文本回归测试。
 - [x] **M1-F8 审计**：只追加、哈希链；命令、审批、工具调用、凭据使用、设备操作全记录；保留策略与导出。实现：`audit_log` 哈希链 + `audit_anchors`（迁移 0005）保留锚点、`list_audit_between`/`export_audit_jsonl`（敏感键脱敏）/`prune_audit_before`/`verify_audit_chain` 锚点校验；RPC `audit.list/verify/export/prune`（导出/清理仅本地）；CLI `sbot audit ...`；ADR-0018。
-- [ ] **M1-F9 安全验收**：R2/R3 动作 100% 有审批或策略放行记录；未授权高风险动作为 0；密钥不出现在日志/上下文/诊断包。
+- [x] **M1-F9 安全验收**：R2/R3 动作 100% 有审批或策略放行记录；未授权高风险动作为 0；密钥不出现在日志/上下文/诊断包。实现：`security_acceptance` 集成套件覆盖 R2 审批前不执行/批准后回执/拒绝无副作用、R3 一次性确认码必需、策略拒绝零执行且有审计、诊断包不含本地令牌与任务敏感文本；配合凭据脱敏/来源标签测试。
 - [x] **M1-F10 成员与审批委托**：`workspace_members`（owner/approver/member）与 `approval_delegations`；设置页邀请成员、按审批/规则/信道委托、设置有效期；受托人收到审批卡片并可批准/拒绝；委托、撤回、决定全部写审计；完整团队角色 P1-07。
 
 ### 3.7 M1-G 行动回执与撤销
@@ -696,4 +697,4 @@ S0 决策冻结
 | v0.5 | 2026-12-02 | 补齐状态机与审批拒绝语义、策略优先级、数据模型字段、成员委托、完整记忆 M1、入站 ingress、注意力批量/稍后/委托；移除周期估算 |
 | v0.6 | 2026-12-03 | 更新实施状态：勾选 46 项已有代码/测试证据的 M0/M1 工作项；新增实施快照与验证基线；明确 Outbox worker、Windows 沙箱、独立 sbotd、真实向量权重、桌面壳、混沌/性能门禁仍待补齐 |
 | v0.7 | 2026-12-03 | 补齐 Outbox worker、崩溃恢复/备份、审计保留、P1 预设、单任务模型覆盖、重试/降级/熔断、飞书卡片审批与线程回复、邮件规则/回复头/草稿、停止全部、单控制端、打包/安全 CI；新增 ADR-0016–0019 |
-| v0.8 | 2026-12-03 | 补齐记忆冲突/supersede、引擎指标、`task.trace`、策略命中/模拟、Watchdog 真实观测与动作阶梯、ui-core/ui-kit 基础；新增 ADR-0019；勾选项增至 59，剩余集中在桌面/移动接线、D1/D8、H 系列、M1 Span/N-O 门禁 |
+| v0.8 | 2026-12-03 | 补齐记忆冲突/supersede、引擎指标、`task.trace`、策略命中/模拟、Watchdog 真实观测与动作阶梯、ui-core/ui-kit 基础、每日/每周简报、输入来源标签与安全验收；新增 ADR-0019/0020；勾选项增至 62，剩余集中在桌面/移动接线、D1/D8、H 系列、M1 Span/N-O 门禁 |

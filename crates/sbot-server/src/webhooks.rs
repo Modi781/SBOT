@@ -311,6 +311,7 @@ pub(crate) async fn generic_webhook(
         actor,
         text,
         metadata: Value::Object(metadata),
+        trust: None,
     };
 
     match state.engine.submit_inbound(inbound).await {
@@ -507,6 +508,7 @@ async fn submit_feishu(state: &ServerState, event: SourceEvent) -> Response {
             "event_type": event_type,
             "message_id": message_id,
         }),
+        trust: None,
     };
 
     match state.engine.submit_inbound(inbound).await {

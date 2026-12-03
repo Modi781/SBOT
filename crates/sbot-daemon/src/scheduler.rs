@@ -119,6 +119,7 @@ async fn fire_due_timers(engine: &Engine, store: &TimerStore) {
                 "title": timer.title,
                 "due_at": timer.due_at.to_rfc3339(),
             }),
+            trust: Some(sbot_engine::SourceTrust::User),
         };
         match engine.submit_inbound(event).await {
             Ok(outcome) => {
@@ -203,6 +204,7 @@ async fn fire_calendar_reminders(engine: &Engine, workspace_root: &Path) {
                 "reminder_at": reminder.reminder_at.to_rfc3339(),
                 "occurrence": reminder.occurrence,
             }),
+            trust: Some(sbot_engine::SourceTrust::User),
         };
         match engine.submit_inbound(event).await {
             Ok(outcome) => {

@@ -38,6 +38,110 @@ pub type EngineEvent = EventEnvelope;
 /// Maximum number of words in one Feishu reply.
 pub const FEISHU_REPLY_MAX_WORDS: usize = 100;
 
+/// Replacement written when an outbound reply carries secret-shaped content.
+pub const REDACTED_OUTBOUND: &str = "[REDACTED:secret]";
+
+/// True when `text` contains one of `secrets` or an obvious token/handle shape.
+///
+/// Mirrors the engine-side redaction rules without depending on the credential
+/// broker: `cred://` handles, `sk-`/`xoxb-` tokens and hex runs of at least 32
+/// characters are treated as sensitive. Ordinary prose is left untouched.
+pub fn contains_secret_markers(text: &str, secrets: &[String]) -> bool {
+    secrets
+        .iter()
+        .any(|secret| !secret.is_empty() && text.contains(secret.as_str()))
+        || has_sensitive_marker(text)
+}
+
+/// Redact credential handles and obvious token shapes from an outbound reply.
+///
+/// Returns the scrubbed text plus whether anything was replaced, so callers can
+/// log the event without ever logging the secret itself.
+pub fn redact_sensitive_content(text: &str) -> (String, bool) {
+    if text.is_empty() || !has_sensitive_marker(text) {
+        return (text.to_owned(), false);
+    }
+    let mut output = String::with_capacity(text.len());
+    let mut index = 0;
+    let mut redacted = false;
+    while index < text.len() {
+        if let Some(end) = sensitive_end(text, index) {
+            output.push_str(REDACTED_OUTBOUND);
+            index = end;
+            redacted = true;
+        } else {
+            let character = text[index..]
+                .chars()
+                .next()
+                .expect("index always points at a character boundary");
+            output.push(character);
+            index += character.len_utf8();
+        }
+    }
+    (output, redacted)
+}
+
+fn has_sensitive_marker(text: &str) -> bool {
+    let mut index = 0;
+    while index < text.len() {
+        if sensitive_end(text, index).is_some() {
+            return true;
+        }
+        let character = text[index..]
+            .chars()
+            .next()
+            .expect("index always points at a character boundary");
+        index += character.len_utf8();
+    }
+    false
+}
+
+fn sensitive_end(input: &str, start: usize) -> Option<usize> {
+    let rest = &input[start..];
+    if rest.starts_with("cred://") && at_token_boundary(input, start) {
+        let tail = &rest["cred://".len()..];
+        let length = tail
+            .bytes()
+            .take_while(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/')
+            })
+            .count();
+        return Some(start + "cred://".len() + length);
+    }
+    if at_token_boundary(input, start) {
+        if let Some(tail) = rest.strip_prefix("sk-") {
+            let length = token_run_len(tail);
+            if length >= 6 {
+                return Some(start + 3 + length);
+            }
+        }
+        if let Some(tail) = rest.strip_prefix("xoxb-") {
+            let length = token_run_len(tail);
+            if length >= 6 {
+                return Some(start + 5 + length);
+            }
+        }
+    }
+    let hex_length = rest.bytes().take_while(u8::is_ascii_hexdigit).count();
+    if hex_length >= 32 {
+        return Some(start + hex_length);
+    }
+    None
+}
+
+fn at_token_boundary(input: &str, start: usize) -> bool {
+    match input[..start].chars().next_back() {
+        None => true,
+        Some(character) => !(character.is_ascii_alphanumeric() || matches!(character, '_' | '-')),
+    }
+}
+
+fn token_run_len(text: &str) -> usize {
+    text.bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        .count()
+}
+
 /// Failures while resolving an event or queueing its reply.
 #[derive(Debug, Error)]
 pub enum ReplyError {
@@ -341,6 +445,14 @@ fn build_reply(
         }
         _ => return None,
     };
+    let (text, redacted) = redact_sensitive_content(&text);
+    if redacted {
+        tracing::warn!(
+            task_id = %target.task.id,
+            run_id = %target.run.id,
+            "outbound reply contained secret markers and was redacted"
+        );
+    }
 
     let message = OutboundMessage::new(target.task.workspace_id, thread.external_id.clone(), text)
         .with_metadata(Value::Object(metadata));
@@ -738,5 +850,71 @@ mod tests {
                 .expect("pending outbox")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn secret_markers_are_detected_and_redacted() {
+        let sensitive = "cred://github/work sk-abcdefghijklmnop \
+                         xoxb-1234567890-abcdefghij 0123456789abcdef0123456789abcdef01";
+        assert!(contains_secret_markers(sensitive, &[]));
+        assert!(contains_secret_markers(
+            "known-value",
+            &["known-value".to_owned()]
+        ));
+
+        let (redacted, changed) = redact_sensitive_content(sensitive);
+        assert!(changed);
+        for marker in [
+            "cred://github/work",
+            "sk-abcdefghijklmnop",
+            "xoxb-1234567890-abcdefghij",
+            "0123456789abcdef0123456789abcdef01",
+        ] {
+            assert!(!redacted.contains(marker), "{marker} leaked: {redacted}");
+        }
+        assert!(redacted.contains(REDACTED_OUTBOUND));
+
+        // Ordinary words that merely contain a token prefix stay readable.
+        let clean = "task-runner finished: 0123456789abcdef is not a token";
+        assert!(!contains_secret_markers(clean, &[]));
+        assert_eq!(redact_sensitive_content(clean), (clean.to_owned(), false));
+    }
+
+    #[tokio::test]
+    async fn replies_redact_secret_markers_before_enqueueing() {
+        let fixture = fixture(ChannelKind::Feishu, true).await;
+        let summary = "synced cred://github/work with sk-abcdefghijklmnop \
+                       and xoxb-1234567890-abcdefghij digest \
+                       0123456789abcdef0123456789abcdef01";
+        finish_done(&fixture, summary).await;
+        let dispatcher = ReplyDispatcher::new(Arc::clone(&fixture.store));
+
+        dispatcher
+            .handle_event(&done_event(&fixture))
+            .await
+            .expect("event")
+            .expect("reply queued");
+
+        let queued = fixture
+            .store
+            .list_pending_outbox(fixture.workspace_id, 10)
+            .await
+            .expect("pending outbox");
+        let text = queued[0].payload["message"]["text"]
+            .as_str()
+            .expect("reply text");
+        for marker in [
+            "cred://github/work",
+            "sk-abcdefghijklmnop",
+            "xoxb-1234567890-abcdefghij",
+            "0123456789abcdef0123456789abcdef01",
+        ] {
+            assert!(
+                !text.contains(marker),
+                "outbound reply leaked {marker}: {text}"
+            );
+        }
+        assert!(text.contains("synced"), "useful text must survive: {text}");
+        assert!(text.contains(REDACTED_OUTBOUND));
     }
 }

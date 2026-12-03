@@ -140,6 +140,7 @@ fn feishu_long_inbound(event: SourceEvent) -> InboundEvent {
             "event_type": event_type,
             "message_id": message_id,
         }),
+        trust: None,
     }
 }
 
