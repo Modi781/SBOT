@@ -99,6 +99,8 @@ fn authorize_method(context: &AuthContext, method: &str) -> Result<(), RpcError>
         }
         methods::MEMORY_EXPORT | methods::MEMORY_IMPORT => local_only(context),
         methods::DIAGNOSTICS_EXPORT => local_only(context),
+        methods::AUDIT_LIST | methods::AUDIT_VERIFY => require(context, "task.read"),
+        methods::AUDIT_EXPORT | methods::AUDIT_PRUNE => local_only(context),
         methods::CONTEXT_PACK_LIST | methods::CONTEXT_PACK_GET => require(context, "task.read"),
         methods::CONTEXT_PACK_CREATE
         | methods::CONTEXT_PACK_UPDATE
@@ -813,6 +815,89 @@ async fn handle(
             let result = crate::diagnostics::export(state, workspace_id, &params.path).await?;
             encode(result)
         }
+        methods::AUDIT_LIST => {
+            let params: AuditListParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let entries = state
+                .store
+                .list_audit_between(
+                    workspace_id,
+                    params.since,
+                    params.until,
+                    params.action.as_deref(),
+                    params.limit,
+                )
+                .await
+                .map_err(store_error)?;
+            encode(AuditListResult {
+                entries: entries.into_iter().map(audit_entry_view).collect(),
+            })
+        }
+        methods::AUDIT_VERIFY => {
+            let params: AuditVerifyParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let ok = state
+                .store
+                .verify_audit_chain(workspace_id)
+                .await
+                .map_err(store_error)?;
+            let anchor = state
+                .store
+                .audit_anchor(workspace_id)
+                .await
+                .map_err(store_error)?
+                .map(audit_anchor_view);
+            encode(AuditVerifyResult { ok, anchor })
+        }
+        methods::AUDIT_EXPORT => {
+            let params: AuditExportParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let path = validate_export_path(&params.path)?;
+            let jsonl = state
+                .store
+                .export_audit_jsonl(workspace_id)
+                .await
+                .map_err(store_error)?;
+            let local_token = state.authorizer.local_token();
+            if !local_token.is_empty() && jsonl.contains(local_token) {
+                tracing::error!("audit export contained the local token; refusing to write");
+                return Err(RpcError::new(
+                    app_codes::INTERNAL,
+                    "audit_export_redaction_failed",
+                ));
+            }
+            let bytes = jsonl.as_bytes();
+            write_export_atomic(&path, bytes).map_err(|error| {
+                tracing::warn!(kind = ?error.kind(), "audit export write failed");
+                RpcError::new(app_codes::INTERNAL, "audit_export_write_failed")
+            })?;
+            encode(AuditExportResult {
+                path: path.to_string_lossy().into_owned(),
+                bytes: bytes.len() as u64,
+                entries: jsonl.lines().count() as u64,
+                generated_at: Utc::now(),
+            })
+        }
+        methods::AUDIT_PRUNE => {
+            let params: AuditPruneParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let report = state
+                .store
+                .prune_audit_before(workspace_id, params.before)
+                .await
+                .map_err(store_error)?;
+            let anchor = state
+                .store
+                .audit_anchor(workspace_id)
+                .await
+                .map_err(store_error)?
+                .map(audit_anchor_view);
+            encode(AuditPruneResult {
+                entries_pruned: report.entries_pruned,
+                head_hash: report.head_hash,
+                anchor,
+            })
+        }
         methods::CONTEXT_PACK_CREATE => {
             let params: ContextPackCreateParams = parse_params(request)?;
             let workspace_id = resolve_workspace(state, params.workspace_id).await?;
@@ -1468,7 +1553,7 @@ fn write_export_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let temporary = parent.join(format!(".sbot-task-export-{}.tmp", ulid::Ulid::new()));
+    let temporary = parent.join(format!(".sbot-export-{}.tmp", ulid::Ulid::new()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -1518,6 +1603,30 @@ async fn resolve_workspace(
 
 fn encode<T: serde::Serialize>(value: T) -> Result<Value, RpcError> {
     serde_json::to_value(value).map_err(|_| RpcError::new(app_codes::INTERNAL, "internal_error"))
+}
+
+fn audit_entry_view(entry: sbot_store::AuditEntry) -> AuditEntryView {
+    AuditEntryView {
+        id: entry.id,
+        workspace_id: entry.workspace_id,
+        ts: entry.ts,
+        actor: entry.actor,
+        action: entry.action,
+        target: entry.target,
+        detail: sbot_store::redact_audit_detail(&entry.detail),
+        prev_hash: entry.prev_hash,
+        hash: entry.hash,
+    }
+}
+
+fn audit_anchor_view(anchor: sbot_store::AuditAnchor) -> AuditAnchorView {
+    AuditAnchorView {
+        workspace_id: anchor.workspace_id,
+        pruned_through_ts: anchor.pruned_through_ts,
+        head_hash: anchor.head_hash,
+        entries_pruned: anchor.entries_pruned,
+        created_at: anchor.created_at,
+    }
 }
 
 fn sorted_buckets(buckets: HashMap<String, CostBucket>) -> Vec<CostBucket> {
@@ -2299,6 +2408,161 @@ mod tests {
             assert_eq!(error.code, app_codes::BAD_PARAMS);
             assert_eq!(error.message, "invalid_path");
         }
+    }
+
+    #[tokio::test]
+    async fn audit_list_and_verify_are_readable_but_export_and_prune_are_local_only() {
+        let (state, store, dir) = engine_state().await;
+        let workspace = store.get_or_create_default_workspace().await.unwrap().id;
+        let first = store
+            .append_audit(
+                workspace,
+                "local",
+                "settings.update",
+                "workspace",
+                json!({"api_key": "sk-live-secret", "note": "kept"}),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let second = store
+            .append_audit(workspace, "system", "memory.delete", "memory", json!({}))
+            .await
+            .unwrap();
+
+        let listed = call(
+            &state,
+            &remote_task_context(),
+            methods::AUDIT_LIST,
+            json!({"limit": 10}),
+        )
+        .await;
+        assert!(listed.error.is_none(), "{:?}", listed.error);
+        let listed = listed.result.unwrap();
+        let entries = listed["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["id"], first.id);
+        assert_eq!(entries[1]["id"], second.id);
+        assert_eq!(entries[0]["detail"]["api_key"], "[redacted]");
+        assert_eq!(entries[0]["detail"]["note"], "kept");
+        assert_eq!(entries[0]["hash"].as_str().unwrap().len(), 64);
+
+        let filtered = call(
+            &state,
+            &remote_task_context(),
+            methods::AUDIT_LIST,
+            json!({"action": "MEMORY", "limit": 10}),
+        )
+        .await;
+        let filtered = filtered.result.unwrap();
+        assert_eq!(filtered["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered["entries"][0]["id"], second.id);
+
+        let verified = call(
+            &state,
+            &remote_task_context(),
+            methods::AUDIT_VERIFY,
+            json!({}),
+        )
+        .await;
+        assert!(verified.error.is_none(), "{:?}", verified.error);
+        let verified = verified.result.unwrap();
+        assert_eq!(verified["ok"], true);
+        assert!(verified["anchor"].is_null());
+
+        let export_path = dir.path().join("audit.jsonl");
+        let denied = call(
+            &state,
+            &remote_task_context(),
+            methods::AUDIT_EXPORT,
+            json!({"path": export_path}),
+        )
+        .await;
+        let error = denied.error.expect("remote export is denied");
+        assert_eq!(error.code, app_codes::POLICY_DENIED);
+        assert_eq!(error.message, "local_only");
+        assert!(!export_path.exists());
+
+        let denied = call(
+            &state,
+            &remote_task_context(),
+            methods::AUDIT_PRUNE,
+            json!({"before": second.ts}),
+        )
+        .await;
+        let error = denied.error.expect("remote prune is denied");
+        assert_eq!(error.code, app_codes::POLICY_DENIED);
+        assert_eq!(error.message, "local_only");
+        assert_eq!(store.list_audit(workspace, 10).await.unwrap().len(), 2);
+
+        let exported = call(
+            &state,
+            &AuthContext::local(),
+            methods::AUDIT_EXPORT,
+            json!({"path": export_path}),
+        )
+        .await;
+        assert!(exported.error.is_none(), "{:?}", exported.error);
+        let exported = exported.result.unwrap();
+        assert_eq!(exported["entries"], 2);
+        assert!(exported["bytes"].as_u64().unwrap() > 0);
+        let document = std::fs::read_to_string(&export_path).unwrap();
+        assert_eq!(document.lines().count(), 2);
+        assert!(document.contains("[redacted]"));
+        assert!(!document.contains("sk-live-secret"));
+
+        let bad = call(
+            &state,
+            &AuthContext::local(),
+            methods::AUDIT_PRUNE,
+            json!({"before": "not-a-timestamp"}),
+        )
+        .await;
+        let error = bad.error.expect("invalid timestamp is rejected");
+        assert_eq!(error.code, INVALID_PARAMS);
+        assert_eq!(error.message, "invalid_params");
+
+        let pruned = call(
+            &state,
+            &AuthContext::local(),
+            methods::AUDIT_PRUNE,
+            json!({"before": second.ts}),
+        )
+        .await;
+        assert!(pruned.error.is_none(), "{:?}", pruned.error);
+        let pruned = pruned.result.unwrap();
+        assert_eq!(pruned["entries_pruned"], 1);
+        assert_eq!(pruned["head_hash"], first.hash);
+        assert_eq!(pruned["anchor"]["entries_pruned"], 1);
+        assert_eq!(pruned["anchor"]["head_hash"], first.hash);
+
+        let listed = call(
+            &state,
+            &remote_task_context(),
+            methods::AUDIT_LIST,
+            json!({}),
+        )
+        .await;
+        let listed = listed.result.unwrap();
+        let entries = listed["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["id"], second.id);
+        assert_eq!(entries[0]["prev_hash"], first.hash);
+
+        let verified = call(
+            &state,
+            &remote_task_context(),
+            methods::AUDIT_VERIFY,
+            json!({}),
+        )
+        .await;
+        let verified = verified.result.unwrap();
+        assert_eq!(verified["ok"], true);
+        assert_eq!(verified["anchor"]["head_hash"], first.hash);
+        assert_eq!(verified["anchor"]["entries_pruned"], 1);
+
+        // Exports never contain the local token.
+        assert!(!document.contains("test-token"));
     }
 
     #[tokio::test]

@@ -144,6 +144,12 @@ pub enum Command {
         #[command(subcommand)]
         command: DiagnosticsCommand,
     },
+
+    /// Audit log commands.
+    Audit {
+        #[command(subcommand)]
+        command: AuditCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -403,6 +409,38 @@ pub enum DiagnosticsCommand {
     Export {
         /// Destination bundle path. Its parent directory must already exist.
         path: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AuditCommand {
+    /// List retained audit entries, oldest first.
+    List {
+        /// Inclusive lower bound as an RFC 3339 timestamp.
+        #[arg(long)]
+        since: Option<String>,
+        /// Inclusive upper bound as an RFC 3339 timestamp.
+        #[arg(long)]
+        until: Option<String>,
+        /// Case-insensitive substring matched against the action name.
+        #[arg(long)]
+        action: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Verify the audit chain against its retention anchor.
+    Verify,
+    /// Write the redacted audit chain as JSON Lines (local only).
+    Export {
+        /// Destination JSONL path. Its parent directory must already exist.
+        #[arg(long = "out")]
+        out: String,
+    },
+    /// Prune audit entries older than a timestamp (local only).
+    Prune {
+        /// Prune the chain prefix strictly older than this RFC 3339 timestamp.
+        #[arg(long)]
+        before: String,
     },
 }
 
@@ -913,5 +951,78 @@ mod tests {
             } => assert_eq!(path, "/tmp/sbot-diag.json"),
             _ => panic!("expected diagnostics export"),
         }
+    }
+
+    #[test]
+    fn audit_commands_parse() {
+        let cli = Cli::try_parse_from([
+            "sbot",
+            "audit",
+            "list",
+            "--since",
+            "2026-01-01T00:00:00Z",
+            "--until",
+            "2026-02-01T00:00:00Z",
+            "--action",
+            "memory",
+            "--limit",
+            "25",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Audit {
+                command:
+                    AuditCommand::List {
+                        since,
+                        until,
+                        action,
+                        limit,
+                    },
+            } => {
+                assert_eq!(since.as_deref(), Some("2026-01-01T00:00:00Z"));
+                assert_eq!(until.as_deref(), Some("2026-02-01T00:00:00Z"));
+                assert_eq!(action.as_deref(), Some("memory"));
+                assert_eq!(limit, 25);
+            }
+            _ => panic!("expected audit list"),
+        }
+
+        let defaults = Cli::try_parse_from(["sbot", "audit", "list"]).unwrap();
+        match defaults.command {
+            Command::Audit {
+                command: AuditCommand::List { limit, .. },
+            } => assert_eq!(limit, 50),
+            _ => panic!("expected audit list"),
+        }
+
+        let cli = Cli::try_parse_from(["sbot", "--json", "audit", "verify"]).unwrap();
+        assert!(cli.json);
+        assert!(matches!(
+            cli.command,
+            Command::Audit {
+                command: AuditCommand::Verify
+            }
+        ));
+
+        let cli =
+            Cli::try_parse_from(["sbot", "audit", "export", "--out", "/tmp/audit.jsonl"]).unwrap();
+        match cli.command {
+            Command::Audit {
+                command: AuditCommand::Export { out },
+            } => assert_eq!(out, "/tmp/audit.jsonl"),
+            _ => panic!("expected audit export"),
+        }
+
+        let cli =
+            Cli::try_parse_from(["sbot", "audit", "prune", "--before", "2026-01-01T00:00:00Z"])
+                .unwrap();
+        match cli.command {
+            Command::Audit {
+                command: AuditCommand::Prune { before },
+            } => assert_eq!(before, "2026-01-01T00:00:00Z"),
+            _ => panic!("expected audit prune"),
+        }
+        assert!(Cli::try_parse_from(["sbot", "audit", "prune"]).is_err());
+        assert!(Cli::try_parse_from(["sbot", "audit", "export"]).is_err());
     }
 }

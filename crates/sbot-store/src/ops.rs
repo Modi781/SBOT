@@ -137,6 +137,70 @@ fn audit_hash(entry: &AuditEntry) -> Result<String, StoreError> {
     Ok(codec::sha256_hex(&bytes))
 }
 
+/// Key fragments that mark an audit detail field as secret-bearing.
+const AUDIT_SECRET_KEY_FRAGMENTS: [&str; 3] = ["token", "secret", "password"];
+
+fn is_secret_key(key: &str) -> bool {
+    let normalized = key
+        .to_ascii_lowercase()
+        .replace(['_', '-'], "")
+        .replace(' ', "");
+    normalized.contains("apikey")
+        || AUDIT_SECRET_KEY_FRAGMENTS
+            .iter()
+            .any(|fragment| normalized.contains(fragment))
+}
+
+/// Recursively replace secret-bearing audit detail values with `[redacted]`.
+///
+/// Keys are matched case-insensitively after removing `_`, `-` and spaces, so
+/// `access_token`, `apiKey`, `api_key` and `client-secret` are all covered.
+/// Values are replaced as a whole; arrays are walked element-wise.
+pub fn redact_audit_detail(detail: &Value) -> Value {
+    fn walk(value: &Value) -> Value {
+        match value {
+            Value::Object(entries) => Value::Object(
+                entries
+                    .iter()
+                    .map(|(key, value)| {
+                        let value = if is_secret_key(key) {
+                            Value::String("[redacted]".to_owned())
+                        } else {
+                            walk(value)
+                        };
+                        (key.clone(), value)
+                    })
+                    .collect(),
+            ),
+            Value::Array(items) => Value::Array(items.iter().map(walk).collect()),
+            other => other.clone(),
+        }
+    }
+    walk(detail)
+}
+
+fn audit_anchor_tx(
+    conn: &Connection,
+    workspace_id: WorkspaceId,
+) -> Result<Option<crate::AuditAnchor>, StoreError> {
+    codec::query_opt(
+        conn,
+        "SELECT workspace_id, pruned_through_ts, head_hash, entries_pruned, created_at
+         FROM audit_anchors WHERE workspace_id = ?1",
+        params![workspace_id.as_str()],
+        |row| {
+            let stored_workspace: String = row.get("workspace_id")?;
+            Ok(crate::AuditAnchor {
+                workspace_id: codec::parse_id(&stored_workspace, "workspace")?,
+                pruned_through_ts: codec::opt_time(row.get("pruned_through_ts")?),
+                head_hash: row.get("head_hash")?,
+                entries_pruned: codec::to_u64(row.get("entries_pruned")?, "entries_pruned")?,
+                created_at: codec::time(row.get("created_at")?),
+            })
+        },
+    )
+}
+
 impl Store {
     /// Insert the receipt for a task or replace its mutable fields.
     pub async fn upsert_receipt(&self, receipt: Receipt) -> Result<Receipt, StoreError> {
@@ -969,14 +1033,21 @@ impl Store {
         let action = action.to_owned();
         let target = target.to_owned();
         self.with_write(move |conn| {
-            let prev_hash: String = conn
-                .query_row(
-                    "SELECT hash FROM audit_log WHERE workspace_id = ?1
-                     ORDER BY rowid DESC LIMIT 1",
-                    params![workspace_id.as_str()],
-                    |row| row.get(0),
-                )
-                .optional_hash()?;
+            let last_hash = codec::query_opt(
+                conn,
+                "SELECT hash FROM audit_log WHERE workspace_id = ?1
+                 ORDER BY rowid DESC LIMIT 1",
+                params![workspace_id.as_str()],
+                |row| Ok(row.get::<_, String>(0)?),
+            )?;
+            // After a retention prune deletes every retained row, the next
+            // entry continues from the anchor instead of restarting the chain.
+            let prev_hash = match last_hash {
+                Some(hash) => hash,
+                None => audit_anchor_tx(conn, workspace_id)?
+                    .map(|anchor| anchor.head_hash)
+                    .unwrap_or_default(),
+            };
             let mut entry = AuditEntry {
                 id: ulid::Ulid::new().to_string(),
                 workspace_id,
@@ -1039,10 +1110,157 @@ impl Store {
         .await
     }
 
-    /// Recompute the audit chain and report whether it is intact.
-    pub async fn verify_audit_chain(&self, workspace_id: WorkspaceId) -> Result<bool, StoreError> {
+    /// List a bounded window of audit entries with optional filters.
+    ///
+    /// Results stay in chain order (oldest first). `since`/`until` are
+    /// inclusive, `action` is a case-insensitive substring and `limit` is
+    /// clamped to [`AUDIT_QUERY_LIMIT_MAX`].
+    pub async fn list_audit_between(
+        &self,
+        workspace_id: WorkspaceId,
+        since: Option<DateTime<Utc>>,
+        until: Option<DateTime<Utc>>,
+        action: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<AuditEntry>, StoreError> {
+        let since = codec::opt_millis(since);
+        let until = codec::opt_millis(until);
+        let action = action
+            .map(str::trim)
+            .filter(|action| !action.is_empty())
+            .map(str::to_owned);
+        let limit = codec::sql_limit(limit.min(AUDIT_QUERY_LIMIT_MAX));
+        self.with_read(move |conn| {
+            codec::query_vec(
+                conn,
+                &format!(
+                    "SELECT {AUDIT_COLUMNS} FROM audit_log
+                     WHERE workspace_id = ?1
+                       AND (?2 IS NULL OR ts >= ?2)
+                       AND (?3 IS NULL OR ts <= ?3)
+                       AND (?4 IS NULL OR instr(lower(action), lower(?4)) > 0)
+                     ORDER BY rowid ASC LIMIT ?5"
+                ),
+                params![workspace_id.as_str(), since, until, action, limit],
+                rows::audit_entry,
+            )
+        })
+        .await
+    }
+
+    /// Export the retained audit chain as JSON Lines.
+    ///
+    /// Fields are emitted in struct order with one object per line. Detail
+    /// values under secret-bearing keys are redacted. Hashes still cover the
+    /// stored detail, so exported lines are not a verifiable chain.
+    pub async fn export_audit_jsonl(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<String, StoreError> {
         let entries = self.list_audit(workspace_id, usize::MAX).await?;
-        let mut prev_hash = String::new();
+        let mut output = String::new();
+        for mut entry in entries {
+            entry.detail = redact_audit_detail(&entry.detail);
+            let line = serde_json::to_string(&entry).map_err(|err| {
+                StoreError::Corrupt(format!("failed to encode audit export: {err}"))
+            })?;
+            output.push_str(&line);
+            output.push('\n');
+        }
+        Ok(output)
+    }
+
+    /// Read the retention anchor for a workspace, if any prefix was pruned.
+    pub async fn audit_anchor(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Option<crate::AuditAnchor>, StoreError> {
+        self.with_read(move |conn| audit_anchor_tx(conn, workspace_id))
+            .await
+    }
+
+    /// Prune the audit chain prefix older than `cutoff`.
+    ///
+    /// Inside one write transaction the last row whose timestamp is before
+    /// `cutoff` anchors the retained chain, and every row up to it (rowid
+    /// prefix) is deleted. Business events are never touched. A cutoff with no
+    /// eligible prefix prunes nothing and returns the existing head hash, so
+    /// repeated calls are idempotent.
+    pub async fn prune_audit_before(
+        &self,
+        workspace_id: WorkspaceId,
+        cutoff: DateTime<Utc>,
+    ) -> Result<crate::PruneReport, StoreError> {
+        let cutoff = codec::millis(cutoff);
+        self.with_write(move |conn| {
+            let candidate = codec::query_opt(
+                conn,
+                "SELECT rowid, ts, hash FROM audit_log
+                 WHERE workspace_id = ?1 AND ts < ?2
+                 ORDER BY rowid DESC LIMIT 1",
+                params![workspace_id.as_str(), cutoff],
+                |row| {
+                    let rowid: i64 = row.get(0)?;
+                    let ts: i64 = row.get(1)?;
+                    let hash: String = row.get(2)?;
+                    Ok((rowid, ts, hash))
+                },
+            )?;
+            let anchor = audit_anchor_tx(conn, workspace_id)?;
+            let Some((rowid, ts, head_hash)) = candidate else {
+                return Ok(crate::PruneReport {
+                    entries_pruned: 0,
+                    head_hash: anchor.map(|anchor| anchor.head_hash).unwrap_or_default(),
+                });
+            };
+
+            let deleted = conn.execute(
+                "DELETE FROM audit_log WHERE workspace_id = ?1 AND rowid <= ?2",
+                params![workspace_id.as_str(), rowid],
+            )?;
+            let entries_pruned = u64::try_from(deleted)
+                .map_err(|_| StoreError::Corrupt("negative audit prune count".to_owned()))?;
+            let previous_entries = anchor.as_ref().map(|a| a.entries_pruned).unwrap_or(0);
+            let previous_ts = anchor
+                .as_ref()
+                .and_then(|a| a.pruned_through_ts)
+                .map(codec::millis);
+            let pruned_through_ts = previous_ts.map_or(ts, |previous| previous.max(ts));
+            let total_entries = previous_entries
+                .checked_add(entries_pruned)
+                .ok_or_else(|| StoreError::Corrupt("audit prune count overflow".to_owned()))?;
+            conn.execute(
+                "INSERT INTO audit_anchors
+                     (workspace_id, pruned_through_ts, head_hash, entries_pruned, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(workspace_id) DO UPDATE SET
+                     pruned_through_ts = excluded.pruned_through_ts,
+                     head_hash = excluded.head_hash,
+                     entries_pruned = excluded.entries_pruned",
+                params![
+                    workspace_id.as_str(),
+                    pruned_through_ts,
+                    &head_hash,
+                    codec::to_i64(total_entries, "entries_pruned")?,
+                    codec::millis(now()),
+                ],
+            )?;
+            Ok(crate::PruneReport {
+                entries_pruned,
+                head_hash,
+            })
+        })
+        .await
+    }
+
+    /// Recompute the audit chain and report whether it is intact.
+    ///
+    /// With a retention anchor the retained chain must start at the anchor
+    /// head; without one it must start at the genesis (empty) hash.
+    pub async fn verify_audit_chain(&self, workspace_id: WorkspaceId) -> Result<bool, StoreError> {
+        let anchor = self.audit_anchor(workspace_id).await?;
+        let entries = self.list_audit(workspace_id, usize::MAX).await?;
+        let mut prev_hash = anchor.map(|anchor| anchor.head_hash).unwrap_or_default();
         for entry in entries {
             if entry.prev_hash != prev_hash || audit_hash(&entry)? != entry.hash {
                 return Ok(false);
@@ -1053,17 +1271,5 @@ impl Store {
     }
 }
 
-/// `query_row` helper that turns "no rows" into an empty string (genesis hash).
-trait OptionalHash {
-    fn optional_hash(self) -> Result<String, StoreError>;
-}
-
-impl OptionalHash for Result<String, rusqlite::Error> {
-    fn optional_hash(self) -> Result<String, StoreError> {
-        match self {
-            Ok(hash) => Ok(hash),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(String::new()),
-            Err(err) => Err(StoreError::Sqlite(err)),
-        }
-    }
-}
+/// Maximum limit accepted by [`Store::list_audit_between`].
+pub const AUDIT_QUERY_LIMIT_MAX: usize = 1_000;

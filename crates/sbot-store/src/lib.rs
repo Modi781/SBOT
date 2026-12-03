@@ -42,6 +42,7 @@ const MIGRATION_0001: &str = include_str!("../../../migrations/sqlite/0001_init.
 const MIGRATION_0002: &str = include_str!("../../../migrations/sqlite/0002_memory_vectors.sql");
 const MIGRATION_0003: &str = include_str!("../../../migrations/sqlite/0003_context_packs.sql");
 const MIGRATION_0004: &str = include_str!("../../../migrations/sqlite/0004_memory_versions.sql");
+const MIGRATION_0005: &str = include_str!("../../../migrations/sqlite/0005_audit_anchors.sql");
 
 /// Upper bound for embedding dimensions accepted by the store.
 ///
@@ -51,6 +52,7 @@ const MIGRATION_0004: &str = include_str!("../../../migrations/sqlite/0004_memor
 pub const MAX_VECTOR_DIM: usize = 8_192;
 
 pub use memories::MemoryVersion;
+pub use ops::{AUDIT_QUERY_LIMIT_MAX, redact_audit_detail};
 pub use vectors::{VectorRecord, decode_embedding, encode_embedding};
 
 /// Errors surfaced by the store.
@@ -100,6 +102,30 @@ pub struct AuditEntry {
     pub detail: Value,
     pub prev_hash: String,
     pub hash: String,
+}
+
+/// Retention anchor for a pruned audit chain.
+///
+/// `head_hash` is the hash of the last pruned entry. The oldest retained entry
+/// must chain to it, so pruning a prefix does not reset the tamper-evident
+/// chain. `entries_pruned` is cumulative across prune operations.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditAnchor {
+    pub workspace_id: WorkspaceId,
+    pub pruned_through_ts: Option<DateTime<Utc>>,
+    pub head_hash: String,
+    pub entries_pruned: u64,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Outcome of one audit retention prune.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PruneReport {
+    /// Entries deleted by this operation (0 when nothing was eligible).
+    pub entries_pruned: u64,
+    /// Anchor head after the operation, or the current anchor head when
+    /// nothing was pruned. Empty when no anchor exists.
+    pub head_hash: String,
 }
 
 /// SQLite-backed event store. Cloning shares the same connection.
@@ -234,6 +260,7 @@ fn migrate(conn: &Connection) -> Result<(), StoreError> {
         (2, MIGRATION_0002),
         (3, MIGRATION_0003),
         (4, MIGRATION_0004),
+        (5, MIGRATION_0005),
     ] {
         let applied = conn
             .query_row(

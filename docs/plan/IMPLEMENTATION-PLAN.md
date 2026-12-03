@@ -24,6 +24,7 @@
 - 工程/协议：Rust workspace、CI 三平台、JSON-RPC 协议骨架、领域模型与状态机、SQLite 事件日志/投影/同步、闭环测试。
 - 存储/投递：Outbox worker（事务内排队、提交后投递、指数退避 + 抖动、死信事件与异常通知、按适配器令牌桶限流、崩溃后 `sending` 回收），见 [ADR-0016](../adr/0016-outbox-delivery.md)。
 - 恢复/备份：启动恢复取消未完成 Run/Task（可重试）+ 异常通知/审计、SQLite 完整性检查、在线备份/恢复、投影重建、`replay-bench` 100k 事件基准，见 [ADR-0017](../adr/0017-crash-recovery-backup.md)。
+- 审计：哈希链 + 锚点保留策略、时间/动作过滤、JSONL 导出（脱敏）、`audit.list/verify/export/prune` RPC 与 `sbot audit` CLI，见 [ADR-0018](../adr/0018-audit-retention-and-export.md)。
 - 模型：`ModelProvider` trait、四协议适配器（OpenAI Chat/Responses、Anthropic、Gemini）、P0 五家预设 + P1 七家配置预设（OpenRouter/Ollama/Qwen/Moonshot/GLM/SiliconFlow/Volcengine）、单任务模型覆盖（`task.create.model` / `sbot run --model`，precedence：任务 > worker 角色 > default）、重试 + 抖动、fallback 链、每 Provider 并发与熔断、Mock 契约测试、能力目录、模型网关测试与配置文档。
 - 工具：fs/shell/http、MCP（stdio/HTTP-SSE）、DOCX/XLSX/PPTX/PDF、日历/定时器、Git、浏览器 CDP、剪贴板、截图、PTY；补偿元数据/回执。
 - 引擎：Run 循环、任务时间/Token/成本/工具调用预算、审批生命周期、策略优先级/L0–L4/R0–R3、能力令牌、收据/撤销、Router Eval + 线程直通、注意力预算/DND/摘要、Watchdog。
@@ -250,7 +251,7 @@ S0 决策冻结
 - [x] **M1-F5 短时能力令牌**：绑定工具、参数摘要、Run、过期时间；执行前再次校验令牌与策略版本；执行后审计。
 - [ ] **M1-F6 策略 UI**：原型 12；默认等级、规则列表、命中统计、审批人/委托、超时、可撤销性；基础命中预览（完整历史回放留 P2/M3）。
 - [ ] **M1-F7 提示词注入基线**：来源标签 `trusted:user/untrusted:web/untrusted:im/tool:output`；指令层级；工具白名单与参数校验；外发敏感内容检查；红队回归集。
-- [ ] **M1-F8 审计**：只追加、哈希链；命令、审批、工具调用、凭据使用、设备操作全记录；保留策略与导出。
+- [x] **M1-F8 审计**：只追加、哈希链；命令、审批、工具调用、凭据使用、设备操作全记录；保留策略与导出。实现：`audit_log` 哈希链 + `audit_anchors`（迁移 0005）保留锚点、`list_audit_between`/`export_audit_jsonl`（敏感键脱敏）/`prune_audit_before`/`verify_audit_chain` 锚点校验；RPC `audit.list/verify/export/prune`（导出/清理仅本地）；CLI `sbot audit ...`；ADR-0018。
 - [ ] **M1-F9 安全验收**：R2/R3 动作 100% 有审批或策略放行记录；未授权高风险动作为 0；密钥不出现在日志/上下文/诊断包。
 - [x] **M1-F10 成员与审批委托**：`workspace_members`（owner/approver/member）与 `approval_delegations`；设置页邀请成员、按审批/规则/信道委托、设置有效期；受托人收到审批卡片并可批准/拒绝；委托、撤回、决定全部写审计；完整团队角色 P1-07。
 

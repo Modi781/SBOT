@@ -805,6 +805,101 @@ pub struct DiagnosticsExportResult {
     pub sections: Vec<String>,
 }
 
+/// One audit entry as returned on the wire. Detail values under secret-bearing
+/// keys are already redacted by the server.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditEntryView {
+    pub id: String,
+    pub workspace_id: WorkspaceId,
+    pub ts: DateTime<Utc>,
+    pub actor: String,
+    pub action: String,
+    pub target: String,
+    pub detail: Value,
+    pub prev_hash: String,
+    pub hash: String,
+}
+
+/// Retention anchor for a pruned audit chain.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditAnchorView {
+    pub workspace_id: WorkspaceId,
+    pub pruned_through_ts: Option<DateTime<Utc>>,
+    pub head_hash: String,
+    pub entries_pruned: u64,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditListParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    /// Inclusive lower bound on the entry timestamp.
+    #[serde(default)]
+    pub since: Option<DateTime<Utc>>,
+    /// Inclusive upper bound on the entry timestamp.
+    #[serde(default)]
+    pub until: Option<DateTime<Utc>>,
+    /// Case-insensitive substring matched against the action name.
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditListResult {
+    pub entries: Vec<AuditEntryView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AuditVerifyParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditVerifyResult {
+    pub ok: bool,
+    pub anchor: Option<AuditAnchorView>,
+}
+
+/// Parameters for the local-only `audit.export` method.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditExportParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    /// Destination JSONL path. Its parent directory must already exist.
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditExportResult {
+    pub path: String,
+    pub bytes: u64,
+    /// Number of exported audit entries (JSON Lines).
+    pub entries: u64,
+    pub generated_at: DateTime<Utc>,
+}
+
+/// Parameters for the local-only `audit.prune` method.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditPruneParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    /// Prune the chain prefix strictly older than this timestamp.
+    pub before: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditPruneResult {
+    /// Entries deleted by this operation.
+    pub entries_pruned: u64,
+    /// Anchor head after pruning (empty when no anchor exists).
+    pub head_hash: String,
+    pub anchor: Option<AuditAnchorView>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1114,5 +1209,94 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap();
         assert_eq!(decoded.bytes, 512);
         assert_eq!(decoded.sections, vec!["build", "store"]);
+    }
+
+    #[test]
+    fn audit_params_and_results_round_trip() {
+        let workspace_id = WorkspaceId::new();
+        let params: AuditListParams = serde_json::from_str(&format!(
+            r#"{{"workspace_id": "{workspace_id}",
+                 "since": "2026-01-01T00:00:00Z",
+                 "until": "2026-02-01T00:00:00Z",
+                 "action": "memory", "limit": 25}}"#
+        ))
+        .unwrap();
+        assert_eq!(params.workspace_id, Some(workspace_id));
+        assert_eq!(params.action.as_deref(), Some("memory"));
+        assert_eq!(params.limit, 25);
+        assert!(params.since.is_some());
+        assert!(params.until.is_some());
+
+        let defaults: AuditListParams = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaults.limit, 100);
+        assert!(defaults.workspace_id.is_none());
+        assert!(defaults.since.is_none());
+
+        let entry = AuditEntryView {
+            id: "aud_01J8Z9V6R6A0M2N4P6Q8S0T2V0".to_owned(),
+            workspace_id,
+            ts: Utc::now(),
+            actor: "local".to_owned(),
+            action: "memory.delete".to_owned(),
+            target: "memory".to_owned(),
+            detail: serde_json::json!({"api_key": "[redacted]"}),
+            prev_hash: String::new(),
+            hash: "a".repeat(64),
+        };
+        let list = AuditListResult {
+            entries: vec![entry.clone()],
+        };
+        let decoded: AuditListResult =
+            serde_json::from_str(&serde_json::to_string(&list).unwrap()).unwrap();
+        assert_eq!(decoded.entries, vec![entry]);
+
+        let anchor = AuditAnchorView {
+            workspace_id,
+            pruned_through_ts: Some(Utc::now()),
+            head_hash: "b".repeat(64),
+            entries_pruned: 7,
+            created_at: Utc::now(),
+        };
+        let verify = AuditVerifyResult {
+            ok: true,
+            anchor: Some(anchor.clone()),
+        };
+        let decoded: AuditVerifyResult =
+            serde_json::from_str(&serde_json::to_string(&verify).unwrap()).unwrap();
+        assert!(decoded.ok);
+        assert_eq!(decoded.anchor, Some(anchor.clone()));
+
+        let prune: AuditPruneParams =
+            serde_json::from_str(r#"{"before": "2026-01-01T00:00:00Z"}"#).unwrap();
+        assert!(prune.workspace_id.is_none());
+        assert_eq!(prune.before.to_rfc3339(), "2026-01-01T00:00:00+00:00");
+        assert!(serde_json::from_str::<AuditPruneParams>(r#"{"before": "yesterday"}"#).is_err());
+
+        let export = AuditExportResult {
+            path: "/tmp/audit.jsonl".to_owned(),
+            bytes: 128,
+            entries: 2,
+            generated_at: Utc::now(),
+        };
+        let decoded: AuditExportResult =
+            serde_json::from_str(&serde_json::to_string(&export).unwrap()).unwrap();
+        assert_eq!(decoded.entries, 2);
+        assert_eq!(decoded.path, "/tmp/audit.jsonl");
+
+        let pruned = AuditPruneResult {
+            entries_pruned: 3,
+            head_hash: anchor.head_hash.clone(),
+            anchor: Some(anchor),
+        };
+        let decoded: AuditPruneResult =
+            serde_json::from_str(&serde_json::to_string(&pruned).unwrap()).unwrap();
+        assert_eq!(decoded.entries_pruned, 3);
+        assert_eq!(decoded.head_hash, "b".repeat(64));
+        assert!(decoded.anchor.is_some());
+
+        let params: AuditExportParams =
+            serde_json::from_str(r#"{"path": "/tmp/audit.jsonl"}"#).unwrap();
+        assert!(params.workspace_id.is_none());
+        assert_eq!(params.path, "/tmp/audit.jsonl");
     }
 }

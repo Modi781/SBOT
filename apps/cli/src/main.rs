@@ -31,8 +31,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::cli::{
-    Cli, Command, ContextCommand, DelegationCommand, DeviceCommand, DiagnosticsCommand,
-    InboxCommand, MemberCommand, MemoryCommand, ReceiptCommand, TaskCommand,
+    AuditCommand, Cli, Command, ContextCommand, DelegationCommand, DeviceCommand,
+    DiagnosticsCommand, InboxCommand, MemberCommand, MemoryCommand, ReceiptCommand, TaskCommand,
 };
 use crate::render::RenderedEvent;
 
@@ -224,6 +224,7 @@ async fn dispatch(ctx: Ctx, command: Command) -> anyhow::Result<()> {
         Command::Status => cmd_status(&ctx).await,
         Command::Brief => cmd_brief(&ctx).await,
         Command::Diagnostics { command } => cmd_diagnostics(&ctx, command).await,
+        Command::Audit { command } => cmd_audit(&ctx, command).await,
     }
 }
 
@@ -2124,6 +2125,136 @@ async fn cmd_diagnostics(ctx: &Ctx, command: DiagnosticsCommand) -> anyhow::Resu
             Ok(())
         }
     }
+}
+
+async fn cmd_audit(ctx: &Ctx, command: AuditCommand) -> anyhow::Result<()> {
+    match command {
+        AuditCommand::List {
+            since,
+            until,
+            action,
+            limit,
+        } => {
+            let since = since
+                .as_deref()
+                .map(|raw| parse_audit_timestamp(raw, "--since"))
+                .transpose()?;
+            let until = until
+                .as_deref()
+                .map(|raw| parse_audit_timestamp(raw, "--until"))
+                .transpose()?;
+            let result = ctx
+                .client
+                .audit_list(AuditListParams {
+                    workspace_id: ctx.workspace,
+                    since,
+                    until,
+                    action,
+                    limit,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            if result.entries.is_empty() {
+                println!("No audit entries.");
+                return Ok(());
+            }
+            for entry in &result.entries {
+                let hash = &entry.hash[..entry.hash.len().min(12)];
+                println!(
+                    "{}  {}  {}  {}  {}",
+                    render::format_timestamp(entry.ts),
+                    entry.actor,
+                    entry.action,
+                    entry.target,
+                    hash
+                );
+            }
+            Ok(())
+        }
+        AuditCommand::Verify => {
+            let result = ctx
+                .client
+                .audit_verify(AuditVerifyParams {
+                    workspace_id: ctx.workspace,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                ctx.out.result(&result)?;
+                if !result.ok {
+                    bail!("audit chain verification failed");
+                }
+                return Ok(());
+            }
+            match &result.anchor {
+                Some(anchor) => println!(
+                    "Audit chain {} (anchor {}; {} entries pruned through {}).",
+                    if result.ok { "intact" } else { "BROKEN" },
+                    &anchor.head_hash[..anchor.head_hash.len().min(12)],
+                    anchor.entries_pruned,
+                    anchor
+                        .pruned_through_ts
+                        .map(render::format_timestamp)
+                        .unwrap_or_else(|| "-".to_owned())
+                ),
+                None => println!(
+                    "Audit chain {} (no retention anchor).",
+                    if result.ok { "intact" } else { "BROKEN" }
+                ),
+            }
+            if !result.ok {
+                bail!("audit chain verification failed");
+            }
+            Ok(())
+        }
+        AuditCommand::Export { out } => {
+            let result = ctx
+                .client
+                .audit_export(AuditExportParams {
+                    workspace_id: ctx.workspace,
+                    path: out,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Wrote {} audit entries to {} ({} bytes)",
+                result.entries, result.path, result.bytes
+            );
+            Ok(())
+        }
+        AuditCommand::Prune { before } => {
+            let before = parse_audit_timestamp(&before, "--before")?;
+            let result = ctx
+                .client
+                .audit_prune(AuditPruneParams {
+                    workspace_id: ctx.workspace,
+                    before,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Pruned {} audit entries; chain anchored at {}.",
+                result.entries_pruned,
+                &result.head_hash[..result.head_hash.len().min(12)]
+            );
+            Ok(())
+        }
+    }
+}
+
+fn parse_audit_timestamp(raw: &str, flag: &str) -> anyhow::Result<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(raw.trim())
+        .map(|ts| ts.with_timezone(&Utc))
+        .with_context(|| format!("{flag} is not an RFC 3339 timestamp: {raw}"))
 }
 
 async fn cmd_status(ctx: &Ctx) -> anyhow::Result<()> {

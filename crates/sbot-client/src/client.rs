@@ -584,6 +584,38 @@ impl SbotClient {
         self.call(methods::DIAGNOSTICS_EXPORT, &params).await
     }
 
+    /// `audit.list` (local or paired `task.read`).
+    pub async fn audit_list(
+        &self,
+        params: AuditListParams,
+    ) -> Result<AuditListResult, ClientError> {
+        self.call(methods::AUDIT_LIST, &params).await
+    }
+
+    /// `audit.verify` (local or paired `task.read`).
+    pub async fn audit_verify(
+        &self,
+        params: AuditVerifyParams,
+    ) -> Result<AuditVerifyResult, ClientError> {
+        self.call(methods::AUDIT_VERIFY, &params).await
+    }
+
+    /// `audit.export` (local-only).
+    pub async fn audit_export(
+        &self,
+        params: AuditExportParams,
+    ) -> Result<AuditExportResult, ClientError> {
+        self.call(methods::AUDIT_EXPORT, &params).await
+    }
+
+    /// `audit.prune` (local-only).
+    pub async fn audit_prune(
+        &self,
+        params: AuditPruneParams,
+    ) -> Result<AuditPruneResult, ClientError> {
+        self.call(methods::AUDIT_PRUNE, &params).await
+    }
+
     /// Subscribe with automatic exponential-backoff reconnection.
     ///
     /// Each reconnection sends `sync.subscribe` with the last observed

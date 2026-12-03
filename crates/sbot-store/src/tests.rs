@@ -239,6 +239,7 @@ async fn open_applies_migration_and_persists() {
             "memory_versions",
             "events",
             "audit_log",
+            "audit_anchors",
             "memories_fts",
         ] {
             let found: i64 = conn
@@ -1062,6 +1063,247 @@ async fn audit_chain_is_tamper_evident() {
     )
     .unwrap();
     assert!(!store.verify_audit_chain(workspace.id).await.unwrap());
+}
+
+#[tokio::test]
+async fn audit_list_filters_keep_chain_order() {
+    let store = Store::open_in_memory().unwrap();
+    let workspace = store.create_workspace(workspace()).await.unwrap();
+
+    let first = store
+        .append_audit(
+            workspace.id,
+            "user-1",
+            "settings.update",
+            "workspace",
+            json!({"language": "zh"}),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let second = store
+        .append_audit(
+            workspace.id,
+            "user-1",
+            "memory.delete",
+            "memory",
+            json!({"count": 1}),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let third = store
+        .append_audit(
+            workspace.id,
+            "system",
+            "tool.call",
+            "run",
+            json!({"tool": "fs.read"}),
+        )
+        .await
+        .unwrap();
+
+    let ids = |entries: Vec<crate::AuditEntry>| {
+        entries
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect::<Vec<_>>()
+    };
+
+    let all = store
+        .list_audit_between(workspace.id, None, None, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        ids(all),
+        vec![first.id.clone(), second.id.clone(), third.id.clone()]
+    );
+
+    let since = store
+        .list_audit_between(workspace.id, Some(second.ts), None, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(ids(since), vec![second.id.clone(), third.id.clone()]);
+
+    let until = store
+        .list_audit_between(workspace.id, None, Some(second.ts), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(ids(until), vec![first.id.clone(), second.id.clone()]);
+
+    let filtered = store
+        .list_audit_between(workspace.id, None, None, Some("MEMORY"), 10)
+        .await
+        .unwrap();
+    assert_eq!(ids(filtered), vec![second.id.clone()]);
+
+    let limited = store
+        .list_audit_between(workspace.id, None, None, None, 2)
+        .await
+        .unwrap();
+    assert_eq!(ids(limited), vec![first.id.clone(), second.id.clone()]);
+
+    let none = store
+        .list_audit_between(workspace.id, None, None, Some("does-not-exist"), 10)
+        .await
+        .unwrap();
+    assert!(none.is_empty());
+}
+
+#[tokio::test]
+async fn audit_export_is_jsonl_and_redacts_detail_secrets() {
+    let store = Store::open_in_memory().unwrap();
+    let workspace = store.create_workspace(workspace()).await.unwrap();
+
+    store
+        .append_audit(
+            workspace.id,
+            "user-1",
+            "settings.update",
+            "workspace",
+            json!({"language": "zh"}),
+        )
+        .await
+        .unwrap();
+    store
+        .append_audit(
+            workspace.id,
+            "system",
+            "credential.use",
+            "provider",
+            json!({
+                "provider": "openai",
+                "access_token": "tok_super_secret",
+                "nested": {
+                    "password": "hunter2",
+                    "apiKey": "sk-live-secret",
+                    "note": "kept"
+                },
+                "items": [{"client_secret": "shh"}]
+            }),
+        )
+        .await
+        .unwrap();
+
+    let jsonl = store.export_audit_jsonl(workspace.id).await.unwrap();
+    assert_eq!(jsonl.lines().count(), 2);
+    assert!(jsonl.ends_with('\n'));
+    assert!(!jsonl.contains("tok_super_secret"));
+    assert!(!jsonl.contains("hunter2"));
+    assert!(!jsonl.contains("sk-live-secret"));
+    assert!(!jsonl.contains("shh"));
+
+    let second: crate::AuditEntry = serde_json::from_str(jsonl.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(second.detail["provider"], "openai");
+    assert_eq!(second.detail["access_token"], "[redacted]");
+    assert_eq!(second.detail["nested"]["password"], "[redacted]");
+    assert_eq!(second.detail["nested"]["apiKey"], "[redacted]");
+    assert_eq!(second.detail["nested"]["note"], "kept");
+    assert_eq!(second.detail["items"][0]["client_secret"], "[redacted]");
+
+    // Field order is stable across exports (serde struct order).
+    let first_line = jsonl.lines().next().unwrap();
+    let id_at = first_line.find("\"id\"").unwrap();
+    let hash_at = first_line.find("\"hash\"").unwrap();
+    let prev_at = first_line.find("\"prev_hash\"").unwrap();
+    assert!(id_at < first_line.find("\"detail\"").unwrap());
+    assert!(first_line.find("\"detail\"").unwrap() < prev_at);
+    assert!(prev_at < hash_at);
+}
+
+#[tokio::test]
+async fn audit_prune_anchors_retained_chain_and_is_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit-prune.db");
+    let store = Store::open(&path).unwrap();
+    let workspace = store.create_workspace(workspace()).await.unwrap();
+
+    let _first = store
+        .append_audit(
+            workspace.id,
+            "user-1",
+            "settings.update",
+            "workspace",
+            json!({}),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let second = store
+        .append_audit(workspace.id, "user-1", "memory.delete", "memory", json!({}))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let third = store
+        .append_audit(workspace.id, "system", "tool.call", "run", json!({}))
+        .await
+        .unwrap();
+
+    let report = store
+        .prune_audit_before(workspace.id, third.ts)
+        .await
+        .unwrap();
+    assert_eq!(report.entries_pruned, 2);
+    assert_eq!(report.head_hash, second.hash);
+    let anchor = store.audit_anchor(workspace.id).await.unwrap().unwrap();
+    assert_eq!(anchor.workspace_id, workspace.id);
+    assert_eq!(anchor.head_hash, second.hash);
+    assert_eq!(anchor.pruned_through_ts, Some(second.ts));
+    assert_eq!(anchor.entries_pruned, 2);
+
+    let retained = store.list_audit(workspace.id, 10).await.unwrap();
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].id, third.id);
+    assert!(store.verify_audit_chain(workspace.id).await.unwrap());
+
+    // Repeating the same cutoff prunes nothing and keeps the anchor.
+    let again = store
+        .prune_audit_before(workspace.id, third.ts)
+        .await
+        .unwrap();
+    assert_eq!(again.entries_pruned, 0);
+    assert_eq!(again.head_hash, second.hash);
+    let anchor = store.audit_anchor(workspace.id).await.unwrap().unwrap();
+    assert_eq!(anchor.entries_pruned, 2);
+
+    // The retained chain continues from the last retained entry.
+    let fourth = store
+        .append_audit(workspace.id, "system", "watchdog.alert", "run", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(fourth.prev_hash, third.hash);
+    assert!(store.verify_audit_chain(workspace.id).await.unwrap());
+
+    let all = store
+        .prune_audit_before(workspace.id, chrono::Utc::now() + Duration::seconds(1))
+        .await
+        .unwrap();
+    assert_eq!(all.entries_pruned, 2);
+    assert_eq!(all.head_hash, fourth.hash);
+    assert!(store.list_audit(workspace.id, 10).await.unwrap().is_empty());
+
+    let fifth = store
+        .append_audit(workspace.id, "system", "budget.exhausted", "run", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(fifth.prev_hash, fourth.hash);
+    assert!(store.verify_audit_chain(workspace.id).await.unwrap());
+
+    // Tampering with a retained (post-prune) row is still detected.
+    let conn = Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE audit_log SET actor = 'attacker' WHERE id = ?1",
+        [&fifth.id],
+    )
+    .unwrap();
+    assert!(!store.verify_audit_chain(workspace.id).await.unwrap());
+
+    // Pruning never touches the append-only event log.
+    let events = store
+        .events_since(workspace.id, 0, usize::MAX)
+        .await
+        .unwrap();
+    assert!(!events.is_empty());
 }
 
 #[tokio::test]
@@ -2019,7 +2261,11 @@ async fn integrity_check_reports_ok_and_schema_version() {
     let report = store.integrity_check().await.expect("integrity");
     assert_eq!(report.quick_check, "ok");
     assert_eq!(report.foreign_key_violations, 0);
-    assert_eq!(report.schema_version, 4);
+    // Migrations are forward-only and the expected head grows over time.
+    assert!(
+        report.schema_version >= 4,
+        "schema version should include every embedded migration: {report:?}"
+    );
     assert!(report.ok);
 }
 

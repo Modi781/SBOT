@@ -90,6 +90,15 @@ pub const SERVER_INFO: &str = "server.info";
 /// Local-only: write a redacted diagnostics bundle JSON file.
 pub const DIAGNOSTICS_EXPORT: &str = "diagnostics.export";
 
+/// List retained audit entries with optional time/action filters.
+pub const AUDIT_LIST: &str = "audit.list";
+/// Local-only: write the redacted audit chain as JSON Lines.
+pub const AUDIT_EXPORT: &str = "audit.export";
+/// Verify the retained audit chain against its retention anchor.
+pub const AUDIT_VERIFY: &str = "audit.verify";
+/// Local-only: prune audit entries older than a timestamp and anchor the chain.
+pub const AUDIT_PRUNE: &str = "audit.prune";
+
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const EVENT_PUSH: &str = "event";
 pub const HEARTBEAT: &str = "heartbeat";
