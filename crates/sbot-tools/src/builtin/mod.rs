@@ -1,0 +1,56 @@
+//! Built-in tools and shared helpers.
+
+mod fs;
+mod http;
+mod shell;
+
+use std::time::Duration;
+
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use crate::error::ToolError;
+
+pub use fs::{FsListTool, FsReadTool, FsRestoreTool, FsWriteTool};
+pub use http::HttpRequestTool;
+pub use shell::{ShellExecTool, classify_shell_command};
+
+/// Parse a JSON argument object into a typed struct, reporting the tool name.
+pub(crate) fn parse_args<T: DeserializeOwned>(tool: &str, args: Value) -> Result<T, ToolError> {
+    serde_json::from_value(args)
+        .map_err(|err| ToolError::invalid(tool, format!("invalid arguments: {err}")))
+}
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Returns `("utf8", text)` for text-like bytes and `("base64", encoded)`
+/// otherwise. NUL bytes mark content as binary even when it is valid UTF-8.
+pub(crate) fn encode_bytes(bytes: &[u8]) -> (&'static str, String) {
+    use base64::Engine as _;
+    match std::str::from_utf8(bytes) {
+        Ok(text) if !bytes.contains(&0) => ("utf8", text.to_owned()),
+        _ => (
+            "base64",
+            base64::engine::general_purpose::STANDARD.encode(bytes),
+        ),
+    }
+}
+
+/// Truncate a string at a UTF-8 boundary, returning whether it was cut.
+pub(crate) fn truncate_utf8(text: &str, max_bytes: usize) -> (&str, bool) {
+    if text.len() <= max_bytes {
+        return (text, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&text[..end], true)
+}
+
+pub(crate) fn millis(duration: Duration) -> u64 {
+    crate::registry::duration_millis(duration)
+}

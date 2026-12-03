@@ -1,0 +1,785 @@
+//! Filesystem tools confined to the workspace root.
+//!
+//! Risk map:
+//! - `fs.read` / `fs.list`: R0, read-only.
+//! - `fs.write`: R1, reversible through the `fs.restore` compensator.
+//! - `fs.restore`: R1, undo of an already-approved R1 write; accepts only
+//!   backups under `.sbot/undo`, so it cannot be used to write arbitrary files.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
+
+use sbot_domain::RiskLevel;
+
+use super::{encode_bytes, parse_args, sha256_hex};
+use crate::context::ToolContext;
+use crate::error::ToolError;
+use crate::path::{WorkspacePath, resolve_workspace_path};
+use crate::tool::Tool;
+use crate::types::{ToolOutput, ToolStart};
+
+const DEFAULT_READ_BYTES: usize = 64 * 1024;
+const MAX_READ_BYTES: usize = 8 * 1024 * 1024;
+const MAX_BACKUP_BYTES: u64 = 64 * 1024 * 1024;
+const DEFAULT_LIST_ENTRIES: usize = 1_000;
+const MAX_LIST_ENTRIES: usize = 5_000;
+const MAX_LIST_DEPTH: u32 = 16;
+const MAX_DIFF_LINES: usize = 40;
+const MAX_DIFF_LINE_CHARS: usize = 300;
+
+static UNDO_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+// ---------------------------------------------------------------------------
+// fs.read
+// ---------------------------------------------------------------------------
+
+const READ_NAME: &str = "fs.read";
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FsReadTool;
+
+impl FsReadTool {
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ReadArgs {
+    path: String,
+    #[serde(default)]
+    max_bytes: Option<usize>,
+}
+
+#[async_trait::async_trait]
+impl Tool for FsReadTool {
+    fn name(&self) -> &str {
+        READ_NAME
+    }
+
+    fn description(&self) -> &str {
+        "Read a UTF-8 or binary file inside the workspace. Binary content is returned as base64."
+    }
+
+    fn schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Workspace-relative path (absolute paths inside the workspace are also accepted)."
+                },
+                "max_bytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_READ_BYTES,
+                    "description": "Maximum bytes to read; defaults to 64 KiB."
+                }
+            },
+            "required": ["path"],
+            "additionalProperties": false
+        })
+    }
+
+    fn risk(&self, _args: &Value) -> RiskLevel {
+        RiskLevel::R0
+    }
+
+    async fn start(&self, ctx: ToolContext, args: Value) -> Result<ToolStart, ToolError> {
+        let args: ReadArgs = parse_args(READ_NAME, args)?;
+        let ws = resolve_workspace_path(&ctx.workspace_root, &args.path)?;
+        let metadata = tokio::fs::metadata(&ws.absolute).await.map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                ToolError::NotFound(ws.relative.clone())
+            } else {
+                ToolError::io(ws.relative.clone(), err)
+            }
+        })?;
+        if !metadata.is_file() {
+            return Err(ToolError::invalid(
+                READ_NAME,
+                format!("not a regular file: {}", ws.relative),
+            ));
+        }
+
+        let limit = args
+            .max_bytes
+            .unwrap_or(DEFAULT_READ_BYTES)
+            .clamp(1, MAX_READ_BYTES);
+        let file = tokio::fs::File::open(&ws.absolute)
+            .await
+            .map_err(|err| ToolError::io(ws.relative.clone(), err))?;
+        let mut bytes = Vec::new();
+        file.take(limit as u64 + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|err| ToolError::io(ws.relative.clone(), err))?;
+        let truncated = bytes.len() > limit;
+        if truncated {
+            bytes.truncate(limit);
+        }
+        let (encoding, content) = encode_bytes(&bytes);
+
+        Ok(ToolStart::Completed(ToolOutput {
+            content,
+            metadata: json!({
+                "path": ws.relative,
+                "size": metadata.len(),
+                "bytes_read": bytes.len(),
+                "sha256": sha256_hex(&bytes),
+                "encoding": encoding,
+                "truncated": truncated,
+            }),
+            affected: None,
+            preview: None,
+            reversible: false,
+            compensator: None,
+            cost_micros: 0,
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// fs.write
+// ---------------------------------------------------------------------------
+
+const WRITE_NAME: &str = "fs.write";
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FsWriteTool;
+
+impl FsWriteTool {
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct WriteArgs {
+    path: String,
+    content: String,
+}
+
+#[async_trait::async_trait]
+impl Tool for FsWriteTool {
+    fn name(&self) -> &str {
+        WRITE_NAME
+    }
+
+    fn description(&self) -> &str {
+        "Create or overwrite a UTF-8 file inside the workspace. A backup of the previous content is kept for undo."
+    }
+
+    fn schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Workspace-relative destination path; parent directories are created."
+                },
+                "content": {
+                    "type": "string",
+                    "description": "Full UTF-8 file content to write."
+                }
+            },
+            "required": ["path", "content"],
+            "additionalProperties": false
+        })
+    }
+
+    fn risk(&self, _args: &Value) -> RiskLevel {
+        RiskLevel::R1
+    }
+
+    async fn start(&self, ctx: ToolContext, args: Value) -> Result<ToolStart, ToolError> {
+        let args: WriteArgs = parse_args(WRITE_NAME, args)?;
+        let ws = resolve_workspace_path(&ctx.workspace_root, &args.path)?;
+
+        let previous = match tokio::fs::metadata(&ws.absolute).await {
+            Ok(metadata) => {
+                if !metadata.is_file() {
+                    return Err(ToolError::invalid(
+                        WRITE_NAME,
+                        format!("destination is not a regular file: {}", ws.relative),
+                    ));
+                }
+                if metadata.len() > MAX_BACKUP_BYTES {
+                    return Err(ToolError::invalid(
+                        WRITE_NAME,
+                        format!(
+                            "existing file is {} bytes; backup limit is {MAX_BACKUP_BYTES}",
+                            metadata.len()
+                        ),
+                    ));
+                }
+                Some(
+                    tokio::fs::read(&ws.absolute)
+                        .await
+                        .map_err(|err| ToolError::io(ws.relative.clone(), err))?,
+                )
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(ToolError::io(ws.relative.clone(), err)),
+        };
+
+        let previous_sha256 = previous.as_ref().map(|bytes| sha256_hex(bytes));
+        let backup_path = write_backup(&ctx, &ws, previous.as_deref()).await?;
+
+        if let Some(parent) = ws.absolute.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|err| ToolError::io(ws.relative.clone(), err))?;
+        }
+        tokio::fs::write(&ws.absolute, args.content.as_bytes())
+            .await
+            .map_err(|err| ToolError::io(ws.relative.clone(), err))?;
+
+        let bytes_written = args.content.len();
+        let preview = diff_preview(&ws.relative, previous.as_deref(), args.content.as_bytes());
+        let created = previous.is_none();
+
+        Ok(ToolStart::Completed(ToolOutput {
+            content: format!(
+                "wrote {bytes_written} bytes to {} (undo backup: {backup_path})",
+                ws.relative
+            ),
+            metadata: json!({
+                "path": ws.relative,
+                "bytes_written": bytes_written,
+                "created": created,
+                "previous_sha256": previous_sha256,
+                "previous_size": previous.as_ref().map(|bytes| bytes.len()),
+                "backup_path": backup_path,
+            }),
+            affected: Some(ws.relative.clone()),
+            preview: Some(preview),
+            reversible: true,
+            compensator: Some(RESTORE_NAME.to_owned()),
+            cost_micros: 0,
+        }))
+    }
+}
+
+async fn write_backup(
+    ctx: &ToolContext,
+    target: &WorkspacePath,
+    previous: Option<&[u8]>,
+) -> Result<String, ToolError> {
+    let undo_dir = ctx.workspace_root.join(".sbot").join("undo");
+    tokio::fs::create_dir_all(&undo_dir)
+        .await
+        .map_err(|err| ToolError::io(".sbot/undo", err))?;
+    let canonical_undo = tokio::fs::canonicalize(&undo_dir)
+        .await
+        .map_err(|err| ToolError::io(".sbot/undo", err))?;
+    if !canonical_undo.starts_with(&ctx.workspace_root) {
+        return Err(ToolError::PathOutsideWorkspace {
+            path: ".sbot/undo".to_owned(),
+        });
+    }
+
+    let sequence = UNDO_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let id = format!("{}-{sequence}", ctx.run_id.as_str());
+    let backup_absolute = canonical_undo.join(format!("{id}.bak"));
+    let meta_absolute = canonical_undo.join(format!("{id}.json"));
+    let backup_bytes = previous.unwrap_or(&[]);
+
+    tokio::fs::write(&backup_absolute, backup_bytes)
+        .await
+        .map_err(|err| ToolError::io(backup_absolute.display().to_string(), err))?;
+
+    let meta = json!({
+        "id": id,
+        "path": target.relative,
+        "existed": previous.is_some(),
+        "sha256": previous.map(sha256_hex),
+        "size": previous.map(|bytes| bytes.len()),
+    });
+    let encoded = serde_json::to_vec_pretty(&meta)
+        .map_err(|err| ToolError::Internal(format!("serialize undo metadata: {err}")))?;
+    tokio::fs::write(&meta_absolute, encoded)
+        .await
+        .map_err(|err| ToolError::io(meta_absolute.display().to_string(), err))?;
+
+    Ok(backup_absolute
+        .strip_prefix(&ctx.workspace_root)
+        .map_err(|_| ToolError::PathOutsideWorkspace {
+            path: backup_absolute.display().to_string(),
+        })?
+        .to_string_lossy()
+        .replace('\\', "/"))
+}
+
+// ---------------------------------------------------------------------------
+// fs.list
+// ---------------------------------------------------------------------------
+
+const LIST_NAME: &str = "fs.list";
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FsListTool;
+
+impl FsListTool {
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ListArgs {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    depth: Option<u32>,
+    #[serde(default)]
+    max_entries: Option<usize>,
+    #[serde(default)]
+    pattern: Option<String>,
+}
+
+#[async_trait::async_trait]
+impl Tool for FsListTool {
+    fn name(&self) -> &str {
+        LIST_NAME
+    }
+
+    fn description(&self) -> &str {
+        "List files and directories inside the workspace with kind and size, optionally filtered by a glob."
+    }
+
+    fn schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Directory to list; defaults to the workspace root."
+                },
+                "depth": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": MAX_LIST_DEPTH,
+                    "description": "Levels below the directory to descend (default 1)."
+                },
+                "max_entries": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_LIST_ENTRIES,
+                    "description": "Maximum entries returned (default 1000)."
+                },
+                "pattern": {
+                    "type": "string",
+                    "description": "Optional glob matched against workspace-relative paths (e.g. '**/*.rs')."
+                }
+            },
+            "additionalProperties": false
+        })
+    }
+
+    fn risk(&self, _args: &Value) -> RiskLevel {
+        RiskLevel::R0
+    }
+
+    async fn start(&self, ctx: ToolContext, args: Value) -> Result<ToolStart, ToolError> {
+        let args: ListArgs = parse_args(LIST_NAME, args)?;
+        let ws = resolve_workspace_path(&ctx.workspace_root, args.path.as_deref().unwrap_or("."))?;
+        let metadata = tokio::fs::metadata(&ws.absolute).await.map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                ToolError::NotFound(ws.relative.clone())
+            } else {
+                ToolError::io(ws.relative.clone(), err)
+            }
+        })?;
+        if !metadata.is_dir() {
+            return Err(ToolError::invalid(
+                LIST_NAME,
+                format!("not a directory: {}", ws.relative),
+            ));
+        }
+
+        let depth = args.depth.unwrap_or(1).min(MAX_LIST_DEPTH);
+        let max_entries = args
+            .max_entries
+            .unwrap_or(DEFAULT_LIST_ENTRIES)
+            .clamp(1, MAX_LIST_ENTRIES);
+        let matcher = match args.pattern.as_deref() {
+            Some(pattern) => Some(
+                globset::Glob::new(pattern)
+                    .map_err(|err| ToolError::invalid(LIST_NAME, format!("invalid glob: {err}")))?
+                    .compile_matcher(),
+            ),
+            None => None,
+        };
+
+        let mut entries: Vec<Value> = Vec::new();
+        let mut truncated = false;
+        let mut stack = vec![(ws.absolute.clone(), 0u32)];
+
+        'outer: while let Some((dir, level)) = stack.pop() {
+            if level >= depth {
+                continue;
+            }
+            let mut reader = tokio::fs::read_dir(&dir)
+                .await
+                .map_err(|err| ToolError::io(dir.display().to_string(), err))?;
+            let mut children = Vec::new();
+            while let Some(entry) = reader
+                .next_entry()
+                .await
+                .map_err(|err| ToolError::io(dir.display().to_string(), err))?
+            {
+                children.push(entry);
+            }
+            children.sort_by_key(|entry| entry.file_name());
+
+            for entry in children {
+                let path = entry.path();
+                let relative = path
+                    .strip_prefix(&ctx.workspace_root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let file_type = entry
+                    .file_type()
+                    .await
+                    .map_err(|err| ToolError::io(relative.clone(), err))?;
+                let kind = if file_type.is_symlink() {
+                    "symlink"
+                } else if file_type.is_dir() {
+                    "dir"
+                } else {
+                    "file"
+                };
+                let size = entry.metadata().await.map(|meta| meta.len()).unwrap_or(0);
+                let matched = matcher
+                    .as_ref()
+                    .is_none_or(|matcher| matcher.is_match(&relative));
+
+                if matched {
+                    if entries.len() >= max_entries {
+                        truncated = true;
+                        break 'outer;
+                    }
+                    entries.push(json!({
+                        "path": relative,
+                        "name": entry.file_name().to_string_lossy(),
+                        "kind": kind,
+                        "type": kind,
+                        "size": size,
+                        "depth": level + 1,
+                    }));
+                }
+                if file_type.is_dir() && level + 1 < depth {
+                    stack.push((path, level + 1));
+                }
+            }
+        }
+
+        let content = serde_json::to_string_pretty(&entries)
+            .map_err(|err| ToolError::Internal(format!("serialize listing: {err}")))?;
+        Ok(ToolStart::Completed(ToolOutput {
+            content,
+            metadata: json!({
+                "path": ws.relative,
+                "depth": depth,
+                "pattern": args.pattern,
+                "count": entries.len(),
+                "truncated": truncated,
+            }),
+            affected: None,
+            preview: None,
+            reversible: false,
+            compensator: None,
+            cost_micros: 0,
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// fs.restore (compensator for fs.write)
+// ---------------------------------------------------------------------------
+
+const RESTORE_NAME: &str = "fs.restore";
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FsRestoreTool;
+
+impl FsRestoreTool {
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RestoreArgs {
+    #[serde(alias = "backup_path")]
+    backup: String,
+    #[serde(default, alias = "target")]
+    path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BackupMeta {
+    path: String,
+    existed: bool,
+}
+
+#[async_trait::async_trait]
+impl Tool for FsRestoreTool {
+    fn name(&self) -> &str {
+        RESTORE_NAME
+    }
+
+    fn description(&self) -> &str {
+        "Restore a backup produced by fs.write. Idempotent; only backups under .sbot/undo are accepted."
+    }
+
+    fn schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "backup": {
+                    "type": "string",
+                    "description": "Backup path returned by fs.write (under .sbot/undo)."
+                },
+                "path": {
+                    "type": "string",
+                    "description": "Optional target override; defaults to the path recorded in the backup metadata."
+                }
+            },
+            "required": ["backup"],
+            "additionalProperties": false
+        })
+    }
+
+    fn risk(&self, _args: &Value) -> RiskLevel {
+        // Compensating an R1 write: the destination is constrained to the
+        // workspace and the source to our own undo directory. Approval checks
+        // already happened for the original write; no second confirmation.
+        RiskLevel::R1
+    }
+
+    async fn start(&self, ctx: ToolContext, args: Value) -> Result<ToolStart, ToolError> {
+        let args: RestoreArgs = parse_args(RESTORE_NAME, args)?;
+        let backup = resolve_workspace_path(&ctx.workspace_root, &args.backup)?;
+
+        let undo_root = tokio::fs::canonicalize(ctx.workspace_root.join(".sbot").join("undo"))
+            .await
+            .map_err(|err| {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    ToolError::NotFound(".sbot/undo".to_owned())
+                } else {
+                    ToolError::io(".sbot/undo", err)
+                }
+            })?;
+        if !backup.absolute.starts_with(&undo_root) {
+            return Err(ToolError::invalid(
+                RESTORE_NAME,
+                "backup must be inside .sbot/undo",
+            ));
+        }
+        if backup.absolute.extension().and_then(|ext| ext.to_str()) != Some("bak") {
+            return Err(ToolError::invalid(
+                RESTORE_NAME,
+                "backup must be a .bak file created by fs.write",
+            ));
+        }
+
+        let meta_path = backup.absolute.with_extension("json");
+        let meta = match tokio::fs::read(&meta_path).await {
+            Ok(bytes) => Some(serde_json::from_slice::<BackupMeta>(&bytes).map_err(|err| {
+                ToolError::invalid(RESTORE_NAME, format!("invalid backup metadata: {err}"))
+            })?),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(ToolError::io(meta_path.display().to_string(), err)),
+        };
+
+        let target_relative = args
+            .path
+            .or_else(|| meta.as_ref().map(|meta| meta.path.clone()))
+            .ok_or_else(|| {
+                ToolError::invalid(
+                    RESTORE_NAME,
+                    "path is required when the backup has no metadata",
+                )
+            })?;
+        let target = resolve_workspace_path(&ctx.workspace_root, &target_relative)?;
+
+        // Without metadata, assume the backup contained previous content.
+        let existed = meta.as_ref().is_none_or(|meta| meta.existed);
+        let mut restored = false;
+        let mut removed = false;
+        let mut already = false;
+
+        if existed {
+            let backup_bytes = tokio::fs::read(&backup.absolute)
+                .await
+                .map_err(|err| ToolError::io(backup.relative.clone(), err))?;
+            match tokio::fs::read(&target.absolute).await {
+                Ok(current) if current == backup_bytes => already = true,
+                Ok(_) => {
+                    write_target(&target, &backup_bytes).await?;
+                    restored = true;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    write_target(&target, &backup_bytes).await?;
+                    restored = true;
+                }
+                Err(err) => return Err(ToolError::io(target.relative.clone(), err)),
+            }
+        } else {
+            match tokio::fs::remove_file(&target.absolute).await {
+                Ok(()) => removed = true,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => already = true,
+                Err(err) => return Err(ToolError::io(target.relative.clone(), err)),
+            }
+        }
+
+        let content = if removed {
+            format!("removed {} (file created by fs.write)", target.relative)
+        } else if restored {
+            format!("restored {} from {}", target.relative, backup.relative)
+        } else {
+            format!(
+                "{} already matches backup {}",
+                target.relative, backup.relative
+            )
+        };
+
+        Ok(ToolStart::Completed(ToolOutput {
+            content,
+            metadata: json!({
+                "path": target.relative,
+                "backup_path": backup.relative,
+                "existed": existed,
+                "restored": restored,
+                "removed": removed,
+                "already": already,
+            }),
+            affected: Some(target.relative),
+            preview: None,
+            reversible: false,
+            compensator: None,
+            cost_micros: 0,
+        }))
+    }
+}
+
+async fn write_target(target: &WorkspacePath, bytes: &[u8]) -> Result<(), ToolError> {
+    if let Some(parent) = target.absolute.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|err| ToolError::io(target.relative.clone(), err))?;
+    }
+    tokio::fs::write(&target.absolute, bytes)
+        .await
+        .map_err(|err| ToolError::io(target.relative.clone(), err))
+}
+
+// ---------------------------------------------------------------------------
+// Preview rendering
+// ---------------------------------------------------------------------------
+
+fn diff_preview(path: &str, previous: Option<&[u8]>, new: &[u8]) -> String {
+    let mut out = String::new();
+    out.push_str("--- a/");
+    out.push_str(path);
+    out.push('\n');
+    out.push_str("+++ b/");
+    out.push_str(path);
+    out.push('\n');
+
+    let Some(previous) = previous else {
+        out.push_str("@@ new file @@\n");
+        let text = String::from_utf8_lossy(new);
+        let mut remaining = MAX_DIFF_LINES;
+        for line in text.lines() {
+            if remaining == 0 {
+                out.push_str("... diff truncated ...\n");
+                break;
+            }
+            push_diff_line(&mut out, '+', line);
+            remaining -= 1;
+        }
+        out.push_str(&format!("(+{} bytes)\n", new.len()));
+        return out;
+    };
+
+    let (Ok(old), Ok(new)) = (std::str::from_utf8(previous), std::str::from_utf8(new)) else {
+        return format!(
+            "{out}@@ binary change: {} -> {} bytes @@\n",
+            previous.len(),
+            new.len()
+        );
+    };
+
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    if old_lines == new_lines {
+        out.push_str("@@ unchanged @@\n");
+        return out;
+    }
+
+    let mut prefix = 0;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < old_lines.len() - prefix
+        && suffix < new_lines.len() - prefix
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let removed = &old_lines[prefix..old_lines.len() - suffix];
+    let added = &new_lines[prefix..new_lines.len() - suffix];
+    out.push_str(&format!(
+        "@@ -{},{} +{},{} @@\n",
+        prefix + 1,
+        removed.len(),
+        prefix + 1,
+        added.len()
+    ));
+
+    let truncated = removed.len() + added.len() > MAX_DIFF_LINES;
+    let mut remaining = MAX_DIFF_LINES;
+    for line in removed {
+        if remaining == 0 {
+            break;
+        }
+        push_diff_line(&mut out, '-', line);
+        remaining -= 1;
+    }
+    for line in added {
+        if remaining == 0 {
+            break;
+        }
+        push_diff_line(&mut out, '+', line);
+        remaining -= 1;
+    }
+    if truncated {
+        out.push_str("... diff truncated ...\n");
+    }
+    out
+}
+
+fn push_diff_line(out: &mut String, sign: char, line: &str) {
+    out.push(sign);
+    let end = line
+        .char_indices()
+        .nth(MAX_DIFF_LINE_CHARS)
+        .map_or(line.len(), |(index, _)| index);
+    out.push_str(&line[..end]);
+    if end < line.len() {
+        out.push_str("...");
+    }
+    out.push('\n');
+}
