@@ -1,0 +1,17 @@
+{
+  "name": "@sbot/ui-core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Transport-agnostic client ports, event merging and view models shared by every SBOT UI shell.",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./port": "./src/port.mjs",
+    "./events": "./src/events.mjs",
+    "./viewmodels": "./src/viewmodels.mjs",
+    "./format": "./src/format.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

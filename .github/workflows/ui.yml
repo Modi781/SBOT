@@ -1,0 +1,30 @@
+name: UI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "packages/ui-core/**"
+      - "packages/ui-kit/**"
+      - "packages/ui-tokens/**"
+      - ".github/workflows/ui.yml"
+  pull_request:
+    paths:
+      - "packages/ui-core/**"
+      - "packages/ui-kit/**"
+      - "packages/ui-tokens/**"
+      - ".github/workflows/ui.yml"
+
+jobs:
+  ui:
+    name: ui-core / ui-kit (node 24)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Test shared UI
+        run: node --test packages/ui-core/test/*.test.mjs packages/ui-kit/test/*.test.mjs
+      - name: Dependency guard
+        run: node packages/ui-kit/scripts/check-imports.mjs

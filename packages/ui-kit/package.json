@@ -1,0 +1,17 @@
+{
+  "name": "@sbot/ui-kit",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Framework-free, style-class-based P0 components and screens shared by every SBOT shell.",
+  "exports": {
+    ".": "./src/components.mjs",
+    "./html": "./src/html.mjs",
+    "./gallery": "./gallery.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "check-imports": "node scripts/check-imports.mjs",
+    "gallery": "node -e \"import('./gallery.mjs').then((m) => process.stdout.write(m.renderGallery()))\""
+  }
+}

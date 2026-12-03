@@ -26,6 +26,7 @@
 - 恢复/备份：启动恢复取消未完成 Run/Task（可重试）+ 异常通知/审计、SQLite 完整性检查、在线备份/恢复、投影重建、`replay-bench` 100k 事件基准，见 [ADR-0017](../adr/0017-crash-recovery-backup.md)。
 - 审计：哈希链 + 锚点保留策略、时间/动作过滤、JSONL 导出（脱敏）、`audit.list/verify/export/prune` RPC 与 `sbot audit` CLI，见 [ADR-0018](../adr/0018-audit-retention-and-export.md)。
 - 运维/打包：install/uninstall 脚本、systemd/launchd/Windows 服务（sbotd + cloudflared）、logrotate、macOS 签名/公证与 Windows 签名模板、`deny.toml` + cargo-audit/gitleaks/cargo-deny CI、Web `node --test` CI。
+- 共享 UI：`packages/ui-core` + `packages/ui-kit`（P0 组件/四屏/画廊、transport-free 导入守卫、100 个 node 测试、独立 UI CI）；控制台/GPUI/NSH 接线仍待做。
 - 模型：`ModelProvider` trait、四协议适配器（OpenAI Chat/Responses、Anthropic、Gemini）、P0 五家预设 + P1 七家配置预设（OpenRouter/Ollama/Qwen/Moonshot/GLM/SiliconFlow/Volcengine）、单任务模型覆盖（`task.create.model` / `sbot run --model`，precedence：任务 > worker 角色 > default）、重试 + 抖动、fallback 链、每 Provider 并发与熔断、Mock 契约测试、能力目录、模型网关测试与配置文档。
 - 工具：fs/shell/http、MCP（stdio/HTTP-SSE）、DOCX/XLSX/PPTX/PDF、日历/定时器、Git、浏览器 CDP、剪贴板、截图、PTY；补偿元数据/回执。
 - 引擎：Run 循环、任务时间/Token/成本/工具调用预算、审批生命周期、策略优先级/L0–L4/R0–R3、能力令牌、收据/撤销、Router Eval + 线程直通、注意力预算/DND/摘要、Watchdog。
@@ -41,7 +42,7 @@
 - M1-E4 邮件起草审批后发送与 IMAP IDLE（规则筛选、回复头、只读、草稿、经 Outbox 的失败死信已落地）。
 - M1-H12 真实 e5/Qwen 权重、ANN 与黄金集；当前为离线 hash 回退 + 暴力余弦。
 - M1-K3 Named Tunnel 自动安装/轮换；M1-K6 令牌绑定工作区/风险上限与刷新语义。
-- M1-L 桌面驾驶舱（GPUI/NSH）与 M1-P 共享 UI 覆盖；M1 桌面目前由浏览器控制台承担（ADR-0002）。
+- M1-L 桌面驾驶舱（GPUI/NSH）；M1-P 共享 UI 已建 ui-core/ui-kit 基础，控制台/桌面/移动接线与 P2/P5 审计仍待做；M1 桌面目前由浏览器控制台承担（ADR-0002）。
 - M1-M2/M3 OpenTelemetry Span 与运行轨迹“为什么”；M1-N1 打包安装器/签名实跑；M1-O 混沌、性能与发布门禁。
 
 **验证基线（本轮结束）**
@@ -371,7 +372,7 @@ S0 决策冻结
 
 > 目标：P0 界面在 `packages/ui-kit` 只实现一次；桌面、手机、Web 复用同一屏幕，平台壳只保留路由与平台能力。
 
-- [ ] **M1-P1 组件库完整化**：补齐 P0 原语与领域组件（任务卡、审批卡、回执、设备、配对、收件箱分组、检查器）；每个组件覆盖默认/加载/错误/禁用/空状态；画廊可构建 Web。
+- [x] **M1-P1 组件库完整化**：补齐 P0 原语与领域组件（任务卡、审批卡、回执、设备、配对、收件箱分组、检查器）；每个组件覆盖默认/加载/错误/禁用/空状态；画廊可构建 Web。实现：`packages/ui-core`（ClientPort 契约、事件归并/缺口检测、收件箱/时间线/审批/回执/配对/设备 ViewModel、格式化）+ `packages/ui-kit`（HTML 原语与 P0 组件、四个 Screen、可渲染画廊、导入依赖守卫）；100 个 node 测试。
 - [ ] **M1-P2 响应式布局**：`AppShell` 支持 compact/medium/wide 三档；桌面侧栏/检查器、手机底栏/Sheet、TUI 简化布局；屏幕不写平台分支。
 - [ ] **M1-P3 桌面嵌入矩阵**：P0 屏幕通过 `nsh-platform-gpui` 挂载；只有时间线滚动容器、Diff/大文本、大图表可走原生例外；逐屏记录复用/例外与 parity 结果。
 - [ ] **M1-P4 客户端复用**：桌面与 NSH 共用 `crates/sbot-client`；`apps/mobile/ext/sbot-client` 仅做类型绑定；禁止第二套 WS/TLS/同步实现；E2EE 在 M2 增加。
