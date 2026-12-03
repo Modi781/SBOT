@@ -12,13 +12,24 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
+use tokio_util::sync::CancellationToken;
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const START_POLL: Duration = Duration::from_millis(500);
+
+/// Maximum time a single Named Tunnel health probe may take.
+const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Restart backoff is capped at one minute even with many attempts.
+const MAX_RESTART_BACKOFF: Duration = Duration::from_secs(60);
+
+/// Clamp on the exponential backoff shift so the calculation cannot overflow.
+const MAX_BACKOFF_EXPONENT: u32 = 16;
 
 /// Environment variable used to hand the tunnel token to cloudflared.
 ///
@@ -76,6 +87,13 @@ impl TunnelStatus {
 ///
 /// The token itself is never stored here: it is read from `token_env` only when
 /// the tunnel is started.
+///
+/// A running Named Tunnel is supervised: `cloudflared` exits are detected by
+/// [`TunnelManager::named_status`] and restarted with exponential backoff, and
+/// (when health checks are enabled) repeated health probe failures also trigger
+/// a restart. Health checks are enabled when `auto_restart` is true and either
+/// `health_url` is set or `health_path` is non-empty. Setting `health_path` to
+/// an empty string while leaving `health_url` unset disables health probing.
 #[derive(Debug, Clone)]
 pub struct NamedTunnelConfig {
     /// Public hostname, for example `sbot.example.com`. No scheme or path.
@@ -86,6 +104,22 @@ pub struct NamedTunnelConfig {
     pub cloudflared_path: Option<PathBuf>,
     /// Additional `cloudflared` arguments, validated to reject token options.
     pub extra_args: Vec<String>,
+    /// Restart `cloudflared` after it exits or fails health checks.
+    pub auto_restart: bool,
+    /// Explicit health check URL; overrides `health_path` derivation when set.
+    pub health_url: Option<String>,
+    /// Path appended to `https://{hostname}` when `health_url` is `None`.
+    ///
+    /// The default is `/health`. An empty path disables derived health checks.
+    pub health_path: String,
+    /// Delay between health probes while the tunnel is running.
+    pub health_interval: Duration,
+    /// Consecutive failed probes required before restarting `cloudflared`.
+    pub health_failures_before_restart: u32,
+    /// Maximum number of automatic restarts before giving up.
+    pub max_restarts: u32,
+    /// Base restart delay; doubled per attempt and capped at 60 seconds.
+    pub restart_backoff: Duration,
 }
 
 impl Default for NamedTunnelConfig {
@@ -95,6 +129,13 @@ impl Default for NamedTunnelConfig {
             token_env: DEFAULT_TOKEN_ENV.to_owned(),
             cloudflared_path: None,
             extra_args: Vec::new(),
+            auto_restart: true,
+            health_url: None,
+            health_path: "/health".to_owned(),
+            health_interval: Duration::from_secs(30),
+            health_failures_before_restart: 3,
+            max_restarts: 5,
+            restart_backoff: Duration::from_secs(1),
         }
     }
 }
@@ -126,7 +167,62 @@ impl NamedTunnelConfig {
         self
     }
 
-    /// Validate the hostname, token variable name and extra arguments.
+    pub fn with_auto_restart(mut self, auto_restart: bool) -> Self {
+        self.auto_restart = auto_restart;
+        self
+    }
+
+    pub fn with_health_url(mut self, health_url: impl Into<String>) -> Self {
+        self.health_url = Some(health_url.into());
+        self
+    }
+
+    pub fn with_health_path(mut self, health_path: impl Into<String>) -> Self {
+        self.health_path = health_path.into();
+        self
+    }
+
+    pub fn with_health_interval(mut self, health_interval: Duration) -> Self {
+        self.health_interval = health_interval;
+        self
+    }
+
+    pub fn with_health_failures(mut self, failures: u32) -> Self {
+        self.health_failures_before_restart = failures;
+        self
+    }
+
+    pub fn with_max_restarts(mut self, max_restarts: u32) -> Self {
+        self.max_restarts = max_restarts;
+        self
+    }
+
+    pub fn with_restart_backoff(mut self, restart_backoff: Duration) -> Self {
+        self.restart_backoff = restart_backoff;
+        self
+    }
+
+    /// Resolve the health check URL, deriving it from the hostname when needed.
+    ///
+    /// Returns `None` when health checks are disabled (`health_url` is unset and
+    /// `health_path` is empty).
+    pub fn health_check_url(&self) -> Option<String> {
+        if let Some(health_url) = &self.health_url {
+            return Some(health_url.clone());
+        }
+        if self.health_path.is_empty() {
+            return None;
+        }
+        Some(format!("https://{}{}", self.hostname, self.health_path))
+    }
+
+    /// Whether health probing is active (`auto_restart` plus a usable URL).
+    fn health_probing_enabled(&self) -> bool {
+        self.auto_restart && self.health_check_url().is_some()
+    }
+
+    /// Validate the hostname, token variable name, supervisor settings and
+    /// extra arguments.
     pub fn validate(&self) -> Result<(), TunnelError> {
         validate_named_hostname(&self.hostname)?;
         if self.token_env.trim().is_empty() {
@@ -138,6 +234,22 @@ impl NamedTunnelConfig {
             return Err(TunnelError::Config(
                 "token environment variable name is invalid".to_owned(),
             ));
+        }
+        if self.health_interval.is_zero() {
+            return Err(TunnelError::Config(
+                "health check interval must be greater than zero".to_owned(),
+            ));
+        }
+        if self.health_failures_before_restart == 0 {
+            return Err(TunnelError::Config(
+                "health failure threshold must be at least 1".to_owned(),
+            ));
+        }
+        match &self.health_url {
+            Some(health_url) => validate_health_url(health_url)?,
+            // An empty path disables derived health checks rather than failing.
+            None if !self.health_path.is_empty() => validate_health_path(&self.health_path)?,
+            None => {}
         }
         validate_extra_args(&self.extra_args)
     }
@@ -161,6 +273,15 @@ pub struct NamedTunnelStatus {
     pub demo_only: bool,
     /// Optional availability note; `None` for Named Tunnels.
     pub note: Option<String>,
+    /// Number of automatic restarts performed in this supervision run.
+    pub restarts: u32,
+    /// When the most recent automatic restart was attempted.
+    pub last_restart_at: Option<DateTime<Utc>>,
+    /// Last supervisor or process error, safe to display (never the token).
+    pub last_error: Option<String>,
+    /// True while the process is alive and the latest health probe passed (or
+    /// health probing is disabled).
+    pub healthy: bool,
 }
 
 impl NamedTunnelStatus {
@@ -184,6 +305,7 @@ pub enum TunnelError {
 }
 
 /// Token wrapper whose `Debug` and `Display` output is always redacted.
+#[derive(Clone)]
 struct RedactedToken(String);
 
 impl RedactedToken {
@@ -216,6 +338,20 @@ struct Inner {
     hostname: Option<String>,
     message: Option<String>,
     binary: Option<PathBuf>,
+    /// Configuration of the supervised Named Tunnel, retained across restarts.
+    named_config: Option<NamedTunnelConfig>,
+    /// Token used to respawn `cloudflared`; cleared when the tunnel is stopped.
+    token: Option<RedactedToken>,
+    /// Cancellation handle for the supervisor task.
+    supervisor: Option<CancellationToken>,
+    /// Restarts performed in the current supervision run.
+    restarts: u32,
+    /// Timestamp of the most recent restart attempt.
+    last_restart_at: Option<DateTime<Utc>>,
+    /// Most recent supervisor or process error.
+    last_error: Option<String>,
+    /// Whether the process is alive and the latest health probe passed.
+    healthy: bool,
 }
 
 impl Default for Inner {
@@ -227,6 +363,13 @@ impl Default for Inner {
             hostname: None,
             message: None,
             binary: None,
+            named_config: None,
+            token: None,
+            supervisor: None,
+            restarts: 0,
+            last_restart_at: None,
+            last_error: None,
+            healthy: false,
         }
     }
 }
@@ -383,6 +526,10 @@ impl TunnelManager {
     /// The token is read only from `config.token_env` and passed to the child
     /// through the `TUNNEL_TOKEN` environment variable, never through argv.
     /// The public URL is `https://{hostname}` once the process is alive.
+    ///
+    /// A supervisor task watches the child process and, when enabled, probes
+    /// the health endpoint. It restarts `cloudflared` with exponential backoff
+    /// until `max_restarts` is reached or [`TunnelManager::stop`] cancels it.
     pub async fn start_named(
         &self,
         config: impl Into<NamedTunnelConfig>,
@@ -409,6 +556,7 @@ impl TunnelManager {
                     inner.hostname = Some(config.hostname.clone());
                     inner.message = Some(message.clone());
                     inner.binary = None;
+                    inner.healthy = false;
                 }
                 return Err(TunnelError::Unsupported(message));
             }
@@ -416,68 +564,38 @@ impl TunnelManager {
 
         self.begin_start(Some(config.hostname.clone()), Some(binary.clone()))?;
 
-        let mut command = Command::new(&binary);
-        command
-            .arg("tunnel")
-            .arg("--no-autoupdate")
-            .arg("run")
-            .env(TUNNEL_TOKEN_ENV, token.expose())
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        for argument in &config.extra_args {
-            command.arg(argument);
-        }
-
-        let mut child = match command.spawn() {
-            Ok(child) => child,
-            Err(error) => {
-                if let Ok(mut inner) = self.inner.lock() {
-                    inner.state = TunnelState::Failed;
-                    inner.url = None;
-                    inner.message = Some(format!("failed to start cloudflared: {error}"));
-                }
-                return Err(TunnelError::Spawn(error.to_string()));
-            }
-        };
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-
-        let url = format!("https://{}", config.hostname);
         {
-            let mut inner = match self.inner.lock() {
-                Ok(inner) => inner,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            inner.child = Some(child);
-            inner.state = TunnelState::Running;
-            inner.url = Some(url.clone());
-            inner.message = None;
+            let mut inner = self.lock()?;
+            // An explicit operator start begins a fresh supervision run.
+            // Supervisor restarts never call `begin_start`, so the counters are
+            // only reset here.
+            inner.restarts = 0;
+            inner.last_restart_at = None;
+            inner.last_error = None;
+            inner.healthy = false;
+            inner.named_config = Some(config.clone());
+            inner.token = Some(token.clone());
+            if let Err(error) = spawn_named_child_locked(&mut inner, &config, &token, &binary) {
+                // Do not retain the token when the tunnel never came up.
+                inner.token = None;
+                return Err(error);
+            }
+            let status = named_snapshot(&inner);
+            drop(inner);
+            spawn_named_supervisor(self.clone(), config, token, binary);
+            Ok(status)
         }
-
-        if let Some(stderr) = stderr {
-            spawn_drain(stderr);
-        }
-        if let Some(stdout) = stdout {
-            spawn_drain(stdout);
-        }
-        drop(token);
-
-        Ok(NamedTunnelStatus {
-            state: TunnelState::Running,
-            url: Some(url),
-            hostname: config.hostname,
-            message: None,
-            binary: Some(binary.display().to_string()),
-            demo_only: false,
-            note: None,
-        })
     }
 
     /// Stop the tunnel process and mark the manager stopped.
+    ///
+    /// Cancels any supervisor task before killing the child so no automatic
+    /// restart can race with the operator's stop request.
     pub fn stop(&self) -> Result<TunnelStatus, TunnelError> {
         let mut inner = self.lock()?;
+        if let Some(supervisor) = inner.supervisor.take() {
+            supervisor.cancel();
+        }
         if let Some(mut child) = inner.child.take() {
             let _ = child.start_kill();
             let _ = child.try_wait();
@@ -485,6 +603,10 @@ impl TunnelManager {
         inner.state = TunnelState::Stopped;
         inner.url = None;
         inner.message = Some("tunnel stopped".to_owned());
+        // Drop the token immediately on stop; keep restart counters for
+        // diagnostics because they describe the run that just ended.
+        inner.token = None;
+        inner.healthy = false;
         Ok(TunnelStatus {
             state: inner.state,
             url: None,
@@ -508,11 +630,17 @@ impl TunnelManager {
         {
             return Err(TunnelError::AlreadyRunning);
         }
+        if let Some(supervisor) = inner.supervisor.take() {
+            supervisor.cancel();
+        }
         inner.state = TunnelState::Starting;
         inner.url = None;
         inner.hostname = hostname;
         inner.message = None;
         inner.binary = binary;
+        inner.named_config = None;
+        inner.token = None;
+        inner.healthy = false;
         Ok(())
     }
 
@@ -530,9 +658,12 @@ fn reap_locked(inner: &mut Inner) {
         .flatten();
     if let Some(exit) = exited {
         inner.child = None;
+        inner.healthy = false;
         if !matches!(inner.state, TunnelState::Stopped) {
             inner.state = TunnelState::Failed;
-            inner.message = Some(format!("cloudflared exited: {exit}"));
+            let message = format!("cloudflared exited: {exit}");
+            inner.message = Some(message.clone());
+            inner.last_error = Some(message);
         }
     }
 }
@@ -546,7 +677,334 @@ fn named_snapshot(inner: &Inner) -> NamedTunnelStatus {
         binary: inner.binary.as_ref().map(|path| path.display().to_string()),
         demo_only: false,
         note: None,
+        restarts: inner.restarts,
+        last_restart_at: inner.last_restart_at,
+        last_error: inner.last_error.clone(),
+        healthy: inner.healthy,
     }
+}
+
+/// Spawn `cloudflared run` for a Named Tunnel while the caller holds the lock.
+///
+/// The single tunnel slot must already be claimed. On success the child, URL
+/// and liveness flag are recorded in `inner`; on failure the slot is marked
+/// `Failed` and the token stays untouched so a supervisor may retry.
+fn spawn_named_child_locked(
+    inner: &mut Inner,
+    config: &NamedTunnelConfig,
+    token: &RedactedToken,
+    binary: &Path,
+) -> Result<(), TunnelError> {
+    let mut command = Command::new(binary);
+    command
+        .arg("tunnel")
+        .arg("--no-autoupdate")
+        .arg("run")
+        .env(TUNNEL_TOKEN_ENV, token.expose())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for argument in &config.extra_args {
+        command.arg(argument);
+    }
+
+    match command.spawn() {
+        Ok(mut child) => {
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            inner.child = Some(child);
+            inner.state = TunnelState::Running;
+            inner.url = Some(format!("https://{}", config.hostname));
+            inner.message = None;
+            // With probing disabled, a live process is the only health signal.
+            inner.healthy = !config.health_probing_enabled();
+            if let Some(stderr) = stderr {
+                spawn_drain(stderr);
+            }
+            if let Some(stdout) = stdout {
+                spawn_drain(stdout);
+            }
+            Ok(())
+        }
+        Err(error) => {
+            inner.child = None;
+            inner.state = TunnelState::Failed;
+            inner.url = None;
+            let message = format!("failed to start cloudflared: {error}");
+            inner.message = Some(message.clone());
+            inner.last_error = Some(message);
+            inner.healthy = false;
+            Err(TunnelError::Spawn(error.to_string()))
+        }
+    }
+}
+
+/// Register and spawn the Named Tunnel supervisor task.
+///
+/// The cancellation token is stored synchronously before the task starts so an
+/// operator [`TunnelManager::stop`] can always cancel it.
+fn spawn_named_supervisor(
+    manager: TunnelManager,
+    config: NamedTunnelConfig,
+    token: RedactedToken,
+    binary: PathBuf,
+) {
+    let cancel = CancellationToken::new();
+    {
+        let mut inner = match manager.inner.lock() {
+            Ok(inner) => inner,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        inner.supervisor = Some(cancel.clone());
+        if matches!(inner.state, TunnelState::Stopped | TunnelState::Disabled) {
+            cancel.cancel();
+        }
+    }
+    tokio::spawn(run_named_supervisor(manager, config, token, binary, cancel));
+}
+
+/// Supervise a Named Tunnel child: health checks, restart backoff and limits.
+///
+/// The task never holds the manager lock across an await and never logs the
+/// tunnel token.
+async fn run_named_supervisor(
+    manager: TunnelManager,
+    config: NamedTunnelConfig,
+    token: RedactedToken,
+    binary: PathBuf,
+    cancel: CancellationToken,
+) {
+    let health = if config.health_probing_enabled() {
+        // `health_probing_enabled` guarantees a URL is available.
+        let url = config
+            .health_check_url()
+            .expect("health probing requires a URL");
+        match reqwest::Client::builder()
+            .timeout(HEALTH_PROBE_TIMEOUT)
+            .build()
+        {
+            Ok(client) => Some((url, client)),
+            Err(error) => {
+                tracing::warn!(
+                    hostname = %config.hostname,
+                    error = %error,
+                    "Named Tunnel health checks disabled: HTTP client unavailable"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut consecutive_failures: u32 = 0;
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = tokio::time::sleep(config.health_interval) => {}
+        }
+
+        // Reap and snapshot briefly under the lock.
+        let (state, child_alive, restarts, last_error, message) = {
+            let mut inner = match manager.inner.lock() {
+                Ok(inner) => inner,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            reap_locked(&mut inner);
+            (
+                inner.state,
+                inner.child.is_some(),
+                inner.restarts,
+                inner.last_error.clone(),
+                inner.message.clone(),
+            )
+        };
+
+        if matches!(state, TunnelState::Stopped | TunnelState::Disabled) {
+            break;
+        }
+
+        let mut reason = if state == TunnelState::Failed || !child_alive {
+            Some(
+                last_error
+                    .or(message)
+                    .unwrap_or_else(|| "cloudflared is not running".to_owned()),
+            )
+        } else {
+            None
+        };
+
+        if reason.is_none()
+            && let Some((url, client)) = &health
+        {
+            match tokio::select! {
+                _ = cancel.cancelled() => break,
+                result = probe_health(client, url) => result,
+            } {
+                Ok(()) => {
+                    consecutive_failures = 0;
+                    set_named_healthy(&manager, true);
+                }
+                Err(error) => {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    set_named_healthy(&manager, false);
+                    if consecutive_failures >= config.health_failures_before_restart {
+                        consecutive_failures = 0;
+                        reason = Some(format!("health check failed: {error}"));
+                    }
+                }
+            }
+        }
+
+        let Some(reason) = reason else {
+            continue;
+        };
+
+        if !config.auto_restart {
+            tracing::warn!(
+                hostname = %config.hostname,
+                reason = %reason,
+                "Named Tunnel stopped: auto restart is disabled"
+            );
+            break;
+        }
+
+        if restarts >= config.max_restarts {
+            let message = format!("restart limit reached: {reason}");
+            {
+                let mut inner = match manager.inner.lock() {
+                    Ok(inner) => inner,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if !matches!(inner.state, TunnelState::Stopped | TunnelState::Disabled) {
+                    if let Some(mut child) = inner.child.take() {
+                        let _ = child.start_kill();
+                        let _ = child.try_wait();
+                    }
+                    inner.state = TunnelState::Failed;
+                    inner.url = None;
+                    inner.message = Some(message.clone());
+                    inner.last_error = Some(message);
+                    inner.healthy = false;
+                }
+            }
+            tracing::warn!(
+                hostname = %config.hostname,
+                restarts,
+                max_restarts = config.max_restarts,
+                reason = %reason,
+                "Named Tunnel supervisor gave up after reaching the restart limit"
+            );
+            break;
+        }
+
+        let delay = restart_delay(config.restart_backoff, restarts);
+        tracing::warn!(
+            hostname = %config.hostname,
+            attempt = restarts.saturating_add(1),
+            max_restarts = config.max_restarts,
+            delay_ms = delay.as_millis(),
+            reason = %reason,
+            "Named Tunnel restarting cloudflared"
+        );
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = tokio::time::sleep(delay) => {}
+        }
+
+        let mut inner = match manager.inner.lock() {
+            Ok(inner) => inner,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if matches!(inner.state, TunnelState::Stopped | TunnelState::Disabled) {
+            break;
+        }
+        if let Some(mut child) = inner.child.take() {
+            let _ = child.start_kill();
+            let _ = child.try_wait();
+        }
+        inner.url = None;
+        inner.restarts = inner.restarts.saturating_add(1);
+        inner.last_restart_at = Some(Utc::now());
+        inner.last_error = Some(reason.clone());
+        inner.healthy = false;
+        if let Err(error) = spawn_named_child_locked(&mut inner, &config, &token, &binary) {
+            let message = format!("failed to restart cloudflared: {error}");
+            inner.state = TunnelState::Failed;
+            inner.url = None;
+            inner.message = Some(message.clone());
+            inner.last_error = Some(message);
+            inner.healthy = false;
+        }
+    }
+}
+
+/// Exponential backoff: `base * 2^attempt`, capped at [`MAX_RESTART_BACKOFF`].
+fn restart_delay(base: Duration, attempt: u32) -> Duration {
+    let factor = 1u32
+        .checked_shl(attempt.min(MAX_BACKOFF_EXPONENT))
+        .unwrap_or(u32::MAX);
+    base.saturating_mul(factor).min(MAX_RESTART_BACKOFF)
+}
+
+/// Probe one health URL. Only the status code matters; bodies are never read.
+async fn probe_health(client: &reqwest::Client, url: &str) -> Result<(), String> {
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| truncate(&error.without_url().to_string(), 200))?;
+    let status = response.status();
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(format!("unexpected HTTP status {status}"))
+    }
+}
+
+/// Update the health flag without overwriting a stopped or failed state.
+fn set_named_healthy(manager: &TunnelManager, healthy: bool) {
+    let mut inner = match manager.inner.lock() {
+        Ok(inner) => inner,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if matches!(inner.state, TunnelState::Starting | TunnelState::Running) {
+        inner.healthy = healthy;
+    }
+}
+
+fn validate_health_url(value: &str) -> Result<(), TunnelError> {
+    let parsed = url::Url::parse(value)
+        .map_err(|error| TunnelError::Config(format!("health URL is invalid: {error}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(TunnelError::Config(
+            "health URL must use http or https".to_owned(),
+        ));
+    }
+    if parsed.host_str().is_none() {
+        return Err(TunnelError::Config(
+            "health URL must include a host".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_health_path(path: &str) -> Result<(), TunnelError> {
+    if !path.starts_with('/') {
+        return Err(TunnelError::Config(
+            "health path must start with '/'".to_owned(),
+        ));
+    }
+    if path
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err(TunnelError::Config(
+            "health path must not contain whitespace or control characters".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Read the token from the configured environment variable only.
@@ -815,5 +1273,90 @@ mod tests {
         assert_eq!(status.state, TunnelState::Disabled);
         assert!(!status.demo_only);
         assert!(status.note.is_none());
+        assert_eq!(status.restarts, 0);
+        assert_eq!(status.last_restart_at, None);
+        assert_eq!(status.last_error, None);
+        assert!(!status.healthy);
+    }
+
+    #[test]
+    fn named_health_url_is_derived_or_overridden() {
+        let config = NamedTunnelConfig::new("sbot.example.com");
+        assert_eq!(
+            config.health_check_url().as_deref(),
+            Some("https://sbot.example.com/health")
+        );
+
+        let config = NamedTunnelConfig::new("sbot.example.com").with_health_path("/ready");
+        assert_eq!(
+            config.health_check_url().as_deref(),
+            Some("https://sbot.example.com/ready")
+        );
+
+        let config = NamedTunnelConfig::new("sbot.example.com").with_health_path("");
+        assert_eq!(config.health_check_url(), None);
+        assert!(config.validate().is_ok());
+
+        let config = NamedTunnelConfig::new("sbot.example.com")
+            .with_health_url("http://127.0.0.1:8787/health");
+        assert_eq!(
+            config.health_check_url().as_deref(),
+            Some("http://127.0.0.1:8787/health")
+        );
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn named_supervisor_config_is_validated() {
+        for bad_url in ["ftp://example.com/health", "not a url", "https://"] {
+            let config = NamedTunnelConfig::new("sbot.example.com").with_health_url(bad_url);
+            assert!(
+                matches!(config.validate(), Err(TunnelError::Config(_))),
+                "{bad_url:?} should be rejected"
+            );
+        }
+
+        for bad_path in ["health", "/he alth", "/he\talth"] {
+            let config = NamedTunnelConfig::new("sbot.example.com").with_health_path(bad_path);
+            assert!(
+                matches!(config.validate(), Err(TunnelError::Config(_))),
+                "{bad_path:?} should be rejected"
+            );
+        }
+
+        let config =
+            NamedTunnelConfig::new("sbot.example.com").with_health_interval(Duration::ZERO);
+        assert!(matches!(config.validate(), Err(TunnelError::Config(_))));
+
+        let config = NamedTunnelConfig::new("sbot.example.com").with_health_failures(0);
+        assert!(matches!(config.validate(), Err(TunnelError::Config(_))));
+    }
+
+    #[test]
+    fn restart_backoff_is_exponential_and_capped() {
+        assert_eq!(
+            restart_delay(Duration::from_millis(10), 0),
+            Duration::from_millis(10)
+        );
+        assert_eq!(
+            restart_delay(Duration::from_millis(10), 1),
+            Duration::from_millis(20)
+        );
+        assert_eq!(
+            restart_delay(Duration::from_millis(10), 3),
+            Duration::from_millis(80)
+        );
+        assert_eq!(
+            restart_delay(Duration::from_secs(1), 5),
+            Duration::from_secs(32)
+        );
+        assert_eq!(
+            restart_delay(Duration::from_secs(1), 10),
+            MAX_RESTART_BACKOFF
+        );
+        assert_eq!(
+            restart_delay(Duration::from_secs(1), u32::MAX),
+            MAX_RESTART_BACKOFF
+        );
     }
 }

@@ -53,6 +53,15 @@ fn nonexistent_binary() -> PathBuf {
     directory.path().join("missing-cloudflared")
 }
 
+#[cfg(unix)]
+fn write_executable_script(path: &std::path::Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::write(path, body).expect("write fake cloudflared");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fake cloudflared");
+}
+
 #[test]
 fn validates_named_hostnames() {
     for hostname in [
@@ -255,4 +264,230 @@ async fn named_tunnel_reports_https_url_and_passes_token_via_environment() {
     assert_eq!(stopped.state, TunnelState::Stopped);
     assert_eq!(stopped.url, None);
     assert_eq!(stopped.hostname, "sbot.example.com");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn exited_named_child_is_restarted_with_backoff() {
+    use std::time::{Duration, Instant};
+
+    let secret = "sbot-supervisor-restart-token-3d1f";
+    let env = TokenEnvVar::set(secret);
+    let directory = tempfile::tempdir().expect("tempdir");
+    let binary = directory.path().join("cloudflared");
+    let runs = directory.path().join("runs.txt");
+    let script = format!(
+        "#!/bin/sh\nprintf 'run\\n' >> \"{}\"\nexit 1\n",
+        runs.display()
+    );
+    write_executable_script(&binary, &script);
+
+    let config = NamedTunnelConfig::new("sbot.example.com")
+        .with_token_env(env.name())
+        .with_cloudflared_path(&binary)
+        .with_auto_restart(true)
+        // An empty path without an explicit URL disables health probing, so
+        // this test exercises only the exit-driven restart path.
+        .with_health_path("")
+        .with_health_interval(Duration::from_millis(50))
+        .with_restart_backoff(Duration::from_millis(10))
+        .with_max_restarts(2);
+    let manager = TunnelManager::new(8787);
+
+    let started = manager.start_named(&config).await.expect("start named");
+    assert_eq!(started.state, TunnelState::Running);
+    assert_eq!(started.restarts, 0);
+    assert_eq!(started.last_restart_at, None);
+    assert_eq!(started.last_error, None);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut restarted = false;
+    while Instant::now() < deadline {
+        let status = manager.named_status();
+        if status.restarts >= 1 {
+            assert!(
+                status.last_error.is_some(),
+                "a restart should record the exit reason"
+            );
+            assert!(
+                status.last_restart_at.is_some(),
+                "a restart should record its timestamp"
+            );
+            restarted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        restarted,
+        "supervisor did not restart the exited cloudflared child"
+    );
+
+    let recorded = std::fs::read_to_string(&runs).expect("read run log");
+    assert!(
+        recorded.lines().count() >= 2,
+        "fake cloudflared should run at least twice, got {recorded:?}"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut final_status = None;
+    while Instant::now() < deadline {
+        let status = manager.named_status();
+        let hit_limit = status
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("restart limit"));
+        if status.state == TunnelState::Failed && status.restarts == 2 && hit_limit {
+            final_status = Some(status);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let status = final_status.expect("supervisor should give up after max_restarts");
+    assert_eq!(status.url, None);
+    assert!(!status.healthy);
+    assert!(
+        status
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("restart limit")),
+        "unexpected last error: {:?}",
+        status.last_error
+    );
+    assert!(!format!("{status:?}").contains(secret));
+    assert!(
+        !serde_json::to_string(&status)
+            .expect("status JSON")
+            .contains(secret)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stop_cancels_supervisor_and_restarts() {
+    use std::time::{Duration, Instant};
+
+    let env = TokenEnvVar::set("sbot-supervisor-stop-token-7b2c");
+    let directory = tempfile::tempdir().expect("tempdir");
+    let binary = directory.path().join("cloudflared");
+    let script = "#!/bin/sh\nexit 1\n";
+    write_executable_script(&binary, script);
+
+    let config = NamedTunnelConfig::new("sbot.example.com")
+        .with_token_env(env.name())
+        .with_cloudflared_path(&binary)
+        .with_health_path("")
+        .with_health_interval(Duration::from_millis(50))
+        .with_restart_backoff(Duration::from_millis(10))
+        .with_max_restarts(10);
+    let manager = TunnelManager::new(8787);
+
+    manager.start_named(&config).await.expect("start named");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if manager.named_status().restarts >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        manager.named_status().restarts >= 1,
+        "supervisor should have restarted before stop"
+    );
+
+    manager.stop().expect("stop named tunnel");
+    let stopped = manager.named_status();
+    assert_eq!(stopped.state, TunnelState::Stopped);
+    let restarts_at_stop = stopped.restarts;
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let after = manager.named_status();
+    assert_eq!(after.state, TunnelState::Stopped);
+    assert_eq!(after.url, None);
+    assert_eq!(after.restarts, restarts_at_stop);
+    assert!(!after.healthy);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn health_failures_trigger_restart() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    let env = TokenEnvVar::set("sbot-supervisor-health-token-9a4e");
+    let directory = tempfile::tempdir().expect("tempdir");
+    let binary = directory.path().join("cloudflared");
+    write_executable_script(&binary, "#!/bin/sh\nexec sleep 30\n");
+
+    let healthy = Arc::new(AtomicBool::new(false));
+    let app = {
+        let healthy = Arc::clone(&healthy);
+        axum::Router::new().route(
+            "/health",
+            axum::routing::get(move || {
+                let healthy = Arc::clone(&healthy);
+                async move {
+                    if healthy.load(Ordering::SeqCst) {
+                        axum::http::StatusCode::OK
+                    } else {
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                    }
+                }
+            }),
+        )
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind health server");
+    let address = listener.local_addr().expect("health server address");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve health");
+    });
+
+    let manager = TunnelManager::new(8787);
+    let config = NamedTunnelConfig::new("sbot.example.com")
+        .with_token_env(env.name())
+        .with_cloudflared_path(&binary)
+        .with_health_url(format!("http://{address}/health"))
+        .with_health_interval(Duration::from_millis(50))
+        .with_health_failures(1)
+        .with_max_restarts(1)
+        .with_restart_backoff(Duration::from_millis(10));
+
+    manager.start_named(&config).await.expect("start named");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut restarted = false;
+    while Instant::now() < deadline {
+        if manager.named_status().restarts >= 1 {
+            restarted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(restarted, "a failed health probe should trigger a restart");
+
+    // Flip the endpoint before the next probe so the replacement child is
+    // reported healthy.
+    healthy.store(true, Ordering::SeqCst);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut recovered = false;
+    while Instant::now() < deadline {
+        let status = manager.named_status();
+        if status.state == TunnelState::Running && status.healthy {
+            recovered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        recovered,
+        "health status should recover after the endpoint returns 200"
+    );
+
+    manager.stop().expect("stop named tunnel");
+    server.abort();
 }
