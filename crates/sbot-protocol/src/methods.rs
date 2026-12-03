@@ -75,6 +75,8 @@ pub const CONTEXT_PACK_UPDATE: &str = "context_pack.update";
 pub const CONTEXT_PACK_DELETE: &str = "context_pack.delete";
 
 pub const POLICY_GET: &str = "policy.get";
+/// Evaluate a synthetic policy context (no execution).
+pub const POLICY_PREVIEW: &str = "policy.preview";
 pub const COST_SUMMARY: &str = "cost.summary";
 pub const SETTINGS_GET: &str = "settings.get";
 pub const SETTINGS_UPDATE: &str = "settings.update";

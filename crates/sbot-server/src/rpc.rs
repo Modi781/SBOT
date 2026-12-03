@@ -93,6 +93,7 @@ fn required_capability(method: &str) -> Option<&'static str> {
         | methods::BRIEF_GET
         | methods::AUDIT_LIST
         | methods::AUDIT_VERIFY
+        | methods::POLICY_PREVIEW
         | methods::CONTEXT_PACK_LIST
         | methods::CONTEXT_PACK_GET
         | methods::SYNC_SUBSCRIBE
@@ -1099,7 +1100,43 @@ async fn handle(
                         .map_err(|_| RpcError::new(app_codes::INTERNAL, "internal_error"))?,
                 ),
             };
-            encode(PolicyGetResult { version, policy })
+            let overview = state.engine.policy_overview().await;
+            encode(PolicyGetResult {
+                version,
+                policy,
+                rules: overview
+                    .rules
+                    .into_iter()
+                    .map(|rule| PolicyRuleView {
+                        id: rule.id,
+                        effect: rule.effect,
+                        risk: rule.risk,
+                        reason: rule.reason,
+                        approvers: rule.approvers,
+                        hits: rule.hits,
+                    })
+                    .collect(),
+            })
+        }
+        methods::POLICY_PREVIEW => {
+            let params: PolicyPreviewParams = parse_params(request)?;
+            let preview = state
+                .engine
+                .policy_preview(sbot_engine::PolicyPreviewRequest {
+                    tool: params.tool,
+                    arguments: params.arguments,
+                    risk: params.risk,
+                    autonomy: params.autonomy,
+                    workspace_risk_ceiling: params.workspace_risk_ceiling,
+                })
+                .await
+                .map_err(engine_error)?;
+            encode(PolicyPreviewResult {
+                decision: preview.decision,
+                rule_id: preview.rule_id,
+                reason: preview.reason,
+                ttl_secs: preview.ttl_secs,
+            })
         }
         methods::COST_SUMMARY => {
             let params: CostSummaryParams = parse_params(request)?;

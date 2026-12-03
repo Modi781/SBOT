@@ -4849,11 +4849,91 @@ function renderSettingsScreen() {
   if (state.settingsErrors.policy) {
     policy.append(errorBlock({ message: state.settingsErrors.policy }, () => loadRoute({ quiet: true })));
   } else if (state.policy) {
+    const rules = Array.isArray(state.policy.rules) ? state.policy.rules : [];
+    const table = el(
+      "table",
+      { class: "table" },
+      el(
+        "thead",
+        {},
+        el(
+          "tr",
+          {},
+          el("th", { text: "Rule" }),
+          el("th", { text: "Effect" }),
+          el("th", { text: "Risk" }),
+          el("th", { text: "Hits" }),
+          el("th", { text: "Reason / approvers" }),
+        ),
+      ),
+      el(
+        "tbody",
+        {},
+        ...rules.map((rule) =>
+          el(
+            "tr",
+            {},
+            el("td", { class: "mono", text: rule.id }),
+            el("td", {}, badge(rule.effect, rule.effect === "deny" ? "danger" : rule.effect === "ask" ? "warning" : "success")),
+            el("td", {}, riskBadge(rule.risk)),
+            el("td", { text: String(rule.hits ?? 0) }),
+            el("td", {
+              text:
+                [rule.reason, (rule.approvers || []).length ? `approvers: ${rule.approvers.join(", ")}` : null]
+                  .filter(Boolean)
+                  .join(" · ") || "—",
+            }),
+          ),
+        ),
+      ),
+    );
+    const previewResult = el("div", { class: "muted mt-2", text: "No preview yet." });
+    const toolInput = el("input", { class: "input", value: "fs.write", "aria-label": "Tool" });
+    const riskSelect = el(
+      "select",
+      { class: "select", "aria-label": "Risk" },
+      ...["R0", "R1", "R2", "R3"].map((risk) => el("option", { value: risk, text: risk })),
+    );
+    riskSelect.value = "R2";
+    const autonomySelect = el(
+      "select",
+      { class: "select", "aria-label": "Autonomy" },
+      ...["L0", "L1", "L2", "L3", "L4"].map((level) => el("option", { value: level, text: level })),
+    );
+    autonomySelect.value = "L2";
+    const previewButton = el("button", { class: "btn", type: "button", text: "Simulate" });
+    previewButton.addEventListener("click", async () => {
+      previewButton.disabled = true;
+      try {
+        const preview = await client.rpc("policy.preview", {
+          tool: toolInput.value.trim(),
+          arguments: {},
+          risk: riskSelect.value,
+          autonomy: autonomySelect.value,
+        });
+        previewResult.textContent = `${String(preview.decision || "unknown").toUpperCase()} · rule ${preview.rule_id || "—"}${
+          preview.reason ? ` · ${preview.reason}` : ""
+        }${preview.ttl_secs ? ` · ttl ${preview.ttl_secs}s` : ""}`;
+      } catch (error) {
+        previewResult.textContent = `Preview failed: ${error?.message || String(error)}`;
+      } finally {
+        previewButton.disabled = false;
+      }
+    });
     policy.append(
       el(
-        "details",
+        "div",
         { class: "card" },
-        el("summary", { class: "create-summary", text: `Read-only policy · version ${state.policy.version ?? "—"}` }),
+        el("div", { class: "create-summary", text: `Read-only policy · version ${state.policy.version ?? "—"}` }),
+        rules.length ? table : el("div", { class: "muted", text: "No policy rules configured." }),
+        el("h3", { class: "settings-subtitle", text: "Preview" }),
+        el("div", { class: "row gap" }, toolInput, riskSelect, autonomySelect, previewButton),
+        previewResult,
+      ),
+      el(
+        "details",
+        { class: "card mt-2" },
+        el("summary", { class: "create-summary", text: "Raw policy JSON" }),
         el("pre", { class: "code raw-json mt-2", text: truncate(formatJson(state.policy.policy), 12000) }),
       ),
     );

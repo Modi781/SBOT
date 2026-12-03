@@ -300,6 +300,8 @@ pub struct Engine {
     /// after in-process workers exist) never cancels runs this process owns.
     recovery_done: AtomicBool,
     metrics: EngineMetrics,
+    /// In-process per-rule policy hit counts for the policy UI.
+    policy_hits: std::sync::Mutex<HashMap<String, u64>>,
     self_ref: OnceLock<Weak<Engine>>,
 }
 
@@ -332,6 +334,7 @@ impl Engine {
             attention: Mutex::new(attention),
             recovery_done: AtomicBool::new(false),
             metrics: EngineMetrics::default(),
+            policy_hits: std::sync::Mutex::new(HashMap::new()),
             self_ref: OnceLock::new(),
         });
         let _ = engine.self_ref.set(Arc::downgrade(&engine));
@@ -515,6 +518,71 @@ impl Engine {
     pub async fn metrics_snapshot(&self) -> EngineMetricsSnapshot {
         let queue_depth = self.controls.lock().await.len() as u64;
         self.metrics.snapshot(queue_depth)
+    }
+
+    /// Effective policy rules with their in-process match counts.
+    pub fn policy_overview(&self) -> crate::api::PolicyOverview {
+        let config = self.deps.policy.config();
+        let hits = lock(&self.policy_hits);
+        crate::api::PolicyOverview {
+            version: config.version,
+            rules: config
+                .rules
+                .iter()
+                .map(|rule| crate::api::PolicyRuleOverview {
+                    id: rule.id.clone(),
+                    effect: rule.effect.as_str().to_owned(),
+                    risk: rule.risk,
+                    reason: rule.reason.clone(),
+                    approvers: rule.approvers.clone(),
+                    hits: hits.get(&rule.id).copied().unwrap_or(0),
+                })
+                .collect(),
+        }
+    }
+
+    /// Evaluate a synthetic context without touching tools or approvals.
+    pub fn policy_preview(
+        &self,
+        request: crate::api::PolicyPreviewRequest,
+    ) -> crate::api::PolicyPreview {
+        let context = PolicyContext {
+            tool: request.tool,
+            arguments: request.arguments,
+            risk: request.risk,
+            path: None,
+            domain: None,
+            command: None,
+            method: None,
+            channel: None,
+            user: None,
+            autonomy: request.autonomy,
+            workspace_risk_ceiling: request.workspace_risk_ceiling.unwrap_or(RiskLevel::R3),
+        };
+        match self.deps.policy.evaluate(&context) {
+            PolicyDecision::Allow { rule_id, .. } => crate::api::PolicyPreview {
+                decision: "allow".to_owned(),
+                rule_id,
+                reason: None,
+                ttl_secs: None,
+            },
+            PolicyDecision::Ask {
+                rule_id,
+                reason,
+                ttl_secs,
+            } => crate::api::PolicyPreview {
+                decision: "ask".to_owned(),
+                rule_id,
+                reason: Some(reason),
+                ttl_secs: Some(ttl_secs),
+            },
+            PolicyDecision::Deny { rule_id, reason } => crate::api::PolicyPreview {
+                decision: "deny".to_owned(),
+                rule_id,
+                reason: Some(reason),
+                ttl_secs: None,
+            },
+        }
     }
 
     fn credentials(&self) -> Arc<CredentialBroker> {
@@ -2135,7 +2203,12 @@ impl Engine {
             autonomy: task.mandate.autonomy,
             workspace_risk_ceiling: task.mandate.risk_ceiling,
         };
-        self.deps.policy.evaluate(&context)
+        let decision = self.deps.policy.evaluate(&context);
+        {
+            let mut hits = lock(&self.policy_hits);
+            *hits.entry(decision.rule_id().to_owned()).or_insert(0) += 1;
+        }
+        decision
     }
 
     fn execute_approved(
@@ -3049,6 +3122,17 @@ impl EngineApi for Engine {
             &detail.approvals,
             detail.receipt.as_ref(),
         ))
+    }
+
+    async fn policy_overview(&self) -> crate::api::PolicyOverview {
+        Engine::policy_overview(self)
+    }
+
+    async fn policy_preview(
+        &self,
+        request: crate::api::PolicyPreviewRequest,
+    ) -> Result<crate::api::PolicyPreview, EngineError> {
+        Ok(Engine::policy_preview(self, request))
     }
 
     async fn stop_all_tasks(

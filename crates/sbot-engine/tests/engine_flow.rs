@@ -12,11 +12,11 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use sbot_domain::{
-    Approval, ApprovalDecision, ApprovalState, ContextPack, ContextPackId, ContextPackState,
-    ContextSource, ContextSourceKind, EventKind, Mandate, Memory, MemoryId, MemoryKind,
-    MemoryScope, MemorySource, MemoryState, MemoryTier, Notification, NotificationCategory,
-    RiskLevel, Run, RunId, RunState, Sensitivity, Task, TaskId, TaskState, UndoState, Workspace,
-    WorkspaceId,
+    Approval, ApprovalDecision, ApprovalState, AutonomyLevel, ContextPack, ContextPackId,
+    ContextPackState, ContextSource, ContextSourceKind, EventKind, Mandate, Memory, MemoryId,
+    MemoryKind, MemoryScope, MemorySource, MemoryState, MemoryTier, Notification,
+    NotificationCategory, RiskLevel, Run, RunId, RunState, Sensitivity, Task, TaskId, TaskState,
+    UndoState, Workspace, WorkspaceId,
 };
 use sbot_engine::{CreateTaskRequest, Engine, EngineApi, EngineConfig, EngineDeps};
 use sbot_memory::{MemoryPort, MemoryService, MemorySettings, StoreMemoryRepository};
@@ -525,6 +525,60 @@ async fn task_trace_explains_tool_steps_and_totals() {
         "trace should name the executed tool: {:?}",
         trace.runs[0].steps
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn policy_overview_counts_hits_and_preview_is_side_effect_free() {
+    let provider = Arc::new(MockProvider::scripted(vec![
+        vec![
+            CompletionEvent::ToolCall(ToolCall {
+                id: "call-list".to_owned(),
+                name: "fs.list".to_owned(),
+                arguments: json!({ "path": "." }),
+            }),
+            CompletionEvent::Done,
+        ],
+        vec![
+            CompletionEvent::TextDelta("listed".to_owned()),
+            CompletionEvent::Done,
+        ],
+    ]));
+    let harness = build_harness(provider, "mock").await;
+    let created = harness
+        .engine
+        .create_task(request("Policy", "Policy"))
+        .await
+        .expect("create");
+    wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+
+    let overview = harness.engine.policy_overview();
+    assert!(overview.version > 0);
+    assert!(!overview.rules.is_empty());
+    assert!(
+        overview.rules.iter().any(|rule| rule.hits > 0),
+        "at least one rule should have matched the tool call: {overview:?}"
+    );
+
+    let allow = harness
+        .engine
+        .policy_preview(sbot_engine::PolicyPreviewRequest {
+            tool: "fs.read".to_owned(),
+            arguments: json!({ "path": "notes.txt" }),
+            risk: RiskLevel::R0,
+            autonomy: AutonomyLevel::L2,
+            workspace_risk_ceiling: Some(RiskLevel::R2),
+        });
+    assert_eq!(allow.decision, "allow");
+    let high = harness
+        .engine
+        .policy_preview(sbot_engine::PolicyPreviewRequest {
+            tool: "shell.exec".to_owned(),
+            arguments: json!({ "command": "rm -rf build" }),
+            risk: RiskLevel::R3,
+            autonomy: AutonomyLevel::L2,
+            workspace_risk_ceiling: Some(RiskLevel::R2),
+        });
+    assert!(["ask", "deny"].contains(&high.decision.as_str()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

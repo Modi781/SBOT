@@ -291,6 +291,23 @@ impl EngineApi for FakeEngine {
         ))
     }
 
+    async fn policy_preview(
+        &self,
+        request: sbot_engine::PolicyPreviewRequest,
+    ) -> Result<sbot_engine::PolicyPreview, EngineError> {
+        self.record("policy_preview");
+        Ok(sbot_engine::PolicyPreview {
+            decision: if request.risk >= RiskLevel::R2 {
+                "ask".to_owned()
+            } else {
+                "allow".to_owned()
+            },
+            rule_id: "test.rule".to_owned(),
+            reason: Some(format!("synthetic preview for {}", request.tool)),
+            ttl_secs: Some(60),
+        })
+    }
+
     async fn watchdog_status(&self) -> Result<WatchdogSnapshot, EngineError> {
         Ok(WatchdogSnapshot {
             running: true,
@@ -1041,6 +1058,22 @@ async fn secondary_methods_are_wired() {
     .await;
     assert!(policy["result"]["version"].as_u64().unwrap() >= 1);
     assert!(policy["result"]["policy"].is_object());
+    assert!(policy["result"]["rules"].is_array());
+
+    let (status, _, preview) = rpc_call(
+        &harness,
+        rpc_body(
+            "policy.preview",
+            json!({"tool": "fs.write", "arguments": {}, "risk": "R2", "autonomy": "L2"}),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(preview["result"]["decision"], "ask");
+    assert_eq!(preview["result"]["rule_id"], "test.rule");
+    assert!(harness.engine.called("policy_preview"));
 
     let (_, _, updated) = rpc_call(
         &harness,

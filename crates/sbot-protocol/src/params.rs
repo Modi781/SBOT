@@ -731,9 +731,44 @@ pub struct ContextPackDeleteResult {
 pub struct PolicyGetParams {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PolicyRuleView {
+    pub id: String,
+    pub effect: String,
+    pub risk: RiskLevel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub approvers: Vec<String>,
+    pub hits: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolicyGetResult {
     pub version: u64,
     pub policy: Value,
+    #[serde(default)]
+    pub rules: Vec<PolicyRuleView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PolicyPreviewParams {
+    pub tool: String,
+    #[serde(default)]
+    pub arguments: Value,
+    pub risk: RiskLevel,
+    pub autonomy: AutonomyLevel,
+    #[serde(default)]
+    pub workspace_risk_ceiling: Option<RiskLevel>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyPreviewResult {
+    pub decision: String,
+    pub rule_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1074,6 +1109,43 @@ mod tests {
         assert_eq!(decoded.task_id, task_id);
         assert_eq!(decoded.runs[0].steps[0].tool.as_deref(), Some("fs.list"));
         assert_eq!(decoded.totals.tool_calls, 1);
+    }
+
+    #[test]
+    fn policy_preview_params_and_result_round_trip() {
+        let params: PolicyPreviewParams = serde_json::from_str(
+            r#"{"tool":"fs.write","arguments":{"path":"a"},"risk":"R2","autonomy":"L2"}"#,
+        )
+        .unwrap();
+        assert_eq!(params.tool, "fs.write");
+        assert_eq!(params.risk, RiskLevel::R2);
+        assert!(params.workspace_risk_ceiling.is_none());
+
+        let result = PolicyPreviewResult {
+            decision: "ask".to_owned(),
+            rule_id: "write.approval".to_owned(),
+            reason: Some("needs approval".to_owned()),
+            ttl_secs: Some(1800),
+        };
+        let decoded: PolicyPreviewResult =
+            serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap();
+        assert_eq!(decoded, result);
+
+        let rules = PolicyGetResult {
+            version: 3,
+            policy: serde_json::json!({"rules": []}),
+            rules: vec![PolicyRuleView {
+                id: "write.approval".to_owned(),
+                effect: "ask".to_owned(),
+                risk: RiskLevel::R2,
+                reason: Some("needs approval".to_owned()),
+                approvers: vec!["owner".to_owned()],
+                hits: 4,
+            }],
+        };
+        let decoded: PolicyGetResult =
+            serde_json::from_str(&serde_json::to_string(&rules).unwrap()).unwrap();
+        assert_eq!(decoded.rules[0].hits, 4);
     }
 
     #[test]

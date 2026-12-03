@@ -91,6 +91,47 @@ pub struct EngineMetricsSnapshot {
     pub queue_depth: u64,
 }
 
+/// Policy rule and its in-process match count.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyRuleOverview {
+    pub id: String,
+    pub effect: String,
+    pub risk: RiskLevel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub approvers: Vec<String>,
+    pub hits: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyOverview {
+    pub version: u64,
+    pub rules: Vec<PolicyRuleOverview>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PolicyPreviewRequest {
+    pub tool: String,
+    #[serde(default)]
+    pub arguments: serde_json::Value,
+    pub risk: RiskLevel,
+    pub autonomy: AutonomyLevel,
+    #[serde(default)]
+    pub workspace_risk_ceiling: Option<RiskLevel>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyPreview {
+    /// `allow`, `ask` or `deny`.
+    pub decision: String,
+    pub rule_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskDetail {
     pub task: Task,
@@ -198,6 +239,23 @@ pub trait EngineApi: Send + Sync {
         let _ = task_id;
         Err(EngineError::Invalid(
             "task trace is not supported by this engine".to_owned(),
+        ))
+    }
+    /// Effective policy rules and their in-process hit counts.
+    async fn policy_overview(&self) -> PolicyOverview {
+        PolicyOverview {
+            version: 0,
+            rules: Vec::new(),
+        }
+    }
+    /// Evaluate a synthetic policy context without executing anything.
+    async fn policy_preview(
+        &self,
+        request: PolicyPreviewRequest,
+    ) -> Result<PolicyPreview, EngineError> {
+        let _ = request;
+        Err(EngineError::Invalid(
+            "policy preview is not supported by this engine".to_owned(),
         ))
     }
     async fn pause_task(&self, task_id: TaskId) -> Result<Task, EngineError>;

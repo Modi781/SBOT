@@ -9,8 +9,9 @@ pub mod trace;
 
 pub use api::{
     ApprovalOutcome, CreateTaskRequest, CreatedTask, EngineApi, EngineError, EngineMetricsSnapshot,
-    InboundEvent, InboundOutcome, SecondCode, StopAllFailure, TaskDetail, TaskStopAllOutcome,
-    UndoOutcome, WatchdogSnapshot,
+    InboundEvent, InboundOutcome, PolicyOverview, PolicyPreview, PolicyPreviewRequest,
+    PolicyRuleOverview, SecondCode, StopAllFailure, TaskDetail, TaskStopAllOutcome, UndoOutcome,
+    WatchdogSnapshot,
 };
 pub use attention::{
     AttentionConfig, AttentionGate, Brief, DeliveryDecision, InboxGroupCount, InterruptionRequest,
