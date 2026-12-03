@@ -2708,6 +2708,92 @@ mod tests {
         assert_eq!(stored.delegation_id.as_deref(), Some(exact_id.as_str()));
         assert_eq!(stored.decided_by.as_deref(), Some("alice"));
 
+        // A rule-scoped delegation authorizes approvals for that policy rule.
+        let rule_approval = seed_pending_approval(
+            &store,
+            workspace,
+            RiskLevel::R2,
+            Some("email-send-needs-approval"),
+        )
+        .await;
+        let rule_delegation = create(json!({
+            "from_user": "owner",
+            "to_user": "alice",
+            "scope": "rule",
+            "scope_ref": "email-send-needs-approval",
+        }))
+        .await;
+        let response = call(
+            &state,
+            &local,
+            methods::APPROVAL_RESPOND,
+            json!({
+                "approval_id": rule_approval,
+                "decision": {"kind": "approve"},
+                "delegation_id": rule_delegation,
+            }),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        assert_eq!(response.result.unwrap()["approval"]["state"], "approved");
+
+        // A global approval delegation authorizes any approval.
+        let global_approval =
+            seed_pending_approval(&store, workspace, RiskLevel::R2, Some("another-rule")).await;
+        let response = call(
+            &state,
+            &local,
+            methods::APPROVAL_RESPOND,
+            json!({
+                "approval_id": global_approval,
+                "decision": {"kind": "approve"},
+                "decided_by": "alice",
+                "delegation_id": global_id,
+            }),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result = response.result.unwrap();
+        assert_eq!(result["approval"]["state"], "approved");
+        assert_eq!(result["approval"]["delegation_id"], global_id);
+
+        // Channel delegations cannot authorize an approval in M1.
+        let channel_approval = seed_pending_approval(
+            &store,
+            workspace,
+            RiskLevel::R2,
+            Some("email-send-needs-approval"),
+        )
+        .await;
+        let channel_delegation = create(json!({
+            "from_user": "owner",
+            "to_user": "alice",
+            "scope": "channel",
+            "scope_ref": "ch_01J8Z9V6R6A0M2N4P6Q8S0T2V0",
+        }))
+        .await;
+        let response = call(
+            &state,
+            &local,
+            methods::APPROVAL_RESPOND,
+            json!({
+                "approval_id": channel_approval,
+                "decision": {"kind": "approve"},
+                "delegation_id": channel_delegation,
+            }),
+        )
+        .await;
+        assert_eq!(response.error.unwrap().code, app_codes::POLICY_DENIED);
+        assert_eq!(
+            store
+                .get_approval(channel_approval)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            ApprovalState::Pending
+        );
+
         // Delegation never bypasses the R3 second confirmation requirement.
         let r3_id = seed_pending_approval(
             &store,

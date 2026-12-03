@@ -104,7 +104,7 @@ impl Store {
             ..member
         };
         self.with_write(move |conn| {
-            if member.role == MemberRole::Owner {
+            if member.role == MemberRole::Owner && member.status != MemberStatus::Revoked {
                 let owners: i64 = conn.query_row(
                     "SELECT COUNT(*) FROM workspace_members
                      WHERE workspace_id = ?1 AND role = 'owner' AND status <> 'revoked'
