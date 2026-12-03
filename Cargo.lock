@@ -1959,6 +1959,7 @@ dependencies = [
  "rand 0.9.5",
  "rcgen",
  "reqwest",
+ "rustls",
  "sbot-domain",
  "sbot-engine",
  "sbot-memory",

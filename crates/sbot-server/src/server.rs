@@ -327,6 +327,13 @@ impl Server {
 async fn rustls_config(
     settings: &TlsSettings,
 ) -> anyhow::Result<axum_server::tls_rustls::RustlsConfig> {
+    // reqwest and axum-server may pull in both aws-lc-rs and ring. Installing
+    // an explicit process-level provider avoids rustls' ambiguous-provider
+    // panic at the first handshake.
+    static INSTALL_PROVIDER: std::sync::Once = std::sync::Once::new();
+    INSTALL_PROVIDER.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
     match (&settings.cert_path, &settings.key_path) {
         (Some(cert), Some(key)) => {
             Ok(axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?)
@@ -801,4 +808,23 @@ async fn secure_headers(request: Request, next: Next) -> Response {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     response
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn self_signed_rustls_config_builds_with_explicit_provider() {
+        let settings = TlsSettings {
+            cert_path: None,
+            key_path: None,
+            self_signed: true,
+        };
+        let config = rustls_config(&settings).await;
+        assert!(
+            config.is_ok(),
+            "self-signed rustls config failed: {config:?}"
+        );
+    }
 }
