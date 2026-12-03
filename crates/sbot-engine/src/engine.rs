@@ -42,7 +42,7 @@ use crate::api::{
     ApprovalOutcome, CreateTaskRequest, CreatedTask, EngineApi, EngineError, InboundEvent,
     InboundOutcome, SecondCode, TaskDetail, UndoOutcome, WatchdogSnapshot,
 };
-use crate::attention::AttentionConfig;
+use crate::attention::{AttentionConfig, AttentionGate, DeliveryDecision, InterruptionRequest};
 use crate::credentials::{
     CredentialBroker, CredentialError, SecretString, collect_handles, redact_secrets, redact_value,
     substitute_handles,
@@ -224,6 +224,12 @@ pub struct Engine {
     watchdog_state: Mutex<WatchdogRuntime>,
     tokens: TokenIssuer,
     credential_broker: std::sync::RwLock<Arc<CredentialBroker>>,
+    /// Daily interruption budget gate shared by all notification paths.
+    ///
+    /// The gate (and therefore today's delivered count) lives in memory per
+    /// engine instance: restarting the engine resets the count. That is an
+    /// accepted M1 limitation; the durable inbox/brief remains authoritative.
+    attention: Mutex<AttentionGate>,
     self_ref: OnceLock<Weak<Engine>>,
 }
 
@@ -235,6 +241,7 @@ impl Engine {
         let limiter = Arc::new(Semaphore::new(config.concurrency.max(1)));
         let secret = format!("{}{}", ulid::Ulid::new(), ulid::Ulid::new());
         let credential_broker = Arc::new(CredentialBroker::from_env());
+        let attention = AttentionGate::new(config.attention.clone());
         let engine = Arc::new(Self {
             deps,
             config,
@@ -252,6 +259,7 @@ impl Engine {
             watchdog_state: Mutex::new(WatchdogRuntime::default()),
             tokens: TokenIssuer::new(secret),
             credential_broker: std::sync::RwLock::new(credential_broker),
+            attention: Mutex::new(attention),
             self_ref: OnceLock::new(),
         });
         let _ = engine.self_ref.set(Arc::downgrade(&engine));
@@ -744,6 +752,12 @@ impl Engine {
         }))
     }
 
+    /// Store a notification after applying the attention gate.
+    ///
+    /// Every notification is persisted for the inbox and brief; the gate only
+    /// decides whether it may interrupt (`digest = false`) or must be folded
+    /// into the brief (`digest = true`). `payload.emergency == true` is the
+    /// only way to opt into breaking the budget; risk is never inferred.
     #[allow(clippy::too_many_arguments)]
     async fn create_notification(
         &self,
@@ -752,8 +766,50 @@ impl Engine {
         title: impl Into<String>,
         body: impl Into<String>,
         why: impl Into<String>,
-        payload: Value,
+        mut payload: Value,
     ) -> Result<Notification, EngineError> {
+        let created_at = now();
+        let emergency = payload
+            .get("emergency")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut request = InterruptionRequest::new(category);
+        if emergency {
+            request.emergency = true;
+            request.reason = Some(
+                payload
+                    .get("emergency_reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("emergency flagged in notification payload")
+                    .to_owned(),
+            );
+        }
+        // Keep the lock scoped: never hold it across the store await below.
+        let decision = {
+            let mut gate = self.attention.lock().await;
+            let decision = gate.decide(&request, created_at);
+            if decision == DeliveryDecision::Deliver {
+                gate.record_delivered(created_at);
+            }
+            decision
+        };
+        let (attention, digest) = match decision {
+            DeliveryDecision::Deliver => ("deliver", false),
+            DeliveryDecision::Digest => ("digest", true),
+            DeliveryDecision::Silenced => ("silenced", true),
+        };
+        payload = match payload {
+            Value::Object(mut map) => {
+                map.insert("attention".to_owned(), Value::String(attention.to_owned()));
+                map.insert("digest".to_owned(), Value::Bool(digest));
+                Value::Object(map)
+            }
+            other => json!({
+                "attention": attention,
+                "digest": digest,
+                "value": other,
+            }),
+        };
         let priority = category.priority();
         let notification = Notification {
             id: NotificationId::new(),
@@ -766,7 +822,7 @@ impl Engine {
             body: body.into(),
             why: why.into(),
             payload,
-            created_at: now(),
+            created_at,
             read_at: None,
             snoozed_until: None,
             batch_id: None,
@@ -3080,4 +3136,186 @@ fn truncate_bytes(text: &str, max: usize) -> String {
 fn elapsed_ms(started_at: DateTime<Utc>) -> u64 {
     let millis = (now() - started_at).num_milliseconds();
     u64::try_from(millis).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod attention_tests {
+    use super::*;
+    use sbot_memory::{MemoryService, MemorySettings, StoreMemoryRepository};
+
+    async fn build(attention: AttentionConfig) -> (Arc<Engine>, Arc<Store>, WorkspaceId) {
+        let store = Arc::new(Store::open_in_memory().expect("store"));
+        let workspace = store
+            .get_or_create_default_workspace()
+            .await
+            .expect("workspace")
+            .id;
+        let memory: Arc<dyn MemoryPort> = Arc::new(MemoryService::new(
+            Arc::new(StoreMemoryRepository::new(Arc::clone(&store))),
+            MemorySettings::default(),
+        ));
+        let engine = Engine::new(
+            EngineDeps {
+                store: Arc::clone(&store),
+                gateway: Arc::new(sbot_model::Gateway::empty()),
+                tools: Arc::new(ToolRegistry::builtin()),
+                policy: Arc::new(PolicyEngine::from_default_toml().expect("policy")),
+                memory,
+            },
+            EngineConfig {
+                attention,
+                ..Default::default()
+            },
+        );
+        (engine, store, workspace)
+    }
+
+    async fn notify(
+        engine: &Engine,
+        workspace: WorkspaceId,
+        category: NotificationCategory,
+        payload: Value,
+    ) -> Notification {
+        engine
+            .create_notification(workspace, category, "title", "body", "because", payload)
+            .await
+            .expect("notification")
+    }
+
+    #[tokio::test]
+    async fn budget_digests_excess_but_keeps_every_notification() {
+        let (engine, store, workspace) = build(AttentionConfig {
+            budget_per_day: 1,
+            ..Default::default()
+        })
+        .await;
+
+        let first = notify(
+            &engine,
+            workspace,
+            NotificationCategory::NeedsDecision,
+            json!({}),
+        )
+        .await;
+        assert_eq!(first.payload["attention"], "deliver");
+        assert_eq!(first.payload["digest"], false);
+
+        let second = notify(
+            &engine,
+            workspace,
+            NotificationCategory::NeedsDecision,
+            json!({ "task_id": "t" }),
+        )
+        .await;
+        assert_eq!(second.payload["attention"], "digest");
+        assert_eq!(second.payload["digest"], true);
+        assert_eq!(second.category, NotificationCategory::NeedsDecision);
+
+        let completed = notify(
+            &engine,
+            workspace,
+            NotificationCategory::Completed,
+            json!({}),
+        )
+        .await;
+        assert_eq!(completed.payload["attention"], "digest");
+        assert_eq!(completed.payload["digest"], true);
+
+        let silenced = notify(
+            &engine,
+            workspace,
+            NotificationCategory::Silenced,
+            json!({}),
+        )
+        .await;
+        assert_eq!(silenced.payload["attention"], "silenced");
+        assert_eq!(silenced.payload["digest"], true);
+        assert_eq!(silenced.category, NotificationCategory::Silenced);
+
+        // Nothing is dropped: every notification remains available to the brief.
+        let stored = store
+            .list_notifications(workspace, true)
+            .await
+            .expect("list");
+        assert_eq!(stored.len(), 4);
+        assert_eq!(
+            store
+                .count_interruptions_today(workspace, "local")
+                .await
+                .expect("count"),
+            1
+        );
+        assert_eq!(engine.attention.lock().await.delivered_today(), 1);
+    }
+
+    #[tokio::test]
+    async fn interrupt_categories_deliver_within_budget() {
+        let (engine, store, workspace) = build(AttentionConfig {
+            budget_per_day: 5,
+            ..Default::default()
+        })
+        .await;
+
+        for category in [
+            NotificationCategory::NeedsDecision,
+            NotificationCategory::NeedsInput,
+            NotificationCategory::PendingApproval,
+            NotificationCategory::Anomaly,
+        ] {
+            let notification = notify(&engine, workspace, category, json!({})).await;
+            assert_eq!(
+                notification.payload["attention"], "deliver",
+                "{category:?} should deliver within budget"
+            );
+            assert_eq!(notification.payload["digest"], false);
+        }
+        assert_eq!(
+            store
+                .count_interruptions_today(workspace, "local")
+                .await
+                .expect("count"),
+            4
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_budget_digests_unless_emergency_payload_opts_in() {
+        let (engine, store, workspace) = build(AttentionConfig {
+            budget_per_day: 0,
+            ..Default::default()
+        })
+        .await;
+
+        let normal = notify(&engine, workspace, NotificationCategory::Anomaly, json!({})).await;
+        assert_eq!(normal.payload["attention"], "digest");
+        assert_eq!(normal.payload["digest"], true);
+
+        let explicit_false = notify(
+            &engine,
+            workspace,
+            NotificationCategory::Anomaly,
+            json!({ "emergency": false }),
+        )
+        .await;
+        assert_eq!(explicit_false.payload["attention"], "digest");
+
+        let emergency = notify(
+            &engine,
+            workspace,
+            NotificationCategory::Anomaly,
+            json!({ "emergency": true }),
+        )
+        .await;
+        assert_eq!(emergency.payload["attention"], "deliver");
+        assert_eq!(emergency.payload["digest"], false);
+        assert_eq!(emergency.category, NotificationCategory::Anomaly);
+
+        assert_eq!(
+            store
+                .count_interruptions_today(workspace, "local")
+                .await
+                .expect("count"),
+            1
+        );
+    }
 }

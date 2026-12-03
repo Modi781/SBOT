@@ -430,8 +430,12 @@ impl Store {
         .await
     }
 
-    /// Count today's interruptions for a user, excluding `completed` and
-    /// `silenced` categories.
+    /// Count today's delivered interruptions for a user.
+    ///
+    /// Only actionable categories count, and notifications folded into the
+    /// brief (`payload.digest = true`) or genuinely silenced are excluded.
+    /// Rows created before attention metadata existed have no `digest` key and
+    /// still count, preserving the previous behaviour.
     pub async fn count_interruptions_today(
         &self,
         workspace_id: WorkspaceId,
@@ -445,7 +449,9 @@ impl Store {
                 "SELECT COUNT(*) FROM notifications
                  WHERE workspace_id = ?1 AND user_id = ?2
                    AND created_at >= ?3 AND created_at < ?4
-                   AND category NOT IN ('completed', 'silenced')",
+                   AND category IN
+                       ('needs_decision', 'needs_input', 'pending_approval', 'anomaly')
+                   AND COALESCE(json_extract(payload_json, '$.digest'), 0) = 0",
                 &[
                     &workspace_id.as_str(),
                     &user_id,

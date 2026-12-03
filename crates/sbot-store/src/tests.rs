@@ -685,6 +685,93 @@ async fn interruption_count_excludes_completed_and_silenced() {
 }
 
 #[tokio::test]
+async fn interruption_count_only_counts_delivered_actionable_notifications() {
+    let store = Store::open_in_memory().unwrap();
+    let workspace = store.create_workspace(workspace()).await.unwrap();
+
+    async fn seed(
+        store: &Store,
+        workspace: WorkspaceId,
+        category: NotificationCategory,
+        payload: serde_json::Value,
+    ) {
+        let mut item = notification(workspace, "alice", category);
+        item.payload = payload;
+        store.create_notification(item).await.unwrap();
+    }
+
+    // Delivered and pre-metadata actionable rows count.
+    seed(
+        &store,
+        workspace.id,
+        NotificationCategory::NeedsDecision,
+        json!({ "digest": false, "attention": "deliver" }),
+    )
+    .await;
+    seed(
+        &store,
+        workspace.id,
+        NotificationCategory::NeedsInput,
+        json!({}),
+    )
+    .await;
+    seed(
+        &store,
+        workspace.id,
+        NotificationCategory::Anomaly,
+        json!({ "digest": false, "attention": "deliver" }),
+    )
+    .await;
+    // Digest copies are stored but do not interrupt.
+    seed(
+        &store,
+        workspace.id,
+        NotificationCategory::PendingApproval,
+        json!({ "digest": true, "attention": "digest" }),
+    )
+    .await;
+    seed(
+        &store,
+        workspace.id,
+        NotificationCategory::NeedsDecision,
+        json!({ "digest": true, "attention": "digest" }),
+    )
+    .await;
+    // Completed and silenced never count, even without a digest flag.
+    seed(
+        &store,
+        workspace.id,
+        NotificationCategory::Completed,
+        json!({ "digest": false }),
+    )
+    .await;
+    seed(
+        &store,
+        workspace.id,
+        NotificationCategory::Silenced,
+        json!({}),
+    )
+    .await;
+
+    assert_eq!(
+        store
+            .count_interruptions_today(workspace.id, "alice")
+            .await
+            .unwrap(),
+        3
+    );
+    // Every notification is retained for the inbox/brief.
+    assert_eq!(
+        store
+            .list_notifications(workspace.id, true)
+            .await
+            .unwrap()
+            .len(),
+        7
+    );
+}
+
+#[tokio::test]
 async fn notification_state_update_stamps_read_at() {
     let store = Store::open_in_memory().unwrap();
     let workspace = store.create_workspace(workspace()).await.unwrap();

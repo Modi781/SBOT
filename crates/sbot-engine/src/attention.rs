@@ -404,7 +404,7 @@ mod tests {
 
     #[test]
     fn overnight_dnd_window_queues() {
-        let gate = AttentionGate::new(AttentionConfig {
+        let mut gate = AttentionGate::new(AttentionConfig {
             dnd_start: Some("22:00".into()),
             dnd_end: Some("08:00".into()),
             ..Default::default()
@@ -417,6 +417,9 @@ mod tests {
             .with_timezone(&Utc);
         assert!(gate.in_dnd(at_23));
         assert!(!gate.in_dnd(at_12));
+        let request = InterruptionRequest::new(NotificationCategory::NeedsDecision);
+        assert_eq!(gate.decide(&request, at_23), DeliveryDecision::Digest);
+        assert_eq!(gate.decide(&request, at_12), DeliveryDecision::Deliver);
     }
 
     #[test]
