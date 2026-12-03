@@ -25,6 +25,7 @@
 - 存储/投递：Outbox worker（事务内排队、提交后投递、指数退避 + 抖动、死信事件与异常通知、按适配器令牌桶限流、崩溃后 `sending` 回收），见 [ADR-0016](../adr/0016-outbox-delivery.md)。
 - 恢复/备份：启动恢复取消未完成 Run/Task（可重试）+ 异常通知/审计、SQLite 完整性检查、在线备份/恢复、投影重建、`replay-bench` 100k 事件基准，见 [ADR-0017](../adr/0017-crash-recovery-backup.md)。
 - 审计：哈希链 + 锚点保留策略、时间/动作过滤、JSONL 导出（脱敏）、`audit.list/verify/export/prune` RPC 与 `sbot audit` CLI，见 [ADR-0018](../adr/0018-audit-retention-and-export.md)。
+- 运维/打包：install/uninstall 脚本、systemd/launchd/Windows 服务（sbotd + cloudflared）、logrotate、macOS 签名/公证与 Windows 签名模板、`deny.toml` + cargo-audit/gitleaks/cargo-deny CI、Web `node --test` CI。
 - 模型：`ModelProvider` trait、四协议适配器（OpenAI Chat/Responses、Anthropic、Gemini）、P0 五家预设 + P1 七家配置预设（OpenRouter/Ollama/Qwen/Moonshot/GLM/SiliconFlow/Volcengine）、单任务模型覆盖（`task.create.model` / `sbot run --model`，precedence：任务 > worker 角色 > default）、重试 + 抖动、fallback 链、每 Provider 并发与熔断、Mock 契约测试、能力目录、模型网关测试与配置文档。
 - 工具：fs/shell/http、MCP（stdio/HTTP-SSE）、DOCX/XLSX/PPTX/PDF、日历/定时器、Git、浏览器 CDP、剪贴板、截图、PTY；补偿元数据/回执。
 - 引擎：Run 循环、任务时间/Token/成本/工具调用预算、审批生命周期、策略优先级/L0–L4/R0–R3、能力令牌、收据/撤销、Router Eval + 线程直通、注意力预算/DND/摘要、Watchdog。
@@ -41,7 +42,7 @@
 - M1-H12 真实 e5/Qwen 权重、ANN 与黄金集；当前为离线 hash 回退 + 暴力余弦。
 - M1-K8 单控制端强制、K3 Named Tunnel 自动安装/轮换、K6 stop-all。
 - M1-L 桌面驾驶舱（GPUI/NSH）与 M1-P 共享 UI 覆盖；M1 桌面目前由浏览器控制台承担（ADR-0002）。
-- M1-M2/M3 OpenTelemetry Span 与运行轨迹“为什么”；M1-N 安装包/签名/备份；M1-O 混沌、性能与发布门禁。
+- M1-M2/M3 OpenTelemetry Span 与运行轨迹“为什么”；M1-N1 打包安装器/签名实跑；M1-O 混沌、性能与发布门禁。
 
 **验证基线（本轮结束）**
 
@@ -108,7 +109,7 @@ S0 决策冻结
 ### 2.1 M0-A 工程基座
 
 - [ ] **M0-A1 建立 Cargo workspace**：按 [架构 13](../tech/ARCHITECTURE.md#13-工程结构) 创建 `crates/sbot-domain|engine|store|model|tools|channels|policy|memory|protocol|client|daemon|server|relay|watchdog`、`apps/desktop|mobile|cli`、`packages/ui-tokens|ui-core|ui-kit`、`migrations/{sqlite,postgres}`、`xtask`。
-- [ ] **M0-A2 配置质量门禁**：`cargo fmt`、`clippy -D warnings`、`cargo nextest`、`cargo deny`、`cargo audit`、秘密扫描；生产路径禁止 `unwrap()/expect()`。
+- [ ] **M0-A2 配置质量门禁**：`cargo fmt`、`clippy -D warnings`、`cargo nextest`、`cargo deny`、`cargo audit`、秘密扫描；生产路径禁止 `unwrap()/expect()`。已落地：fmt/clippy/test CI、`deny.toml` + cargo-deny、cargo-audit、gitleaks、Web `node --test`；待补：nextest 与生产路径 unwrap 扫描。
 - [x] **M0-A3 建立 CI 矩阵**：macOS / Linux / Windows 构建与测试；Rust 缓存与 `sccache`；产物归档；PR 必过检查。
 - [ ] **M0-A4 统一错误与追踪**：`thiserror`（库）+ `anyhow`（二进制边界）；稳定错误码段（400xx–500xx）；`tracing` 结构化日志字段 `workspace_id/task_id/run_id/trace_id`。
 - [x] **M0-A5 落地协议骨架**：`sbot-protocol` 定义 JSON-RPC 2.0 请求/响应/错误、方法常量、事件信封 `v/id/seq/ts/kind`、版本协商。
@@ -349,7 +350,7 @@ S0 决策冻结
 ### 3.14 M1-N 打包、安装与运维
 
 - [ ] **M1-N1 单机安装包**：Desktop + Core + `sbotd` + SQLite + `cloudflared`；安装/卸载/升级；数据目录规范。
-- [ ] **M1-N2 系统服务**：launchd / systemd / Windows Service；Core 与 cloudflared 开机自启；关窗不停机；崩溃自动拉起。
+- [x] **M1-N2 系统服务**：launchd / systemd / Windows Service；Core 与 cloudflared 开机自启；关窗不停机；崩溃自动拉起。实现：`packaging/install.sh` 渲染 systemd user unit / launchd plist，`sbotd` 与 `cloudflared-sbot` 服务模板（Restart/KeepAlive/失败动作），Windows 服务脚本、logrotate 配置与安装/卸载文档。
 - [ ] **M1-N3 签名与公证**：macOS 签名/公证、Windows 签名；首次启动安全提示；自动更新留 M2。
 - [ ] **M1-N4 备份与迁移**：数据库备份/恢复；版本化迁移；升级失败回滚；导出/导入工作区。
 - [ ] **M1-N5 首次配置验收**：含信道与模型 ≤10 分钟；错误提示可操作；离线/无域名/无 Key 场景有降级路径。

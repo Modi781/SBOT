@@ -6,14 +6,18 @@
   <string>dev.sbot.sbotd</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/usr/local/bin/sbotd</string>
+    <string>@@SBOTD_BIN@@</string>
+    <string>--config</string>
+    <string>@@CONFIG_FILE@@</string>
     <string>--data-dir</string>
-    <string>~/.sbot</string>
+    <string>@@DATA_DIR@@</string>
     <string>--workspace-root</string>
-    <string>~/sbot-workspace</string>
+    <string>@@WORKSPACE_ROOT@@</string>
     <string>--bind</string>
-    <string>127.0.0.1:8787</string>
+    <string>@@BIND@@</string>
   </array>
+  <key>WorkingDirectory</key>
+  <string>@@WORKSPACE_ROOT@@</string>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
@@ -21,12 +25,14 @@
     <key>SuccessfulExit</key>
     <false/>
   </dict>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
   <key>ProcessType</key>
   <string>Interactive</string>
   <key>StandardOutPath</key>
-  <string>~/.sbot/logs/sbotd.out.log</string>
+  <string>@@DATA_DIR@@/logs/sbotd.out.log</string>
   <key>StandardErrorPath</key>
-  <string>~/.sbot/logs/sbotd.err.log</string>
+  <string>@@DATA_DIR@@/logs/sbotd.err.log</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>RUST_LOG</key>

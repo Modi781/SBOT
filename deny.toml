@@ -1,0 +1,54 @@
+# cargo-deny policy for SBOT.
+#
+# This targets the cargo-deny version used by
+# EmbarkStudios/cargo-deny-action@v2 (0.22.x), which removed some legacy keys:
+#   * Vulnerability advisories are denied by default; the old
+#     `vulnerability = "deny"` key is no longer accepted.
+#   * Licenses are denied unless allowed or clarified, including unlicensed
+#     crates; the old `licenses.unlicensed = "deny"` key is no longer accepted.
+#   * `unmaintained` selects all|workspace|transitive|none; there is no `warn`
+#     level. `workspace` fails only for direct-dependency advisories, matching
+#     the intent of warning on unmaintained code pulled in by SBOT itself.
+#
+# Legacy policy from M0-A2 (kept here for auditability, not valid upstream):
+#   [advisories] vulnerability = "deny"
+#   [advisories] unmaintained = "warn"
+#   [licenses] unlicensed = "deny"
+
+[advisories]
+yanked = "deny"
+unmaintained = "workspace"
+ignore = []
+
+[licenses]
+# Deny unlicensed/unknown licenses by default; allow only permissive licenses.
+unused-allowed-license = "warn"
+confidence-threshold = 0.9
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "MPL-2.0",
+    "CDLA-Permissive-2.0",
+    "OpenSSL",
+    "0BSD",
+    "BSL-1.0",
+    "Unlicense",
+    "CC0-1.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

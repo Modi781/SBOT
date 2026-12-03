@@ -1,0 +1,21 @@
+# SBOT log rotation for file-based logs (launchd or manual runs).
+#
+# Template: replace @@DATA_DIR@@, @@USER@@ and @@GROUP@@, then install as
+# /etc/logrotate.d/sbotd with mode 0644. systemd/journald users do not need
+# this file; configure retention in journald.conf instead (see packaging/README.md).
+#
+# copytruncate is used so sbotd/cloudflared do not need a reopen signal.
+@@DATA_DIR@@/logs/sbotd.out.log
+@@DATA_DIR@@/logs/sbotd.err.log
+@@DATA_DIR@@/logs/cloudflared.out.log
+@@DATA_DIR@@/logs/cloudflared.err.log {
+    daily
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    create 0640 @@USER@@ @@GROUP@@
+    su @@USER@@ @@GROUP@@
+}
