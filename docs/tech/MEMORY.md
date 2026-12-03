@@ -509,6 +509,15 @@ CREATE INDEX idx_mem_vec ON memories USING hnsw (embedding vector_cosine_ops);
 - **冲突**：新事实与旧事实矛盾时，旧条目 `superseded`，新条目按信任级别决定 active 或 candidate；核心记忆冲突必须用户确认。
 - **时效**：`valid_from/valid_to` 支持“当时成立、后来变化”的事实；召回默认只取 `valid_to IS NULL` 或覆盖当前时间。
 
+#### 6.3.1 冲突检测与取代（M1-H3）
+
+- **范围**：同一 `workspace_id`、`scope_type + scope_id`、`kind` 下的 `candidate/active` 记忆互相比较；`superseded/archived/deleted` 不参与。
+- **评分**：`conflict_score(a_title, a_content, b_title, b_content) -> f32`。标题或内容规范化（小写、空白折叠）后相等直接得 `1.0`；否则取标题+内容的 lowercase 字母数字 token（去英文停用词）Jaccard 相似度。`>= 0.5` 视为显著冲突。
+- **何时取代**：只在用户显式确认的 `review_candidate(approve)` / `promote_to_core` 中触发；原始抽取与 `remember` 不自动取代。
+- **保护**：冲突方为 `tier = core` 或 `pinned = 1` 时不取代，旧记忆保持 `active`，新记忆照常激活；`PromotionOutcome.unresolved` 返回冲突列表，`requires_user_decision = true` 提示 UI 让用户处理。
+- **取代写入**：旧行 `state = superseded`、`superseded_by = new_id`、`valid_to = 取代时间`、`updated_at = 取代时间`；`valid_from` 在创建时写入，旧数据在首次取代时回填为 `created_at`。同时追加 `memory_versions` 快照并发出 `memory_updated` 事件。
+- **召回与删除**：被取代行的正文、FTS 行与向量保留用于审计，但所有召回/搜索只取 `state = active`；硬删除仍会删除 FTS 与向量。删除取代目标不会清空旧行 `superseded_by` 引用，保留取代链。
+
 ### 6.4 核心记忆晋升
 
 | 触发 | 处理 |
