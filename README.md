@@ -220,6 +220,7 @@ cargo fmt --all -- --check
 | OpenAI Chat / OpenAI Responses / Anthropic / Gemini native / Mock | ✅ |
 | fs/shell/http、DOCX/XLSX/PPTX/PDF、日历/定时器、Git、浏览器 CDP、剪贴板/截图、PTY | ✅（shell 已接 Linux Landlock/macOS Seatbelt） |
 | 策略 deny>ask>allow、L0–L4、R3 二次确认、能力令牌、`cred://` 凭据代理 | ✅ |
+| 成员角色与审批委托（delegation_id、过期/撤销校验） | ✅ |
 | Trigger→Eval→Task→Run→Tool→Report、并发、暂停/停止、重试/导出、Router 模型筛选/线程直通 | ✅ |
 | 任务时间/Token/成本/工具调用预算与超限请示 | ✅ |
 | 审批、回执/撤销、注意力预算/DND/摘要、每日简报 | ✅ |
@@ -228,7 +229,7 @@ cargo fmt --all -- --check
 | 上下文包 v0：文件/文件夹/URL 注入、来源引用与失效降级 | ✅ |
 | MCP 客户端：stdio/HTTP-SSE、握手、列工具、schema/风险映射 | ✅ |
 | 飞书长连接 + Webhook、通用 HMAC Webhook、IMAP 轮询、SMTP 发送 | ✅ |
-| 浏览器控制台（收件箱/任务/审批/回执/记忆/设备/设置） | ✅ |
+| 浏览器控制台（收件箱/任务/审批/回执/记忆/设备/设置/上下文包/诊断） | ✅ |
 | 配对、本地/远程认证、WebSocket 同步、Quick/Named Tunnel | ✅ |
 | Watchdog 无进展/循环检测与分级干预 | ✅ |
 | Prometheus `/metrics`、脱敏诊断包导出 | ✅ |
@@ -239,7 +240,8 @@ cargo fmt --all -- --check
 向量默认使用确定性离线 hash（非 e5/Qwen 语义权重），ANN/真实模型下载待接入；shell 在 Linux
 使用 Landlock（文件系统 + ABI>=4 的 TCP 限制）、macOS 使用 Seatbelt，Windows 暂无可用的
 OS 沙箱（明确报告 unsupported），域名级网络白名单不可表达；PTY 仅支持 Unix 一次性执行
-（无交互 ConPTY）；HTTP 私有地址防护只覆盖 IP 字面量与 localhost 名称；Named Tunnel 需要
+（无交互 ConPTY）；桌面营业舱仍由浏览器控制台承担（GPUI/NSH 壳与原生移动端在 M2）；HTTP
+私有地址防护只覆盖 IP 字面量与 localhost 名称；Named Tunnel 需要
 预先配置 cloudflared 与域名，Quick Tunnel 仅演示；mock Provider 不调用真实模型。桌面
 GPUI/NSH、原生移动端、E2EE 与云端常驻在 M2。安全与范围决策见 [`docs/adr/`](docs/adr/)。
 
