@@ -322,10 +322,14 @@ fn env_candidate_files() -> Vec<PathBuf> {
         if !path.as_os_str().is_empty() {
             files.push(path);
         }
-    } else if let Some(directory) = std::env::var_os("SBOT_DATA_DIR") {
+    }
+    if let Some(directory) = std::env::var_os("SBOT_DATA_DIR") {
         let directory = PathBuf::from(directory);
         if !directory.as_os_str().is_empty() {
-            files.push(directory.join("credentials.toml"));
+            let path = directory.join("credentials.toml");
+            if !files.contains(&path) {
+                files.push(path);
+            }
         }
     }
     if let Some(home) = std::env::var_os("HOME") {
