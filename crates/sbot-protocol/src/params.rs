@@ -1,0 +1,497 @@
+//! Typed request/response payloads for the M1 method surface.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use sbot_domain::{
+    Approval, ApprovalDecision, Artifact, AutonomyLevel, EventEnvelope, Notification, Receipt,
+    RiskLevel, Run, Task, TaskState, WorkspaceId,
+};
+
+fn default_limit() -> usize {
+    100
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WorkspaceListParams {}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceListResult {
+    pub workspaces: Vec<sbot_domain::Workspace>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskCreateParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    pub title: String,
+    pub input: String,
+    #[serde(default)]
+    pub device: Option<String>,
+    #[serde(default)]
+    pub autonomy: Option<AutonomyLevel>,
+    #[serde(default)]
+    pub risk_ceiling: Option<RiskLevel>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskCreateResult {
+    pub task: Task,
+    pub run: Run,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskSendParams {
+    pub task_id: sbot_domain::TaskId,
+    pub message: String,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskIdParams {
+    pub task_id: sbot_domain::TaskId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskListParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    #[serde(default)]
+    pub state: Option<TaskState>,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskListResult {
+    pub tasks: Vec<Task>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskGetResult {
+    pub task: Task,
+    pub runs: Vec<Run>,
+    pub artifacts: Vec<Artifact>,
+    pub approvals: Vec<Approval>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<Receipt>,
+    pub events: Vec<EventEnvelope>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalListParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    #[serde(default)]
+    pub state: Option<sbot_domain::ApprovalState>,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalListResult {
+    pub approvals: Vec<Approval>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalRespondParams {
+    pub approval_id: sbot_domain::ApprovalId,
+    pub decision: ApprovalDecision,
+    #[serde(default)]
+    pub decided_by: Option<String>,
+    #[serde(default)]
+    pub second_code: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalRespondResult {
+    pub approval: Approval,
+    pub task: Task,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalBatchRespondParams {
+    pub approvals: Vec<ApprovalRespondParams>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalBatchRespondResult {
+    pub results: Vec<ApprovalRespondResult>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReceiptGetParams {
+    pub task_id: sbot_domain::TaskId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReceiptGetResult {
+    pub receipt: Option<Receipt>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReceiptUndoParams {
+    pub task_id: sbot_domain::TaskId,
+    #[serde(default)]
+    pub action_index: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReceiptUndoResult {
+    pub receipt: Receipt,
+    pub undone: usize,
+    pub failures: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationListParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    #[serde(default)]
+    pub include_dismissed: bool,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationListResult {
+    pub notifications: Vec<Notification>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationAckParams {
+    pub notification_id: sbot_domain::NotificationId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationSnoozeParams {
+    pub notification_id: sbot_domain::NotificationId,
+    pub until: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InboxSummaryParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InboxGroup {
+    pub category: sbot_domain::NotificationCategory,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InboxSummaryResult {
+    pub groups: Vec<InboxGroup>,
+    pub interruptions_today: usize,
+    pub interruption_budget: usize,
+    pub do_not_disturb: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BriefParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BriefResult {
+    pub generated_at: DateTime<Utc>,
+    pub completed: usize,
+    pub pending_decisions: usize,
+    pub anomalies: usize,
+    pub cost_micros: u64,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DeviceListParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceListResult {
+    pub devices: Vec<sbot_domain::Device>,
+    #[serde(default)]
+    pub paired_clients: Vec<PairedClient>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairedClient {
+    pub sid: String,
+    pub name: String,
+    pub platform: String,
+    pub created_at: DateTime<Utc>,
+    pub last_seen_at: Option<DateTime<Utc>>,
+    pub revoked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceRevokeParams {
+    pub device_id: sbot_domain::DeviceId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct MemoryListParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    #[serde(default)]
+    pub state: Option<sbot_domain::MemoryState>,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryListResult {
+    pub memories: Vec<sbot_domain::Memory>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemorySearchParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    pub query: String,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemorySearchResult {
+    pub memories: Vec<sbot_domain::Memory>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryCreateParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    pub title: String,
+    pub content: String,
+    #[serde(default)]
+    pub tier: Option<sbot_domain::MemoryTier>,
+    #[serde(default)]
+    pub kind: Option<sbot_domain::MemoryKind>,
+    #[serde(default)]
+    pub scope: Option<sbot_domain::MemoryScope>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub source_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryCreateResult {
+    pub memory: sbot_domain::Memory,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryUpdateParams {
+    pub memory_id: sbot_domain::MemoryId,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub state: Option<sbot_domain::MemoryState>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
+    #[serde(default)]
+    pub confidence: Option<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryUpdateResult {
+    pub memory: sbot_domain::Memory,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryDeleteParams {
+    pub memory_id: sbot_domain::MemoryId,
+    #[serde(default)]
+    pub hard: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryDeleteResult {
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PolicyGetParams {}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PolicyGetResult {
+    pub version: u64,
+    pub policy: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CostSummaryParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CostSummaryResult {
+    pub total_micros: u64,
+    pub tasks: usize,
+    pub by_tool: Vec<CostBucket>,
+    pub by_model: Vec<CostBucket>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CostBucket {
+    pub name: String,
+    pub micros: u64,
+    pub calls: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SettingsGetParams {}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettingsGetResult {
+    pub settings: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettingsUpdateParams {
+    pub settings: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncSinceParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    pub last_seq: u64,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncSinceResult {
+    pub events: Vec<EventEnvelope>,
+    pub latest_seq: u64,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SyncStatusResult {
+    pub latest_seq: u64,
+    pub event_count: u64,
+    pub workspace_id: Option<WorkspaceId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PairingCreateParams {
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub connection_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairingCreateResult {
+    pub sid: String,
+    pub code: String,
+    pub endpoint: String,
+    pub protocol_version: u32,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairingClaimParams {
+    pub sid: String,
+    pub code: String,
+    #[serde(default)]
+    pub device_name: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairingClaimResult {
+    pub token: String,
+    pub workspace_id: WorkspaceId,
+    pub expires_at: DateTime<Utc>,
+    pub capabilities: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairingStatusParams {
+    pub sid: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairingStatusResult {
+    pub sid: String,
+    pub claimed: bool,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairingRevokeParams {
+    pub sid: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchdogStatusResult {
+    pub running: bool,
+    pub last_tick_at: Option<DateTime<Utc>>,
+    pub alerts: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerHealthResult {
+    pub ok: bool,
+    pub version: String,
+    pub protocol_version: u32,
+    pub uptime_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerInfoResult {
+    pub version: String,
+    pub protocol_version: u32,
+    pub workspace_id: Option<WorkspaceId>,
+    pub model: Option<String>,
+    pub tls: bool,
+    pub tunnel: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_create_params_parse_documented_example() {
+        let raw = r#"{
+            "workspace_id": "ws_01J8Z9V6R6A0M2N4P6Q8S0T2V0",
+            "title": "Research competitors",
+            "input": "focus on remote control",
+            "device": "auto",
+            "autonomy": "L2",
+            "idempotency_key": "01J8Z9V6R6A0M2N4P6Q8S0T2V1"
+        }"#;
+        let params: TaskCreateParams = serde_json::from_str(raw).unwrap();
+        assert_eq!(params.autonomy, Some(AutonomyLevel::L2));
+    }
+
+    #[test]
+    fn sync_result_round_trips() {
+        let result = SyncSinceResult {
+            events: Vec::new(),
+            latest_seq: 42,
+            has_more: false,
+        };
+        let encoded = serde_json::to_string(&result).unwrap();
+        let decoded: SyncSinceResult = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.latest_seq, 42);
+    }
+}

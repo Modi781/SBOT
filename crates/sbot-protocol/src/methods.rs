@@ -1,0 +1,89 @@
+//! JSON-RPC method names and server push method mapping.
+
+pub const WORKSPACE_LIST: &str = "workspace.list";
+pub const WORKSPACE_GET: &str = "workspace.get";
+
+pub const TASK_CREATE: &str = "task.create";
+pub const TASK_SEND: &str = "task.send";
+pub const TASK_STOP: &str = "task.stop";
+pub const TASK_PAUSE: &str = "task.pause";
+pub const TASK_RESUME: &str = "task.resume";
+pub const TASK_LIST: &str = "task.list";
+pub const TASK_GET: &str = "task.get";
+
+pub const APPROVAL_LIST: &str = "approval.list";
+pub const APPROVAL_RESPOND: &str = "approval.respond";
+pub const APPROVAL_BATCH_RESPOND: &str = "approval.batch_respond";
+
+pub const RECEIPT_GET: &str = "receipt.get";
+pub const RECEIPT_UNDO: &str = "receipt.undo";
+
+pub const NOTIFICATION_LIST: &str = "notification.list";
+pub const NOTIFICATION_ACK: &str = "notification.ack";
+pub const NOTIFICATION_SNOOZE: &str = "notification.snooze";
+pub const INBOX_SUMMARY: &str = "inbox.summary";
+pub const BRIEF_GET: &str = "brief.get";
+
+pub const DEVICE_LIST: &str = "device.list";
+pub const DEVICE_REVOKE: &str = "device.revoke";
+
+pub const MEMORY_LIST: &str = "memory.list";
+pub const MEMORY_SEARCH: &str = "memory.search";
+pub const MEMORY_UPDATE: &str = "memory.update";
+pub const MEMORY_DELETE: &str = "memory.delete";
+pub const MEMORY_CREATE: &str = "memory.create";
+
+pub const POLICY_GET: &str = "policy.get";
+pub const COST_SUMMARY: &str = "cost.summary";
+pub const SETTINGS_GET: &str = "settings.get";
+pub const SETTINGS_UPDATE: &str = "settings.update";
+
+pub const SYNC_SUBSCRIBE: &str = "sync.subscribe";
+pub const SYNC_SINCE: &str = "sync.since";
+pub const SYNC_STATUS: &str = "sync.status";
+
+pub const PAIRING_CREATE: &str = "pairing.create";
+pub const PAIRING_CLAIM: &str = "pairing.claim";
+pub const PAIRING_STATUS: &str = "pairing.status";
+pub const PAIRING_REVOKE: &str = "pairing.revoke";
+
+pub const WATCHDOG_STATUS: &str = "watchdog.status";
+pub const SERVER_HEALTH: &str = "server.health";
+pub const SERVER_INFO: &str = "server.info";
+
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const EVENT_PUSH: &str = "event";
+pub const HEARTBEAT: &str = "heartbeat";
+
+/// Map an event kind to the documented push method.
+pub fn push_method(kind: sbot_domain::EventKind) -> &'static str {
+    use sbot_domain::EventKind::*;
+    match kind {
+        TaskCreated | TaskStateChanged | TaskReported => "task.updated",
+        RunStarted | RunStateChanged | RunDelta => "run.delta",
+        ToolCallStarted | ToolCallFinished => "run.tool_call",
+        ApprovalRequested => "approval.requested",
+        ApprovalDecided => "approval.decided",
+        ArtifactCreated => "artifact.created",
+        ReceiptCreated | ReceiptUpdated => "receipt.updated",
+        NotificationCreated | NotificationUpdated => "notification.updated",
+        WatchdogAlert => "watchdog.alert",
+        _ => EVENT_PUSH,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sbot_domain::EventKind;
+
+    #[test]
+    fn push_methods_match_documented_names() {
+        assert_eq!(
+            push_method(EventKind::ApprovalRequested),
+            "approval.requested"
+        );
+        assert_eq!(push_method(EventKind::TaskStateChanged), "task.updated");
+        assert_eq!(push_method(EventKind::WorkspaceCreated), EVENT_PUSH);
+    }
+}
