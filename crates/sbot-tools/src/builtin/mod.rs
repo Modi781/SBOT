@@ -7,6 +7,7 @@ mod documents;
 mod fs;
 mod git;
 mod http;
+mod pty;
 mod shell;
 mod timer;
 
@@ -38,6 +39,7 @@ pub use documents::{
 pub use fs::{FsListTool, FsReadTool, FsRestoreTool, FsWriteTool};
 pub use git::{GitAddTool, GitCommitTool, GitDiffTool, GitLogTool, GitShowTool, GitStatusTool};
 pub use http::HttpRequestTool;
+pub use pty::PtyExecTool;
 pub use shell::{ShellExecTool, classify_shell_command};
 pub use timer::{
     MAX_TIMERS, TIMER_FILE, Timer, TimerCancelTool, TimerCreateTool, TimerListTool, TimerStore,

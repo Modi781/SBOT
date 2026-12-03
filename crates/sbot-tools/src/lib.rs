@@ -31,10 +31,10 @@ pub use builtin::{
     FsListTool, FsReadTool, FsRestoreTool, FsWriteTool, GitAddTool, GitCommitTool, GitDiffTool,
     GitLogTool, GitShowTool, GitStatusTool, HttpRequestTool, MAX_CLIPBOARD_BYTES,
     MAX_SCREENSHOT_BYTES, MAX_TIMERS, PdfReadTool, PdfWriteTool, PptxReadTool, PptxWriteTool,
-    RESTORE_TOOL, ScreenshotBackend, ScreenshotCaptureTool, ShellExecTool, TIMER_FILE, Timer,
-    TimerCancelTool, TimerCreateTool, TimerListTool, TimerStore, XlsxReadTool, XlsxWriteTool,
-    classify_shell_command, due_calendar_reminders, due_timers, mark_fired, parse_ics,
-    read_calendar_file, upcoming_events,
+    PtyExecTool, RESTORE_TOOL, ScreenshotBackend, ScreenshotCaptureTool, ShellExecTool, TIMER_FILE,
+    Timer, TimerCancelTool, TimerCreateTool, TimerListTool, TimerStore, XlsxReadTool,
+    XlsxWriteTool, classify_shell_command, due_calendar_reminders, due_timers, mark_fired,
+    parse_ics, read_calendar_file, upcoming_events,
 };
 pub use context::{DEFAULT_TOOL_TIMEOUT, ToolContext, ToolContextBuilder};
 pub use error::ToolError;
