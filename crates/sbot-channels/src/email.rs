@@ -4,10 +4,15 @@
 //! configuration is read from `SBOT_SMTP_*` environment variables or built
 //! explicitly. Passwords are redacted from `Debug` output.
 //!
+//! Messages are built by the pure [`EmailAdapter::build_message`] method, which
+//! adds `In-Reply-To` and `References` headers from `OutboundMessage.metadata`
+//! after rejecting CR/LF header injection. [`EmailAdapter::build_reply`] drafts
+//! a threaded reply to a [`SourceEvent`] and [`EmailAdapter::render_draft`]
+//! renders an [`EmailDraft`] without contacting SMTP, so drafts can be stored
+//! and approved before sending.
+//!
 //! Inbound email is normalized from a simple JSON webhook fixture via
-//! [`parse_email_event`]. IMAP IDLE/polling is deliberately deferred: this
-//! adapter does not fetch mailboxes, and reads must be performed by the
-//! daemon's future IMAP source before calling the parser.
+//! [`parse_email_event`]. IMAP polling lives in [`crate::imap`].
 
 use std::env;
 use std::fmt;
@@ -16,9 +21,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use lettre::message::Mailbox;
+use lettre::message::header::{InReplyTo, References};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{Message, SmtpTransport, Transport};
 use sbot_domain::{Attachment, ChannelKind};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::types::{
@@ -32,6 +39,9 @@ pub const ENV_SMTP_PASSWORD: &str = "SBOT_SMTP_PASSWORD";
 pub const ENV_SMTP_FROM: &str = "SBOT_SMTP_FROM";
 pub const DEFAULT_SMTP_PORT: u16 = 587;
 pub const DEFAULT_SMTP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum accepted length of one email header value, in bytes (RFC 5322 line
+/// limit minus a little room for the field name).
+pub const MAX_HEADER_VALUE_LEN: usize = 998;
 
 /// SMTP egress settings.
 #[derive(Clone)]
@@ -116,6 +126,134 @@ fn required_env(name: &str) -> Result<String, ChannelError> {
     Ok(value)
 }
 
+/// Reject empty, oversized or control-character-bearing header values.
+///
+/// This is the guard against header injection: a value containing CR, LF or
+/// any other control character never reaches `lettre`.
+fn validate_header_value(name: &str, value: &str) -> Result<(), ChannelError> {
+    if value.trim().is_empty() {
+        return Err(ChannelError::Validation(format!(
+            "{name} must not be empty"
+        )));
+    }
+    if value.len() > MAX_HEADER_VALUE_LEN {
+        return Err(ChannelError::Validation(format!(
+            "{name} exceeds {MAX_HEADER_VALUE_LEN} bytes"
+        )));
+    }
+    if let Some(control) = value.chars().find(|ch| ch.is_control()) {
+        return Err(ChannelError::Validation(format!(
+            "{name} contains a forbidden control character (U+{:04X})",
+            u32::from(control)
+        )));
+    }
+    Ok(())
+}
+
+fn parse_mailbox(field: &str, raw: &str) -> Result<Mailbox, ChannelError> {
+    validate_header_value(field, raw)?;
+    raw.parse::<Mailbox>().map_err(|error| {
+        ChannelError::Validation(format!("invalid email {field} '{}': {error}", raw.trim()))
+    })
+}
+
+/// Read an optional string from adapter metadata, rejecting other JSON types.
+fn metadata_string<'a>(metadata: &'a Value, key: &str) -> Result<Option<&'a str>, ChannelError> {
+    match metadata.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => Ok(Some(raw.trim())),
+        Some(_) => Err(ChannelError::Validation(format!(
+            "email metadata.{key} must be a string"
+        ))),
+    }
+}
+
+/// Parse `metadata.references` as a string or an array of strings.
+///
+/// The returned values are trimmed, validated and keep their chain order.
+fn references_from_metadata(metadata: &Value) -> Result<Vec<String>, ChannelError> {
+    let Some(value) = metadata.get("references") else {
+        return Ok(Vec::new());
+    };
+    match value {
+        Value::Null => Ok(Vec::new()),
+        Value::String(raw) => {
+            let raw = raw.trim();
+            validate_header_value("email metadata.references", raw)?;
+            Ok(vec![raw.to_owned()])
+        }
+        Value::Array(items) => {
+            let mut references = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                let Some(raw) = item.as_str() else {
+                    return Err(ChannelError::Validation(format!(
+                        "email metadata.references[{index}] must be a string"
+                    )));
+                };
+                let raw = raw.trim();
+                validate_header_value(&format!("email metadata.references[{index}]"), raw)?;
+                references.push(raw.to_owned());
+            }
+            Ok(references)
+        }
+        Value::Object(_) | Value::Bool(_) | Value::Number(_) => Err(ChannelError::Validation(
+            "email metadata.references must be a string or an array of strings".to_owned(),
+        )),
+    }
+}
+
+fn add_reply_prefix(subject: &str) -> String {
+    if subject.trim().to_ascii_lowercase().starts_with("re:") {
+        subject.trim().to_owned()
+    } else {
+        format!("Re: {}", subject.trim())
+    }
+}
+
+/// A reply that has been drafted but not sent.
+///
+/// Drafts are plain data so they can be persisted, shown for approval and
+/// rendered later with [`EmailAdapter::render_draft`] without touching SMTP.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmailDraft {
+    pub to: String,
+    pub subject: String,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<String>,
+}
+
+impl EmailDraft {
+    pub fn new(to: impl Into<String>, subject: impl Into<String>, body: impl Into<String>) -> Self {
+        Self {
+            to: to.into(),
+            subject: subject.into(),
+            body: body.into(),
+            in_reply_to: None,
+            references: Vec::new(),
+        }
+    }
+
+    /// Validate everything that will become a header or the body.
+    pub fn validate(&self) -> Result<(), ChannelError> {
+        parse_mailbox("draft recipient", &self.to)?;
+        validate_header_value("draft subject", &self.subject)?;
+        crate::helpers::validate_text("draft body", &self.body)?;
+        if let Some(in_reply_to) = &self.in_reply_to {
+            validate_header_value("draft in_reply_to", in_reply_to)?;
+        }
+        for (index, reference) in self.references.iter().enumerate() {
+            validate_header_value(&format!("draft references[{index}]"), reference)?;
+        }
+        if !self.references.is_empty() {
+            validate_header_value("draft references", &self.references.join(" "))?;
+        }
+        Ok(())
+    }
+}
+
 /// SMTP adapter with plain-text email delivery.
 pub struct EmailAdapter {
     config: EmailConfig,
@@ -188,6 +326,158 @@ impl EmailAdapter {
             .map(str::to_owned)
             .unwrap_or_else(|| format!("SBOT thread {}", message.thread_external_id))
     }
+
+    /// `metadata.in_reply_to`, when present and valid.
+    fn in_reply_to(&self, message: &OutboundMessage) -> Result<Option<String>, ChannelError> {
+        match metadata_string(&message.metadata, "in_reply_to")? {
+            Some(value) => {
+                validate_header_value("email metadata.in_reply_to", value)?;
+                Ok(Some(value.to_owned()))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// `metadata.references`, accepting one string or an array of strings.
+    fn references(&self, message: &OutboundMessage) -> Result<Vec<String>, ChannelError> {
+        references_from_metadata(&message.metadata)
+    }
+
+    /// Build the `lettre` message without any network access.
+    ///
+    /// Reply threading is driven by `metadata.in_reply_to` and
+    /// `metadata.references`; both are validated against header injection.
+    pub fn build_message(&self, message: &OutboundMessage) -> Result<Message, ChannelError> {
+        message.validate()?;
+        let recipient = self.recipient(message).to_owned();
+        let subject = self.subject(message);
+        let in_reply_to = self.in_reply_to(message)?;
+        let references = self.references(message)?;
+        self.assemble_message(
+            &recipient,
+            &subject,
+            &message.text,
+            in_reply_to.as_deref(),
+            &references,
+        )
+    }
+
+    /// Render a stored draft into a `lettre` message without sending it.
+    pub fn render_draft(&self, draft: &EmailDraft) -> Result<Message, ChannelError> {
+        draft.validate()?;
+        self.assemble_message(
+            &draft.to,
+            &draft.subject,
+            &draft.body,
+            draft.in_reply_to.as_deref(),
+            &draft.references,
+        )
+    }
+
+    /// Draft a threaded reply to an inbound email event.
+    ///
+    /// The recipient comes from `metadata.from` (falling back to
+    /// [`SourceEvent::actor`]), the subject gets a `Re:` prefix when missing,
+    /// `in_reply_to` is the original message id and `references` extends the
+    /// original chain with that id. Malformed or missing metadata returns a
+    /// [`ChannelError::Validation`] instead of panicking.
+    pub fn build_reply(
+        &self,
+        original: &SourceEvent,
+        body: &str,
+    ) -> Result<EmailDraft, ChannelError> {
+        crate::helpers::validate_text("reply body", body)?;
+
+        let to = metadata_string(&original.metadata, "from")?
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                original
+                    .actor
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|actor| !actor.is_empty())
+                    .map(str::to_owned)
+            })
+            .ok_or_else(|| {
+                ChannelError::Validation(
+                    "cannot build reply: original event has no email sender".to_owned(),
+                )
+            })?;
+        parse_mailbox("reply recipient", &to)?;
+
+        let message_id = metadata_string(&original.metadata, "message_id")?
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                let external_id = original.external_id.trim();
+                (!external_id.is_empty()).then(|| external_id.to_owned())
+            })
+            .ok_or_else(|| {
+                ChannelError::Validation(
+                    "cannot build reply: original event has no message id".to_owned(),
+                )
+            })?;
+        validate_header_value("reply in_reply_to", &message_id)?;
+
+        let subject = metadata_string(&original.metadata, "subject")?
+            .filter(|value| !value.is_empty())
+            .map(add_reply_prefix)
+            .or_else(|| {
+                let thread = original.thread_external_id.trim();
+                (!thread.is_empty()).then(|| add_reply_prefix(&format!("SBOT thread {thread}")))
+            })
+            .ok_or_else(|| {
+                ChannelError::Validation(
+                    "cannot build reply: original event has no subject or thread id".to_owned(),
+                )
+            })?;
+        validate_header_value("reply subject", &subject)?;
+
+        let mut references = references_from_metadata(&original.metadata)?;
+        if references.last().map(String::as_str) != Some(message_id.as_str()) {
+            references.push(message_id.clone());
+        }
+        validate_header_value("reply references", &references.join(" "))?;
+
+        Ok(EmailDraft {
+            to,
+            subject,
+            body: body.to_owned(),
+            in_reply_to: Some(message_id),
+            references,
+        })
+    }
+
+    fn assemble_message(
+        &self,
+        to: &str,
+        subject: &str,
+        body: &str,
+        in_reply_to: Option<&str>,
+        references: &[String],
+    ) -> Result<Message, ChannelError> {
+        let recipient = parse_mailbox("recipient", to)?;
+        validate_header_value("subject", subject)?;
+        crate::helpers::validate_text("email body", body)?;
+
+        let mut builder = Message::builder()
+            .from(self.from.clone())
+            .to(recipient)
+            .subject(subject.to_owned());
+        if let Some(in_reply_to) = in_reply_to {
+            validate_header_value("In-Reply-To", in_reply_to)?;
+            builder = builder.header(InReplyTo::from(in_reply_to.to_owned()));
+        }
+        if !references.is_empty() {
+            let joined = references.join(" ");
+            validate_header_value("References", &joined)?;
+            builder = builder.header(References::from(joined));
+        }
+        builder
+            .body(body.to_owned())
+            .map_err(|error| ChannelError::Validation(format!("failed to build email: {error}")))
+    }
 }
 
 #[async_trait]
@@ -201,22 +491,7 @@ impl ChannelAdapter for EmailAdapter {
     }
 
     async fn send(&self, message: OutboundMessage) -> Result<SendReceipt, ChannelError> {
-        message.validate()?;
-        let recipient = self
-            .recipient(&message)
-            .parse::<Mailbox>()
-            .map_err(|error| {
-                ChannelError::Validation(format!(
-                    "invalid email recipient '{}': {error}",
-                    self.recipient(&message)
-                ))
-            })?;
-        let email = Message::builder()
-            .from(self.from.clone())
-            .to(recipient)
-            .subject(self.subject(&message))
-            .body(message.text.clone())
-            .map_err(|error| ChannelError::Validation(format!("failed to build email: {error}")))?;
+        let email = self.build_message(&message)?;
 
         let config = self.config.clone();
         let host = config.smtp_host.clone();
@@ -299,6 +574,7 @@ pub fn parse_email_event(payload: &Value) -> Result<SourceEvent, ChannelError> {
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_else(Map::new);
+    metadata.insert("message_id".to_owned(), json!(message_id));
     if !subject.is_empty() {
         metadata.insert("subject".to_owned(), json!(subject));
     }
@@ -307,6 +583,9 @@ pub fn parse_email_event(payload: &Value) -> Result<SourceEvent, ChannelError> {
     }
     if let Some(in_reply_to) = &in_reply_to {
         metadata.insert("in_reply_to".to_owned(), json!(in_reply_to));
+    }
+    if let Some(references) = payload.get("references") {
+        metadata.insert("references".to_owned(), references.clone());
     }
     if let Some(headers) = payload.get("headers") {
         metadata.insert("headers".to_owned(), headers.clone());
@@ -480,6 +759,262 @@ mod tests {
             parse_email_event(&json!([])),
             Err(ChannelError::Parse(_))
         ));
+    }
+
+    fn adapter() -> EmailAdapter {
+        EmailAdapter::new(EmailConfig::new(
+            "smtp.example.com",
+            587,
+            "sbot",
+            "pw",
+            "SBOT <sbot@example.com>",
+        ))
+        .unwrap()
+    }
+
+    fn outbound(metadata: Value) -> OutboundMessage {
+        OutboundMessage::new(WorkspaceId::new(), "thread-1", "reply body").with_metadata(metadata)
+    }
+
+    #[test]
+    fn build_message_sets_reply_headers_from_reference_array() {
+        let email = adapter()
+            .build_message(&outbound(json!({
+                "to": "Alice <alice@example.com>",
+                "subject": "Re: Q3 budget",
+                "in_reply_to": "<msg-1@example.com>",
+                "references": ["<root@example.com>", "<msg-1@example.com>"]
+            })))
+            .unwrap();
+        assert_eq!(
+            email.headers().get_raw("In-Reply-To"),
+            Some("<msg-1@example.com>")
+        );
+        assert_eq!(
+            email.headers().get_raw("References"),
+            Some("<root@example.com> <msg-1@example.com>")
+        );
+        assert_eq!(email.headers().get_raw("Subject"), Some("Re: Q3 budget"));
+    }
+
+    #[test]
+    fn build_message_accepts_reference_string_alias() {
+        let email = adapter()
+            .build_message(&outbound(json!({
+                "to": "alice@example.com",
+                "references": " <root@example.com>  <msg-1@example.com> "
+            })))
+            .unwrap();
+        assert_eq!(
+            email.headers().get_raw("References"),
+            Some("<root@example.com>  <msg-1@example.com>")
+        );
+        assert_eq!(email.headers().get_raw("In-Reply-To"), None);
+
+        let without_references = adapter()
+            .build_message(&outbound(json!({"to": "alice@example.com"})))
+            .unwrap();
+        assert_eq!(without_references.headers().get_raw("References"), None);
+    }
+
+    #[test]
+    fn build_message_rejects_header_injection_and_bad_types() {
+        let cases = [
+            json!({"to": "alice@example.com", "in_reply_to": "<a>\r\nBcc: evil@example.com"}),
+            json!({"to": "alice@example.com", "in_reply_to": "<a>\nBcc: evil@example.com"}),
+            json!({"to": "alice@example.com", "references": ["<a>", "<b>\r\nBcc: evil@example.com"]}),
+            json!({"to": "alice@example.com", "references": "<a>\r\nBcc: evil@example.com"}),
+            json!({"to": "alice@example.com", "in_reply_to": 42}),
+            json!({"to": "alice@example.com", "references": [1, 2]}),
+            json!({"to": "alice@example.com", "references": {"id": "<a>"}}),
+            json!({"to": "alice@example.com", "in_reply_to": "   "}),
+            json!({"to": "alice@example.com", "subject": "hi\r\nBcc: evil@example.com"}),
+        ];
+        for metadata in cases {
+            let error = adapter()
+                .build_message(&outbound(metadata.clone()))
+                .unwrap_err();
+            assert!(
+                matches!(error, ChannelError::Validation(_)),
+                "expected validation error for {metadata}, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_message_rejects_oversized_references() {
+        let metadata = json!({
+            "to": "alice@example.com",
+            "references": vec!["<a@example.com>"; 100],
+        });
+        assert!(matches!(
+            adapter().build_message(&outbound(metadata)),
+            Err(ChannelError::Validation(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn send_rejects_reply_header_injection_before_network() {
+        let message = outbound(json!({
+            "to": "alice@example.com",
+            "in_reply_to": "<a>\r\nBcc: evil@example.com",
+        }));
+        assert!(matches!(
+            adapter().send(message).await,
+            Err(ChannelError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn render_draft_builds_threaded_message_without_smtp() {
+        let draft = EmailDraft {
+            to: "Alice <alice@example.com>".to_owned(),
+            subject: "Re: Q3 budget".to_owned(),
+            body: "Sounds good.".to_owned(),
+            in_reply_to: Some("<msg-2@example.com>".to_owned()),
+            references: vec![
+                "<root@example.com>".to_owned(),
+                "<msg-2@example.com>".to_owned(),
+            ],
+        };
+        let email = adapter().render_draft(&draft).unwrap();
+        assert_eq!(
+            email.headers().get_raw("In-Reply-To"),
+            Some("<msg-2@example.com>")
+        );
+        assert_eq!(
+            email.headers().get_raw("References"),
+            Some("<root@example.com> <msg-2@example.com>")
+        );
+        assert_eq!(email.headers().get_raw("Subject"), Some("Re: Q3 budget"));
+
+        let wire = serde_json::to_string(&draft).unwrap();
+        let restored: EmailDraft = serde_json::from_str(&wire).unwrap();
+        assert_eq!(restored, draft);
+    }
+
+    #[test]
+    fn render_draft_rejects_injection_and_empty_body() {
+        let mut draft = EmailDraft::new("alice@example.com", "Re: x", "body");
+        draft.in_reply_to = Some("<a>\r\nBcc: evil@example.com".to_owned());
+        assert!(matches!(
+            adapter().render_draft(&draft),
+            Err(ChannelError::Validation(_))
+        ));
+
+        let mut draft = EmailDraft::new("alice@example.com", "Re: x", "  ");
+        draft.references = vec!["<ok@example.com>".to_owned()];
+        assert!(matches!(
+            adapter().render_draft(&draft),
+            Err(ChannelError::Validation(_))
+        ));
+
+        let draft = EmailDraft::new("not-an-email", "Re: x", "body");
+        assert!(matches!(
+            adapter().render_draft(&draft),
+            Err(ChannelError::Validation(_))
+        ));
+    }
+
+    fn inbound_event() -> SourceEvent {
+        let mut event = SourceEvent::new("msg-2@example.com", "root@example.com", "Thanks");
+        event.actor = Some("alice@example.com".to_owned());
+        event.metadata = json!({
+            "from": "Alice <alice@example.com>",
+            "subject": "Q3 budget",
+            "message_id": "msg-2@example.com",
+            "in_reply_to": "msg-1@example.com",
+            "references": ["root@example.com", "msg-1@example.com"],
+        });
+        event
+    }
+
+    #[test]
+    fn build_reply_uses_inbound_metadata_and_reference_chain() {
+        let draft = adapter()
+            .build_reply(&inbound_event(), "Sounds good.")
+            .unwrap();
+        assert_eq!(draft.to, "Alice <alice@example.com>");
+        assert_eq!(draft.subject, "Re: Q3 budget");
+        assert_eq!(draft.body, "Sounds good.");
+        assert_eq!(draft.in_reply_to.as_deref(), Some("msg-2@example.com"));
+        assert_eq!(
+            draft.references,
+            vec![
+                "root@example.com".to_owned(),
+                "msg-1@example.com".to_owned(),
+                "msg-2@example.com".to_owned()
+            ]
+        );
+
+        let email = adapter().render_draft(&draft).unwrap();
+        assert_eq!(
+            email.headers().get_raw("References"),
+            Some("root@example.com msg-1@example.com msg-2@example.com")
+        );
+    }
+
+    #[test]
+    fn build_reply_keeps_existing_prefix_and_falls_back_to_event_ids() {
+        let mut event = SourceEvent::new("msg-9@example.com", "thread-9", "hi");
+        event.actor = Some("alice@example.com".to_owned());
+        event.metadata = json!({"subject": "RE: existing"});
+        let draft = adapter().build_reply(&event, "body").unwrap();
+        assert_eq!(draft.subject, "RE: existing");
+        assert_eq!(draft.to, "alice@example.com");
+        assert_eq!(draft.in_reply_to.as_deref(), Some("msg-9@example.com"));
+
+        event.metadata = json!({});
+        let draft = adapter().build_reply(&event, "body").unwrap();
+        assert_eq!(draft.subject, "Re: SBOT thread thread-9");
+    }
+
+    #[test]
+    fn build_reply_handles_missing_and_invalid_metadata() {
+        let event = SourceEvent::new("msg-1@example.com", "thread-1", "hi");
+        assert!(matches!(
+            adapter().build_reply(&event, "body"),
+            Err(ChannelError::Validation(_))
+        ));
+
+        let mut event = SourceEvent::new("msg-1@example.com", "thread-1", "hi");
+        event.actor = Some("alice@example.com".to_owned());
+        event.metadata = json!({"message_id": "<x>\r\nBcc: evil@example.com"});
+        assert!(matches!(
+            adapter().build_reply(&event, "body"),
+            Err(ChannelError::Validation(_))
+        ));
+
+        let mut event = SourceEvent::new("msg-1@example.com", "thread-1", "hi");
+        event.actor = Some("alice@example.com".to_owned());
+        event.metadata = json!({"message_id": 42});
+        assert!(matches!(
+            adapter().build_reply(&event, "body"),
+            Err(ChannelError::Validation(_))
+        ));
+
+        assert!(matches!(
+            adapter().build_reply(&inbound_event(), "   "),
+            Err(ChannelError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn parse_email_event_exposes_message_id_and_references_metadata() {
+        let mut payload = fixture();
+        payload["references"] = json!(["<root@example.com>"]);
+        let event = parse_email_event(&payload).unwrap();
+        assert_eq!(event.metadata["message_id"], "<abc@example.com>");
+        assert_eq!(event.metadata["references"], json!(["<root@example.com>"]));
+        let draft = adapter().build_reply(&event, "thanks").unwrap();
+        assert_eq!(draft.in_reply_to.as_deref(), Some("<abc@example.com>"));
+        assert_eq!(
+            draft.references,
+            vec![
+                "<root@example.com>".to_owned(),
+                "<abc@example.com>".to_owned()
+            ]
+        );
     }
 
     #[test]

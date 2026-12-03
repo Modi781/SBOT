@@ -10,8 +10,10 @@
 //! - HMAC/timestamp/nonce verified webhook ingress
 //! - Feishu v2 message normalization, text egress with threaded replies,
 //!   approval-card primitives and long-connection ingress
-//! - SMTP email egress plus JSON inbound normalization
-//! - IMAP polling ingress (`UNSEEN` search, RFC 822 parsing, thread mapping)
+//! - SMTP email egress with `In-Reply-To`/`References` threading, storable
+//!   [`EmailDraft`]s and JSON inbound normalization
+//! - IMAP polling ingress (`UNSEEN` search, RFC 822 parsing, sender/subject
+//!   allow/deny rules, read-only mode, thread mapping)
 //!
 //! Deferred: IMAP IDLE and the generic rate limiter (owned by the ingress
 //! server).
@@ -27,7 +29,7 @@ pub mod types;
 pub mod webhook;
 
 pub use cli::CliAdapter;
-pub use email::{EmailAdapter, EmailConfig, parse_email_event};
+pub use email::{EmailAdapter, EmailConfig, EmailDraft, MAX_HEADER_VALUE_LEN, parse_email_event};
 pub use feishu::{
     ApprovalCardRequest, CardAction, CardActionKind, DEFAULT_FEISHU_BASE_URL, FeishuAdapter,
     FeishuCardConfig, FeishuConfig, FeishuTextRequest, approval_card, build_chat_text_request,
@@ -46,7 +48,7 @@ pub use helpers::{
 pub use imap::{
     DEFAULT_IMAP_MAILBOX, DEFAULT_IMAP_MAX_MESSAGES_PER_POLL, DEFAULT_IMAP_POLL_INTERVAL,
     DEFAULT_IMAP_PORT, DEFAULT_IMAP_REQUEST_TIMEOUT, EmailPoller, ImapConfig, ImapMailbox,
-    MailboxSource, RawMessage,
+    InboundDecision, MailboxSource, RawMessage, RejectReason,
 };
 pub use registry::ChannelRegistry;
 pub use types::{

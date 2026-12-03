@@ -13,9 +13,16 @@
 //! fresh connection after an IO failure. The poller never logs message bodies
 //! or credentials: it logs counts, UIDs and error summaries only.
 //!
-//! Malformed messages (parser rejection or no textual body) are skipped and
-//! logged by UID; their UIDs are still marked seen so a poison message cannot
-//! pin the poller into fetching it forever.
+//! Inbound rules are applied by the pure [`ImapConfig::accept_message`]
+//! decision: self messages, denied senders (which override the allowlist),
+//! non-allowlisted senders, subject allow/deny substrings and empty bodies are
+//! rejected with a [`RejectReason`]. [`ImapConfig::evaluate_message`] also
+//! classifies unparseable payloads.
+//!
+//! Malformed or filtered messages are skipped and logged by UID; their UIDs
+//! are still marked seen so a poison message cannot pin the poller into
+//! fetching it forever. With `read_only` (or `mark_seen = false`) the poller
+//! never writes `\Seen` or any other flag back to the mailbox.
 
 use std::collections::{HashSet, VecDeque};
 use std::env;
@@ -49,8 +56,12 @@ pub const ENV_IMAP_PASSWORD: &str = "SBOT_IMAP_PASSWORD";
 pub const ENV_IMAP_MAILBOX: &str = "SBOT_IMAP_MAILBOX";
 pub const ENV_IMAP_POLL_INTERVAL_SECS: &str = "SBOT_IMAP_POLL_INTERVAL_SECS";
 pub const ENV_IMAP_ALLOWED_SENDERS: &str = "SBOT_IMAP_ALLOWED_SENDERS";
+pub const ENV_IMAP_DENIED_SENDERS: &str = "SBOT_IMAP_DENIED_SENDERS";
 pub const ENV_IMAP_SELF_ADDRESSES: &str = "SBOT_IMAP_SELF_ADDRESSES";
+pub const ENV_IMAP_SUBJECT_ALLOW: &str = "SBOT_IMAP_SUBJECT_ALLOW";
+pub const ENV_IMAP_SUBJECT_DENY: &str = "SBOT_IMAP_SUBJECT_DENY";
 pub const ENV_IMAP_MARK_SEEN: &str = "SBOT_IMAP_MARK_SEEN";
+pub const ENV_IMAP_READ_ONLY: &str = "SBOT_IMAP_READ_ONLY";
 
 pub const DEFAULT_IMAP_PORT: u16 = 993;
 pub const DEFAULT_IMAP_MAILBOX: &str = "INBOX";
@@ -59,6 +70,66 @@ pub const DEFAULT_IMAP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_IMAP_MAX_MESSAGES_PER_POLL: usize = 50;
 /// Bound on the in-process deduplication sets.
 pub const MAX_SEEN_ENTRIES: usize = 10_000;
+
+/// Why an inbound message was rejected by the IMAP rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectReason {
+    /// The RFC 822 payload could not be parsed into a valid event.
+    ParseFailure,
+    /// The sender matches `self_addresses`.
+    SelfSender,
+    /// The sender matches `denied_senders`.
+    DeniedSender,
+    /// `allowed_senders` is non-empty and the sender is not in it.
+    SenderNotAllowed,
+    /// `subject_allow_contains` is non-empty and nothing matched.
+    SubjectNotAllowed,
+    /// The subject matched `subject_deny_contains`.
+    SubjectDenied,
+    /// The message has no non-empty text body.
+    EmptyBody,
+}
+
+impl RejectReason {
+    /// Stable short label for logs and tests.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ParseFailure => "parse_failure",
+            Self::SelfSender => "self_sender",
+            Self::DeniedSender => "denied_sender",
+            Self::SenderNotAllowed => "sender_not_allowed",
+            Self::SubjectNotAllowed => "subject_not_allowed",
+            Self::SubjectDenied => "subject_denied",
+            Self::EmptyBody => "empty_body",
+        }
+    }
+}
+
+impl fmt::Display for RejectReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Result of applying the inbound filters to one message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InboundDecision {
+    Accept,
+    Reject(RejectReason),
+}
+
+impl InboundDecision {
+    pub fn is_accept(&self) -> bool {
+        matches!(self, Self::Accept)
+    }
+
+    pub fn reason(&self) -> Option<RejectReason> {
+        match self {
+            Self::Accept => None,
+            Self::Reject(reason) => Some(*reason),
+        }
+    }
+}
 
 /// IMAP ingress settings.
 #[derive(Clone)]
@@ -78,6 +149,15 @@ pub struct ImapConfig {
     pub self_addresses: Vec<String>,
     /// Permitted senders; empty means every sender is allowed.
     pub allowed_senders: Vec<String>,
+    /// Rejected senders. Takes precedence over `allowed_senders`.
+    pub denied_senders: Vec<String>,
+    /// Case-insensitive subject substrings; when non-empty at least one must
+    /// be present in the subject.
+    pub subject_allow_contains: Vec<String>,
+    /// Case-insensitive subject substrings that reject a message.
+    pub subject_deny_contains: Vec<String>,
+    /// Never write flags back to the mailbox. Implies `mark_seen = false`.
+    pub read_only: bool,
     pub mark_seen: bool,
 }
 
@@ -100,6 +180,10 @@ impl ImapConfig {
             max_messages_per_poll: DEFAULT_IMAP_MAX_MESSAGES_PER_POLL,
             self_addresses: Vec::new(),
             allowed_senders: Vec::new(),
+            denied_senders: Vec::new(),
+            subject_allow_contains: Vec::new(),
+            subject_deny_contains: Vec::new(),
+            read_only: false,
             mark_seen: true,
         }
     }
@@ -124,6 +208,10 @@ impl ImapConfig {
             None => true,
             Some(raw) => parse_bool(ENV_IMAP_MARK_SEEN, &raw)?,
         };
+        let read_only = match optional_env(ENV_IMAP_READ_ONLY) {
+            None => false,
+            Some(raw) => parse_bool(ENV_IMAP_READ_ONLY, &raw)?,
+        };
         Ok(Self {
             host,
             port,
@@ -136,8 +224,73 @@ impl ImapConfig {
             max_messages_per_poll: DEFAULT_IMAP_MAX_MESSAGES_PER_POLL,
             self_addresses: optional_list(ENV_IMAP_SELF_ADDRESSES),
             allowed_senders: optional_list(ENV_IMAP_ALLOWED_SENDERS),
+            denied_senders: optional_list(ENV_IMAP_DENIED_SENDERS),
+            subject_allow_contains: optional_list(ENV_IMAP_SUBJECT_ALLOW),
+            subject_deny_contains: optional_list(ENV_IMAP_SUBJECT_DENY),
+            read_only,
             mark_seen,
         })
+    }
+
+    /// Whether the poller may write `\Seen` flags back to the mailbox.
+    ///
+    /// Read-only mode always wins, even when `mark_seen` is true.
+    pub fn effective_mark_seen(&self) -> bool {
+        self.mark_seen && !self.read_only
+    }
+
+    /// Pure inbound filter decision for one parsed message.
+    ///
+    /// `from_address` accepts a bare address or `Name <address>`. Checks run
+    /// in this order: self, denied, allowlist, subject allowlist, subject
+    /// denylist, empty body. The first failing check determines the reason.
+    pub fn accept_message(
+        &self,
+        from_address: Option<&str>,
+        subject: &str,
+        text: &str,
+    ) -> InboundDecision {
+        if from_address.is_some_and(|address| address_matches(address, &self.self_addresses)) {
+            return InboundDecision::Reject(RejectReason::SelfSender);
+        }
+        if from_address.is_some_and(|address| address_matches(address, &self.denied_senders)) {
+            return InboundDecision::Reject(RejectReason::DeniedSender);
+        }
+        if !self.allowed_senders.is_empty()
+            && !from_address.is_some_and(|address| address_matches(address, &self.allowed_senders))
+        {
+            return InboundDecision::Reject(RejectReason::SenderNotAllowed);
+        }
+        if !self.subject_allow_contains.is_empty()
+            && !contains_any(subject, &self.subject_allow_contains)
+        {
+            return InboundDecision::Reject(RejectReason::SubjectNotAllowed);
+        }
+        if contains_any(subject, &self.subject_deny_contains) {
+            return InboundDecision::Reject(RejectReason::SubjectDenied);
+        }
+        if text.trim().is_empty() {
+            return InboundDecision::Reject(RejectReason::EmptyBody);
+        }
+        InboundDecision::Accept
+    }
+
+    /// Parse one raw RFC 822 message and apply [`Self::accept_message`],
+    /// including the parse-failure case. Pure; no I/O.
+    pub fn evaluate_message(&self, raw: &RawMessage) -> InboundDecision {
+        match parse_message(raw) {
+            Ok(message) => self.decision_for(&message),
+            Err(reason) => InboundDecision::Reject(reason),
+        }
+    }
+
+    fn decision_for(&self, message: &Message<'_>) -> InboundDecision {
+        let from_address = sender_address(message);
+        self.accept_message(
+            from_address.as_deref(),
+            message.subject().unwrap_or_default().trim(),
+            &message_text(message),
+        )
     }
 
     /// Reject unusable settings before any connection attempt.
@@ -200,7 +353,12 @@ impl fmt::Debug for ImapConfig {
             .field("max_messages_per_poll", &self.max_messages_per_poll)
             .field("self_addresses", &self.self_addresses)
             .field("allowed_senders", &self.allowed_senders)
+            .field("denied_senders", &self.denied_senders)
+            .field("subject_allow_contains", &self.subject_allow_contains)
+            .field("subject_deny_contains", &self.subject_deny_contains)
+            .field("read_only", &self.read_only)
             .field("mark_seen", &self.mark_seen)
+            .field("effective_mark_seen", &self.effective_mark_seen())
             .finish()
     }
 }
@@ -452,6 +610,9 @@ impl MailboxSource for ImapMailbox {
     }
 
     async fn mark_seen(&self, ids: &[String]) -> Result<(), ChannelError> {
+        if self.config.read_only {
+            return Ok(());
+        }
         if ids.is_empty() {
             return Ok(());
         }
@@ -656,10 +817,13 @@ impl EmailPoller {
                 continue;
             }
             let event = match parse_raw_message(raw, &self.config) {
-                Ok(Some(event)) => event,
-                Ok(None) => continue,
-                Err(error) => {
-                    tracing::warn!(uid = %uid, error = %error, "IMAP message skipped as malformed");
+                Ok(event) => event,
+                Err(reason) => {
+                    tracing::warn!(
+                        uid = %uid,
+                        reason = reason.as_str(),
+                        "IMAP message skipped"
+                    );
                     continue;
                 }
             };
@@ -676,7 +840,7 @@ impl EmailPoller {
 
         uids.sort_unstable();
         uids.dedup();
-        let mark_error = if self.config.mark_seen && !uids.is_empty() {
+        let mark_error = if self.config.effective_mark_seen() && !uids.is_empty() {
             match self.source.mark_seen(&uids).await {
                 Ok(()) => None,
                 Err(error) => {
@@ -768,43 +932,28 @@ impl EmailPoller {
     }
 }
 
+fn parse_message(raw: &RawMessage) -> Result<Message<'_>, RejectReason> {
+    MessageParser::new()
+        .parse(raw.raw.as_slice())
+        .ok_or(RejectReason::ParseFailure)
+}
+
 /// Convert one RFC 822 message into an event.
 ///
-/// Returns `Ok(None)` when the message is deliberately filtered (self
-/// message, disallowed sender or empty text). Parse failures return
-/// [`ChannelError::Parse`]; the caller skips them and continues.
-fn parse_raw_message(
-    raw: &RawMessage,
-    config: &ImapConfig,
-) -> Result<Option<SourceEvent>, ChannelError> {
-    let message = MessageParser::new()
-        .parse(raw.raw.as_slice())
-        .ok_or_else(|| ChannelError::Parse(format!("message {} could not be parsed", raw.uid)))?;
+/// Returns the [`RejectReason`] when the message is filtered or malformed;
+/// the caller logs the reason and continues.
+fn parse_raw_message(raw: &RawMessage, config: &ImapConfig) -> Result<SourceEvent, RejectReason> {
+    let message = parse_message(raw)?;
+    let decision = config.decision_for(&message);
+    if let InboundDecision::Reject(reason) = decision {
+        tracing::debug!(uid = %raw.uid, reason = reason.as_str(), "IMAP message filtered");
+        return Err(reason);
+    }
 
     let from_address = sender_address(&message);
     let from_display = sender_display(&message);
-    if !config.allowed_senders.is_empty() {
-        let allowed = from_address
-            .as_deref()
-            .is_some_and(|address| address_matches(address, &config.allowed_senders));
-        if !allowed {
-            tracing::debug!(uid = %raw.uid, "IMAP sender not allowlisted; skipped");
-            return Ok(None);
-        }
-    }
-    if let Some(address) = &from_address
-        && address_matches(address, &config.self_addresses)
-    {
-        tracing::debug!(uid = %raw.uid, "IMAP self message skipped");
-        return Ok(None);
-    }
-
     let subject = message.subject().unwrap_or_default().trim().to_owned();
     let text = message_text(&message);
-    if text.trim().is_empty() {
-        tracing::debug!(uid = %raw.uid, "IMAP message has no text body; skipped");
-        return Ok(None);
-    }
 
     let message_id = message.message_id().map(str::to_owned);
     let in_reply_to = message
@@ -820,7 +969,9 @@ fn parse_raw_message(
         .or_else(|| in_reply_to.clone())
         .or_else(|| message_id.clone())
         .unwrap_or_else(|| stable_subject_thread(&subject, from_display.as_deref().unwrap_or("")));
-    let external_id = message_id.unwrap_or_else(|| format!("imap:{}", raw.uid));
+    let external_id = message_id
+        .clone()
+        .unwrap_or_else(|| format!("imap:{}", raw.uid));
 
     let received_at = message
         .date()
@@ -831,6 +982,9 @@ fn parse_raw_message(
 
     let mut metadata = Map::new();
     metadata.insert("source".to_owned(), json!("imap"));
+    if let Some(message_id) = &message_id {
+        metadata.insert("message_id".to_owned(), json!(message_id));
+    }
     metadata.insert("subject".to_owned(), json!(subject));
     metadata.insert("from".to_owned(), json!(from_display.unwrap_or_default()));
     metadata.insert("to".to_owned(), json!(to));
@@ -875,8 +1029,8 @@ fn parse_raw_message(
         metadata: Value::Object(metadata),
         received_at,
     };
-    event.validate()?;
-    Ok(Some(event))
+    event.validate().map_err(|_| RejectReason::ParseFailure)?;
+    Ok(event)
 }
 
 fn sender_address(message: &Message<'_>) -> Option<String> {
@@ -927,6 +1081,18 @@ fn address_matches(address: &str, candidates: &[String]) -> bool {
         && candidates
             .iter()
             .any(|candidate| normalize_address(candidate) == address)
+}
+
+/// Case-insensitive substring match; empty needles never match.
+fn contains_any(haystack: &str, needles: &[String]) -> bool {
+    if needles.is_empty() {
+        return false;
+    }
+    let haystack = haystack.to_lowercase();
+    needles.iter().any(|needle| {
+        let needle = needle.trim();
+        !needle.is_empty() && haystack.contains(&needle.to_lowercase())
+    })
 }
 
 fn stable_subject_thread(subject: &str, from: &str) -> String {
@@ -1047,6 +1213,101 @@ mod tests {
         assert_eq!(config.request_timeout, Duration::from_secs(30));
         assert_eq!(config.max_messages_per_poll, 50);
         assert!(config.mark_seen);
+        assert!(config.denied_senders.is_empty());
+        assert!(config.subject_allow_contains.is_empty());
+        assert!(config.subject_deny_contains.is_empty());
+        assert!(!config.read_only);
+        assert!(config.effective_mark_seen());
+    }
+
+    #[test]
+    fn read_only_forces_no_mark_seen_and_is_explicit_in_debug() {
+        let mut config = ImapConfig::new("imap.example.com", "bot@example.com", "pw");
+        assert!(config.mark_seen);
+        config.read_only = true;
+        assert!(!config.effective_mark_seen());
+        let debug = format!("{config:?}");
+        assert!(debug.contains("read_only: true"));
+        assert!(debug.contains("effective_mark_seen: false"));
+    }
+
+    #[test]
+    fn accept_message_applies_rules_in_documented_order() {
+        let mut config = ImapConfig::new("imap.example.com", "bot@example.com", "pw");
+        assert_eq!(
+            config.accept_message(Some("alice@example.com"), "hello", "body"),
+            InboundDecision::Accept
+        );
+        assert_eq!(
+            config.accept_message(Some("alice@example.com"), "hello", "   "),
+            InboundDecision::Reject(RejectReason::EmptyBody)
+        );
+
+        config.self_addresses = vec!["bot@example.com".to_owned()];
+        assert_eq!(
+            config.accept_message(Some("Bot <BOT@example.com>"), "hello", "body"),
+            InboundDecision::Reject(RejectReason::SelfSender)
+        );
+
+        config.denied_senders = vec!["eve@example.com".to_owned()];
+        config.allowed_senders = vec!["eve@example.com".to_owned()];
+        assert_eq!(
+            config.accept_message(Some("eve@example.com"), "hello", "body"),
+            InboundDecision::Reject(RejectReason::DeniedSender)
+        );
+
+        config.allowed_senders = vec!["alice@example.com".to_owned()];
+        assert_eq!(
+            config.accept_message(Some("bob@example.com"), "hello", "body"),
+            InboundDecision::Reject(RejectReason::SenderNotAllowed)
+        );
+        assert_eq!(
+            config.accept_message(None, "hello", "body"),
+            InboundDecision::Reject(RejectReason::SenderNotAllowed)
+        );
+
+        config.subject_allow_contains = vec!["budget".to_owned(), "Invoice".to_owned()];
+        assert_eq!(
+            config.accept_message(Some("alice@example.com"), "Q3 BUDGET review", "body"),
+            InboundDecision::Accept
+        );
+        assert_eq!(
+            config.accept_message(Some("alice@example.com"), "lunch", "body"),
+            InboundDecision::Reject(RejectReason::SubjectNotAllowed)
+        );
+
+        config.subject_deny_contains = vec!["spam".to_owned()];
+        assert_eq!(
+            config.accept_message(Some("alice@example.com"), "budget spam", "body"),
+            InboundDecision::Reject(RejectReason::SubjectDenied)
+        );
+    }
+
+    #[test]
+    fn evaluate_message_reports_parse_failure_and_filter_reasons() {
+        let config = ImapConfig::new("imap.example.com", "bot@example.com", "pw");
+        let empty = RawMessage {
+            uid: "1".to_owned(),
+            raw: Vec::new(),
+        };
+        assert_eq!(
+            config.evaluate_message(&empty),
+            InboundDecision::Reject(RejectReason::ParseFailure)
+        );
+
+        let message = RawMessage {
+            uid: "2".to_owned(),
+            raw: b"From: Alice <alice@example.com>\r\nSubject: hi\r\n\r\nbody\r\n".to_vec(),
+        };
+        assert_eq!(config.evaluate_message(&message), InboundDecision::Accept);
+    }
+
+    #[test]
+    fn subject_substring_matching_is_case_insensitive_and_ignores_empty_needles() {
+        assert!(contains_any("Quarterly BUDGET", &["budget".to_owned()]));
+        assert!(!contains_any("Quarterly budget", &["invoice".to_owned()]));
+        assert!(!contains_any("anything", &["".to_owned(), "  ".to_owned()]));
+        assert!(!contains_any("anything", &[]));
     }
 
     #[test]

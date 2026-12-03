@@ -233,7 +233,7 @@ S0 决策冻结
 - [ ] **M1-E1 Source SDK**：统一适配器接口；事件归一化、去重、线程映射、读取位点、自身消息过滤、白名单、只读模式、回复地址。
 - [x] **M1-E2 CLI 信道**：直接对话与任务；`sbot run/task/approve/inbox/receipt/undo/device`；`--json`；快速捕获。
 - [x] **M1-E3 飞书信道**：群聊/单聊、@ 与私聊、消息回复、卡片审批；优先长连接/出站订阅，事件 3s 内进入系统；回复回到原 Thread；权限与租户测试。实现：长连接 + Webhook 入站、`reply_to_message_id` 线程回复、审批卡片构建与 `card.action.trigger` 解析、卡片回调经验证令牌后调用 `approval.respond`（R3 强制本地二次确认）、任务完成/报告事件经 Outbox 回复原 Thread（Feishu ≤100 词、幂等键去重）；入站/回调/回复测试均离线。
-- [ ] **M1-E4 邮件信道**：IMAP IDLE/轮询 + SMTP；规则筛选、起草、审批后发送；回复地址与线程映射；发送失败重试与死信。
+- [ ] **M1-E4 邮件信道**：IMAP IDLE/轮询 + SMTP；规则筛选、起草、审批后发送；回复地址与线程映射；发送失败重试与死信。已落地：IMAP 轮询 + SMTP、发件人允许/拒绝、主题允许/拒绝、只读模式、`In-Reply-To`/`References` 线程头、`EmailDraft` + `build_reply`、经 Outbox 的退避/死信；待补：IMAP IDLE 与“起草 → 审批 → 发送”工作流接线。
 - [ ] **M1-E5 Webhook/定时器 Source**：Webhook 独立 hostname/path；HMAC/时间戳/nonce 验签、幂等、重放窗口、限流；定时任务与监控基础；默认关闭。
 - [ ] **M1-E6 多信道输出适配**：IM 轻量简短（单次 ≤100 词）；邮件/文档结构化；代码平台按 PR/Issue 规范（M2 接入）。
 - [ ] **M1-E7 跨信道连续性**：任务显示来源/线程/设备；支持“在原 Thread 继续 / 在桌面或手机接管”；上下文不丢。

@@ -7,11 +7,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use sbot_channels::imap::{
-    ENV_IMAP_ALLOWED_SENDERS, ENV_IMAP_HOST, ENV_IMAP_MAILBOX, ENV_IMAP_MARK_SEEN,
-    ENV_IMAP_PASSWORD, ENV_IMAP_POLL_INTERVAL_SECS, ENV_IMAP_PORT, ENV_IMAP_SELF_ADDRESSES,
+    ENV_IMAP_ALLOWED_SENDERS, ENV_IMAP_DENIED_SENDERS, ENV_IMAP_HOST, ENV_IMAP_MAILBOX,
+    ENV_IMAP_MARK_SEEN, ENV_IMAP_PASSWORD, ENV_IMAP_POLL_INTERVAL_SECS, ENV_IMAP_PORT,
+    ENV_IMAP_READ_ONLY, ENV_IMAP_SELF_ADDRESSES, ENV_IMAP_SUBJECT_ALLOW, ENV_IMAP_SUBJECT_DENY,
     ENV_IMAP_USERNAME,
 };
-use sbot_channels::{ChannelError, EmailPoller, ImapConfig, MailboxSource, RawMessage};
+use sbot_channels::{
+    ChannelError, EmailPoller, ImapConfig, InboundDecision, MailboxSource, RawMessage, RejectReason,
+};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
@@ -116,6 +119,7 @@ async fn parses_rfc822_into_source_event_and_marks_seen() {
     assert_eq!(event.metadata["from"], "Alice <alice@example.com>");
     assert_eq!(event.metadata["to"], "bot@example.com");
     assert_eq!(event.metadata["uid"], "42");
+    assert_eq!(event.metadata["message_id"], "msg-2@example.com");
     assert_eq!(event.metadata["in_reply_to"], "msg-1@example.com");
     assert_eq!(
         event.metadata["references"],
@@ -272,6 +276,144 @@ async fn marks_seen_only_when_configured() {
     assert!(source.seen_calls().is_empty());
 }
 
+fn message_from(from: &str, subject: &str, body: &str, id: &str) -> Vec<u8> {
+    format!(
+        "From: {from}\r\n\
+         To: Bot <bot@example.com>\r\n\
+         Subject: {subject}\r\n\
+         Date: Thu, 3 Dec 2026 10:00:00 +0000\r\n\
+         Message-ID: <{id}>\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\
+         \r\n\
+         {body}\r\n"
+    )
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn denied_senders_take_precedence_over_allowlist() {
+    let mut config = config();
+    config.allowed_senders = vec!["alice@example.com".to_owned()];
+    config.denied_senders = vec!["Alice <alice@example.com>".to_owned()];
+    let source = MockSource::with_batches(vec![vec![raw(
+        "1",
+        message_from(
+            "Alice <alice@example.com>",
+            "Q3 budget",
+            "hello",
+            "denied@example.com",
+        ),
+    )]]);
+    let mut poller = EmailPoller::new(config, source.clone()).unwrap();
+
+    assert!(poller.poll_once().await.unwrap().is_empty());
+    assert_eq!(source.seen_calls(), vec![vec!["1".to_owned()]]);
+}
+
+#[tokio::test]
+async fn subject_allow_and_deny_rules_filter_messages() {
+    let mut config = config();
+    config.subject_allow_contains = vec!["budget".to_owned()];
+    config.subject_deny_contains = vec!["spam".to_owned()];
+    let source = MockSource::with_batches(vec![vec![
+        raw(
+            "1",
+            message_from(
+                "Alice <alice@example.com>",
+                "Q3 BUDGET",
+                "ok",
+                "ok@example.com",
+            ),
+        ),
+        raw(
+            "2",
+            message_from(
+                "Alice <alice@example.com>",
+                "lunch",
+                "no match",
+                "no@example.com",
+            ),
+        ),
+        raw(
+            "3",
+            message_from(
+                "Alice <alice@example.com>",
+                "budget spam",
+                "denied",
+                "spam@example.com",
+            ),
+        ),
+        raw(
+            "4",
+            message_from(
+                "Alice <alice@example.com>",
+                "budget",
+                "   ",
+                "empty@example.com",
+            ),
+        ),
+    ]]);
+    let mut poller = EmailPoller::new(config, source.clone()).unwrap();
+
+    let events = poller.poll_once().await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].external_id, "ok@example.com");
+    assert_eq!(
+        source.seen_calls(),
+        vec![vec![
+            "1".to_owned(),
+            "2".to_owned(),
+            "3".to_owned(),
+            "4".to_owned()
+        ]]
+    );
+}
+
+#[tokio::test]
+async fn read_only_mode_never_marks_seen() {
+    let mut config = config();
+    config.read_only = true;
+    assert!(config.mark_seen);
+    assert!(!config.effective_mark_seen());
+    assert!(format!("{config:?}").contains("read_only: true"));
+
+    let source = MockSource::with_batches(vec![vec![raw(
+        "9",
+        message_from(
+            "Alice <alice@example.com>",
+            "Ping",
+            "hello",
+            "ro@example.com",
+        ),
+    )]]);
+    let mut poller = EmailPoller::new(config, source.clone()).unwrap();
+
+    let events = poller.poll_once().await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert!(source.seen_calls().is_empty());
+}
+
+#[tokio::test]
+async fn config_decisions_report_reasons_for_filtered_messages() {
+    let mut config = config();
+    config.self_addresses = vec!["bot@example.com".to_owned()];
+    assert_eq!(
+        config.accept_message(Some("bot@example.com"), "hi", "body"),
+        InboundDecision::Reject(RejectReason::SelfSender)
+    );
+    assert_eq!(
+        config.accept_message(Some("alice@example.com"), "hi", "body"),
+        InboundDecision::Accept
+    );
+
+    let empty = raw("1", Vec::new());
+    assert_eq!(
+        config.evaluate_message(&empty),
+        InboundDecision::Reject(RejectReason::ParseFailure)
+    );
+    assert_eq!(RejectReason::ParseFailure.as_str(), "parse_failure");
+}
+
 #[tokio::test]
 async fn run_processes_two_polls_then_cancels() {
     let source = MockSource::with_batches(vec![
@@ -324,8 +466,12 @@ fn config_from_env_reads_values_and_never_echoes_password() {
         ENV_IMAP_MAILBOX,
         ENV_IMAP_POLL_INTERVAL_SECS,
         ENV_IMAP_ALLOWED_SENDERS,
+        ENV_IMAP_DENIED_SENDERS,
         ENV_IMAP_SELF_ADDRESSES,
+        ENV_IMAP_SUBJECT_ALLOW,
+        ENV_IMAP_SUBJECT_DENY,
         ENV_IMAP_MARK_SEEN,
+        ENV_IMAP_READ_ONLY,
     ];
     for var in vars {
         // SAFETY: this is the only test in this binary that touches these
@@ -345,7 +491,14 @@ fn config_from_env_reads_values_and_never_echoes_password() {
             "alice@example.com, bob@example.com",
         );
         std::env::set_var(ENV_IMAP_SELF_ADDRESSES, "bot@example.com");
+        std::env::set_var(
+            ENV_IMAP_DENIED_SENDERS,
+            "eve@example.com, mallory@example.com",
+        );
+        std::env::set_var(ENV_IMAP_SUBJECT_ALLOW, "budget, invoice");
+        std::env::set_var(ENV_IMAP_SUBJECT_DENY, "spam");
         std::env::set_var(ENV_IMAP_MARK_SEEN, "false");
+        std::env::set_var(ENV_IMAP_READ_ONLY, "1");
     }
 
     let config = ImapConfig::from_env().unwrap();
@@ -358,11 +511,20 @@ fn config_from_env_reads_values_and_never_echoes_password() {
         vec!["alice@example.com", "bob@example.com"]
     );
     assert_eq!(config.self_addresses, vec!["bot@example.com"]);
+    assert_eq!(
+        config.denied_senders,
+        vec!["eve@example.com", "mallory@example.com"]
+    );
+    assert_eq!(config.subject_allow_contains, vec!["budget", "invoice"]);
+    assert_eq!(config.subject_deny_contains, vec!["spam"]);
     assert!(!config.mark_seen);
+    assert!(config.read_only);
+    assert!(!config.effective_mark_seen());
     assert!(config.use_tls);
     let debug = format!("{config:?}");
     assert!(!debug.contains("top-secret"));
     assert!(debug.contains("<redacted>"));
+    assert!(debug.contains("read_only: true"));
 
     // SAFETY: see above.
     unsafe { std::env::remove_var(ENV_IMAP_HOST) };
@@ -370,6 +532,14 @@ fn config_from_env_reads_values_and_never_echoes_password() {
     let message = error.to_string();
     assert!(message.contains(ENV_IMAP_HOST));
     assert!(!message.contains("top-secret"));
+
+    // SAFETY: see above.
+    unsafe {
+        std::env::set_var(ENV_IMAP_HOST, "imap.example.com");
+        std::env::set_var(ENV_IMAP_READ_ONLY, "maybe");
+    }
+    let error = ImapConfig::from_env().unwrap_err();
+    assert!(error.to_string().contains(ENV_IMAP_READ_ONLY));
 
     for var in vars {
         // SAFETY: see above.
