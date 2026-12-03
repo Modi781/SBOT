@@ -1,0 +1,27 @@
+[package]
+name = "sbot-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sbot-domain = { workspace = true }
+sbot-store = { workspace = true }
+sbot-model = { workspace = true }
+sbot-tools = { workspace = true }
+sbot-policy = { workspace = true }
+sbot-memory = { workspace = true }
+sbot-channels = { workspace = true }
+sbot-watchdog = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+futures = { workspace = true }
+chrono = { workspace = true }
+ulid = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

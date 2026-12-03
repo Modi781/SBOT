@@ -1,0 +1,92 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/sbot-domain",
+    "crates/sbot-engine",
+    "crates/sbot-store",
+    "crates/sbot-model",
+    "crates/sbot-tools",
+    "crates/sbot-channels",
+    "crates/sbot-policy",
+    "crates/sbot-memory",
+    "crates/sbot-protocol",
+    "crates/sbot-client",
+    "crates/sbot-daemon",
+    "crates/sbot-server",
+    "crates/sbot-relay",
+    "crates/sbot-watchdog",
+    "apps/cli",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/Modi781/SBOT"
+authors = ["SBOT Contributors"]
+
+[workspace.dependencies]
+# Internal crates
+sbot-domain = { path = "crates/sbot-domain" }
+sbot-engine = { path = "crates/sbot-engine" }
+sbot-store = { path = "crates/sbot-store" }
+sbot-model = { path = "crates/sbot-model" }
+sbot-tools = { path = "crates/sbot-tools" }
+sbot-channels = { path = "crates/sbot-channels" }
+sbot-policy = { path = "crates/sbot-policy" }
+sbot-memory = { path = "crates/sbot-memory" }
+sbot-protocol = { path = "crates/sbot-protocol" }
+sbot-client = { path = "crates/sbot-client" }
+sbot-daemon = { path = "crates/sbot-daemon" }
+sbot-server = { path = "crates/sbot-server" }
+sbot-relay = { path = "crates/sbot-relay" }
+sbot-watchdog = { path = "crates/sbot-watchdog" }
+
+# Async/runtime
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.28"
+futures = "0.3"
+futures-util = "0.3"
+async-trait = "0.1"
+
+# Serialization/config
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+
+# Errors/logging
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+# IDs/time
+ulid = { version = "1", features = ["serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+
+# Storage
+rusqlite = { version = "0.37", features = ["bundled"] }
+
+# HTTP/network
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+axum = { version = "0.8", features = ["ws", "macros"] }
+tower-http = { version = "0.6", features = ["trace", "cors", "fs"] }
+axum-server = { version = "0.7", features = ["tls-rustls"] }
+rcgen = "0.14"
+
+# Web/CLI
+clap = { version = "4", features = ["derive", "env"] }
+
+# Crypto/encoding
+rand = "0.9"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+subtle = "2"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+codegen-units = 1

@@ -1,1 +1,9 @@
 .openidea/
+/target
+*.db
+*.db-shm
+*.db-wal
+/data/
+.sbot/
+node_modules/
+dist/

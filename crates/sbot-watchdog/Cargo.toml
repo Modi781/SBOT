@@ -1,0 +1,13 @@
+[package]
+name = "sbot-watchdog"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sbot-domain = { workspace = true }
+sbot-store = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }
+chrono = { workspace = true }

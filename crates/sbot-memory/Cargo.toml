@@ -1,0 +1,18 @@
+[package]
+name = "sbot-memory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sbot-domain = { workspace = true }
+sbot-store = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true }

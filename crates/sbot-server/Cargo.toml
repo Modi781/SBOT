@@ -1,0 +1,37 @@
+[package]
+name = "sbot-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sbot-domain = { workspace = true }
+sbot-engine = { workspace = true }
+sbot-store = { workspace = true }
+sbot-protocol = { workspace = true }
+sbot-policy = { workspace = true }
+sbot-memory = { workspace = true }
+sbot-watchdog = { workspace = true }
+sbot-model = { workspace = true }
+sbot-tools = { workspace = true }
+axum = { workspace = true }
+axum-server = { workspace = true }
+tower-http = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+chrono = { workspace = true }
+ulid = { workspace = true }
+rand = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+base64 = { workspace = true }
+subtle = { workspace = true }
+rcgen = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+reqwest = { workspace = true }

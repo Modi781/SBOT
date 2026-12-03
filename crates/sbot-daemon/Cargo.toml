@@ -1,0 +1,27 @@
+[package]
+name = "sbot-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "sbotd"
+path = "src/main.rs"
+
+[dependencies]
+sbot-domain = { workspace = true }
+sbot-engine = { workspace = true }
+sbot-store = { workspace = true }
+sbot-model = { workspace = true }
+sbot-tools = { workspace = true }
+sbot-policy = { workspace = true }
+sbot-memory = { workspace = true }
+sbot-server = { workspace = true }
+sbot-watchdog = { workspace = true }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
