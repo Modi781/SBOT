@@ -1,0 +1,616 @@
+//! Core domain entities shared by the engine, store and protocol layers.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::ids::{
+    ApprovalId, ArtifactId, ChannelId, DeviceId, MemoryId, NotificationId, OutboxId, ProjectId,
+    ReceiptId, RunId, TaskId, ThreadId, TriggerId, WorkspaceId,
+};
+use crate::risk::{AutonomyLevel, NotificationCategory, Priority, RiskLevel};
+use crate::state::{ApprovalState, ChannelState, RunState, TaskState, ThreadState};
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_metadata() -> Value {
+    Value::Object(Default::default())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Workspace {
+    pub id: WorkspaceId,
+    pub name: String,
+    #[serde(default = "default_metadata")]
+    pub settings: Value,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelKind {
+    Cli,
+    Feishu,
+    Email,
+    Webhook,
+    Timer,
+    Web,
+    GitHub,
+}
+
+impl ChannelKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Cli => "cli",
+            Self::Feishu => "feishu",
+            Self::Email => "email",
+            Self::Webhook => "webhook",
+            Self::Timer => "timer",
+            Self::Web => "web",
+            Self::GitHub => "github",
+        }
+    }
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Some(match value {
+            "cli" => Self::Cli,
+            "feishu" => Self::Feishu,
+            "email" => Self::Email,
+            "webhook" => Self::Webhook,
+            "timer" => Self::Timer,
+            "web" => Self::Web,
+            "github" => Self::GitHub,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Channel {
+    pub id: ChannelId,
+    pub workspace_id: WorkspaceId,
+    pub kind: ChannelKind,
+    #[serde(default = "default_metadata")]
+    pub config: Value,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub read_position: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+impl Channel {
+    pub fn state(&self) -> ChannelState {
+        if self.enabled {
+            ChannelState::Enabled
+        } else {
+            ChannelState::Disabled
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Thread {
+    pub id: ThreadId,
+    pub workspace_id: WorkspaceId,
+    pub channel_id: ChannelId,
+    pub external_id: String,
+    pub title: Option<String>,
+    pub state: ThreadState,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Attachment {
+    pub name: String,
+    pub uri: String,
+    pub mime: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct TriggerContent {
+    pub text: String,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+    #[serde(default = "default_metadata")]
+    pub metadata: Value,
+}
+
+impl TriggerContent {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            attachments: Vec::new(),
+            metadata: default_metadata(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerDisposition {
+    Accepted,
+    Filtered,
+    Duplicate,
+}
+
+impl TriggerDisposition {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::Filtered => "filtered",
+            Self::Duplicate => "duplicate",
+        }
+    }
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Some(match value {
+            "accepted" => Self::Accepted,
+            "filtered" => Self::Filtered,
+            "duplicate" => Self::Duplicate,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Trigger {
+    pub id: TriggerId,
+    pub workspace_id: WorkspaceId,
+    pub channel_id: ChannelId,
+    pub thread_id: ThreadId,
+    pub external_id: Option<String>,
+    pub actor: Option<String>,
+    pub content: TriggerContent,
+    pub disposition: TriggerDisposition,
+    pub received_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Mandate {
+    pub goal: String,
+    #[serde(default)]
+    pub scope: Vec<String>,
+    pub risk_ceiling: RiskLevel,
+    #[serde(default)]
+    pub autonomy: AutonomyLevel,
+    pub created_by: String,
+    pub source: String,
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+impl Mandate {
+    pub fn for_task(goal: impl Into<String>, created_by: impl Into<String>) -> Self {
+        Self {
+            goal: goal.into(),
+            scope: Vec::new(),
+            risk_ceiling: RiskLevel::R2,
+            autonomy: AutonomyLevel::default(),
+            created_by: created_by.into(),
+            source: "user".to_owned(),
+            notes: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Task {
+    pub id: TaskId,
+    pub workspace_id: WorkspaceId,
+    pub thread_id: Option<ThreadId>,
+    pub title: String,
+    pub state: TaskState,
+    pub mandate: Mandate,
+    pub policy_version: u64,
+    pub created_at: DateTime<Utc>,
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
+impl Task {
+    pub fn is_terminal(&self) -> bool {
+        self.state.is_terminal()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct TaskReport {
+    pub summary: String,
+    #[serde(default)]
+    pub artifacts: Vec<ArtifactId>,
+    #[serde(default)]
+    pub cost_micros: u64,
+    #[serde(default)]
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Run {
+    pub id: RunId,
+    pub task_id: TaskId,
+    pub state: RunState,
+    pub model: Option<String>,
+    pub started_at: DateTime<Utc>,
+    pub ended_at: Option<DateTime<Utc>>,
+    pub report: Option<TaskReport>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActionRequest {
+    pub tool: String,
+    #[serde(default = "default_metadata")]
+    pub arguments: Value,
+    pub summary: String,
+    pub impact: String,
+    pub preview: Option<String>,
+    #[serde(default)]
+    pub reversible: bool,
+    pub compensator: Option<String>,
+    pub idempotency_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum ApprovalDecision {
+    Approve,
+    Reject { reason: Option<String> },
+    ModifyApprove { arguments: Value },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Approval {
+    pub id: ApprovalId,
+    pub workspace_id: WorkspaceId,
+    pub task_id: TaskId,
+    pub run_id: RunId,
+    pub action: ActionRequest,
+    pub risk: RiskLevel,
+    pub policy_rule_id: Option<String>,
+    pub state: ApprovalState,
+    pub requested_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub decided_at: Option<DateTime<Utc>>,
+    pub decided_by: Option<String>,
+    pub delegation_id: Option<String>,
+    pub decision: Option<ApprovalDecision>,
+    #[serde(default)]
+    pub second_confirmed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Artifact {
+    pub id: ArtifactId,
+    pub task_id: TaskId,
+    pub kind: String,
+    pub uri: String,
+    #[serde(default = "default_metadata")]
+    pub metadata: Value,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceStatus {
+    Online,
+    Offline,
+    Revoked,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Device {
+    pub id: DeviceId,
+    pub workspace_id: WorkspaceId,
+    pub name: String,
+    pub platform: String,
+    pub public_key: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    pub status: DeviceStatus,
+    pub last_seen_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UndoState {
+    NotReversible,
+    Available,
+    Undone,
+    Expired,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReceiptAction {
+    pub tool: String,
+    pub summary: String,
+    pub arguments_digest: String,
+    pub affected: Option<String>,
+    pub preview: Option<String>,
+    pub result: Option<String>,
+    pub cost_micros: u64,
+    pub duration_ms: u64,
+    pub reversible: bool,
+    pub compensated: bool,
+    pub at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Receipt {
+    pub id: ReceiptId,
+    pub workspace_id: WorkspaceId,
+    pub task_id: TaskId,
+    #[serde(default)]
+    pub actions: Vec<ReceiptAction>,
+    pub state: UndoState,
+    pub undo_expires_at: Option<DateTime<Utc>>,
+    pub undone_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationState {
+    Queued,
+    Delivered,
+    Read,
+    Snoozed,
+    Dismissed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Notification {
+    pub id: NotificationId,
+    pub workspace_id: WorkspaceId,
+    pub user_id: String,
+    pub category: NotificationCategory,
+    pub priority: Priority,
+    pub state: NotificationState,
+    pub title: String,
+    pub body: String,
+    pub why: String,
+    #[serde(default = "default_metadata")]
+    pub payload: Value,
+    pub created_at: DateTime<Utc>,
+    pub read_at: Option<DateTime<Utc>>,
+    pub snoozed_until: Option<DateTime<Utc>>,
+    pub batch_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboxState {
+    Pending,
+    Sending,
+    Sent,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OutboxEntry {
+    pub id: OutboxId,
+    pub workspace_id: WorkspaceId,
+    pub channel_id: Option<ChannelId>,
+    pub idempotency_key: String,
+    pub payload: Value,
+    pub state: OutboxState,
+    pub attempts: u32,
+    pub next_attempt_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryScope {
+    User,
+    Workspace,
+    Project,
+    Session,
+}
+
+impl MemoryScope {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Workspace => "workspace",
+            Self::Project => "project",
+            Self::Session => "session",
+        }
+    }
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Some(match value {
+            "user" => Self::User,
+            "workspace" => Self::Workspace,
+            "project" => Self::Project,
+            "session" => Self::Session,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryTier {
+    Episodic,
+    Semantic,
+    Core,
+}
+
+impl MemoryTier {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Episodic => "episodic",
+            Self::Semantic => "semantic",
+            Self::Core => "core",
+        }
+    }
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Some(match value {
+            "episodic" => Self::Episodic,
+            "semantic" => Self::Semantic,
+            "core" => Self::Core,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryKind {
+    Fact,
+    Preference,
+    Decision,
+    Constraint,
+    Summary,
+    Skill,
+}
+
+impl MemoryKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Fact => "fact",
+            Self::Preference => "preference",
+            Self::Decision => "decision",
+            Self::Constraint => "constraint",
+            Self::Summary => "summary",
+            Self::Skill => "skill",
+        }
+    }
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Some(match value {
+            "fact" => Self::Fact,
+            "preference" => Self::Preference,
+            "decision" => Self::Decision,
+            "constraint" => Self::Constraint,
+            "summary" => Self::Summary,
+            "skill" => Self::Skill,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryState {
+    Candidate,
+    Active,
+    Archived,
+    Superseded,
+    Deleted,
+}
+
+impl MemoryState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Candidate => "candidate",
+            Self::Active => "active",
+            Self::Archived => "archived",
+            Self::Superseded => "superseded",
+            Self::Deleted => "deleted",
+        }
+    }
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Some(match value {
+            "candidate" => Self::Candidate,
+            "active" => Self::Active,
+            "archived" => Self::Archived,
+            "superseded" => Self::Superseded,
+            "deleted" => Self::Deleted,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemorySource {
+    User,
+    Native,
+    Import,
+}
+
+impl MemorySource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Native => "native",
+            Self::Import => "import",
+        }
+    }
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Some(match value {
+            "user" => Self::User,
+            "native" => Self::Native,
+            "import" => Self::Import,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sensitivity {
+    Public,
+    Internal,
+    Secret,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Memory {
+    pub id: MemoryId,
+    pub workspace_id: WorkspaceId,
+    pub project_id: Option<ProjectId>,
+    pub scope: MemoryScope,
+    pub scope_id: String,
+    pub tier: MemoryTier,
+    pub kind: MemoryKind,
+    pub title: String,
+    pub content: String,
+    pub source: MemorySource,
+    pub source_ref: Option<String>,
+    pub confidence: f32,
+    pub sensitivity: Sensitivity,
+    pub state: MemoryState,
+    #[serde(default)]
+    pub pinned: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serde_round_trips_task() {
+        let task = Task {
+            id: TaskId::new(),
+            workspace_id: WorkspaceId::new(),
+            thread_id: None,
+            title: "Research remote control".to_owned(),
+            state: TaskState::Proposed,
+            mandate: Mandate::for_task("research", "user"),
+            policy_version: 1,
+            created_at: crate::now(),
+            ended_at: None,
+        };
+        let encoded = serde_json::to_string(&task).unwrap();
+        let decoded: Task = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, task);
+    }
+
+    #[test]
+    fn approval_decision_modify_round_trips() {
+        let decision = ApprovalDecision::ModifyApprove {
+            arguments: serde_json::json!({"path": "report.md"}),
+        };
+        let encoded = serde_json::to_string(&decision).unwrap();
+        let decoded: ApprovalDecision = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, decision);
+    }
+}
