@@ -12,6 +12,7 @@ import {
   contextPackSourceCounts,
   countdownText,
   countdownUrgency,
+  diagnosticsConfirmOptions,
   escapeHtml,
   eventKindToPushMethod,
   formatCost,
@@ -29,6 +30,7 @@ import {
   normalizeContextSourceKind,
   parseContextSourceRows,
   parseRpcError,
+  privacyStatusView,
   safeJsonParse,
   sliceTimeline,
   sortInboxByNeed,
@@ -670,4 +672,51 @@ test("stopAllSummary reports stopped and failed counts", () => {
     failed: 0,
     text: "No running tasks to stop.",
   });
+});
+
+test("privacyStatusView normalizes status fields and retention labels", () => {
+  const view = privacyStatusView({
+    local_first: true,
+    telemetry: "disabled",
+    telemetry_opt_in_required: true,
+    diagnostics_redacted: true,
+    diagnostics_confirmation: true,
+    data_retention_days: 7,
+    model_data_policy: "Only run input.",
+    export_targets: ["task.export", "memory.export"],
+    delete_targets: ["task.purge"],
+  });
+  assert.equal(view.localFirst, true);
+  assert.equal(view.telemetry, "disabled");
+  assert.match(view.telemetryLabel, /opt-in required/);
+  assert.equal(view.diagnosticsRedacted, true);
+  assert.equal(view.diagnosticsConfirmation, true);
+  assert.equal(view.retentionDays, 7);
+  assert.equal(view.retentionLabel, "7 days");
+  assert.equal(view.modelDataPolicy, "Only run input.");
+  assert.deepEqual(view.exportTargets, ["task.export", "memory.export"]);
+  assert.deepEqual(view.deleteTargets, ["task.purge"]);
+
+  assert.equal(privacyStatusView({ data_retention_days: 0 }).retentionLabel, "disabled (no scheduled cleanup)");
+  assert.equal(privacyStatusView({ data_retention_days: 1 }).retentionLabel, "1 day");
+  assert.equal(privacyStatusView({ data_retention_days: -5 }).retentionDays, 0);
+  const fallback = privacyStatusView(null);
+  assert.equal(fallback.retentionDays, 30);
+  assert.equal(fallback.telemetry, "disabled");
+  assert.match(fallback.modelDataPolicy, /no background file uploads/);
+  assert.deepEqual(fallback.exportTargets, []);
+  assert.deepEqual(fallback.deleteTargets, []);
+});
+
+test("diagnosticsConfirmOptions demands a review checkbox", () => {
+  const options = diagnosticsConfirmOptions();
+  assert.equal(options.title, "Export diagnostics bundle?");
+  assert.equal(options.confirmLabel, "Export bundle");
+  assert.match(options.body, /redacted/);
+  assert.match(options.body, /task titles, counts and paths/);
+  assert.match(options.body, /Review it before sharing/);
+  assert.equal(
+    options.requireCheckbox,
+    "I understand the bundle may contain local metadata and will review it before sharing.",
+  );
 });

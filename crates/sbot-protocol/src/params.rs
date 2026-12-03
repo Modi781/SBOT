@@ -213,6 +213,27 @@ pub struct TaskExportResult {
     pub generated_at: DateTime<Utc>,
 }
 
+/// Parameters for the local-only `task.purge` method.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskPurgeParams {
+    pub task_id: sbot_domain::TaskId,
+    /// Destructive operations require an explicit confirmation.
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+/// Counts of rows and events removed by `task.purge`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskPurgeReport {
+    pub task_id: sbot_domain::TaskId,
+    pub runs: u64,
+    pub approvals: u64,
+    pub artifacts: u64,
+    pub receipts: u64,
+    pub events: u64,
+    pub notifications: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalListParams {
     #[serde(default)]
@@ -1160,6 +1181,36 @@ pub struct DiagnosticsExportResult {
     pub sections: Vec<String>,
 }
 
+/// Parameters for the read-only `privacy.status` method.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivacyStatusParams {}
+
+/// Local-first privacy and compliance posture.
+///
+/// Values are explicit booleans/strings rather than configuration knobs so a
+/// client can render the current guarantees without guessing defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivacyStatus {
+    /// All core state lives in the local SQLite store and workspace files.
+    pub local_first: bool,
+    /// Telemetry implementation state; M1 ships no telemetry code.
+    pub telemetry: String,
+    /// Enabling telemetry (when it exists) must be an explicit opt-in.
+    pub telemetry_opt_in_required: bool,
+    /// Diagnostics bundles are redacted before being written.
+    pub diagnostics_redacted: bool,
+    /// The web console asks for confirmation before exporting diagnostics.
+    pub diagnostics_confirmation: bool,
+    /// Retention used by scheduled cleanup. `0` disables cleanup.
+    pub data_retention_days: u64,
+    /// What is sent to the configured model provider during a run.
+    pub model_data_policy: String,
+    /// Local-only export paths that produce a user-controlled copy.
+    pub export_targets: Vec<String>,
+    /// Destructive paths that remove local data.
+    pub delete_targets: Vec<String>,
+}
+
 /// One audit entry as returned on the wire. Detail values under secret-bearing
 /// keys are already redacted by the server.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1712,6 +1763,52 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap();
         assert_eq!(decoded.format, TaskExportFormat::Markdown);
         assert_eq!(decoded.bytes, 42);
+    }
+
+    #[test]
+    fn task_purge_params_default_to_unconfirmed_and_report_round_trips() {
+        let id = "task_01J8Z9V6R6A0M2N4P6Q8S0T2V0";
+        let params: TaskPurgeParams =
+            serde_json::from_str(&format!(r#"{{"task_id": "{id}"}}"#)).unwrap();
+        assert_eq!(params.task_id.to_string(), id);
+        assert!(!params.confirm);
+        let confirmed: TaskPurgeParams =
+            serde_json::from_str(&format!(r#"{{"task_id": "{id}", "confirm": true}}"#)).unwrap();
+        assert!(confirmed.confirm);
+
+        let report = TaskPurgeReport {
+            task_id: confirmed.task_id,
+            runs: 1,
+            approvals: 2,
+            artifacts: 3,
+            receipts: 4,
+            events: 5,
+            notifications: 6,
+        };
+        let decoded: TaskPurgeReport =
+            serde_json::from_str(&serde_json::to_string(&report).unwrap()).unwrap();
+        assert_eq!(decoded, report);
+    }
+
+    #[test]
+    fn privacy_status_round_trips() {
+        let status = PrivacyStatus {
+            local_first: true,
+            telemetry: "disabled".to_owned(),
+            telemetry_opt_in_required: true,
+            diagnostics_redacted: true,
+            diagnostics_confirmation: true,
+            data_retention_days: 30,
+            model_data_policy: "only run input".to_owned(),
+            export_targets: vec!["task.export".to_owned()],
+            delete_targets: vec!["task.purge".to_owned()],
+        };
+        let decoded: PrivacyStatus =
+            serde_json::from_str(&serde_json::to_string(&status).unwrap()).unwrap();
+        assert_eq!(decoded, status);
+
+        let params: PrivacyStatusParams = serde_json::from_str("{}").unwrap();
+        assert_eq!(params, PrivacyStatusParams {});
     }
 
     #[test]

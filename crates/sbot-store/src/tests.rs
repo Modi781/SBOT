@@ -3101,3 +3101,171 @@ async fn replay_workspace_visits_every_event_in_order() {
         Some(store.latest_seq(workspace.id).await.expect("seq"))
     );
 }
+
+fn terminal_task(workspace_id: WorkspaceId) -> Task {
+    Task {
+        state: TaskState::Done,
+        ended_at: Some(now_ms()),
+        ..task(workspace_id, None)
+    }
+}
+
+fn task_notification(
+    workspace_id: WorkspaceId,
+    task_id: sbot_domain::TaskId,
+    title: &str,
+) -> Notification {
+    let mut notification = notification(workspace_id, "alice", NotificationCategory::NeedsInput);
+    notification.title = title.to_owned();
+    notification.payload = json!({ "task_id": task_id, "prompt": "sensitive prompt" });
+    notification
+}
+
+#[tokio::test]
+async fn purge_task_deletes_owned_rows_events_and_notifications_but_keeps_audit() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, thread) = seed(&store).await;
+    let target = Task {
+        thread_id: Some(thread.id),
+        ..terminal_task(workspace.id)
+    };
+    let target_run = run(target.id);
+    let (target, target_run) = store
+        .create_task_with_run(target, target_run)
+        .await
+        .unwrap();
+    let approval = store
+        .create_approval(approval(workspace.id, target.id, target_run.id))
+        .await
+        .unwrap();
+    let _artifact = store
+        .create_artifact(Artifact {
+            id: sbot_domain::ArtifactId::new(),
+            task_id: target.id,
+            kind: "report".to_owned(),
+            uri: "file:///tmp/report.md".to_owned(),
+            metadata: json!({"bytes": 1}),
+            created_at: now_ms(),
+        })
+        .await
+        .unwrap();
+    let _receipt = store
+        .upsert_receipt(Receipt {
+            id: sbot_domain::ReceiptId::new(),
+            workspace_id: workspace.id,
+            task_id: target.id,
+            actions: Vec::new(),
+            state: UndoState::NotReversible,
+            undo_expires_at: None,
+            undone_at: None,
+            created_at: now_ms(),
+        })
+        .await
+        .unwrap();
+    let _notice = store
+        .create_notification(task_notification(workspace.id, target.id, "Purge me"))
+        .await
+        .unwrap();
+    // A second task and an unrelated notification must survive untouched.
+    let survivor = terminal_task(workspace.id);
+    let survivor_id = survivor.id;
+    let (survivor, _survivor_run) = store
+        .create_task_with_run(survivor, run(survivor_id))
+        .await
+        .unwrap();
+    let unrelated = store
+        .create_notification(notification(
+            workspace.id,
+            "bob",
+            NotificationCategory::Completed,
+        ))
+        .await
+        .unwrap();
+    let audit = store
+        .append_audit(
+            workspace.id,
+            "local",
+            "settings.update",
+            "workspace",
+            json!({"task_id": target.id}),
+        )
+        .await
+        .unwrap();
+    let before = store.stats(workspace.id).await.unwrap();
+
+    let report = store.purge_task(target.id).await.unwrap();
+
+    assert_eq!(
+        report,
+        crate::TaskPurgeReport {
+            task_id: target.id,
+            runs: 1,
+            approvals: 1,
+            artifacts: 1,
+            receipts: 1,
+            // task_created, run_started, approval_requested, artifact_created,
+            // receipt_created and notification_created.
+            events: 6,
+            notifications: 1,
+        }
+    );
+    assert_eq!(store.get_task(target.id).await.unwrap(), None);
+    assert!(store.list_runs(target.id).await.unwrap().is_empty());
+    assert!(store.list_artifacts(target.id).await.unwrap().is_empty());
+    assert_eq!(store.get_receipt(target.id).await.unwrap(), None);
+    assert!(store.get_approval(approval.id).await.unwrap().is_none());
+    assert_eq!(
+        store.list_notifications(workspace.id, true).await.unwrap(),
+        vec![unrelated.clone()]
+    );
+
+    // The other task's rows and events stay intact.
+    assert!(store.get_task(survivor.id).await.unwrap().is_some());
+    assert_eq!(store.list_runs(survivor.id).await.unwrap().len(), 1);
+    assert_eq!(
+        store.stats(workspace.id).await.unwrap().events,
+        before.events - report.events
+    );
+
+    // Audit rows are retained and the chain still verifies.
+    let audit_entries = store.list_audit(workspace.id, 10).await.unwrap();
+    assert_eq!(audit_entries.len(), 1);
+    assert_eq!(audit_entries[0].id, audit.id);
+    assert!(store.verify_audit_chain(workspace.id).await.unwrap());
+
+    // Purging again reports the task as missing.
+    assert!(matches!(
+        store.purge_task(target.id).await.unwrap_err(),
+        StoreError::NotFound { kind: "task", .. }
+    ));
+    assert_eq!(
+        store.get_task(survivor.id).await.unwrap().unwrap().state,
+        TaskState::Done
+    );
+}
+
+#[tokio::test]
+async fn purge_task_rejects_missing_and_non_terminal_tasks() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, _thread) = seed(&store).await;
+
+    let missing = sbot_domain::TaskId::new();
+    let error = store.purge_task(missing).await.unwrap_err();
+    assert!(matches!(error, StoreError::NotFound { kind: "task", .. }));
+
+    let running = Task {
+        state: TaskState::Running,
+        ..task(workspace.id, None)
+    };
+    let running_id = running.id;
+    let (running, _run) = store
+        .create_task_with_run(running, run(running_id))
+        .await
+        .unwrap();
+    let error = store.purge_task(running.id).await.unwrap_err();
+    assert!(matches!(error, StoreError::Conflict(_)));
+    assert!(store.get_task(running.id).await.unwrap().is_some());
+
+    // An audit-only workspace is untouched by a rejected purge.
+    assert!(store.verify_audit_chain(workspace.id).await.unwrap());
+}

@@ -29,6 +29,7 @@ mod maintenance;
 mod members;
 mod memories;
 mod ops;
+mod purge;
 mod rows;
 mod tasks;
 mod triggers;
@@ -60,6 +61,7 @@ pub const MAX_VECTOR_DIM: usize = 8_192;
 pub use conflicts::{CONFLICT_THRESHOLD, conflict_score};
 pub use memories::MemoryVersion;
 pub use ops::{AUDIT_QUERY_LIMIT_MAX, OutboxCancelOutcome, redact_audit_detail};
+pub use purge::TaskPurgeReport;
 pub use sbot_domain::MemoryConflict;
 pub use vectors::{VectorRecord, decode_embedding, encode_embedding};
 

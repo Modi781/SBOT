@@ -40,10 +40,14 @@ fn registry_with(device: DeviceTools) -> ToolRegistry {
 fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join(name);
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+    // Install via temp+rename so a concurrent fork cannot inherit a writable
+    // descriptor for the final path and make exec fail with ETXTBSY.
+    let temporary = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    std::fs::write(&temporary, format!("#!/bin/sh\n{body}\n")).unwrap();
+    let mut permissions = std::fs::metadata(&temporary).unwrap().permissions();
     permissions.set_mode(0o755);
-    std::fs::set_permissions(&path, permissions).unwrap();
+    std::fs::set_permissions(&temporary, permissions).unwrap();
+    std::fs::rename(&temporary, &path).unwrap();
     path
 }
 

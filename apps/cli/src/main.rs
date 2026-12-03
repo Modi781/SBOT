@@ -504,6 +504,37 @@ async fn cmd_task(ctx: &Ctx, command: TaskCommand) -> anyhow::Result<()> {
             );
             Ok(())
         }
+        TaskCommand::Purge { task_id, yes } => {
+            let task_id = parse_task_id(&task_id)?;
+            if !yes {
+                bail!(
+                    "refusing to purge task {task_id} without --yes; this permanently deletes its local data"
+                );
+            }
+            let report = ctx
+                .client
+                .purge_task(TaskPurgeParams {
+                    task_id,
+                    confirm: true,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&report);
+            }
+            println!(
+                "Purged task {}: {} runs, {} approvals, {} artifacts, {} receipts, {} events, {} notifications.",
+                report.task_id,
+                report.runs,
+                report.approvals,
+                report.artifacts,
+                report.receipts,
+                report.events,
+                report.notifications
+            );
+            println!("Audit entries were retained for accountability.");
+            Ok(())
+        }
         TaskCommand::Send { task_id, message } => {
             let task_id = parse_task_id(&task_id)?;
             let params = TaskSendParams {

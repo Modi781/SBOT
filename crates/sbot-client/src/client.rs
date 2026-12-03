@@ -359,6 +359,14 @@ impl SbotClient {
         self.call(methods::TASK_EXPORT, &params).await
     }
 
+    /// `task.purge` (local-only, explicit confirmation required).
+    pub async fn purge_task(
+        &self,
+        params: TaskPurgeParams,
+    ) -> Result<TaskPurgeReport, ClientError> {
+        self.call(methods::TASK_PURGE, &params).await
+    }
+
     /// `approval.list`.
     pub async fn list_approvals(
         &self,
@@ -748,6 +756,12 @@ impl SbotClient {
         params: DiagnosticsExportParams,
     ) -> Result<DiagnosticsExportResult, ClientError> {
         self.call(methods::DIAGNOSTICS_EXPORT, &params).await
+    }
+
+    /// `privacy.status` (local or paired `task.read`).
+    pub async fn privacy_status(&self) -> Result<PrivacyStatus, ClientError> {
+        self.call(methods::PRIVACY_STATUS, &PrivacyStatusParams {})
+            .await
     }
 
     /// `audit.list` (local or paired `task.read`).

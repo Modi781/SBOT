@@ -219,6 +219,13 @@ pub enum TaskCommand {
         #[arg(long, default_value = "markdown")]
         format: String,
     },
+    /// Permanently delete a terminal task's local data (local only).
+    Purge {
+        task_id: String,
+        /// Confirm the irreversible deletion. Required.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Send a follow-up message to a task.
     Send { task_id: String, message: String },
 }
@@ -1256,6 +1263,33 @@ mod tests {
                 command: TaskCommand::Export { format, .. },
             } => assert_eq!(format, "json"),
             _ => panic!("expected task export"),
+        }
+    }
+
+    #[test]
+    fn task_purge_parses_yes_flag() {
+        let cli = Cli::try_parse_from(["sbot", "task", "purge", "tsk_1"]).unwrap();
+        match cli.command {
+            Command::Task {
+                command: TaskCommand::Purge { task_id, yes },
+            } => {
+                assert_eq!(task_id, "tsk_1");
+                assert!(!yes);
+            }
+            _ => panic!("expected task purge"),
+        }
+
+        let cli =
+            Cli::try_parse_from(["sbot", "--json", "task", "purge", "tsk_1", "--yes"]).unwrap();
+        assert!(cli.json);
+        match cli.command {
+            Command::Task {
+                command: TaskCommand::Purge { task_id, yes },
+            } => {
+                assert_eq!(task_id, "tsk_1");
+                assert!(yes);
+            }
+            _ => panic!("expected task purge"),
         }
     }
 

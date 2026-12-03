@@ -130,6 +130,32 @@ async fn rpc_handler(State(state): State<RpcState>, headers: HeaderMap, body: By
                 "sections": ["build", "store", "engine", "events"],
             }),
         ),
+        "privacy.status" => json_response(
+            id,
+            json!({
+                "local_first": true,
+                "telemetry": "disabled",
+                "telemetry_opt_in_required": true,
+                "diagnostics_redacted": true,
+                "diagnostics_confirmation": true,
+                "data_retention_days": 30,
+                "model_data_policy": "only run input",
+                "export_targets": ["task.export"],
+                "delete_targets": ["task.purge"],
+            }),
+        ),
+        "task.purge" => json_response(
+            id,
+            json!({
+                "task_id": "task_01J8Z9V6R6A0M2N4P6Q8S0T2V0",
+                "runs": 1,
+                "approvals": 2,
+                "artifacts": 3,
+                "receipts": 4,
+                "events": 5,
+                "notifications": 6,
+            }),
+        ),
         "test.fail" => error_response(
             id,
             40301,
@@ -285,6 +311,37 @@ async fn diagnostics_export_sends_path_and_parses_result() {
     let requests = state.requests.lock().unwrap();
     assert_eq!(requests[0].body["method"], "diagnostics.export");
     assert_eq!(requests[0].body["params"]["path"], "/tmp/sbot-diag.json");
+}
+
+#[tokio::test]
+async fn privacy_status_and_task_purge_parse_typed_results() {
+    let state = RpcState::default();
+    let base_url = spawn_rpc_server(state.clone()).await;
+    let client = client_for(base_url);
+
+    let status = client.privacy_status().await.unwrap();
+    assert!(status.local_first);
+    assert_eq!(status.telemetry, "disabled");
+    assert_eq!(status.data_retention_days, 30);
+    assert_eq!(status.export_targets, vec!["task.export"]);
+
+    let id = "task_01J8Z9V6R6A0M2N4P6Q8S0T2V0";
+    let report = client
+        .purge_task(sbot_protocol::params::TaskPurgeParams {
+            task_id: id.parse().unwrap(),
+            confirm: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.task_id.to_string(), id);
+    assert_eq!(report.events, 5);
+    assert_eq!(report.notifications, 6);
+
+    let requests = state.requests.lock().unwrap();
+    assert_eq!(requests[0].body["method"], "privacy.status");
+    assert_eq!(requests[1].body["method"], "task.purge");
+    assert_eq!(requests[1].body["params"]["task_id"], id);
+    assert_eq!(requests[1].body["params"]["confirm"], true);
 }
 
 #[tokio::test]

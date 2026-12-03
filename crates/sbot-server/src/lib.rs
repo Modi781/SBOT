@@ -5,6 +5,7 @@ mod diagnostics;
 mod metrics;
 pub mod outbox;
 pub mod pairing;
+mod privacy;
 pub mod rpc;
 pub mod server;
 pub mod tunnel;

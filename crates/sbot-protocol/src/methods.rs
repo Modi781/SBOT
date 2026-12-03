@@ -18,6 +18,8 @@ pub const TASK_TRACE: &str = "task.trace";
 pub const TASK_RETRY: &str = "task.retry";
 /// Local-only: render a task's record to a file (markdown or JSON).
 pub const TASK_EXPORT: &str = "task.export";
+/// Local-only: permanently delete a terminal task and its owned rows/events.
+pub const TASK_PURGE: &str = "task.purge";
 
 pub const APPROVAL_LIST: &str = "approval.list";
 pub const APPROVAL_RESPOND: &str = "approval.respond";
@@ -123,6 +125,8 @@ pub const SERVER_HEALTH: &str = "server.health";
 pub const SERVER_INFO: &str = "server.info";
 /// Local-only: write a redacted diagnostics bundle JSON file.
 pub const DIAGNOSTICS_EXPORT: &str = "diagnostics.export";
+/// Read the local-first privacy/compliance posture.
+pub const PRIVACY_STATUS: &str = "privacy.status";
 
 /// List retained audit entries with optional time/action filters.
 pub const AUDIT_LIST: &str = "audit.list";

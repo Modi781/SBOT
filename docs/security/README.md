@@ -1,7 +1,8 @@
 # 安全与依赖审计
 
 本目录维护 M1 安全评审材料。威胁模型、授权矩阵、残余风险和 M2 E2EE 预研见
-[`THREAT-MODEL.md`](THREAT-MODEL.md)。
+[`THREAT-MODEL.md`](THREAT-MODEL.md)。本地优先、遥测、诊断确认、保留期、导出/删除
+矩阵与数据主体请求清单见 [`PRIVACY.md`](PRIVACY.md)。
 
 ## 本地命令
 

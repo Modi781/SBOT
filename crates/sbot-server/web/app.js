@@ -9,6 +9,7 @@ import {
   canRetryTask,
   contextPackSourceCounts,
   countdownUrgency,
+  diagnosticsConfirmOptions,
   eventKindToPushMethod,
   formatCost,
   formatDuration,
@@ -26,6 +27,7 @@ import {
   normalizeContextSourceKind,
   parseContextSourceRows,
   parseRpcError,
+  privacyStatusView,
   safeJsonParse,
   sliceTimeline,
   stopAllSummary,
@@ -153,6 +155,7 @@ let state = {
   costs: null,
   watchdog: null,
   serverInfo: null,
+  privacy: null,
   onboarding: null,
   onboardingStartRequested: false,
   welcomeChecked: false,
@@ -5284,7 +5287,7 @@ function renderSettingsScreen() {
     screenHead("System", "Settings", "Local cockpit configuration, policy, cost and health.", []),
   ];
   nodes.push(...screenAlerts());
-  if (loadingOrError(nodes, Boolean(state.serverInfo || state.settings || state.policy || state.costs || state.watchdog))) {
+  if (loadingOrError(nodes, Boolean(state.serverInfo || state.settings || state.policy || state.costs || state.watchdog || state.privacy))) {
     return nodes;
   }
 
@@ -5478,6 +5481,7 @@ function renderSettingsScreen() {
   }
   nodes.push(policy);
 
+  nodes.push(renderPrivacySection());
   nodes.push(renderDiagnosticsExportCard());
   nodes.push(renderMetricsCard());
   nodes.push(renderSettingsEditor());
@@ -5545,6 +5549,52 @@ function diagnosisList(title, items) {
   );
 }
 
+function renderPrivacySection() {
+  const section = el(
+    "section",
+    { class: "settings-section" },
+    el("h2", { class: "settings-title", text: "Privacy" }),
+  );
+  if (state.settingsErrors.privacy) {
+    section.append(errorBlock({ message: state.settingsErrors.privacy }, () => loadRoute({ quiet: true })));
+    return section;
+  }
+  if (!state.privacy) {
+    section.append(el("div", { class: "small-note", text: "No privacy status." }));
+    return section;
+  }
+  const privacy = privacyStatusView(state.privacy);
+  section.append(
+    el(
+      "div",
+      { class: "kv-grid" },
+      kv("Local first", privacy.localFirst ? "yes" : "no"),
+      kv("Telemetry", privacy.telemetryLabel),
+      kv("Retention", privacy.retentionLabel),
+      kv("Diagnostics", privacy.diagnosticsLabel),
+    ),
+    el("p", { class: "small-note mt-2", text: `Model data policy: ${privacy.modelDataPolicy}` }),
+  );
+  const targetList = (title, targets) =>
+    el(
+      "div",
+      { class: "mt-3" },
+      el("div", { class: "kv-key", text: title }),
+      targets.length
+        ? el("div", { class: "chips mt-2" }, targets.map((target) => el("span", { class: "chip", text: target })))
+        : el("div", { class: "small-note", text: "none" }),
+    );
+  section.append(
+    targetList("Export (local copies)", privacy.exportTargets),
+    targetList("Delete (irreversible)", privacy.deleteTargets),
+    el("div", {
+      class: "small-note mt-2",
+      text: "Audit entries are retained after a task purge so the accountability chain stays verifiable.",
+    }),
+  );
+  return section;
+}
+
 function renderDiagnosticsExportCard() {
   const section = el(
     "section",
@@ -5581,7 +5631,7 @@ function renderDiagnosticsExportCard() {
       field(
         "Bundle path",
         pathInput,
-        "Absolute path, or relative to the daemon working directory. The parent folder must exist.",
+        "Absolute path, or relative to the daemon working directory. The parent folder must exist. The bundle is redacted (tokens/secrets removed) and is written locally; nothing is uploaded.",
       ),
     ),
     el("div", { class: "form-actions span-all" }, submit, error),
@@ -5603,6 +5653,8 @@ function renderDiagnosticsExportCard() {
       pathInput.focus();
       return;
     }
+    const confirmed = await confirmDialog(diagnosticsConfirmOptions());
+    if (!confirmed) return;
     setBusy(submit, true);
     try {
       const result = await client.rpc("diagnostics.export", {
@@ -6811,13 +6863,15 @@ function kickOnboardingStart() {
 
 async function loadSettings() {
   requireWorkspace();
-  const [settingsResult, policyResult, costResult, watchdogResult, infoResult] = await Promise.allSettled([
-    client.rpc("settings.get", {}),
-    client.rpc("policy.get", {}),
-    client.rpc("cost.summary", { workspace_id: state.workspaceId }),
-    client.rpc("watchdog.status", {}),
-    client.rpc("server.info", {}),
-  ]);
+  const [settingsResult, policyResult, costResult, watchdogResult, infoResult, privacyResult] =
+    await Promise.allSettled([
+      client.rpc("settings.get", {}),
+      client.rpc("policy.get", {}),
+      client.rpc("cost.summary", { workspace_id: state.workspaceId }),
+      client.rpc("watchdog.status", {}),
+      client.rpc("server.info", {}),
+      client.rpc("privacy.status", {}),
+    ]);
   const errors = {};
   const read = (result, key) => {
     if (result.status === "fulfilled") return result.value;
@@ -6831,11 +6885,13 @@ async function loadSettings() {
   const costs = read(costResult, "costs");
   const watchdog = read(watchdogResult, "watchdog");
   const server = read(infoResult, "server");
+  const privacy = read(privacyResult, "privacy");
   state.settings = settings?.settings ?? state.settings;
   state.policy = policy;
   state.costs = costs;
   state.watchdog = watchdog;
   state.serverInfo = server;
+  state.privacy = privacy;
   state.settingsErrors = errors;
 }
 

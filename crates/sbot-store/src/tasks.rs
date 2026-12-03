@@ -19,7 +19,7 @@ const APPROVAL_COLUMNS: &str = "id, workspace_id, task_id, run_id, action_json, 
      decision_json, second_confirmed";
 const ARTIFACT_COLUMNS: &str = "id, task_id, kind, uri, metadata_json, created_at";
 
-fn fetch_task(conn: &Connection, id: TaskId) -> Result<Task, StoreError> {
+pub(crate) fn fetch_task(conn: &Connection, id: TaskId) -> Result<Task, StoreError> {
     codec::query_opt(
         conn,
         &format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?1"),

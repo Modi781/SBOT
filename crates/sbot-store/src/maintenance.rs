@@ -5,9 +5,11 @@
 //! as each event. [`Store::rebuild_task_projections`] replays the log for one
 //! workspace and repairs projection rows that no longer match.
 //!
-//! M1 does not prune events, so a workspace's log always contains the
-//! `task_created` / `run_started` events that a full rebuild needs. A rebuild
-//! never mutates or deletes rows in `events`; the append-only triggers guard
+//! M1 does not apply time-based event pruning, so a workspace's log normally
+//! contains the `task_created` / `run_started` events that a full rebuild
+//! needs. The explicit `task.purge` deletion path is the only operation that
+//! removes events, and it removes a whole task's event set; a rebuild never
+//! mutates or deletes rows in `events`, and the append-only triggers guard
 //! that invariant independently.
 
 use std::path::Path;

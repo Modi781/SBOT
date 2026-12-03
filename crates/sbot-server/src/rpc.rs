@@ -231,7 +231,8 @@ fn required_capability(method: &str) -> Option<&'static str> {
         | methods::SYNC_SINCE
         | methods::SYNC_STATUS
         | methods::WATCHDOG_STATUS
-        | methods::WATCHDOG_DIAGNOSE => Some("task.read"),
+        | methods::WATCHDOG_DIAGNOSE
+        | methods::PRIVACY_STATUS => Some("task.read"),
         methods::TASK_CREATE
         | methods::TASK_SEND
         | methods::TASK_PAUSE
@@ -299,6 +300,7 @@ fn requires_controller(method: &str) -> bool {
             | methods::EMAIL_DRAFT_REJECT
             | methods::EMAIL_DRAFT_CANCEL
             | methods::TASK_EXPORT
+            | methods::TASK_PURGE
             | methods::DIAGNOSTICS_EXPORT
             | methods::AUDIT_EXPORT
             | methods::AUDIT_PRUNE
@@ -309,6 +311,7 @@ fn is_local_only(method: &str) -> bool {
     matches!(
         method,
         methods::TASK_EXPORT
+            | methods::TASK_PURGE
             | methods::APPROVAL_SECOND_CODE
             | methods::MEMBER_INVITE
             | methods::MEMBER_REVOKE
@@ -580,6 +583,65 @@ async fn handle(
                 bytes: bytes.len() as u64,
                 format,
                 generated_at,
+            })
+        }
+        methods::TASK_PURGE => {
+            let params: TaskPurgeParams = parse_params(request)?;
+            if !params.confirm {
+                return Err(RpcError::new(
+                    app_codes::BAD_PARAMS,
+                    "confirmation_required",
+                ));
+            }
+            let task = state
+                .store
+                .get_task(params.task_id)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "not_found"))?;
+            let workspace_id = task.workspace_id;
+            let report =
+                state
+                    .store
+                    .purge_task(params.task_id)
+                    .await
+                    .map_err(|error| match error {
+                        StoreError::Conflict(_) => {
+                            RpcError::new(app_codes::CONFLICT, "task_not_terminal")
+                                .with_data(json!({"hint": "stop the task before purging"}))
+                        }
+                        other => store_error(other),
+                    })?;
+            let target = params.task_id.to_string();
+            if let Err(error) = state
+                .store
+                .append_audit(
+                    workspace_id,
+                    "local",
+                    "task_purged",
+                    &target,
+                    json!({
+                        "task_id": report.task_id,
+                        "runs": report.runs,
+                        "approvals": report.approvals,
+                        "artifacts": report.artifacts,
+                        "receipts": report.receipts,
+                        "events": report.events,
+                        "notifications": report.notifications,
+                    }),
+                )
+                .await
+            {
+                tracing::error!(error = %error, "failed to record the task purge audit entry");
+            }
+            encode(TaskPurgeReport {
+                task_id: report.task_id,
+                runs: report.runs,
+                approvals: report.approvals,
+                artifacts: report.artifacts,
+                receipts: report.receipts,
+                events: report.events,
+                notifications: report.notifications,
             })
         }
         methods::APPROVAL_LIST => {
@@ -1554,6 +1616,10 @@ async fn handle(
             let workspace_id = resolve_workspace(state, params.workspace_id).await?;
             let result = crate::diagnostics::export(state, workspace_id, &params.path).await?;
             encode(result)
+        }
+        methods::PRIVACY_STATUS => {
+            let _: PrivacyStatusParams = parse_params(request)?;
+            encode(crate::privacy::status())
         }
         methods::AUDIT_LIST => {
             let params: AuditListParams = parse_params(request)?;
@@ -3640,6 +3706,133 @@ mod tests {
             assert_eq!(error.code, app_codes::BAD_PARAMS);
             assert_eq!(error.message, "invalid_path");
         }
+    }
+
+    #[tokio::test]
+    async fn privacy_status_is_task_readable_and_reports_local_first_defaults() {
+        let state = test_state().await;
+        let response = call(
+            &state,
+            &remote_task_context(),
+            methods::PRIVACY_STATUS,
+            json!({}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let status = response.result.unwrap();
+        assert_eq!(status["local_first"], true);
+        assert_eq!(status["telemetry"], "disabled");
+        assert_eq!(status["telemetry_opt_in_required"], true);
+        assert_eq!(status["diagnostics_redacted"], true);
+        assert_eq!(status["diagnostics_confirmation"], true);
+        assert!(status["data_retention_days"].as_u64().is_some());
+        assert!(
+            status["model_data_policy"]
+                .as_str()
+                .unwrap()
+                .contains("no background file uploads")
+        );
+        let exports = status["export_targets"].as_array().unwrap();
+        assert!(exports.iter().any(|item| item == "task.export"));
+        assert!(exports.iter().any(|item| item == "sbotd --backup-to"));
+        let deletes = status["delete_targets"].as_array().unwrap();
+        assert!(deletes.iter().any(|item| item == "task.purge"));
+        assert!(deletes.iter().any(|item| item == "audit.prune"));
+    }
+
+    #[tokio::test]
+    async fn task_purge_requires_confirmation_is_local_only_and_audits() {
+        let (state, store, _dir) = engine_state().await;
+        let workspace = store.get_or_create_default_workspace().await.unwrap().id;
+        let task_id = seed_task(&store, workspace, TaskState::Done, "Purge me").await;
+        store
+            .create_notification(Notification {
+                id: NotificationId::new(),
+                workspace_id: workspace,
+                user_id: "alice".to_owned(),
+                category: NotificationCategory::NeedsInput,
+                priority: Priority::Normal,
+                state: NotificationState::Queued,
+                title: "Purge me".to_owned(),
+                body: "body".to_owned(),
+                why: "why".to_owned(),
+                payload: json!({"task_id": task_id}),
+                created_at: Utc::now(),
+                read_at: None,
+                snoozed_until: None,
+                batch_id: None,
+            })
+            .await
+            .unwrap();
+
+        let response = call(
+            &state,
+            &AuthContext::local(),
+            methods::TASK_PURGE,
+            json!({"task_id": task_id}),
+        )
+        .await;
+        let error = response.error.expect("confirmation is required");
+        assert_eq!(error.code, app_codes::BAD_PARAMS);
+        assert_eq!(error.message, "confirmation_required");
+        assert!(store.get_task(task_id).await.unwrap().is_some());
+
+        let response = call(
+            &state,
+            &remote_task_context(),
+            methods::TASK_PURGE,
+            json!({"task_id": task_id, "confirm": true}),
+        )
+        .await;
+        let error = response.error.expect("remote purge is denied");
+        assert_eq!(error.code, app_codes::POLICY_DENIED);
+        assert_eq!(error.message, "local_only");
+
+        let response = call(
+            &state,
+            &AuthContext::local(),
+            methods::TASK_PURGE,
+            json!({"task_id": task_id, "confirm": true}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let report = response.result.unwrap();
+        assert_eq!(report["task_id"], task_id.to_string());
+        assert_eq!(report["runs"], 1);
+        assert_eq!(report["receipts"], 1);
+        assert_eq!(report["notifications"], 1);
+        assert!(store.get_task(task_id).await.unwrap().is_none());
+
+        let audit = store.list_audit(workspace, 10).await.unwrap();
+        let purge = audit
+            .iter()
+            .find(|entry| entry.action == "task_purged")
+            .expect("purge audit entry");
+        assert_eq!(purge.target, task_id.to_string());
+        assert!(purge.detail.get("runs").is_some());
+        assert!(purge.detail.get("title").is_none());
+
+        let running = seed_task(&store, workspace, TaskState::Running, "Still running").await;
+        let response = call(
+            &state,
+            &AuthContext::local(),
+            methods::TASK_PURGE,
+            json!({"task_id": running, "confirm": true}),
+        )
+        .await;
+        let error = response.error.expect("running tasks cannot be purged");
+        assert_eq!(error.code, app_codes::CONFLICT);
+        assert_eq!(error.message, "task_not_terminal");
+        assert!(store.get_task(running).await.unwrap().is_some());
+
+        let response = call(
+            &state,
+            &AuthContext::local(),
+            methods::TASK_PURGE,
+            json!({"task_id": TaskId::new(), "confirm": true}),
+        )
+        .await;
+        assert_eq!(response.error.unwrap().code, app_codes::NOT_FOUND);
     }
 
     #[tokio::test]

@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.27 |
+| 版本 | v0.28 |
 | 日期 | 2026-12-04 |
-| 状态 | 实施中（本轮新增 40+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审；剩余见快照） |
+| 状态 | 实施中（本轮新增 41+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线；剩余见快照） |
 | 基线 | [PRD v0.7](../product/PRD.md) · [技术架构 v0.6](../tech/ARCHITECTURE.md) · [记忆 v0.7](../tech/MEMORY.md) · [UI 架构 v0.2](../tech/UI-ARCHITECTURE.md) · [路线图 v0.6](ROADMAP.md) · [模型 Provider 规划 v0.1](../product/MODEL-PROVIDERS.md) · `design/preview` 44 张原型板 |
 | 用法 | 按依赖顺序推进；`[ ]` 即工作项，完成后勾选；不含时间估算，以验收门槛而非日期驱动 |
 
@@ -41,7 +41,8 @@
 - 首次配置：`6c834a4` `onboarding.status/start/complete`、`#/welcome` 检查清单与 `sbot onboard`，按 workspace/model/channel/remote/complete 给出可操作提示、离线/无域名/无 Key 降级路径与冻结的耗时字段（ADR-0035）。
 - 远程：`4b6128b` Quick Tunnel 的 `demo_only`/note、`server.info.tunnel_mode`、Settings 仅演示横幅、真实 WebSocket 往返/鉴权测试与无 SSE 路由断言（ADR-0036）。
 - Named Tunnel：`7d8cf49` 健康探测（URL 派生/覆盖、阈值）、异常退出/健康失败自动重启（指数退避、次数上限）、`restarts/last_restart_at/last_error/healthy` 状态与 stop 取消监督器（ADR-0037）；`24482df` token 存储（env→Keychain→0600 文件、原子写）、轮换/吊销、一次性 `--tunnel-rotate-from/--tunnel-revoke/--tunnel-status/--tunnel-setup` 与 DNS/配置/后续步骤提示（ADR-0038）。
-- 安全评审：本提交新增 `docs/security/THREAT-MODEL.md`（资产/边界/17 类威胁/授权矩阵/残余风险/E2EE 预研）、`docs/security/README.md`、`red_team` 注入/脱敏测试、`key=value` 脱敏修复与 `scripts/sbom.sh` + CI SBOM 工件；修复 fake cloudflared 的 Linux ETXTBSY 测试竞态。
+- 安全评审：`7fb5a8e` `docs/security/THREAT-MODEL.md`（资产/边界/17 类威胁/授权矩阵/残余风险/E2EE 预研）、`docs/security/README.md`、`red_team` 注入/脱敏测试、`key=value` 脱敏修复与 `scripts/sbom.sh` + CI SBOM 工件；修复 fake cloudflared 的 Linux ETXTBSY 测试竞态。
+- 隐私：本提交新增 `privacy.status` + Settings 隐私区（本地优先/遥测关闭/保留期/模型数据策略/导出删除清单）、诊断包二次确认与脱敏说明、`task.purge` 本地硬删除（事件/投影/通知，审计链保留）、CLI/client 接线与 `docs/security/PRIVACY.md`；修复 tools fake backend 的 ETXTBSY 竞态。
 - 运维：`03b33a8` 安装/服务/签名模板 + 安全 CI。
 
 **已落地（已勾选）**
@@ -61,6 +62,7 @@
 - Watchdog：真实运行观测（最后工具开始时间、模型错误、队列积压、磁盘/内存）、Notify→Prompt→Restart→Terminate 分级、重启冷却与长任务宽限、异常通知/审计，见 [ADR-0019](../adr/0019-watchdog-hardening.md)；规则优先的自然语言诊断覆盖审批/设备/失败/运行中/完成/预算/重复工具/告警，可选模型只基于脱敏事实改写摘要，`watchdog.diagnose` + CLI + Web 告警卡可用，见 [ADR-0032](../adr/0032-watchdog-diagnosis.md)；独立 Watchdog 屏展示状态、告警+诊断、`watchdog_*` 干预审计、规则/宽限期与长任务白名单，见 [ADR-0033](../adr/0033-watchdog-console.md)。
 - 注意力：收件箱/打断预算/DND/摘要之外，新增每日/每周简报调度（本地时间可配）、通知入库与飞书/邮件 Outbox 投递、按日期幂等；验收覆盖 5 次/日预算、DND、稍后提醒、简报可操作、R3 不参与批量审批与成员委托审批。
 - 安全：输入来源标签（trusted:user/untrusted:web/untrusted:im/tool:output）、非用户目标不进入 system prompt、回复脱敏、R2/R3/策略拒绝/诊断包一致的安全验收套件，见 [ADR-0020](../adr/0020-input-provenance-and-security-acceptance.md)；`docs/security/THREAT-MODEL.md` 覆盖资产/信任边界/17 类威胁/授权矩阵/残余风险与 E2EE 预研，`red_team` 测试验证工具输出注入不能自我授权、通道内容不能成为系统指令、密钥在工具/Provider/审计/持久化失败态中脱敏；`scripts/sbom.sh` + CI SBOM 工件，cargo-audit/gitleaks/cargo-deny 持续运行。
+- 隐私：`privacy.status` 返回本地优先、遥测 disabled/opt-in、诊断脱敏+确认、保留期、模型数据策略与导出/删除清单；`docs/security/PRIVACY.md` 给出数据清单/出境边界/DSR 流程；诊断导出需勾选确认且仅写本地；`task.purge` 本地硬删除任务事件/投影/通知（审计链保留），记忆硬删除/审计清理/备份恢复覆盖其他删除路径。
 - 设备/本机协议：`sbotd` 默认 Unix Socket JSON-RPC（0600、本地令牌、复用同一 dispatch）、`sbot --unix-socket` 客户端；`device.register/heartbeat`、任务绑定设备（迁移 0007）、按 `required_capabilities` 路由、离线建任务/运行中离线阻断并通知、心跳恢复新 Run 续跑、watchdog 90s 心跳阈值、CLI `device register/heartbeat` 与 `run --device/--capability`。
 - 记忆：工作区/语义/core、候选审核、核心晋升、确定性/可选模型化异步抽取、冲突评分与 supersede/validity、`memory.conflicts` RPC/CLI/Web 展示、版本历史/回滚、`.sbotmem` 导入导出、上下文包 v0、FTS + 离线向量/质量切换/BM25 回退、情节记忆检索与多跳链式召回（稳定 ID/引用图/深度上限）及引擎注入、按任务记忆模式（inherit/read_only/off/ephemeral）。
 - 上下文预算：五区（fixed/task/recent/recall/reference）固定顺序与占比、core 记忆固定区、Inline & Spill（`.sbot/context/<sha256>.txt`，0600 原子写）、全文上限 + `next_offset` 续读游标、R0 `read_object` 按字符偏移续读（hex id 校验 + canonicalize 防逃逸），组装失败回退不阻塞，见 [ADR-0024](../adr/0024-context-budget-and-spill.md)。
@@ -75,7 +77,7 @@
 - M1-H4 真实 `jieba` + `sqlite-vec` 索引（当前 FTS5 + 离线向量回退）；M1-H12 真实 e5/Qwen 权重/ANN/黄金集。
 - M1-K5/K7 远程传输/离线验收残余（TLS/WSS、RPC 限流、同步重连）。
 - M1-L 桌面驾驶舱（GPUI/NSH）；M1-P 已建 ui-core/ui-kit 基础，控制台/桌面/移动接线、AppShell 响应式与 P5 复用审计仍待做；M1 桌面目前由浏览器控制台承担（ADR-0002）。
-- M1-N1/N3 安装器/签名实跑；M1-O1/O2/O3/O5/O6/O7 测试金字塔、混沌、性能、隐私合规、内测与发布门禁。
+- M1-N1/N3 安装器/签名实跑；M1-O1/O2/O3/O6/O7 测试金字塔、混沌、性能、内测与发布门禁。
 
 **验证基线（本轮结束）**
 
@@ -396,7 +398,7 @@ S0 决策冻结
 - [ ] **M1-O2 混沌与故障注入**：Core 崩溃、设备掉线、隧道断开、模型 429/超时、数据库锁、磁盘满、重复/乱序事件。
 - [ ] **M1-O3 性能测试**：1000 条时间线、10 万事件、4 并发运行、1k triggers/min、远程重连 <2s、审批端到端 <5s。
 - [x] **M1-O4 安全评审与渗透**：威胁模型、TLS/配对令牌、提示词注入红队、越权、数据外泄、依赖审计、SBOM；E2EE 预研。实现：`docs/security/THREAT-MODEL.md`（资产/信任边界/17 类威胁与缓解/授权矩阵/残余风险/M2 E2EE 预研）与 `docs/security/README.md`（审计命令与残余风险策略）；`crates/sbot-engine/tests/red_team.rs` 覆盖工具输出注入不能自我授权、通道内容不能成为系统指令、工具/Provider 错误及审计/回执脱敏；统一 token 形状与 `key=value` 赋值脱敏并覆盖持久化失败原因；`scripts/sbom.sh` 优先 cargo-sbom/cargo-cyclonedx、缺失时回退 `cargo metadata --locked` 确定性清单，CI 新增 SBOM 校验与工件上传；TLS/配对/工作区绑定/风险上限/Webhook 重放/审计链复用既有验收测试。
-- [ ] **M1-O5 隐私与合规基线**：本地优先、默认不上传文件内容、遥测匿名可关、诊断包确认、数据导出/删除。
+- [x] **M1-O5 隐私与合规基线**：本地优先、默认不上传文件内容、遥测匿名可关、诊断包确认、数据导出/删除。实现：`privacy.status`（本地优先、`telemetry=disabled` 且需 opt-in、`SBOT_CLEANUP_DAYS` 保留期、模型数据策略“仅任务所需输入/上下文/工具结果，无后台上传”、导出/删除清单）与 Settings 隐私区；诊断导出现在经 `confirmDialog` 勾选确认，帮助文本说明脱敏/本地/不上传；新增本地/controller-only `task.purge`（`--yes`/confirm 必填），事务内删除任务事件、投影、通知并重建 append-only 事件触发器，审计链保留，非终态任务拒绝；`docs/security/PRIVACY.md` 记录数据清单、出境边界、导出/删除矩阵、审计保留与 DSR 清单，见 [PRIVACY.md](../security/PRIVACY.md)。
 - [ ] **M1-O6 10 名内测用户**：连续使用；收集任务成功率、审批接受率、打断次数、成本、崩溃自由会话。
 - [ ] **M1-O7 发布门槛**：任务成功率 ≥70%；审批接受率 ≥80%；崩溃自由会话 ≥99.5%；无 P0 数据丢失；R2/R3 100% 审批/放行；撤销成功率 ≥95%；每日打断 ≤5；批量审批/稍后提醒/成员委托可用；单任务中位成本 <$0.50；首次配置 ≤10 分钟；远程连接成功率 ≥95%。
 
@@ -736,3 +738,4 @@ S0 决策冻结
 | v0.25 | 2026-12-04 | Named Tunnel 健康检查与自动重启监督器：健康 URL/阈值、指数退避、重启上限、`restarts/last_restart_at/last_error/healthy`、stop 取消（ADR-0037）；全量 workspace 58 个 test result 绿；勾选项仍 82（K3 待 token 存储/轮换/向导），未勾选 242 |
 | v0.26 | 2026-12-04 | 补齐 Named Tunnel token 生命周期（env→Keychain→0600 文件、轮换/吊销）、一次性 setup/rotate/revoke/status 与 DNS/配置提示（ADR-0038）；全量 workspace 58 个 test result 绿；勾选项 83、未勾选 241，剩余集中在 H4/H12、K5/K7、O 门禁、桌面/移动接线、全部 M2/M3 |
 | v0.27 | 2026-12-04 | 安全评审：威胁模型 + E2EE 预研、工具输出注入/通道注入/密钥脱敏红队测试、`key=value` 脱敏修复、SBOM 脚本与 CI 工件（ADR/文档）；修复 fake cloudflared ETXTBSY 测试竞态；全量 workspace 59 个 test result 绿；勾选项 84、未勾选 240，剩余集中在 H4/H12、K5/K7、O1/O2/O3/O5、桌面/移动接线、全部 M2/M3 |
+| v0.28 | 2026-12-04 | 隐私基线：`privacy.status` + Settings 隐私区、诊断导出确认、`task.purge` 本地硬删除（审计保留）、`docs/security/PRIVACY.md`、CLI/client 接线；修复 tools fake backend ETXTBSY 竞态；全量 workspace 59 个 test result 绿；勾选项 85、未勾选 239，剩余集中在 H4/H12、K5/K7、O1/O2/O3、桌面/移动接线、全部 M2/M3 |

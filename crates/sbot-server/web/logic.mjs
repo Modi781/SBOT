@@ -972,3 +972,54 @@ export function contextPackSourceCounts(pack) {
   }
   return counts;
 }
+
+/** Confirmation copy shown before a diagnostics bundle leaves the form. */
+export function diagnosticsConfirmOptions() {
+  return {
+    title: "Export diagnostics bundle?",
+    body: "The bundle is redacted (tokens and secrets are removed), but it may still contain local metadata such as task titles, counts and paths. Review it before sharing it with anyone.",
+    confirmLabel: "Export bundle",
+    requireCheckbox:
+      "I understand the bundle may contain local metadata and will review it before sharing.",
+  };
+}
+
+const DEFAULT_MODEL_DATA_POLICY =
+  "Only task input, selected context/memory and tool results needed for a run are sent to the configured model provider; no background file uploads.";
+
+const DEFAULT_RETENTION_DAYS = 30;
+
+/** Normalize `privacy.status` into labels the Settings screen can render. */
+export function privacyStatusView(status) {
+  const source = status && typeof status === "object" ? status : {};
+  const rawDays = asNumber(source.data_retention_days);
+  const retentionDays =
+    rawDays === null ? DEFAULT_RETENTION_DAYS : Math.max(0, Math.trunc(rawDays));
+  const retentionLabel =
+    retentionDays === 0
+      ? "disabled (no scheduled cleanup)"
+      : retentionDays === 1
+        ? "1 day"
+        : `${retentionDays} days`;
+  const asList = (value) =>
+    Array.isArray(value) ? value.map((item) => String(item)).filter(Boolean) : [];
+  return {
+    localFirst: source.local_first === true,
+    telemetry: asString(source.telemetry) || "disabled",
+    telemetryOptInRequired: source.telemetry_opt_in_required === true,
+    telemetryLabel:
+      source.telemetry === "disabled"
+        ? "Disabled · no telemetry code ships · opt-in required"
+        : `${asString(source.telemetry) || "unknown"} · opt-in required`,
+    diagnosticsRedacted: source.diagnostics_redacted === true,
+    diagnosticsConfirmation: source.diagnostics_confirmation === true,
+    diagnosticsLabel: `${source.diagnostics_redacted === true ? "Redacted" : "Not redacted"} · ${
+      source.diagnostics_confirmation === true ? "confirmation required" : "no confirmation"
+    }`,
+    retentionDays,
+    retentionLabel,
+    modelDataPolicy: asString(source.model_data_policy) || DEFAULT_MODEL_DATA_POLICY,
+    exportTargets: asList(source.export_targets),
+    deleteTargets: asList(source.delete_targets),
+  };
+}
