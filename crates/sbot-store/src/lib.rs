@@ -23,6 +23,7 @@ use tokio::sync::Mutex;
 
 mod codec;
 mod context_packs;
+mod members;
 mod memories;
 mod ops;
 mod rows;

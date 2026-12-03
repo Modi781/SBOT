@@ -3085,6 +3085,18 @@ impl EngineApi for Engine {
         decided_by: Option<String>,
         second_code: Option<String>,
     ) -> Result<ApprovalOutcome, EngineError> {
+        self.respond_approval_delegated(approval_id, decision, decided_by, second_code, None)
+            .await
+    }
+
+    async fn respond_approval_delegated(
+        &self,
+        approval_id: ApprovalId,
+        decision: ApprovalDecision,
+        decided_by: Option<String>,
+        second_code: Option<String>,
+        delegation: Option<(String, String)>,
+    ) -> Result<ApprovalOutcome, EngineError> {
         let approval = self
             .deps
             .store
@@ -3113,13 +3125,34 @@ impl EngineApi for Engine {
             })?;
         }
 
+        if let Some((delegation_id, to_user)) = &delegation {
+            self.deps
+                .store
+                .set_approval_delegation(approval_id, Some(delegation_id), to_user)
+                .await
+                .map_err(map_store_error)?;
+            self.audit(
+                approval.workspace_id,
+                "approval_delegated",
+                approval.id.to_string(),
+                json!({
+                    "approval_id": approval.id,
+                    "delegation_id": delegation_id,
+                    "user": to_user,
+                }),
+            )
+            .await;
+        }
+
         let state = match decision {
             ApprovalDecision::Approve | ApprovalDecision::ModifyApprove { .. } => {
                 ApprovalState::Approved
             }
             ApprovalDecision::Reject { .. } => ApprovalState::Rejected,
         };
-        let decided_by = decided_by.unwrap_or_else(|| "local".to_owned());
+        let decided_by = decided_by
+            .or_else(|| delegation.as_ref().map(|(_, to_user)| to_user.clone()))
+            .unwrap_or_else(|| "local".to_owned());
         let approval = self
             .deps
             .store

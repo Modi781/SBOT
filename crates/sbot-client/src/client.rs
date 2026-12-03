@@ -269,6 +269,54 @@ impl SbotClient {
         self.call(methods::APPROVAL_BATCH_RESPOND, &params).await
     }
 
+    /// `member.list`.
+    pub async fn list_members(
+        &self,
+        params: MemberListParams,
+    ) -> Result<MemberListResult, ClientError> {
+        self.call(methods::MEMBER_LIST, &params).await
+    }
+
+    /// `member.invite` (local-only).
+    pub async fn invite_member(
+        &self,
+        params: MemberInviteParams,
+    ) -> Result<MemberInviteResult, ClientError> {
+        self.call(methods::MEMBER_INVITE, &params).await
+    }
+
+    /// `member.revoke` (local-only).
+    pub async fn revoke_member(
+        &self,
+        params: MemberRevokeParams,
+    ) -> Result<MemberRevokeResult, ClientError> {
+        self.call(methods::MEMBER_REVOKE, &params).await
+    }
+
+    /// `delegation.list`.
+    pub async fn list_delegations(
+        &self,
+        params: DelegationListParams,
+    ) -> Result<DelegationListResult, ClientError> {
+        self.call(methods::DELEGATION_LIST, &params).await
+    }
+
+    /// `delegation.create` (local-only).
+    pub async fn create_delegation(
+        &self,
+        params: DelegationCreateParams,
+    ) -> Result<DelegationCreateResult, ClientError> {
+        self.call(methods::DELEGATION_CREATE, &params).await
+    }
+
+    /// `delegation.revoke` (local-only).
+    pub async fn revoke_delegation(
+        &self,
+        params: DelegationRevokeParams,
+    ) -> Result<DelegationRevokeResult, ClientError> {
+        self.call(methods::DELEGATION_REVOKE, &params).await
+    }
+
     /// `receipt.get`.
     pub async fn get_receipt(
         &self,

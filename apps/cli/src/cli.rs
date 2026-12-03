@@ -79,6 +79,9 @@ pub enum Command {
         /// R3 second-confirmation code.
         #[arg(long, env = "SBOT_SECOND_CODE")]
         second_code: Option<String>,
+        /// Approval delegation id authorizing this decision.
+        #[arg(long)]
+        delegation: Option<String>,
     },
 
     /// Inbox and notification commands.
@@ -112,6 +115,18 @@ pub enum Command {
     Device {
         #[command(subcommand)]
         command: DeviceCommand,
+    },
+
+    /// Workspace member commands.
+    Member {
+        #[command(subcommand)]
+        command: MemberCommand,
+    },
+
+    /// Approval delegation commands.
+    Delegation {
+        #[command(subcommand)]
+        command: DelegationCommand,
     },
 
     /// Show server, sync and watchdog health.
@@ -335,6 +350,50 @@ pub enum DeviceCommand {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum MemberCommand {
+    /// List workspace members.
+    List,
+    /// Add or update a member (role owner/approver/member).
+    Invite {
+        user_id: String,
+        #[arg(long, default_value = "member")]
+        role: String,
+    },
+    /// Revoke a member.
+    Revoke { user_id: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DelegationCommand {
+    /// List approval delegations.
+    List {
+        /// Include revoked and expired delegations.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Delegate approvals to a member.
+    Create {
+        /// User delegating their approval authority.
+        #[arg(long)]
+        from: String,
+        /// User receiving delegated approvals.
+        #[arg(long)]
+        to: String,
+        /// Scope: approval (default), rule or channel.
+        #[arg(long, default_value = "approval")]
+        scope: String,
+        /// Approval id or policy rule id. Omit for a global approver.
+        #[arg(long = "ref")]
+        scope_ref: Option<String>,
+        /// Expiry as an RFC 3339 timestamp.
+        #[arg(long)]
+        expires: Option<String>,
+    },
+    /// Revoke a delegation.
+    Revoke { delegation_id: String },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum DiagnosticsCommand {
     /// Write a redacted diagnostics bundle to a local path.
     Export {
@@ -386,6 +445,119 @@ mod tests {
         assert!(
             Cli::try_parse_from(["sbot", "approve", "apr_1", "--approve", "--reject"]).is_err()
         );
+    }
+
+    #[test]
+    fn member_and_delegation_commands_parse() {
+        let cli = Cli::try_parse_from(["sbot", "member", "list"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Member {
+                command: MemberCommand::List
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["sbot", "member", "invite", "alice"]).unwrap();
+        match cli.command {
+            Command::Member {
+                command: MemberCommand::Invite { user_id, role },
+            } => {
+                assert_eq!(user_id, "alice");
+                assert_eq!(role, "member");
+            }
+            _ => panic!("expected member invite"),
+        }
+
+        let cli = Cli::try_parse_from(["sbot", "member", "invite", "alice", "--role", "approver"])
+            .unwrap();
+        match cli.command {
+            Command::Member {
+                command: MemberCommand::Invite { role, .. },
+            } => assert_eq!(role, "approver"),
+            _ => panic!("expected member invite"),
+        }
+
+        let cli = Cli::try_parse_from(["sbot", "member", "revoke", "alice"]).unwrap();
+        match cli.command {
+            Command::Member {
+                command: MemberCommand::Revoke { user_id },
+            } => assert_eq!(user_id, "alice"),
+            _ => panic!("expected member revoke"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "sbot",
+            "delegation",
+            "create",
+            "--from",
+            "owner",
+            "--to",
+            "alice",
+            "--scope",
+            "approval",
+            "--ref",
+            "apr_01J8Z9V6R6A0M2N4P6Q8S0T2V0",
+            "--expires",
+            "2030-01-01T00:00:00Z",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Delegation {
+                command:
+                    DelegationCommand::Create {
+                        from,
+                        to,
+                        scope,
+                        scope_ref,
+                        expires,
+                    },
+            } => {
+                assert_eq!(from, "owner");
+                assert_eq!(to, "alice");
+                assert_eq!(scope, "approval");
+                assert_eq!(scope_ref.as_deref(), Some("apr_01J8Z9V6R6A0M2N4P6Q8S0T2V0"));
+                assert_eq!(expires.as_deref(), Some("2030-01-01T00:00:00Z"));
+            }
+            _ => panic!("expected delegation create"),
+        }
+
+        let cli = Cli::try_parse_from(["sbot", "delegation", "list", "--all"]).unwrap();
+        match cli.command {
+            Command::Delegation {
+                command: DelegationCommand::List { all },
+            } => assert!(all),
+            _ => panic!("expected delegation list"),
+        }
+
+        let cli = Cli::try_parse_from(["sbot", "delegation", "revoke", "dlg_1"]).unwrap();
+        match cli.command {
+            Command::Delegation {
+                command: DelegationCommand::Revoke { delegation_id },
+            } => assert_eq!(delegation_id, "dlg_1"),
+            _ => panic!("expected delegation revoke"),
+        }
+    }
+
+    #[test]
+    fn approve_accepts_a_delegation_id() {
+        let cli = Cli::try_parse_from([
+            "sbot",
+            "approve",
+            "apr_1",
+            "--approve",
+            "--by",
+            "alice",
+            "--delegation",
+            "dlg_1",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Approve { delegation, by, .. } => {
+                assert_eq!(delegation.as_deref(), Some("dlg_1"));
+                assert_eq!(by, "alice");
+            }
+            _ => panic!("expected approve"),
+        }
     }
 
     #[test]

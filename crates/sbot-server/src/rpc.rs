@@ -16,9 +16,10 @@ use serde_json::{Value, json};
 use url::Url;
 
 use sbot_domain::{
-    ApprovalDecision, ContextPack, ContextPackId, ContextPackState, ContextSource,
-    ContextSourceKind, DeviceStatus, DomainError, Memory, MemoryId, MemoryKind, MemoryScope,
-    MemorySource, MemoryState, MemoryTier, Sensitivity, TaskId, WorkspaceId,
+    ApprovalDelegation, ApprovalId, ContextPack, ContextPackId, ContextPackState, ContextSource,
+    ContextSourceKind, DelegationId, DelegationScope, DelegationState, DeviceStatus, DomainError,
+    MemberStatus, Memory, MemoryId, MemoryKind, MemoryScope, MemorySource, MemoryState, MemoryTier,
+    Sensitivity, TaskId, WorkspaceId, WorkspaceMember,
 };
 use sbot_engine::{
     AttentionGate, CreateTaskRequest, EngineError, TaskDetail, build_brief, group_inbox,
@@ -74,6 +75,10 @@ fn authorize_method(context: &AuthContext, method: &str) -> Result<(), RpcError>
             require(context, "approval.respond")
         }
         methods::APPROVAL_SECOND_CODE => local_only(context),
+        methods::MEMBER_LIST => require(context, "task.read"),
+        methods::MEMBER_INVITE | methods::MEMBER_REVOKE => local_only(context),
+        methods::DELEGATION_LIST => require(context, "task.read"),
+        methods::DELEGATION_CREATE | methods::DELEGATION_REVOKE => local_only(context),
         methods::RECEIPT_GET => require(context, "receipt.read"),
         methods::RECEIPT_UNDO => require(context, "receipt.undo"),
         methods::NOTIFICATION_LIST
@@ -271,14 +276,28 @@ async fn handle(
         }
         methods::APPROVAL_RESPOND => {
             let params: ApprovalRespondParams = parse_params(request)?;
-            let decision: ApprovalDecision = params.decision;
+            let ApprovalRespondParams {
+                approval_id,
+                decision,
+                decided_by,
+                second_code,
+                delegation_id,
+            } = params;
+            let (delegation, decided_by) = resolve_approval_delegation(
+                state,
+                approval_id,
+                delegation_id.as_deref(),
+                decided_by,
+            )
+            .await?;
             let outcome = state
                 .engine
-                .respond_approval(
-                    params.approval_id,
+                .respond_approval_delegated(
+                    approval_id,
                     decision,
-                    params.decided_by,
-                    params.second_code,
+                    decided_by,
+                    second_code,
+                    delegation,
                 )
                 .await
                 .map_err(engine_error)?;
@@ -292,24 +311,41 @@ async fn handle(
             let mut results = Vec::new();
             let mut errors = Vec::new();
             for item in params.approvals {
-                let approval_id = item.approval_id;
-                match state
-                    .engine
-                    .respond_approval(
-                        approval_id,
-                        item.decision,
-                        item.decided_by,
-                        item.second_code,
-                    )
-                    .await
-                {
-                    Ok(outcome) => results.push(ApprovalRespondResult {
-                        approval: outcome.approval,
-                        task: outcome.task,
-                    }),
-                    Err(error) => {
-                        errors.push(format!("{}: {}", approval_id, engine_error(error).message))
-                    }
+                let ApprovalRespondParams {
+                    approval_id,
+                    decision,
+                    decided_by,
+                    second_code,
+                    delegation_id,
+                } = item;
+                let resolved = resolve_approval_delegation(
+                    state,
+                    approval_id,
+                    delegation_id.as_deref(),
+                    decided_by,
+                )
+                .await;
+                match resolved {
+                    Ok((delegation, decided_by)) => match state
+                        .engine
+                        .respond_approval_delegated(
+                            approval_id,
+                            decision,
+                            decided_by,
+                            second_code,
+                            delegation,
+                        )
+                        .await
+                    {
+                        Ok(outcome) => results.push(ApprovalRespondResult {
+                            approval: outcome.approval,
+                            task: outcome.task,
+                        }),
+                        Err(error) => {
+                            errors.push(format!("{}: {}", approval_id, engine_error(error).message))
+                        }
+                    },
+                    Err(error) => errors.push(format!("{}: {}", approval_id, error.message)),
                 }
             }
             encode(ApprovalBatchRespondResult { results, errors })
@@ -325,6 +361,81 @@ async fn handle(
                 code: second.code,
                 expires_at: second.expires_at,
             })
+        }
+        methods::MEMBER_LIST => {
+            let params: MemberListParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let members = state
+                .store
+                .list_members(workspace_id)
+                .await
+                .map_err(store_error)?;
+            encode(MemberListResult { members })
+        }
+        methods::MEMBER_INVITE => {
+            let params: MemberInviteParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let member = state
+                .store
+                .upsert_member(WorkspaceMember {
+                    workspace_id,
+                    user_id: params.user_id,
+                    role: params.role,
+                    status: MemberStatus::Active,
+                    created_at: Utc::now(),
+                })
+                .await
+                .map_err(store_error)?;
+            encode(MemberInviteResult { member })
+        }
+        methods::MEMBER_REVOKE => {
+            let params: MemberRevokeParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let member = state
+                .store
+                .set_member_status(workspace_id, &params.user_id, MemberStatus::Revoked)
+                .await
+                .map_err(store_error)?;
+            encode(MemberRevokeResult { member })
+        }
+        methods::DELEGATION_LIST => {
+            let params: DelegationListParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let delegations = state
+                .store
+                .list_delegations(workspace_id, params.include_inactive)
+                .await
+                .map_err(store_error)?;
+            encode(DelegationListResult { delegations })
+        }
+        methods::DELEGATION_CREATE => {
+            let params: DelegationCreateParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let delegation = state
+                .store
+                .create_delegation(ApprovalDelegation {
+                    id: DelegationId::new(),
+                    workspace_id,
+                    from_user: params.from_user,
+                    to_user: params.to_user,
+                    scope: params.scope,
+                    scope_ref: params.scope_ref,
+                    state: DelegationState::Active,
+                    expires_at: params.expires_at,
+                    created_at: Utc::now(),
+                })
+                .await
+                .map_err(store_error)?;
+            encode(DelegationCreateResult { delegation })
+        }
+        methods::DELEGATION_REVOKE => {
+            let params: DelegationRevokeParams = parse_params(request)?;
+            let delegation = state
+                .store
+                .revoke_delegation(params.delegation_id)
+                .await
+                .map_err(store_error)?;
+            encode(DelegationRevokeResult { delegation })
         }
         methods::RECEIPT_GET => {
             let params: ReceiptGetParams = parse_params(request)?;
@@ -1491,6 +1602,71 @@ fn memory_error(error: MemoryError) -> RpcError {
     }
 }
 
+/// Validate an optional approval delegation before the engine sees a decision.
+///
+/// Returns `(delegation_id, to_user)` plus the effective `decided_by` (the
+/// delegate when the caller omitted it). Every mismatch is a policy denial with
+/// no delegation body in the error message.
+async fn resolve_approval_delegation(
+    state: &ServerState,
+    approval_id: ApprovalId,
+    delegation_id: Option<&str>,
+    decided_by: Option<String>,
+) -> Result<(Option<(String, String)>, Option<String>), RpcError> {
+    let Some(raw) = delegation_id else {
+        return Ok((None, decided_by));
+    };
+    let denied = || RpcError::new(app_codes::POLICY_DENIED, "delegation_denied");
+    let delegation_id: DelegationId = raw.parse().map_err(|_| denied())?;
+    let approval = state
+        .store
+        .get_approval(approval_id)
+        .await
+        .map_err(store_error)?
+        .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "not_found"))?;
+    let delegation = state
+        .store
+        .get_delegation(delegation_id)
+        .await
+        .map_err(store_error)?
+        .ok_or_else(denied)?;
+
+    let expired = delegation
+        .expires_at
+        .is_some_and(|expires_at| expires_at <= Utc::now());
+    if delegation.workspace_id != approval.workspace_id
+        || delegation.state != DelegationState::Active
+        || expired
+    {
+        return Err(denied());
+    }
+    if let Some(by) = decided_by.as_deref()
+        && by != delegation.to_user
+    {
+        return Err(denied());
+    }
+
+    let approval_ref = approval.id.to_string();
+    let scope_ok = match delegation.scope {
+        DelegationScope::Approval => {
+            delegation.scope_ref.is_none()
+                || delegation.scope_ref.as_deref() == Some(approval_ref.as_str())
+        }
+        DelegationScope::Rule => {
+            delegation.scope_ref.is_some() && delegation.scope_ref == approval.policy_rule_id
+        }
+        // Approvals carry no channel; channel delegations cannot authorize one.
+        DelegationScope::Channel => false,
+    };
+    if !scope_ok {
+        return Err(denied());
+    }
+
+    let to_user = delegation.to_user.clone();
+    let decided_by = decided_by.or_else(|| Some(to_user.clone()));
+    Ok((Some((delegation.id.to_string(), to_user)), decided_by))
+}
+
 fn store_error(error: StoreError) -> RpcError {
     match error {
         StoreError::NotFound { .. } => RpcError::new(app_codes::NOT_FOUND, "not_found"),
@@ -1587,8 +1763,9 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use sbot_domain::{
-        EventEnvelope, Mandate, Receipt, ReceiptAction, ReceiptId, Run as DomainRun, RunId, Task,
-        TaskReport, TaskState, UndoState,
+        ActionRequest, Approval, ApprovalId, ApprovalState, EventEnvelope, Mandate, Receipt,
+        ReceiptAction, ReceiptId, RiskLevel, Run as DomainRun, RunId, RunState, Task, TaskReport,
+        TaskState, UndoState,
     };
     use sbot_engine::{Engine, EngineConfig, EngineDeps};
     use sbot_memory::MemoryPort;
@@ -2155,5 +2332,413 @@ mod tests {
         let error = response.error.expect("done tasks cannot be retried");
         assert_eq!(error.code, app_codes::INVALID_TRANSITION);
         assert_eq!(error.message, "invalid_transition");
+    }
+
+    async fn seed_pending_approval(
+        store: &sbot_store::Store,
+        workspace: WorkspaceId,
+        risk: RiskLevel,
+        policy_rule_id: Option<&str>,
+    ) -> ApprovalId {
+        let created_at = Utc::now();
+        let task = Task {
+            id: TaskId::new(),
+            workspace_id: workspace,
+            thread_id: None,
+            title: "Delegated approval".to_owned(),
+            state: TaskState::WaitingApproval,
+            mandate: Mandate::for_task("approve the action", "tester"),
+            policy_version: 1,
+            created_at,
+            ended_at: None,
+        };
+        let task_id = task.id;
+        let run = DomainRun {
+            id: RunId::new(),
+            task_id,
+            state: RunState::WaitingApproval,
+            model: None,
+            started_at: created_at,
+            ended_at: None,
+            report: None,
+        };
+        let run_id = run.id;
+        store
+            .create_task_with_run(task, run)
+            .await
+            .expect("task with waiting run");
+        let approval = Approval {
+            id: ApprovalId::new(),
+            workspace_id: workspace,
+            task_id,
+            run_id,
+            action: ActionRequest {
+                tool: "email.send".to_owned(),
+                arguments: json!({"to": "team@example.com"}),
+                summary: "send email".to_owned(),
+                impact: "external email".to_owned(),
+                preview: None,
+                reversible: false,
+                compensator: None,
+                idempotency_key: ulid::Ulid::new().to_string(),
+            },
+            risk,
+            policy_rule_id: policy_rule_id.map(str::to_owned),
+            state: ApprovalState::Pending,
+            requested_at: created_at,
+            expires_at: created_at + chrono::Duration::minutes(30),
+            decided_at: None,
+            decided_by: None,
+            delegation_id: None,
+            decision: None,
+            second_confirmed: false,
+        };
+        let approval_id = approval.id;
+        store
+            .create_approval(approval)
+            .await
+            .expect("pending approval");
+        approval_id
+    }
+
+    #[tokio::test]
+    async fn member_and_delegation_crud_are_local_only() {
+        let state = test_state().await;
+        let local = AuthContext::local();
+        let remote = remote_task_context();
+
+        let invited = call(
+            &state,
+            &local,
+            methods::MEMBER_INVITE,
+            json!({"user_id": "alice", "role": "approver"}),
+        )
+        .await;
+        assert!(invited.error.is_none(), "{:?}", invited.error);
+        let invited = invited.result.unwrap();
+        assert_eq!(invited["member"]["role"], "approver");
+        assert_eq!(invited["member"]["status"], "active");
+
+        let invalid_role = call(
+            &state,
+            &local,
+            methods::MEMBER_INVITE,
+            json!({"user_id": "bob", "role": "admin"}),
+        )
+        .await;
+        assert_eq!(invalid_role.error.unwrap().code, INVALID_PARAMS);
+
+        let members = call(&state, &local, methods::MEMBER_LIST, json!({})).await;
+        let members = members.result.unwrap();
+        assert_eq!(members["members"].as_array().unwrap().len(), 1);
+
+        let created = call(
+            &state,
+            &local,
+            methods::DELEGATION_CREATE,
+            json!({"from_user": "owner", "to_user": "alice", "scope": "approval"}),
+        )
+        .await;
+        assert!(created.error.is_none(), "{:?}", created.error);
+        let created = created.result.unwrap();
+        assert_eq!(created["delegation"]["state"], "active");
+        let delegation_id = created["delegation"]["id"].as_str().unwrap().to_owned();
+
+        let self_delegation = call(
+            &state,
+            &local,
+            methods::DELEGATION_CREATE,
+            json!({"from_user": "alice", "to_user": "alice", "scope": "approval"}),
+        )
+        .await;
+        assert_eq!(self_delegation.error.unwrap().code, app_codes::BAD_PARAMS);
+
+        let listed = call(&state, &local, methods::DELEGATION_LIST, json!({})).await;
+        assert_eq!(
+            listed.result.unwrap()["delegations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let revoked = call(
+            &state,
+            &local,
+            methods::DELEGATION_REVOKE,
+            json!({"delegation_id": delegation_id}),
+        )
+        .await;
+        assert_eq!(revoked.result.unwrap()["delegation"]["state"], "revoked");
+
+        let active = call(&state, &local, methods::DELEGATION_LIST, json!({})).await;
+        assert!(
+            active.result.unwrap()["delegations"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let all = call(
+            &state,
+            &local,
+            methods::DELEGATION_LIST,
+            json!({"include_inactive": true}),
+        )
+        .await;
+        assert_eq!(
+            all.result.unwrap()["delegations"].as_array().unwrap().len(),
+            1
+        );
+
+        let member_revoked = call(
+            &state,
+            &local,
+            methods::MEMBER_REVOKE,
+            json!({"user_id": "alice"}),
+        )
+        .await;
+        assert_eq!(
+            member_revoked.result.unwrap()["member"]["status"],
+            "revoked"
+        );
+
+        // Remote clients may read members/delegations but never mutate them.
+        for method in [methods::MEMBER_LIST, methods::DELEGATION_LIST] {
+            let response = call(&state, &remote, method, json!({})).await;
+            assert!(response.error.is_none(), "{method}: {:?}", response.error);
+        }
+        for (method, params) in [
+            (
+                methods::MEMBER_INVITE,
+                json!({"user_id": "carol", "role": "member"}),
+            ),
+            (methods::MEMBER_REVOKE, json!({"user_id": "alice"})),
+            (
+                methods::DELEGATION_CREATE,
+                json!({"from_user": "owner", "to_user": "alice", "scope": "approval"}),
+            ),
+            (
+                methods::DELEGATION_REVOKE,
+                json!({"delegation_id": delegation_id}),
+            ),
+        ] {
+            let response = call(&state, &remote, method, params).await;
+            let error = response.error.expect("remote mutation is denied");
+            assert_eq!(error.code, app_codes::POLICY_DENIED, "{method}");
+            assert_eq!(error.message, "local_only", "{method}");
+        }
+    }
+
+    #[tokio::test]
+    async fn delegated_approval_requires_a_matching_active_delegation() {
+        let (state, store, _dir) = engine_state().await;
+        let workspace = store.get_or_create_default_workspace().await.unwrap().id;
+        let approval_id = seed_pending_approval(
+            &store,
+            workspace,
+            RiskLevel::R2,
+            Some("email-send-needs-approval"),
+        )
+        .await;
+        let local = AuthContext::local();
+
+        let create = |params: Value| async {
+            let response = call(&state, &local, methods::DELEGATION_CREATE, params).await;
+            assert!(response.error.is_none(), "{:?}", response.error);
+            response.result.unwrap()["delegation"]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let global_id = create(json!({
+            "from_user": "owner",
+            "to_user": "alice",
+            "scope": "approval",
+        }))
+        .await;
+
+        // Wrong delegate.
+        let denied = call(
+            &state,
+            &local,
+            methods::APPROVAL_RESPOND,
+            json!({
+                "approval_id": approval_id,
+                "decision": {"kind": "approve"},
+                "decided_by": "bob",
+                "delegation_id": global_id,
+            }),
+        )
+        .await;
+        let error = denied.error.expect("wrong delegate is denied");
+        assert_eq!(error.code, app_codes::POLICY_DENIED);
+        assert_eq!(error.message, "delegation_denied");
+        assert_eq!(
+            store
+                .get_approval(approval_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            ApprovalState::Pending
+        );
+
+        // Wrong scope (rule delegation for another rule).
+        let wrong_rule_id = create(json!({
+            "from_user": "owner",
+            "to_user": "alice",
+            "scope": "rule",
+            "scope_ref": "other-rule",
+        }))
+        .await;
+        let denied = call(
+            &state,
+            &local,
+            methods::APPROVAL_RESPOND,
+            json!({
+                "approval_id": approval_id,
+                "decision": {"kind": "approve"},
+                "delegation_id": wrong_rule_id,
+            }),
+        )
+        .await;
+        assert_eq!(denied.error.unwrap().code, app_codes::POLICY_DENIED);
+
+        // Revoked delegation.
+        let revocable_id = create(json!({
+            "from_user": "owner",
+            "to_user": "alice",
+            "scope": "approval",
+            "scope_ref": approval_id.to_string(),
+        }))
+        .await;
+        let revoked = call(
+            &state,
+            &local,
+            methods::DELEGATION_REVOKE,
+            json!({"delegation_id": revocable_id}),
+        )
+        .await;
+        assert!(revoked.error.is_none(), "{:?}", revoked.error);
+        let denied = call(
+            &state,
+            &local,
+            methods::APPROVAL_RESPOND,
+            json!({
+                "approval_id": approval_id,
+                "decision": {"kind": "approve"},
+                "delegation_id": revocable_id,
+            }),
+        )
+        .await;
+        assert_eq!(denied.error.unwrap().code, app_codes::POLICY_DENIED);
+
+        // Expired delegation.
+        let expiring_at = (Utc::now() + chrono::Duration::milliseconds(500)).to_rfc3339();
+        let expiring_id = create(json!({
+            "from_user": "owner",
+            "to_user": "alice",
+            "scope": "approval",
+            "expires_at": expiring_at,
+        }))
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        let denied = call(
+            &state,
+            &local,
+            methods::APPROVAL_RESPOND,
+            json!({
+                "approval_id": approval_id,
+                "decision": {"kind": "approve"},
+                "delegation_id": expiring_id,
+            }),
+        )
+        .await;
+        assert_eq!(denied.error.unwrap().code, app_codes::POLICY_DENIED);
+        assert_eq!(
+            store
+                .get_approval(approval_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            ApprovalState::Pending
+        );
+
+        // Happy path: an approval-scoped delegation with the delegate inferred.
+        let response = call(
+            &state,
+            &local,
+            methods::APPROVAL_RESPOND,
+            json!({
+                "approval_id": approval_id,
+                "decision": {"kind": "approve"},
+                "delegation_id": revocable_id,
+            }),
+        )
+        .await;
+        // Revoked delegation is still rejected even for the happy path.
+        assert_eq!(response.error.unwrap().code, app_codes::POLICY_DENIED);
+
+        let exact_id = create(json!({
+            "from_user": "owner",
+            "to_user": "alice",
+            "scope": "approval",
+            "scope_ref": approval_id.to_string(),
+        }))
+        .await;
+        let response = call(
+            &state,
+            &local,
+            methods::APPROVAL_RESPOND,
+            json!({
+                "approval_id": approval_id,
+                "decision": {"kind": "approve"},
+                "delegation_id": exact_id,
+            }),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result = response.result.unwrap();
+        assert_eq!(result["approval"]["state"], "approved");
+        assert_eq!(result["approval"]["decided_by"], "alice");
+        assert_eq!(result["approval"]["delegation_id"], exact_id);
+        assert_eq!(result["task"]["state"], "running");
+        let stored = store.get_approval(approval_id).await.unwrap().unwrap();
+        assert_eq!(stored.delegation_id.as_deref(), Some(exact_id.as_str()));
+        assert_eq!(stored.decided_by.as_deref(), Some("alice"));
+
+        // Delegation never bypasses the R3 second confirmation requirement.
+        let r3_id = seed_pending_approval(
+            &store,
+            workspace,
+            RiskLevel::R3,
+            Some("email-send-needs-approval"),
+        )
+        .await;
+        let r3_delegation = create(json!({
+            "from_user": "owner",
+            "to_user": "alice",
+            "scope": "approval",
+            "scope_ref": r3_id.to_string(),
+        }))
+        .await;
+        let response = call(
+            &state,
+            &local,
+            methods::APPROVAL_RESPOND,
+            json!({
+                "approval_id": r3_id,
+                "decision": {"kind": "approve"},
+                "delegation_id": r3_delegation,
+            }),
+        )
+        .await;
+        let error = response.error.expect("R3 still needs a second code");
+        assert_eq!(error.code, app_codes::BAD_PARAMS);
+        assert_eq!(
+            store.get_approval(r3_id).await.unwrap().unwrap().state,
+            ApprovalState::Pending
+        );
     }
 }

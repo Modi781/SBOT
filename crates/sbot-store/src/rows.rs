@@ -2,8 +2,9 @@
 
 use rusqlite::Row;
 use sbot_domain::{
-    Approval, Artifact, Channel, ContextPack, Device, EventEnvelope, EventKind, Memory,
-    Notification, OutboxEntry, Receipt, Run, Task, Thread, Trigger, Workspace,
+    Approval, ApprovalDelegation, Artifact, Channel, ContextPack, Device, EventEnvelope, EventKind,
+    Memory, Notification, OutboxEntry, Receipt, Run, Task, Thread, Trigger, Workspace,
+    WorkspaceMember,
 };
 
 use crate::codec;
@@ -140,6 +141,37 @@ pub(crate) fn approval(row: &Row<'_>) -> Result<Approval, StoreError> {
             None => None,
         },
         second_confirmed: row.get::<_, i64>("second_confirmed")? != 0,
+    })
+}
+
+pub(crate) fn workspace_member(row: &Row<'_>) -> Result<WorkspaceMember, StoreError> {
+    let workspace_id: String = row.get("workspace_id")?;
+    let role: String = row.get("role")?;
+    let status: String = row.get("status")?;
+    Ok(WorkspaceMember {
+        workspace_id: codec::parse_id(&workspace_id, "workspace")?,
+        user_id: row.get("user_id")?,
+        role: codec::decode_wire(&role, "member.role")?,
+        status: codec::decode_wire(&status, "member.status")?,
+        created_at: codec::time(row.get("created_at")?),
+    })
+}
+
+pub(crate) fn approval_delegation(row: &Row<'_>) -> Result<ApprovalDelegation, StoreError> {
+    let id: String = row.get("id")?;
+    let workspace_id: String = row.get("workspace_id")?;
+    let scope: String = row.get("scope")?;
+    let state: String = row.get("state")?;
+    Ok(ApprovalDelegation {
+        id: codec::parse_id(&id, "delegation")?,
+        workspace_id: codec::parse_id(&workspace_id, "workspace")?,
+        from_user: row.get("from_user")?,
+        to_user: row.get("to_user")?,
+        scope: codec::decode_wire(&scope, "delegation.scope")?,
+        scope_ref: row.get("scope_ref")?,
+        state: codec::decode_wire(&state, "delegation.state")?,
+        expires_at: codec::opt_time(row.get("expires_at")?),
+        created_at: codec::time(row.get("created_at")?),
     })
 }
 

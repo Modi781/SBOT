@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ids::{
-    ApprovalId, ArtifactId, ChannelId, ContextPackId, DeviceId, MemoryId, NotificationId, OutboxId,
-    ProjectId, ReceiptId, RunId, TaskId, ThreadId, TriggerId, WorkspaceId,
+    ApprovalId, ArtifactId, ChannelId, ContextPackId, DelegationId, DeviceId, MemoryId,
+    NotificationId, OutboxId, ProjectId, ReceiptId, RunId, TaskId, ThreadId, TriggerId,
+    WorkspaceId,
 };
 use crate::risk::{AutonomyLevel, NotificationCategory, Priority, RiskLevel};
 use crate::state::{ApprovalState, ChannelState, RunState, TaskState, ThreadState};
@@ -279,6 +280,141 @@ pub struct Approval {
     pub decision: Option<ApprovalDecision>,
     #[serde(default)]
     pub second_confirmed: bool,
+}
+
+/// Minimal M1 workspace role. Full team roles land in P1-07.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberRole {
+    Owner,
+    Approver,
+    Member,
+}
+
+impl MemberRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Approver => "approver",
+            Self::Member => "member",
+        }
+    }
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Some(match value {
+            "owner" => Self::Owner,
+            "approver" => Self::Approver,
+            "member" => Self::Member,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberStatus {
+    Active,
+    Invited,
+    Revoked,
+}
+
+impl MemberStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Invited => "invited",
+            Self::Revoked => "revoked",
+        }
+    }
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Some(match value {
+            "active" => Self::Active,
+            "invited" => Self::Invited,
+            "revoked" => Self::Revoked,
+            _ => return None,
+        })
+    }
+}
+
+/// One minimal M1 workspace member (`workspace_members`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceMember {
+    pub workspace_id: WorkspaceId,
+    pub user_id: String,
+    pub role: MemberRole,
+    pub status: MemberStatus,
+    pub created_at: DateTime<Utc>,
+}
+
+/// What an approval delegation applies to. `Approval` may target one approval
+/// (`scope_ref = approval id`) or every approval (`scope_ref = None`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DelegationScope {
+    Approval,
+    Rule,
+    Channel,
+}
+
+impl DelegationScope {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Approval => "approval",
+            Self::Rule => "rule",
+            Self::Channel => "channel",
+        }
+    }
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Some(match value {
+            "approval" => Self::Approval,
+            "rule" => Self::Rule,
+            "channel" => Self::Channel,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DelegationState {
+    Active,
+    Revoked,
+    Expired,
+}
+
+impl DelegationState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Revoked => "revoked",
+            Self::Expired => "expired",
+        }
+    }
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Some(match value {
+            "active" => Self::Active,
+            "revoked" => Self::Revoked,
+            "expired" => Self::Expired,
+            _ => return None,
+        })
+    }
+}
+
+/// An approval delegation from one user to another (`approval_delegations`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApprovalDelegation {
+    pub id: DelegationId,
+    pub workspace_id: WorkspaceId,
+    pub from_user: String,
+    pub to_user: String,
+    pub scope: DelegationScope,
+    pub scope_ref: Option<String>,
+    pub state: DelegationState,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -698,6 +834,53 @@ mod tests {
         let encoded = serde_json::to_string(&decision).unwrap();
         let decoded: ApprovalDecision = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, decision);
+    }
+
+    #[test]
+    fn member_and_delegation_round_trip_with_snake_case() {
+        let member = WorkspaceMember {
+            workspace_id: WorkspaceId::new(),
+            user_id: "alice".to_owned(),
+            role: MemberRole::Approver,
+            status: MemberStatus::Active,
+            created_at: crate::now(),
+        };
+        let encoded = serde_json::to_value(&member).unwrap();
+        assert_eq!(encoded["role"], "approver");
+        assert_eq!(encoded["status"], "active");
+        let decoded: WorkspaceMember = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, member);
+
+        let delegation = ApprovalDelegation {
+            id: DelegationId::new(),
+            workspace_id: WorkspaceId::new(),
+            from_user: "owner".to_owned(),
+            to_user: "alice".to_owned(),
+            scope: DelegationScope::Approval,
+            scope_ref: Some("apr_01J8Z9V6R6A0M2N4P6Q8S0T2V0".to_owned()),
+            state: DelegationState::Active,
+            expires_at: None,
+            created_at: crate::now(),
+        };
+        assert!(delegation.id.to_string().starts_with("dlg_"));
+        let encoded = serde_json::to_value(&delegation).unwrap();
+        assert_eq!(encoded["scope"], "approval");
+        assert_eq!(encoded["state"], "active");
+        let decoded: ApprovalDelegation = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, delegation);
+        assert_eq!(MemberRole::from_wire("owner"), Some(MemberRole::Owner));
+        assert_eq!(
+            MemberStatus::from_wire("invited"),
+            Some(MemberStatus::Invited)
+        );
+        assert_eq!(
+            DelegationScope::from_wire("rule"),
+            Some(DelegationScope::Rule)
+        );
+        assert_eq!(
+            DelegationState::from_wire("expired"),
+            Some(DelegationState::Expired)
+        );
     }
 
     #[test]

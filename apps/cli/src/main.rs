@@ -19,10 +19,11 @@ use chrono::{DateTime, TimeDelta, Utc};
 use clap::Parser;
 use sbot_client::{ClientConfig, ClientError, SbotClient, new_idempotency_key};
 use sbot_domain::{
-    Approval, ApprovalDecision, ApprovalId, ApprovalState, AutonomyLevel, ContextPack,
-    ContextPackId, ContextSource, ContextSourceKind, Memory, MemoryId, MemoryKind, MemoryState,
-    MemoryTier, Notification, NotificationId, NotificationState, Receipt, RiskLevel, TaskId,
-    TaskReport, TaskState, WorkspaceId,
+    Approval, ApprovalDecision, ApprovalDelegation, ApprovalId, ApprovalState, AutonomyLevel,
+    ContextPack, ContextPackId, ContextSource, ContextSourceKind, DelegationScope, MemberRole,
+    Memory, MemoryId, MemoryKind, MemoryState, MemoryTier, Notification, NotificationId,
+    NotificationState, Receipt, RiskLevel, TaskId, TaskReport, TaskState, WorkspaceId,
+    WorkspaceMember,
 };
 use sbot_protocol::methods;
 use sbot_protocol::params::*;
@@ -30,8 +31,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::cli::{
-    Cli, Command, ContextCommand, DeviceCommand, DiagnosticsCommand, InboxCommand, MemoryCommand,
-    ReceiptCommand, TaskCommand,
+    Cli, Command, ContextCommand, DelegationCommand, DeviceCommand, DiagnosticsCommand,
+    InboxCommand, MemberCommand, MemoryCommand, ReceiptCommand, TaskCommand,
 };
 use crate::render::RenderedEvent;
 
@@ -197,6 +198,7 @@ async fn dispatch(ctx: Ctx, command: Command) -> anyhow::Result<()> {
             modify_args,
             by,
             second_code,
+            delegation,
         } => {
             cmd_approve(
                 &ctx,
@@ -206,6 +208,7 @@ async fn dispatch(ctx: Ctx, command: Command) -> anyhow::Result<()> {
                 modify_args,
                 by,
                 second_code,
+                delegation,
             )
             .await
         }
@@ -215,6 +218,8 @@ async fn dispatch(ctx: Ctx, command: Command) -> anyhow::Result<()> {
         Command::Workspaces => cmd_workspaces(&ctx).await,
         Command::Memory { command } => cmd_memory(&ctx, command).await,
         Command::Device { command } => cmd_device(&ctx, command).await,
+        Command::Member { command } => cmd_member(&ctx, command).await,
+        Command::Delegation { command } => cmd_delegation(&ctx, command).await,
         Command::Status => cmd_status(&ctx).await,
         Command::Brief => cmd_brief(&ctx).await,
         Command::Diagnostics { command } => cmd_diagnostics(&ctx, command).await,
@@ -828,6 +833,7 @@ fn print_run(run: &sbot_domain::Run, now: DateTime<Utc>) {
 // approvals
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 async fn cmd_approve(
     ctx: &Ctx,
     approval_id: Option<String>,
@@ -836,6 +842,7 @@ async fn cmd_approve(
     modify_args: Option<String>,
     by: String,
     second_code: Option<String>,
+    delegation: Option<String>,
 ) -> anyhow::Result<()> {
     let second_code = second_code
         .map(|code| code.trim().to_owned())
@@ -889,13 +896,24 @@ async fn cmd_approve(
         );
     }
 
+    let delegation_id = delegation
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty());
+    // With a delegation the server infers the delegate; only send `--by` when
+    // the caller supplied something other than the local default.
+    let decided_by = if delegation_id.is_some() && by == "local" {
+        None
+    } else {
+        Some(by)
+    };
     let result = ctx
         .client
         .respond_approval(ApprovalRespondParams {
             approval_id,
             decision,
-            decided_by: Some(by),
+            decided_by,
             second_code,
+            delegation_id,
         })
         .await
         .ctx(&ctx.server)?;
@@ -1906,6 +1924,180 @@ async fn cmd_device(ctx: &Ctx, command: DeviceCommand) -> anyhow::Result<()> {
     }
 }
 
+fn print_member_list(members: &[WorkspaceMember]) {
+    if members.is_empty() {
+        println!("No members.");
+        return;
+    }
+    println!("Members ({})", members.len());
+    for member in members {
+        println!(
+            "  {}  {}  {}",
+            member.user_id,
+            member.role.as_str(),
+            member.status.as_str()
+        );
+    }
+}
+
+fn print_delegation_list(delegations: &[ApprovalDelegation]) {
+    if delegations.is_empty() {
+        println!("No delegations.");
+        return;
+    }
+    println!("Delegations ({})", delegations.len());
+    for delegation in delegations {
+        let target = delegation.scope_ref.as_deref().unwrap_or("*");
+        let expires = delegation
+            .expires_at
+            .map(render::format_timestamp)
+            .unwrap_or_else(|| "never".to_owned());
+        println!(
+            "  {}  {} -> {}  {}:{}  {}  expires {}",
+            delegation.id,
+            delegation.from_user,
+            delegation.to_user,
+            delegation.scope.as_str(),
+            target,
+            delegation.state.as_str(),
+            expires
+        );
+    }
+}
+
+async fn cmd_member(ctx: &Ctx, command: MemberCommand) -> anyhow::Result<()> {
+    match command {
+        MemberCommand::List => {
+            let result = ctx
+                .client
+                .list_members(MemberListParams {
+                    workspace_id: ctx.workspace,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            print_member_list(&result.members);
+            Ok(())
+        }
+        MemberCommand::Invite { user_id, role } => {
+            let role = parse_member_role(&role)?;
+            let result = ctx
+                .client
+                .invite_member(MemberInviteParams {
+                    workspace_id: ctx.workspace,
+                    user_id: user_id.clone(),
+                    role,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Member {user_id}: {} ({})",
+                role.as_str(),
+                result.member.status.as_str()
+            );
+            Ok(())
+        }
+        MemberCommand::Revoke { user_id } => {
+            let result = ctx
+                .client
+                .revoke_member(MemberRevokeParams {
+                    workspace_id: ctx.workspace,
+                    user_id: user_id.clone(),
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!("Member {user_id}: {}", result.member.status.as_str());
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_delegation(ctx: &Ctx, command: DelegationCommand) -> anyhow::Result<()> {
+    match command {
+        DelegationCommand::List { all } => {
+            let result = ctx
+                .client
+                .list_delegations(DelegationListParams {
+                    workspace_id: ctx.workspace,
+                    include_inactive: all,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            print_delegation_list(&result.delegations);
+            Ok(())
+        }
+        DelegationCommand::Create {
+            from,
+            to,
+            scope,
+            scope_ref,
+            expires,
+        } => {
+            let scope = parse_delegation_scope(&scope)?;
+            let expires_at = expires
+                .map(|raw| {
+                    DateTime::parse_from_rfc3339(raw.trim())
+                        .map(|ts| ts.with_timezone(&Utc))
+                        .with_context(|| format!("--expires is not an RFC 3339 timestamp: {raw}"))
+                })
+                .transpose()?;
+            let result = ctx
+                .client
+                .create_delegation(DelegationCreateParams {
+                    workspace_id: ctx.workspace,
+                    from_user: from,
+                    to_user: to,
+                    scope,
+                    scope_ref,
+                    expires_at,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            let delegation = &result.delegation;
+            println!(
+                "Delegation {}: {} -> {} ({} {}) {}",
+                delegation.id,
+                delegation.from_user,
+                delegation.to_user,
+                delegation.scope.as_str(),
+                delegation.scope_ref.as_deref().unwrap_or("*"),
+                delegation.state.as_str()
+            );
+            Ok(())
+        }
+        DelegationCommand::Revoke { delegation_id } => {
+            let id = parse_delegation_id(&delegation_id)?;
+            let result = ctx
+                .client
+                .revoke_delegation(DelegationRevokeParams { delegation_id: id })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Delegation {delegation_id}: {}",
+                result.delegation.state.as_str()
+            );
+            Ok(())
+        }
+    }
+}
+
 async fn cmd_diagnostics(ctx: &Ctx, command: DiagnosticsCommand) -> anyhow::Result<()> {
     match command {
         DiagnosticsCommand::Export { path } => {
@@ -2122,6 +2314,21 @@ fn parse_context_pack_id(raw: &str) -> anyhow::Result<ContextPackId> {
 fn parse_approval_id(raw: &str) -> anyhow::Result<ApprovalId> {
     raw.parse()
         .map_err(|error| anyhow!("invalid approval id `{raw}`: {error}"))
+}
+
+fn parse_delegation_id(raw: &str) -> anyhow::Result<sbot_domain::DelegationId> {
+    raw.parse()
+        .map_err(|error| anyhow!("invalid delegation id `{raw}`: {error}"))
+}
+
+fn parse_member_role(raw: &str) -> anyhow::Result<MemberRole> {
+    MemberRole::from_wire(&raw.trim().to_ascii_lowercase())
+        .ok_or_else(|| anyhow!("invalid --role `{raw}`; expected owner, approver or member"))
+}
+
+fn parse_delegation_scope(raw: &str) -> anyhow::Result<DelegationScope> {
+    DelegationScope::from_wire(&raw.trim().to_ascii_lowercase())
+        .ok_or_else(|| anyhow!("invalid --scope `{raw}`; expected approval, rule or channel"))
 }
 
 fn parse_notification_id(raw: &str) -> anyhow::Result<NotificationId> {

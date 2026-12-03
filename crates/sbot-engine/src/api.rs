@@ -157,6 +157,24 @@ pub trait EngineApi: Send + Sync {
         decided_by: Option<String>,
         second_code: Option<String>,
     ) -> Result<ApprovalOutcome, EngineError>;
+    /// Respond to an approval using a validated delegation.
+    ///
+    /// `delegation` is `(delegation_id, to_user)` after the server has checked
+    /// state, scope and delegate. The default implementation ignores the
+    /// delegation so fake engines keep compiling; the real engine records it on
+    /// the approval before deciding. R3 second-code checks are never bypassed.
+    async fn respond_approval_delegated(
+        &self,
+        approval_id: ApprovalId,
+        decision: ApprovalDecision,
+        decided_by: Option<String>,
+        second_code: Option<String>,
+        delegation: Option<(String, String)>,
+    ) -> Result<ApprovalOutcome, EngineError> {
+        let _ = delegation;
+        self.respond_approval(approval_id, decision, decided_by, second_code)
+            .await
+    }
     async fn undo_receipt(
         &self,
         task_id: TaskId,

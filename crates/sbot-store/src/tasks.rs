@@ -455,6 +455,56 @@ impl Store {
         .await
     }
 
+    /// Record the delegation that authorizes a pending approval decision.
+    ///
+    /// Called before [`Store::decide_approval`]; the subsequent decision keeps
+    /// `delegation_id` and overwrites `decided_by` with the same delegate.
+    pub async fn set_approval_delegation(
+        &self,
+        id: ApprovalId,
+        delegation_id: Option<&str>,
+        decided_by: &str,
+    ) -> Result<Approval, StoreError> {
+        if decided_by.trim().is_empty() {
+            return Err(StoreError::Validation(
+                "decided_by must not be empty".to_owned(),
+            ));
+        }
+        let delegation_id = delegation_id.map(str::to_owned);
+        let decided_by = decided_by.trim().to_owned();
+        self.with_write(move |conn| {
+            let approval = fetch_approval(conn, id)?;
+            if approval.state != ApprovalState::Pending {
+                return Err(StoreError::Conflict(format!(
+                    "approval {id} is no longer pending"
+                )));
+            }
+            conn.execute(
+                "UPDATE approvals SET delegation_id = ?2, decided_by = ?3 WHERE id = ?1",
+                params![id.as_str(), &delegation_id, &decided_by],
+            )?;
+            let updated = Approval {
+                delegation_id,
+                decided_by: Some(decided_by),
+                ..approval
+            };
+            append_event_tx(
+                conn,
+                updated.workspace_id,
+                EventKind::AuditRecorded,
+                id.as_str(),
+                json!({
+                    "change": "approval_delegation_set",
+                    "approval_id": id,
+                    "delegation_id": &updated.delegation_id,
+                    "decided_by": &updated.decided_by,
+                }),
+            )?;
+            Ok(updated)
+        })
+        .await
+    }
+
     /// Decide a pending approval, then move the task according to
     /// [`ApprovalState::to_task_state`].
     pub async fn decide_approval(

@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use sbot_domain::{
-    Approval, ApprovalDecision, Artifact, AutonomyLevel, ContextPack, ContextPackId, ContextSource,
-    EventEnvelope, Notification, Receipt, RiskLevel, Run, Task, TaskState, WorkspaceId,
+    Approval, ApprovalDecision, ApprovalDelegation, Artifact, AutonomyLevel, ContextPack,
+    ContextPackId, ContextSource, DelegationId, DelegationScope, EventEnvelope, MemberRole,
+    Notification, Receipt, RiskLevel, Run, Task, TaskState, WorkspaceId, WorkspaceMember,
 };
 
 fn default_limit() -> usize {
@@ -143,6 +144,9 @@ pub struct ApprovalRespondParams {
     pub decided_by: Option<String>,
     #[serde(default)]
     pub second_code: Option<String>,
+    /// Optional approval delegation authorizing this decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,6 +175,83 @@ pub struct ApprovalBatchRespondParams {
 pub struct ApprovalBatchRespondResult {
     pub results: Vec<ApprovalRespondResult>,
     pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemberListParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemberListResult {
+    pub members: Vec<WorkspaceMember>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemberInviteParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    pub user_id: String,
+    pub role: MemberRole,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemberInviteResult {
+    pub member: WorkspaceMember,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemberRevokeParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    pub user_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemberRevokeResult {
+    pub member: WorkspaceMember,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DelegationListParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    #[serde(default)]
+    pub include_inactive: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DelegationListResult {
+    pub delegations: Vec<ApprovalDelegation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DelegationCreateParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    pub from_user: String,
+    pub to_user: String,
+    pub scope: DelegationScope,
+    #[serde(default)]
+    pub scope_ref: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DelegationCreateResult {
+    pub delegation: ApprovalDelegation,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DelegationRevokeParams {
+    pub delegation_id: DelegationId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DelegationRevokeResult {
+    pub delegation: ApprovalDelegation,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -808,6 +889,57 @@ mod tests {
             serde_json::from_str(&format!(r#"{{"context_pack_id": "{id}", "sources": []}}"#))
                 .unwrap();
         assert!(update.sources.is_empty());
+    }
+
+    #[test]
+    fn member_and_delegation_params_parse_and_round_trip() {
+        let invite: MemberInviteParams =
+            serde_json::from_str(r#"{"user_id": "alice", "role": "approver"}"#).unwrap();
+        assert!(invite.workspace_id.is_none());
+        assert_eq!(invite.role, sbot_domain::MemberRole::Approver);
+        assert!(
+            serde_json::from_str::<MemberInviteParams>(r#"{"user_id": "alice", "role": "admin"}"#)
+                .is_err()
+        );
+
+        let revoke: MemberRevokeParams = serde_json::from_str(r#"{"user_id": "alice"}"#).unwrap();
+        assert_eq!(revoke.user_id, "alice");
+
+        let create: DelegationCreateParams = serde_json::from_str(
+            r#"{"from_user": "owner", "to_user": "alice", "scope": "rule",
+                "scope_ref": "email-send-needs-approval",
+                "expires_at": "2030-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(create.scope, sbot_domain::DelegationScope::Rule);
+        assert_eq!(
+            create.scope_ref.as_deref(),
+            Some("email-send-needs-approval")
+        );
+        assert!(create.expires_at.is_some());
+        assert!(
+            serde_json::from_str::<DelegationCreateParams>(
+                r#"{"from_user": "o", "to_user": "a", "scope": "project"}"#
+            )
+            .is_err()
+        );
+
+        let list: DelegationListParams = serde_json::from_str("{}").unwrap();
+        assert!(!list.include_inactive);
+        let delegation_id = sbot_domain::DelegationId::new();
+        let revoke: DelegationRevokeParams =
+            serde_json::from_str(&format!(r#"{{"delegation_id": "{delegation_id}"}}"#)).unwrap();
+        assert_eq!(revoke.delegation_id, delegation_id);
+
+        let respond: ApprovalRespondParams = serde_json::from_str(&format!(
+            r#"{{"approval_id": "apr_01J8Z9V6R6A0M2N4P6Q8S0T2V0",
+                 "decision": {{"kind": "approve"}}, "delegation_id": "{delegation_id}"}}"#
+        ))
+        .unwrap();
+        let expected = delegation_id.to_string();
+        assert_eq!(respond.delegation_id.as_deref(), Some(expected.as_str()));
+        let encoded = serde_json::to_value(&respond).unwrap();
+        assert_eq!(encoded["delegation_id"], expected);
     }
 
     #[test]

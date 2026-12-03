@@ -3,12 +3,14 @@
 use chrono::Duration;
 use rusqlite::Connection;
 use sbot_domain::{
-    ActionRequest, Approval, ApprovalDecision, ApprovalState, Artifact, Channel, ChannelKind,
-    ContextPack, ContextPackId, ContextPackState, ContextSource, ContextSourceKind, Device,
-    DeviceStatus, EventKind, Mandate, Memory, MemoryKind, MemoryScope, MemorySource, MemoryState,
-    MemoryTier, Notification, NotificationCategory, NotificationState, OutboxEntry, OutboxState,
-    Receipt, RiskLevel, Run, RunState, Sensitivity, Task, TaskReport, TaskState, Thread, Trigger,
-    TriggerContent, TriggerDisposition, UndoState, Workspace, WorkspaceId,
+    ActionRequest, Approval, ApprovalDecision, ApprovalDelegation, ApprovalState, Artifact,
+    Channel, ChannelKind, ContextPack, ContextPackId, ContextPackState, ContextSource,
+    ContextSourceKind, DelegationId, DelegationScope, DelegationState, Device, DeviceStatus,
+    EventKind, Mandate, MemberRole, MemberStatus, Memory, MemoryKind, MemoryScope, MemorySource,
+    MemoryState, MemoryTier, Notification, NotificationCategory, NotificationState, OutboxEntry,
+    OutboxState, Receipt, RiskLevel, Run, RunState, Sensitivity, Task, TaskReport, TaskState,
+    Thread, Trigger, TriggerContent, TriggerDisposition, UndoState, Workspace, WorkspaceId,
+    WorkspaceMember,
 };
 use serde_json::json;
 
@@ -1398,5 +1400,407 @@ async fn deleting_a_memory_cascades_its_versions() {
     assert!(matches!(
         store.list_memory_versions(mem.id, 10).await.unwrap_err(),
         StoreError::NotFound { kind: "memory", .. }
+    ));
+}
+
+fn member(
+    workspace_id: WorkspaceId,
+    user_id: &str,
+    role: MemberRole,
+    status: MemberStatus,
+) -> WorkspaceMember {
+    WorkspaceMember {
+        workspace_id,
+        user_id: user_id.to_owned(),
+        role,
+        status,
+        created_at: now_ms(),
+    }
+}
+
+fn delegation(
+    workspace_id: WorkspaceId,
+    from_user: &str,
+    to_user: &str,
+    scope: DelegationScope,
+    scope_ref: Option<&str>,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> ApprovalDelegation {
+    ApprovalDelegation {
+        id: DelegationId::new(),
+        workspace_id,
+        from_user: from_user.to_owned(),
+        to_user: to_user.to_owned(),
+        scope,
+        scope_ref: scope_ref.map(str::to_owned),
+        state: DelegationState::Active,
+        expires_at,
+        created_at: now_ms(),
+    }
+}
+
+#[tokio::test]
+async fn members_upsert_replace_and_keep_a_single_owner() {
+    let store = Store::open_in_memory().unwrap();
+    let ws = store.create_workspace(workspace()).await.unwrap();
+
+    let alice = member(ws.id, "alice", MemberRole::Owner, MemberStatus::Active);
+    let created_at = alice.created_at;
+    let stored = store.upsert_member(alice).await.unwrap();
+    assert_eq!(stored.role, MemberRole::Owner);
+    assert_eq!(stored.status, MemberStatus::Active);
+
+    // A second non-revoked owner is rejected while alice still owns the workspace.
+    assert!(matches!(
+        store
+            .upsert_member(member(
+                ws.id,
+                "bob",
+                MemberRole::Owner,
+                MemberStatus::Active
+            ))
+            .await
+            .unwrap_err(),
+        StoreError::Conflict(_)
+    ));
+
+    // Re-upserting the same user replaces role/status but keeps created_at.
+    let updated = store
+        .upsert_member(member(
+            ws.id,
+            "alice",
+            MemberRole::Approver,
+            MemberStatus::Invited,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(updated.role, MemberRole::Approver);
+    assert_eq!(updated.status, MemberStatus::Invited);
+    assert_eq!(updated.created_at, created_at);
+    assert_eq!(store.list_members(ws.id).await.unwrap().len(), 1);
+
+    // Once the owner role is gone another owner may be added.
+    store
+        .set_member_status(ws.id, "alice", MemberStatus::Revoked)
+        .await
+        .unwrap();
+    store
+        .upsert_member(member(
+            ws.id,
+            "bob",
+            MemberRole::Owner,
+            MemberStatus::Active,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(store.list_members(ws.id).await.unwrap().len(), 2);
+    assert_eq!(
+        store
+            .get_member(ws.id, "alice")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MemberStatus::Revoked
+    );
+    assert!(store.get_member(ws.id, "nobody").await.unwrap().is_none());
+    assert!(matches!(
+        store
+            .upsert_member(member(
+                ws.id,
+                "  ",
+                MemberRole::Member,
+                MemberStatus::Active
+            ))
+            .await
+            .unwrap_err(),
+        StoreError::Validation(_)
+    ));
+    assert!(matches!(
+        store
+            .set_member_status(ws.id, "nobody", MemberStatus::Active)
+            .await
+            .unwrap_err(),
+        StoreError::NotFound { kind: "member", .. }
+    ));
+}
+
+#[tokio::test]
+async fn delegations_validate_and_resolve_approval_rule_scopes() {
+    let store = Store::open_in_memory().unwrap();
+    let ws = store.create_workspace(workspace()).await.unwrap();
+    let approval_ref = "apr_01J8Z9V6R6A0M2N4P6Q8S0T2V0";
+    let now = now_ms();
+
+    // Self-delegation, empty participants and past expiry are rejected.
+    for invalid in [
+        delegation(
+            ws.id,
+            "alice",
+            "alice",
+            DelegationScope::Approval,
+            None,
+            None,
+        ),
+        delegation(ws.id, "alice", "  ", DelegationScope::Approval, None, None),
+        delegation(
+            ws.id,
+            "alice",
+            "bob",
+            DelegationScope::Approval,
+            None,
+            Some(now - Duration::minutes(1)),
+        ),
+    ] {
+        assert!(matches!(
+            store.create_delegation(invalid).await.unwrap_err(),
+            StoreError::Validation(_)
+        ));
+    }
+
+    let specific = store
+        .create_delegation(delegation(
+            ws.id,
+            "owner",
+            "alice",
+            DelegationScope::Approval,
+            Some(approval_ref),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(specific.state, DelegationState::Active);
+    assert_eq!(
+        store.get_delegation(specific.id).await.unwrap(),
+        Some(specific.clone())
+    );
+
+    let found = store
+        .active_delegation_for(
+            ws.id,
+            "alice",
+            DelegationScope::Approval,
+            Some(approval_ref),
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.id, specific.id);
+    assert!(
+        store
+            .active_delegation_for(
+                ws.id,
+                "alice",
+                DelegationScope::Approval,
+                Some("apr_other"),
+                now
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // A global approval delegation matches any approval.
+    let global = store
+        .create_delegation(delegation(
+            ws.id,
+            "owner",
+            "carol",
+            DelegationScope::Approval,
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .active_delegation_for(
+                ws.id,
+                "carol",
+                DelegationScope::Approval,
+                Some("apr_other"),
+                now
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        global.id
+    );
+
+    // Rule delegations match their exact policy rule, not approvals.
+    let rule = store
+        .create_delegation(delegation(
+            ws.id,
+            "owner",
+            "dave",
+            DelegationScope::Rule,
+            Some("email-send-needs-approval"),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .active_delegation_for(
+                ws.id,
+                "dave",
+                DelegationScope::Rule,
+                Some("email-send-needs-approval"),
+                now
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        rule.id
+    );
+    assert!(
+        store
+            .active_delegation_for(ws.id, "dave", DelegationScope::Rule, Some("other"), now)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .active_delegation_for(ws.id, "dave", DelegationScope::Approval, None, now)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Channel delegations never authorize an approval in M1.
+    store
+        .create_delegation(delegation(
+            ws.id,
+            "owner",
+            "erin",
+            DelegationScope::Channel,
+            Some("ch_01J8Z9V6R6A0M2N4P6Q8S0T2V0"),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert!(
+        store
+            .active_delegation_for(ws.id, "erin", DelegationScope::Approval, None, now)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Revocation removes it from active lookups but keeps it in history.
+    store.revoke_delegation(specific.id).await.unwrap();
+    assert!(
+        store
+            .active_delegation_for(
+                ws.id,
+                "alice",
+                DelegationScope::Approval,
+                Some(approval_ref),
+                now
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let active = store.list_delegations(ws.id, false).await.unwrap();
+    assert!(
+        active
+            .iter()
+            .all(|item| item.state == DelegationState::Active)
+    );
+    let all = store.list_delegations(ws.id, true).await.unwrap();
+    assert!(all.iter().any(|item| item.id == specific.id));
+    // Revoking twice is idempotent.
+    let revoked = store.revoke_delegation(specific.id).await.unwrap();
+    assert_eq!(revoked.state, DelegationState::Revoked);
+    assert!(matches!(
+        store
+            .revoke_delegation(DelegationId::new())
+            .await
+            .unwrap_err(),
+        StoreError::NotFound {
+            kind: "delegation",
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn expired_delegations_are_not_active() {
+    let store = Store::open_in_memory().unwrap();
+    let ws = store.create_workspace(workspace()).await.unwrap();
+    let created = store
+        .create_delegation(delegation(
+            ws.id,
+            "owner",
+            "alice",
+            DelegationScope::Approval,
+            None,
+            Some(now_ms() + Duration::minutes(10)),
+        ))
+        .await
+        .unwrap();
+
+    let later = now_ms() + Duration::minutes(11);
+    assert!(
+        store
+            .active_delegation_for(ws.id, "alice", DelegationScope::Approval, None, later)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // The row is still stored; only effective lookups treat it as expired.
+    assert_eq!(
+        store.list_delegations(ws.id, true).await.unwrap()[0].id,
+        created.id
+    );
+}
+
+#[tokio::test]
+async fn recording_a_delegation_survives_the_approval_decision() {
+    let store = Store::open_in_memory().unwrap();
+    let ws = store.create_workspace(workspace()).await.unwrap();
+    let task = task(ws.id, None);
+    let run = run(task.id);
+    let approval = approval(ws.id, task.id, run.id);
+    let approval_id = approval.id;
+    store.create_task_with_run(task, run).await.unwrap();
+    store.create_approval(approval).await.unwrap();
+    let delegation_id = DelegationId::new().to_string();
+
+    let recorded = store
+        .set_approval_delegation(approval_id, Some(&delegation_id), "alice")
+        .await
+        .unwrap();
+    assert_eq!(
+        recorded.delegation_id.as_deref(),
+        Some(delegation_id.as_str())
+    );
+    assert_eq!(recorded.decided_by.as_deref(), Some("alice"));
+
+    let decided = store
+        .decide_approval(
+            approval_id,
+            ApprovalState::Approved,
+            Some(ApprovalDecision::Approve),
+            "alice",
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(decided.delegation_id, Some(delegation_id));
+    assert_eq!(decided.decided_by.as_deref(), Some("alice"));
+
+    // A terminal approval cannot take a late delegation record.
+    assert!(matches!(
+        store
+            .set_approval_delegation(approval_id, None, "bob")
+            .await
+            .unwrap_err(),
+        StoreError::Conflict(_)
     ));
 }

@@ -22,6 +22,18 @@ pub const APPROVAL_BATCH_RESPOND: &str = "approval.batch_respond";
 /// desktop/CLI. Never exposed to paired remote clients.
 pub const APPROVAL_SECOND_CODE: &str = "approval.second_code";
 
+pub const MEMBER_LIST: &str = "member.list";
+/// Local-only: add or update a minimal M1 workspace member.
+pub const MEMBER_INVITE: &str = "member.invite";
+/// Local-only: revoke a workspace member.
+pub const MEMBER_REVOKE: &str = "member.revoke";
+
+pub const DELEGATION_LIST: &str = "delegation.list";
+/// Local-only: delegate approval decisions to another user.
+pub const DELEGATION_CREATE: &str = "delegation.create";
+/// Local-only: revoke an approval delegation.
+pub const DELEGATION_REVOKE: &str = "delegation.revoke";
+
 pub const RECEIPT_GET: &str = "receipt.get";
 pub const RECEIPT_UNDO: &str = "receipt.undo";
 
