@@ -218,7 +218,7 @@ cargo fmt --all -- --check
 | Domain 状态机、ULID、事件信封 | ✅ |
 | SQLite 事件日志、投影、FTS/向量记忆、审计哈希链 | ✅ |
 | OpenAI Chat / OpenAI Responses / Anthropic / Gemini native / Mock | ✅ |
-| fs/shell/http、DOCX/XLSX/PPTX/PDF、日历/定时器、Git 工具 | ✅（shell 已接 Linux Landlock/macOS Seatbelt） |
+| fs/shell/http、DOCX/XLSX/PPTX/PDF、日历/定时器、Git、浏览器 CDP 工具 | ✅（shell 已接 Linux Landlock/macOS Seatbelt） |
 | 策略 deny>ask>allow、L0–L4、R3 二次确认、能力令牌、`cred://` 凭据代理 | ✅ |
 | Trigger→Eval→Task→Run→Tool→Report、并发、暂停/停止、Router 模型筛选/线程直通 | ✅ |
 | 审批、回执/撤销、注意力预算/DND/摘要、每日简报 | ✅ |
@@ -229,14 +229,15 @@ cargo fmt --all -- --check
 | 浏览器控制台（收件箱/任务/审批/回执/记忆/设备/设置） | ✅ |
 | 配对、本地/远程认证、WebSocket 同步、Quick/Named Tunnel | ✅ |
 | Watchdog 无进展/循环检测与分级干预 | ✅ |
+| Prometheus `/metrics`、脱敏诊断包导出 | ✅ |
 | systemd/launchd/Windows 服务模板 | ✅（签名安装包/自动更新后续） |
 | GPUI/NSH 桌面壳、原生移动端、E2EE、云端常驻 | ⏳ M2 |
 
 已知限制：Router 模型 Eval 与线程直通已接入入站路径，但批量合并/策略失效重排仍为简化实现；
 向量默认使用确定性离线 hash（非 e5/Qwen 语义权重），ANN/真实模型下载待接入；shell 在 Linux
 使用 Landlock（文件系统 + ABI>=4 的 TCP 限制）、macOS 使用 Seatbelt，Windows 暂无可用的
-OS 沙箱（明确报告 unsupported），域名级网络白名单不可表达；浏览器/剪贴板/PTY/截图工具与
-飞书长连接仍在补齐；HTTP 私有地址防护只覆盖 IP 字面量与 localhost 名称；Named Tunnel 需要
+OS 沙箱（明确报告 unsupported），域名级网络白名单不可表达；剪贴板/截图/PTY 工具与飞书
+长连接仍在补齐；HTTP 私有地址防护只覆盖 IP 字面量与 localhost 名称；Named Tunnel 需要
 预先配置 cloudflared 与域名，Quick Tunnel 仅演示；mock Provider 不调用真实模型。桌面
 GPUI/NSH、原生移动端、E2EE 与云端常驻在 M2。安全与范围决策见 [`docs/adr/`](docs/adr/)。
 
