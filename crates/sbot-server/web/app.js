@@ -32,6 +32,9 @@ import {
   mergeTaskEvents,
   normalizeCategory,
   normalizeContextSourceKind,
+  opsBudgetView,
+  opsProviderRows,
+  opsWatchdogAlerts,
   parseContextSourceRows,
   parseRpcError,
   privacyStatusView,
@@ -65,6 +68,7 @@ const NAV_ITEMS = [
   { key: "devices", label: "Devices", glyph: "Dv", href: "#/devices" },
   { key: "watchdog", label: "Watchdog", glyph: "Wd", href: "#/watchdog" },
   { key: "health", label: "Health", glyph: "Hl", href: "#/health" },
+  { key: "ops", label: "Ops", glyph: "Op", href: "#/ops" },
   { key: "settings", label: "Settings", glyph: "St", href: "#/settings" },
 ];
 
@@ -153,6 +157,9 @@ let state = {
   diagnosticsPath: "",
   diagnosticsExport: null,
   diagnosticsError: null,
+  auditExportPath: "",
+  auditExportResult: null,
+  auditExportError: null,
 
   devices: [],
   pairedClients: [],
@@ -182,6 +189,9 @@ let state = {
   privacy: null,
   health: null,
   healthProbes: {},
+  opsErrors: {},
+  opsLoading: {},
+  focusedSettingsSection: null,
   onboarding: null,
   onboardingStartRequested: false,
   welcomeChecked: false,
@@ -914,6 +924,7 @@ function parseRoute() {
   if (head === "devices") return { name: "devices", id: null, query };
   if (head === "watchdog") return { name: "watchdog", id: null, query };
   if (head === "health") return { name: "health", id: null, query };
+  if (head === "ops") return { name: "ops", id: null, query };
   if (head === "settings") return { name: "settings", id: null, query };
   if (head === "welcome") return { name: "welcome", id: null, query };
   return { name: "inbox", id: null, query };
@@ -1449,6 +1460,7 @@ function renderAll(options = {}) {
   state.pendingDeltas.clear();
   tickCountdowns();
   focusApprovalIfRequested();
+  focusSettingsSectionIfRequested();
 }
 
 function focusApprovalIfRequested() {
@@ -1462,6 +1474,67 @@ function focusApprovalIfRequested() {
     card.scrollIntoView({ block: "center" });
     const target = card.querySelector("button, input, textarea, select");
     if (target) target.focus({ preventScroll: true });
+  });
+}
+
+const SETTINGS_SECTION_IDS = Object.freeze({
+  cost: "settings-cost",
+  diagnostics: "settings-diagnostics",
+  workspace: "settings-workspace",
+  audit: "settings-audit",
+});
+
+let settingsFocusTimer = null;
+
+/** Link to a Settings section, scrolling to it when Settings is already open. */
+function openSettingsSection(section) {
+  const key = String(section || "").trim();
+  if (!key) {
+    navigate("#/settings");
+    return;
+  }
+  const targetId = SETTINGS_SECTION_IDS[key] || key;
+  if (state.route.name === "settings") {
+    const target = document.getElementById(targetId);
+    if (target) {
+      target.scrollIntoView({ block: "start", behavior: "smooth" });
+      highlightSettingsSection(target);
+      return;
+    }
+  }
+  navigate(`#/settings?focus=${encodeURIComponent(key)}`);
+}
+
+function highlightSettingsSection(target) {
+  if (!target) return;
+  target.classList.add("is-focus-target");
+  if (settingsFocusTimer) window.clearTimeout(settingsFocusTimer);
+  settingsFocusTimer = window.setTimeout(() => {
+    document
+      .querySelectorAll(".settings-section.is-focus-target")
+      .forEach((node) => node.classList.remove("is-focus-target"));
+    settingsFocusTimer = null;
+  }, 1600);
+}
+
+function focusSettingsSectionIfRequested() {
+  if (state.route.name !== "settings") {
+    state.focusedSettingsSection = null;
+    return;
+  }
+  const key = String(state.route.query?.focus || "").trim();
+  if (!key) {
+    state.focusedSettingsSection = null;
+    return;
+  }
+  if (state.focusedSettingsSection === key) return;
+  const targetId = SETTINGS_SECTION_IDS[key] || key;
+  const target = document.getElementById(targetId);
+  if (!target) return;
+  state.focusedSettingsSection = key;
+  window.requestAnimationFrame(() => {
+    target.scrollIntoView({ block: "start", behavior: "smooth" });
+    highlightSettingsSection(target);
   });
 }
 
@@ -1504,6 +1577,9 @@ function renderCurrentScreen() {
       break;
     case "health":
       nodes = renderHealthScreen();
+      break;
+    case "ops":
+      nodes = renderOpsScreen();
       break;
     case "settings":
       nodes = renderSettingsScreen();
@@ -5562,6 +5638,561 @@ function healthProbeBlock(target) {
   );
 }
 
+/* ------------------------------------------------------------ operations */
+
+function opsCard(title, subtitle, body, actions = []) {
+  return el(
+    "section",
+    { class: "card ops-card" },
+    el(
+      "div",
+      { class: "ops-card-head" },
+      el(
+        "div",
+        { class: "ops-card-heading" },
+        el("h2", { class: "ops-card-title", text: title }),
+        subtitle ? el("div", { class: "small-note", text: subtitle }) : null,
+      ),
+      el("span", { class: "spacer" }),
+      actions.length ? el("div", { class: "card-actions" }, actions) : null,
+    ),
+    el("div", { class: "ops-card-body" }, body),
+  );
+}
+
+function opsErrorBlock(key) {
+  const info = state.opsErrors[key];
+  if (!info) return [];
+  const nodes = [errorBlock(info, () => retryOpsSection(key))];
+  if (state.opsLoading[key]) {
+    nodes.push(el("div", { class: "small-note", role: "status", text: "Retrying…" }));
+  }
+  return nodes;
+}
+
+function opsStaleNote(key) {
+  if (!state.opsErrors[key]) return null;
+  return el("div", {
+    class: "small-note",
+    text: "Showing the last successful snapshot; the latest refresh failed.",
+  });
+}
+
+function renderOpsScreen() {
+  const nodes = [
+    screenHead(
+      "Operations",
+      "Ops",
+      "Health, budget, providers, watchdog and local exports in one overview.",
+      [
+        button("Refresh", () => loadRoute({ quiet: true, forceRender: true }), {
+          size: "sm",
+          title: "Reload all operations sections",
+        }),
+      ],
+    ),
+  ];
+  nodes.push(...screenAlerts());
+  if (state.screenError) {
+    nodes.push(errorBlock(state.screenError, () => loadRoute({ quiet: false, forceRender: true })));
+    return nodes;
+  }
+  const hasData = Boolean(state.health || state.costs || state.watchdog || state.serverInfo);
+  if (state.loading && !hasData) {
+    nodes.push(loadingBlock("Loading operations overview"));
+    return nodes;
+  }
+  nodes.push(
+    el(
+      "div",
+      { class: "ops-grid" },
+      renderOpsHealthCard(),
+      renderOpsCostCard(),
+      renderOpsProvidersCard(),
+      renderOpsWatchdogCard(),
+      renderOpsExportsCard(),
+      renderOpsLinksCard(),
+    ),
+  );
+  return nodes;
+}
+
+function renderOpsHealthCard() {
+  const body = el("div", { class: "stack" });
+  body.append(...opsErrorBlock("health"));
+  const view = state.health ? healthStatusView(state.health) : null;
+  if (!view) {
+    if (state.serverInfo) {
+      const quickTunnelDemo =
+        Boolean(state.serverInfo.tunnel_demo_only) || state.serverInfo.tunnel_mode === "quick";
+      body.append(
+        el(
+          "div",
+          { class: "kv-grid" },
+          kv("Server", state.serverInfo.version || "running"),
+          kv("Model", state.serverInfo.model || "default"),
+          kv("TLS", state.serverInfo.tls ? "enabled" : "disabled"),
+          kv(
+            "Tunnel",
+            `${state.serverInfo.tunnel_mode || state.serverInfo.tunnel || "direct"}${
+              quickTunnelDemo ? " (demo-only)" : ""
+            }`,
+          ),
+        ),
+      );
+      body.append(
+        el("div", {
+          class: "small-note mt-2",
+          text: "Full health, uptime, storage, channels and devices are unavailable; showing server.info only.",
+        }),
+      );
+    }
+    if (!state.opsErrors.health) {
+      body.append(
+        state.serverInfo
+          ? el(
+              "div",
+              { class: "card-actions mt-2" },
+              button("Retry health", () => retryOpsSection("health"), { size: "sm" }),
+            )
+          : emptyBlock("Health unavailable", "No health snapshot was returned by the daemon.", [
+              button("Retry", () => retryOpsSection("health"), { size: "sm" }),
+            ]),
+      );
+    }
+    if (state.opsErrors.server) body.append(...opsErrorBlock("server"));
+    return opsCard("Health", "Server, TLS, tunnel, storage, channels and devices.", body);
+  }
+  const stale = opsStaleNote("health");
+  if (stale) body.append(stale);
+  if (view.warnings.length) {
+    body.append(
+      el("div", {
+        class: "demo-warning",
+        role: "status",
+        text: `Some checks are unavailable: ${view.warnings.join(", ")}.`,
+      }),
+    );
+  }
+  body.append(
+    el(
+      "div",
+      { class: "kv-grid" },
+      kv("Running", "yes"),
+      kv("Uptime", view.uptimeLabel),
+      kv("Version", view.version),
+      kv("Model", view.modelLabel),
+      kv("TLS", view.tlsLabel),
+      kv("Tunnel", view.tunnelLabel),
+      kv("Storage", view.storageLabel),
+      kv("Channels", String(view.channels.length)),
+      kv("Devices", view.deviceSummary),
+    ),
+  );
+  if (view.tunnelDemo) {
+    body.append(
+      el("div", {
+        class: "demo-warning",
+        text: "Quick Tunnel is demo-only: random URL, no SLA, no uptime guarantee. Use a Named Tunnel for everyday remote access.",
+      }),
+    );
+  }
+  body.append(
+    el(
+      "div",
+      { class: "card-actions mt-2" },
+      button("Open Health", () => navigate("#/health"), { size: "sm", variant: "quiet" }),
+      button("Run model test", () => runHealthProbe("model"), {
+        size: "sm",
+        disabled: state.healthProbes.model?.loading === true,
+        title: "Send one tiny completion with the worker model (may cost tokens)",
+      }),
+      healthProbeBlock("model"),
+    ),
+  );
+  const actions = [];
+  if (view.tunnelDemo) actions.push(badge("demo tunnel", "badge-warning"));
+  if (!view.storageOk) actions.push(badge("storage needs attention", "badge-danger"));
+  if (state.opsErrors.server) {
+    body.append(
+      el("div", {
+        class: "small-note mt-2",
+        text: "server.info failed; the server fields above came from health.status.",
+      }),
+      ...opsErrorBlock("server"),
+    );
+  }
+  return opsCard("Health", "Server, TLS, tunnel, storage, channels and devices.", body, actions);
+}
+
+function renderOpsCostCard() {
+  const body = el("div", { class: "stack" });
+  body.append(...opsErrorBlock("costs"));
+  if (!state.costs) {
+    if (!state.opsErrors.costs) {
+      body.append(
+        emptyBlock("Cost summary unavailable", "No cost summary was returned by the daemon.", [
+          button("Retry", () => retryOpsSection("costs"), { size: "sm" }),
+        ]),
+      );
+    }
+    return opsCard("Cost & budget", "Receipted action cost, UTC day and month.", body);
+  }
+  const stale = opsStaleNote("costs");
+  if (stale) body.append(stale);
+  const view = opsBudgetView(state.costs);
+  if (view.alert) {
+    body.append(
+      el("div", {
+        class: "cost-alert",
+        role: "alert",
+        text: view.alertText || "Budget alert: threshold reached.",
+      }),
+    );
+  }
+  body.append(
+    el(
+      "div",
+      { class: "kv-grid" },
+      kv("Total", view.totalLabel),
+      kv("Today", view.todayLabel),
+      kv("This month", view.monthLabel),
+      kv("Daily budget", view.dailyBudgetLabel),
+      kv("Monthly budget", view.monthlyBudgetLabel),
+      kv("Alert at", `${view.alertAtPercent}%`),
+    ),
+  );
+  body.append(
+    el(
+      "div",
+      { class: "card-actions mt-2" },
+      button("Open Cost settings", () => openSettingsSection("cost"), {
+        size: "sm",
+        variant: "quiet",
+      }),
+      button("Export cost CSV", () => openCostExportDialog("csv"), { size: "sm" }),
+      button("Export cost JSON", () => openCostExportDialog("json"), {
+        size: "sm",
+        variant: "quiet",
+      }),
+    ),
+  );
+  body.append(
+    el("div", {
+      class: "small-note mt-2",
+      text: "Amounts are receipted action cost from micros, shown in USD; today/month use UTC boundaries. Budget edits and exports are local-only.",
+    }),
+  );
+  const actions = [];
+  if (view.alert) actions.push(badge("budget alert", "badge-warning"));
+  if (!state.isLocal) actions.push(localOnlyTag());
+  return opsCard("Cost & budget", "Receipted action cost, UTC day and month.", body, actions);
+}
+
+function renderOpsProvidersCard() {
+  const body = el("div", { class: "stack" });
+  const healthError = state.opsErrors.health;
+  const view = state.health ? healthStatusView(state.health) : null;
+  if (!view) {
+    if (healthError) {
+      body.append(
+        el("div", {
+          class: "small-note",
+          text: `Provider roles are unavailable while health is failing: ${healthError.message || "request failed"}.`,
+        }),
+      );
+      body.append(
+        el(
+          "div",
+          { class: "card-actions mt-2" },
+          button("Retry health", () => retryOpsSection("health"), { size: "sm" }),
+        ),
+      );
+    } else {
+      body.append(
+        emptyBlock("Providers unavailable", "No health snapshot was returned by the daemon.", [
+          button("Retry", () => retryOpsSection("health"), { size: "sm" }),
+        ]),
+      );
+    }
+    return opsCard("Providers", "Model roles reported by the engine.", body);
+  }
+  const stale = opsStaleNote("health");
+  if (stale) body.append(stale);
+  body.append(
+    el(
+      "div",
+      { class: "table-wrap" },
+      el(
+        "table",
+        { class: "data-table" },
+        el(
+          "thead",
+          {},
+          el(
+            "tr",
+            {},
+            el("th", { scope: "col", text: "Role" }),
+            el("th", { scope: "col", text: "Model" }),
+          ),
+        ),
+        el(
+          "tbody",
+          {},
+          ...opsProviderRows(view.providers).map((row) =>
+            el(
+              "tr",
+              {},
+              el("td", {}, badge(row.role, "mono")),
+              el("td", {
+                class: row.model === "not configured" ? "muted" : "mono",
+                text: row.model,
+              }),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+  body.append(
+    el("div", {
+      class: "small-note mt-2",
+      text: "Missing roles show as not configured. Use Run model test on the Health card to verify the worker/default model.",
+    }),
+  );
+  return opsCard("Providers", "default / worker / router / utility / judge.", body);
+}
+
+function renderOpsWatchdogCard() {
+  const body = el("div", { class: "stack" });
+  body.append(...opsErrorBlock("watchdog"));
+  if (!state.watchdog) {
+    if (!state.opsErrors.watchdog) {
+      body.append(
+        emptyBlock("Watchdog unavailable", "No watchdog status was returned by the daemon.", [
+          button("Retry", () => retryOpsSection("watchdog"), { size: "sm" }),
+        ]),
+      );
+    }
+    return opsCard("Watchdog", "Ticks, active runs and the latest alerts.", body);
+  }
+  const stale = opsStaleNote("watchdog");
+  if (stale) body.append(stale);
+  const watchdog = state.watchdog;
+  const alerts = Array.isArray(watchdog.alerts) ? watchdog.alerts : [];
+  body.append(
+    el(
+      "div",
+      { class: "kv-grid" },
+      kv("Running", watchdog.running ? "yes" : "no"),
+      kv("Last tick", watchdog.last_tick_at ? formatRelativeTime(watchdog.last_tick_at) : "—"),
+      kv("Active runs", String(watchdog.active_runs ?? 0)),
+      kv("Alerts", String(alerts.length)),
+    ),
+  );
+  const latest = opsWatchdogAlerts(watchdog, 3);
+  if (!latest.length) {
+    body.append(el("div", { class: "small-note mt-2", text: "No watchdog alerts." }));
+  } else {
+    body.append(
+      el(
+        "div",
+        { class: "stack mt-2", role: "list" },
+        ...latest.map((alert) => opsAlertRow(alert)),
+      ),
+    );
+  }
+  body.append(
+    el(
+      "div",
+      { class: "card-actions mt-2" },
+      button("Open Watchdog", () => navigate("#/watchdog"), { size: "sm", variant: "quiet" }),
+    ),
+  );
+  return opsCard("Watchdog", "Ticks, active runs and the latest alerts.", body);
+}
+
+function opsAlertRow(alert) {
+  const meta = [
+    alert.taskId ? `task ${alert.taskId}` : null,
+    alert.runId ? `run ${alert.runId}` : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  return el(
+    "div",
+    { class: "ops-alert-row", role: "listitem" },
+    el(
+      "div",
+      { class: "row" },
+      badge(alert.action, "badge-warning"),
+      el("span", { class: "spacer" }),
+      el("span", { class: "muted", text: alert.at ? formatRelativeTime(alert.at) : "—" }),
+    ),
+    el("div", { class: "card-title mt-2", text: alert.reason }),
+    el("div", { class: "small-note mono mt-1", text: meta || "No task or run reference." }),
+    alert.taskId
+      ? el(
+          "div",
+          { class: "card-actions mt-2" },
+          button("Diagnose", () => openDiagnosis(alert.taskId), {
+            size: "sm",
+            variant: "quiet",
+            title: "Explain why this task is stuck, failed or waiting",
+          }),
+        )
+      : null,
+  );
+}
+
+function renderOpsExportsCard() {
+  const body = el("div", { class: "stack" });
+  body.append(
+    el("div", {
+      class: "small-note",
+      text: "All exports write a local file and are available only from the local desktop console; secrets are removed where applicable. Review bundles before sharing.",
+    }),
+  );
+  const entries = [
+    {
+      label: "Diagnostics export",
+      section: "diagnostics",
+      detail: "Redacted JSON bundle with health, logs and configuration summaries.",
+    },
+    {
+      label: "Workspace export",
+      section: "workspace",
+      detail: "Portable JSON manifest without events, audit entries or secrets.",
+    },
+    {
+      label: "Audit export",
+      section: "audit",
+      detail: "Append-only audit chain as redacted JSON Lines.",
+    },
+  ];
+  for (const entry of entries) {
+    body.append(
+      el(
+        "div",
+        { class: "ops-link-row" },
+        el(
+          "div",
+          { class: "ops-link-copy" },
+          el("div", { class: "card-title", text: entry.label }),
+          el("div", { class: "small-note", text: entry.detail }),
+        ),
+        el(
+          "div",
+          { class: "card-actions" },
+          button("Open", () => openSettingsSection(entry.section), {
+            size: "sm",
+            variant: "quiet",
+            title: `Open ${entry.label} in Settings`,
+          }),
+        ),
+      ),
+    );
+  }
+  return opsCard("Exports & diagnostics", "Local-only backup and evidence files.", body);
+}
+
+function renderOpsLinksCard() {
+  const links = [
+    { label: "Health", href: "#/health" },
+    { label: "Watchdog", href: "#/watchdog" },
+    { label: "Cost settings", href: "#/settings?focus=cost" },
+    { label: "Diagnostics", href: "#/settings?focus=diagnostics" },
+    { label: "Workspace data", href: "#/settings?focus=workspace" },
+    { label: "Audit", href: "#/settings?focus=audit" },
+    { label: "Receipts", href: "#/receipts" },
+  ];
+  return opsCard(
+    "Quick links",
+    "Open the existing screens; this overview does not duplicate their controls.",
+    el(
+      "div",
+      { class: "ops-links" },
+      ...links.map((link) =>
+        el("a", { class: "btn btn-sm", href: link.href, text: link.label }),
+      ),
+    ),
+  );
+}
+
+function openCostExportDialog(format) {
+  const normalized = format === "json" ? "json" : "csv";
+  const label = normalized.toUpperCase();
+  const initialPath = state.costExportFormat === normalized ? state.costExportPath || "" : "";
+  const pathInput = inputField({
+    value: initialPath,
+    placeholder: `/home/you/sbot-cost.${normalized}`,
+    ariaLabel: `Cost ${label} export path`,
+  });
+  const message = el("div", { class: "small-note", role: "status" });
+  const submit = button(`Export ${label}`, null, { type: "submit", variant: "primary", size: "sm" });
+  const form = el(
+    "form",
+    { class: "form-grid", novalidate: true },
+    el(
+      "div",
+      { class: "span-all" },
+      field(
+        "Path",
+        pathInput,
+        "Absolute path recommended. The parent directory must already exist; the file is written locally and is not uploaded.",
+      ),
+    ),
+    el("div", { class: "form-actions span-all" }, submit, message),
+  );
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    message.className = "small-note";
+    message.textContent = "";
+    const path = String(pathInput.value || "").trim();
+    if (!path) {
+      message.textContent = "Enter a destination path.";
+      message.classList.add("field-error");
+      return;
+    }
+    setBusy(submit, true);
+    try {
+      const result = await client.rpc("cost.export", {
+        workspace_id: state.workspaceId,
+        path,
+        format: normalized,
+      });
+      state.costExportPath = result?.path || path;
+      state.costExportFormat = normalized;
+      state.costExportResult = result || null;
+      message.className = "small-note";
+      message.textContent = `Wrote ${result?.bytes ?? 0} bytes to ${
+        result?.path || path
+      } (${result?.format || normalized}).`;
+      setNotice(`Cost ${label} export written to ${result?.path || path}.`);
+      scheduleRender();
+    } catch (error) {
+      const info = extractInfo(error);
+      if (info.authRequired) {
+        handleAuthLost(info);
+        return;
+      }
+      message.textContent = info.localOnly
+        ? "Cost export is available only from the local desktop console."
+        : info.message || "Could not write the cost export.";
+      message.classList.add("field-error");
+    } finally {
+      setBusy(submit, false);
+    }
+  });
+  openModal({
+    title: `Export cost ${label}`,
+    subtitle: "Local-only file export",
+    body: form,
+    foot: [button("Close", () => closeModal(), { variant: "quiet" })],
+  });
+}
+
 function renderWatchdogScreen() {
   const nodes = [
     screenHead("Operations", "Watchdog", "Health, alerts, interventions and thresholds.", [
@@ -5947,7 +6578,7 @@ async function finishWelcome(btn) {
 /* ------------------------------------------------------------- settings */
 
 function renderWorkspaceDataSection() {
-  const section = el("section", { class: "settings-section" });
+  const section = el("section", { class: "settings-section", id: "settings-workspace" });
   section.append(el("h2", { class: "settings-title", text: "Workspace data" }));
   section.append(
     el("div", {
@@ -6260,7 +6891,7 @@ function renderSettingsScreen() {
   }
   nodes.push(watchdog);
 
-  const costs = el("section", { class: "settings-section" });
+  const costs = el("section", { class: "settings-section", id: "settings-cost" });
   costs.append(el("h2", { class: "settings-title", text: "Cost" }));
   if (state.settingsErrors.costs) {
     costs.append(errorBlock({ message: state.settingsErrors.costs }, () => loadRoute({ quiet: true })));
@@ -6367,6 +6998,7 @@ function renderSettingsScreen() {
 
   nodes.push(renderPrivacySection());
   nodes.push(renderDiagnosticsExportCard());
+  nodes.push(renderAuditExportCard());
   nodes.push(renderMetricsCard());
   nodes.push(renderSettingsEditor());
   nodes.push(renderWorkspaceDataSection());
@@ -6483,7 +7115,7 @@ function renderPrivacySection() {
 function renderDiagnosticsExportCard() {
   const section = el(
     "section",
-    { class: "settings-section" },
+    { class: "settings-section", id: "settings-diagnostics" },
     el(
       "h2",
       { class: "settings-title" },
@@ -6588,6 +7220,130 @@ function renderDiagnosticsExportCard() {
               sections.map((name) => el("span", { class: "chip", text: name })),
             )
           : null,
+      ),
+    );
+  }
+  return section;
+}
+
+function renderAuditExportCard() {
+  const section = el(
+    "section",
+    { class: "settings-section", id: "settings-audit" },
+    el(
+      "h2",
+      { class: "settings-title" },
+      el("span", { text: "Audit" }),
+      state.isLocal ? null : localOnlyTag(),
+    ),
+  );
+  section.append(
+    el("div", {
+      class: "small-note",
+      text: "Export the append-only audit chain as JSON Lines. Secrets are removed, but the file may still contain local metadata such as actor names, task ids and paths. Review it before sharing.",
+    }),
+  );
+  const error = el("div", { class: "field-error", role: "alert", text: state.auditExportError || "" });
+  const pathInput = inputField({
+    value: state.auditExportPath,
+    placeholder: "sbot-audit.jsonl",
+    ariaLabel: "Audit export path",
+    onInput: (event) => {
+      state.auditExportPath = event.currentTarget.value;
+    },
+  });
+  if (!state.isLocal) pathInput.disabled = true;
+  const submit = button("Export audit", null, {
+    type: "submit",
+    variant: "primary",
+    size: "sm",
+    disabled: !state.isLocal,
+  });
+  const form = el(
+    "form",
+    { class: "form-grid" },
+    el(
+      "div",
+      { class: "span-all" },
+      field(
+        "Path",
+        pathInput,
+        "Absolute path, or relative to the daemon working directory. The parent folder must exist. The file is written locally; nothing is uploaded.",
+      ),
+    ),
+    el("div", { class: "form-actions span-all" }, submit, error),
+  );
+  if (!state.isLocal) {
+    form.prepend(
+      el("div", {
+        class: "local-only-note span-all",
+        text: "Audit export is available only from the local desktop console.",
+      }),
+    );
+  }
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    error.textContent = "";
+    const path = pathInput.value.trim();
+    if (!path) {
+      error.textContent = "Enter a destination path.";
+      pathInput.focus();
+      return;
+    }
+    const confirmed = await confirmDialog({
+      title: "Export audit log?",
+      body: "The JSON Lines export is redacted, but it may still contain local metadata such as actor names, task ids and paths. Review it before sharing.",
+      confirmLabel: "Export audit",
+    });
+    if (!confirmed) return;
+    setBusy(submit, true);
+    try {
+      const result = await client.rpc("audit.export", {
+        workspace_id: state.workspaceId || undefined,
+        path,
+      });
+      state.auditExportPath = result?.path || path;
+      state.auditExportResult = result || null;
+      state.auditExportError = null;
+      setNotice(`Audit export written to ${result?.path || path}.`);
+      renderAll({ force: true });
+    } catch (err) {
+      const info = extractInfo(err);
+      if (info.authRequired) {
+        handleAuthLost(info);
+        return;
+      }
+      state.auditExportError = info.localOnly
+        ? "Audit export is available only from the local desktop console."
+        : info.message || "Could not write the audit export.";
+      renderAll({ force: true });
+    } finally {
+      setBusy(submit, false);
+    }
+  });
+  section.append(form);
+  if (!state.isLocal) {
+    section.append(
+      el("div", {
+        class: "small-note mt-2",
+        text: "The path field is disabled for remote sessions.",
+      }),
+    );
+  }
+  if (state.auditExportResult) {
+    const data = state.auditExportResult;
+    section.append(
+      el(
+        "div",
+        { class: "diagnostics-result mt-3", role: "status" },
+        el(
+          "div",
+          { class: "kv-grid" },
+          kv("Path", data.path),
+          kv("Bytes", String(data.bytes ?? "—")),
+          kv("Entries", String(data.entries ?? "—")),
+          kv("Generated", data.generated_at ? formatTimestamp(data.generated_at) : "—"),
+        ),
       ),
     );
   }
@@ -7263,6 +8019,29 @@ function renderInspector() {
         ]),
       );
     }
+  } else if (route.name === "ops") {
+    const health = state.health ? healthStatusView(state.health) : null;
+    const budget = state.costs ? opsBudgetView(state.costs) : null;
+    nodes.push(
+      inspectorSection("Operations", [
+        el("div", {
+          class: "small-note",
+          text: health
+            ? `Uptime ${health.uptimeLabel} · TLS ${health.tlsLabel} · tunnel ${health.tunnelLabel}.`
+            : "Health snapshot unavailable.",
+        }),
+        el("div", {
+          class: "small-note",
+          text: budget
+            ? `Today ${budget.todayLabel} · this month ${budget.monthLabel}.`
+            : "Cost summary unavailable.",
+        }),
+        el("div", {
+          class: "small-note",
+          text: "This overview links to Health, Watchdog and Settings; exports and budget edits stay in their existing screens.",
+        }),
+      ]),
+    );
   } else if (route.name === "settings") {
     nodes.push(
       inspectorSection("Health", [
@@ -7529,6 +8308,9 @@ function resetSessionData() {
   state.diagnosticsPath = "";
   state.diagnosticsExport = null;
   state.diagnosticsError = null;
+  state.auditExportPath = "";
+  state.auditExportResult = null;
+  state.auditExportError = null;
   state.devices = [];
   state.pairedClients = [];
   state.pairing = null;
@@ -7547,6 +8329,9 @@ function resetSessionData() {
   state.privacy = null;
   state.health = null;
   state.healthProbes = {};
+  state.opsErrors = {};
+  state.opsLoading = {};
+  state.focusedSettingsSection = null;
   state.onboarding = null;
   state.onboardingStartRequested = false;
   state.welcomeChecked = false;
@@ -7844,6 +8629,9 @@ async function loadForRoute(route) {
     case "health":
       await loadHealth();
       break;
+    case "ops":
+      await loadOps();
+      break;
     case "settings":
       await loadSettings();
       break;
@@ -8138,6 +8926,87 @@ async function loadHealth() {
     // simply unavailable on this load.
     state.watchdog = null;
   }
+}
+
+const OPS_SECTION_KEYS = Object.freeze(["health", "costs", "watchdog", "server"]);
+
+function fetchOpsSection(key) {
+  switch (key) {
+    case "health":
+      return client.rpc("health.status", { workspace_id: state.workspaceId });
+    case "costs":
+      return client.rpc("cost.summary", { workspace_id: state.workspaceId });
+    case "watchdog":
+      return client.rpc("watchdog.status", {});
+    case "server":
+      return client.rpc("server.info", {});
+    default:
+      return Promise.reject(new Error(`Unknown operations section: ${key}`));
+  }
+}
+
+function assignOpsSection(key, value) {
+  switch (key) {
+    case "health":
+      state.health = value;
+      break;
+    case "costs":
+      state.costs = value;
+      break;
+    case "watchdog":
+      state.watchdog = value;
+      break;
+    case "server":
+      state.serverInfo = value;
+      break;
+    default:
+      break;
+  }
+}
+
+/** Load the overview sections independently so one failure never blanks the screen. */
+async function loadOps() {
+  requireWorkspace();
+  const results = await Promise.allSettled(OPS_SECTION_KEYS.map((key) => fetchOpsSection(key)));
+  const errors = {};
+  for (let index = 0; index < OPS_SECTION_KEYS.length; index += 1) {
+    const key = OPS_SECTION_KEYS[index];
+    const result = results[index];
+    if (result.status === "fulfilled") {
+      assignOpsSection(key, result.value);
+      continue;
+    }
+    const info = extractInfo(result.reason);
+    if (info.authRequired) throw result.reason;
+    errors[key] = info;
+  }
+  state.opsErrors = errors;
+  state.opsLoading = {};
+}
+
+async function retryOpsSection(key) {
+  if (state.opsLoading[key]) return;
+  state.opsLoading = { ...state.opsLoading, [key]: true };
+  renderAll({ force: true });
+  try {
+    const value = await fetchOpsSection(key);
+    assignOpsSection(key, value);
+    const errors = { ...state.opsErrors };
+    delete errors[key];
+    state.opsErrors = errors;
+  } catch (error) {
+    const info = extractInfo(error);
+    if (info.authRequired) {
+      handleAuthLost(info);
+      return;
+    }
+    state.opsErrors = { ...state.opsErrors, [key]: info };
+  } finally {
+    const loading = { ...state.opsLoading };
+    delete loading[key];
+    state.opsLoading = loading;
+  }
+  renderAll({ force: true });
 }
 
 async function mapLimit(items, limit, worker) {

@@ -1284,3 +1284,129 @@ export function healthStatusView(status) {
     warnings: list(source.warnings).map((warning) => String(warning)),
   };
 }
+
+/** Roles the Operations overview renders in a stable order. */
+export const OPS_PROVIDER_ROLES = Object.freeze([
+  "default",
+  "worker",
+  "router",
+  "utility",
+  "judge",
+]);
+
+function opsPercentLabel(value) {
+  const n = asNumber(value);
+  if (n === null) return "—";
+  return `${n >= 100 ? n.toFixed(0) : n.toFixed(1)}%`;
+}
+
+function opsMicros(value) {
+  const n = asNumber(value);
+  return n === null ? null : Math.max(0, Math.trunc(n));
+}
+
+function opsBudgetLimit(value) {
+  const n = asNumber(value);
+  return n === null || n <= 0 ? null : Math.trunc(n);
+}
+
+/**
+ * Normalize `cost.summary` into compact labels for the Operations overview.
+ * Percentages are relative to the configured daily/monthly limits and may
+ * exceed 100; unset limits render as "unset" or "—".
+ */
+export function opsBudgetView(summary) {
+  const source = summary && typeof summary === "object" ? summary : {};
+  const budget = source.budget && typeof source.budget === "object" ? source.budget : {};
+  const totalMicros = opsMicros(source.total_micros);
+  const todayMicros = opsMicros(budget.today_micros);
+  const monthMicros = opsMicros(budget.month_micros);
+  const dailyLimitMicros = opsBudgetLimit(budget.daily_micros);
+  const monthlyLimitMicros = opsBudgetLimit(budget.monthly_micros);
+  const dailyPercent = budgetPercent(todayMicros, dailyLimitMicros);
+  const monthlyPercent = budgetPercent(monthMicros, monthlyLimitMicros);
+  const rawThreshold = asNumber(budget.alert_at_percent);
+  const alertAtPercent =
+    rawThreshold !== null &&
+    Number.isInteger(rawThreshold) &&
+    rawThreshold >= 1 &&
+    rawThreshold <= 100
+      ? rawThreshold
+      : 80;
+  const alert = budget.alert === true;
+  const dailyPercentLabel = opsPercentLabel(dailyPercent);
+  const monthlyPercentLabel = opsPercentLabel(monthlyPercent);
+  const budgetLabel = (used, limit, percentLabel) =>
+    limit === null
+      ? "unset"
+      : `${percentLabel} · ${formatCost(used)} / ${formatCost(limit)}`;
+  const reached = [];
+  if (dailyPercent !== null && dailyPercent >= alertAtPercent) {
+    reached.push(`daily ${dailyPercentLabel}`);
+  }
+  if (monthlyPercent !== null && monthlyPercent >= alertAtPercent) {
+    reached.push(`monthly ${monthlyPercentLabel}`);
+  }
+  return {
+    totalMicros,
+    todayMicros,
+    monthMicros,
+    totalLabel: formatCost(totalMicros),
+    todayLabel: formatCost(todayMicros),
+    monthLabel: formatCost(monthMicros),
+    dailyLimitMicros,
+    monthlyLimitMicros,
+    dailyPercent,
+    monthlyPercent,
+    dailyPercentLabel,
+    monthlyPercentLabel,
+    dailyBudgetLabel: budgetLabel(todayMicros, dailyLimitMicros, dailyPercentLabel),
+    monthlyBudgetLabel: budgetLabel(monthMicros, monthlyLimitMicros, monthlyPercentLabel),
+    alertAtPercent,
+    alert,
+    alertText: alert
+      ? `Budget alert: ${
+          reached.length ? reached.join(" and ") : "threshold reached"
+        } of the configured budget (alert at ${alertAtPercent}%).`
+      : null,
+  };
+}
+
+/**
+ * Order provider roles as default/worker/router/utility/judge, filling missing
+ * roles with "not configured" so the overview always shows all five.
+ */
+export function opsProviderRows(providers) {
+  const source = Array.isArray(providers) ? providers : [];
+  const found = new Map();
+  for (const row of source) {
+    const role = typeof row?.role === "string" ? row.role.trim().toLowerCase() : "";
+    if (!role) continue;
+    found.set(role, asString(row?.model) || "not configured");
+  }
+  const rows = OPS_PROVIDER_ROLES.map((role) => ({
+    role,
+    model: found.has(role) ? found.get(role) : "not configured",
+  }));
+  for (const [role, model] of found) {
+    if (!OPS_PROVIDER_ROLES.includes(role)) rows.push({ role, model });
+  }
+  return rows;
+}
+
+/** Normalize the newest watchdog alerts for the compact Operations list. */
+export function opsWatchdogAlerts(watchdog, limit = 3) {
+  const alerts = Array.isArray(watchdog?.alerts) ? watchdog.alerts : [];
+  const rawLimit = asNumber(limit);
+  const max = rawLimit === null ? 3 : Math.max(0, Math.trunc(rawLimit));
+  return alerts
+    .slice(Math.max(0, alerts.length - max))
+    .reverse()
+    .map((alert) => ({
+      action: String(alert?.action || "alert").replace(/_/g, " "),
+      reason: String(alert?.reason || "No reason recorded."),
+      at: asString(alert?.at),
+      taskId: asString(alert?.task_id),
+      runId: asString(alert?.run_id),
+    }));
+}

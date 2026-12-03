@@ -37,6 +37,9 @@ import {
   mergeTaskEvents,
   normalizeCategory,
   normalizeContextSourceKind,
+  opsBudgetView,
+  opsProviderRows,
+  opsWatchdogAlerts,
   parseContextSourceRows,
   parseRpcError,
   privacyStatusView,
@@ -1113,4 +1116,110 @@ test("workspaceExportSummary reports bytes and non-zero counts", () => {
     "Wrote 2048 bytes to /tmp/ws.json: 1 tasks, 2 runs, 1 receipts, 1 channels, 3 triggers.",
   );
   assert.equal(workspaceExportSummary(null), "Wrote 0 bytes to the export path: no rows.");
+});
+
+test("opsBudgetView formats totals, limits, percentages and alerts", () => {
+  const view = opsBudgetView({
+    total_micros: 1_240_000,
+    budget: {
+      today_micros: 90_000,
+      month_micros: 500_000,
+      daily_micros: 100_000,
+      monthly_micros: 1_000_000,
+      alert_at_percent: 80,
+      alert: true,
+    },
+  });
+  assert.equal(view.totalLabel, "$1.24");
+  assert.equal(view.todayLabel, "$0.090");
+  assert.equal(view.monthLabel, "$0.500");
+  assert.equal(view.dailyPercent, 90);
+  assert.equal(view.monthlyPercent, 50);
+  assert.equal(view.dailyPercentLabel, "90.0%");
+  assert.equal(view.monthlyPercentLabel, "50.0%");
+  assert.equal(view.dailyBudgetLabel, "90.0% · $0.090 / $0.100");
+  assert.equal(view.monthlyBudgetLabel, "50.0% · $0.500 / $1.00");
+  assert.equal(view.alert, true);
+  assert.equal(
+    view.alertText,
+    "Budget alert: daily 90.0% of the configured budget (alert at 80%).",
+  );
+
+  const unset = opsBudgetView({ total_micros: 0, budget: { alert: false } });
+  assert.equal(unset.totalLabel, "$0.00");
+  assert.equal(unset.dailyBudgetLabel, "unset");
+  assert.equal(unset.monthlyBudgetLabel, "unset");
+  assert.equal(unset.dailyPercentLabel, "—");
+  assert.equal(unset.monthlyPercentLabel, "—");
+  assert.equal(unset.alertAtPercent, 80);
+  assert.equal(unset.alertText, null);
+
+  const empty = opsBudgetView(null);
+  assert.equal(empty.totalLabel, "—");
+  assert.equal(empty.todayLabel, "—");
+  assert.equal(empty.alert, false);
+});
+
+test("opsProviderRows fills the five known roles and appends extras", () => {
+  assert.deepEqual(
+    opsProviderRows([
+      { role: "worker", model: "worker-model" },
+      { role: "default", model: "main-model" },
+      { role: "judge", model: "" },
+      { role: "custom", model: "custom-model" },
+      { role: "worker", model: "worker-v2" },
+      { role: "", model: "ignored" },
+    ]),
+    [
+      { role: "default", model: "main-model" },
+      { role: "worker", model: "worker-v2" },
+      { role: "router", model: "not configured" },
+      { role: "utility", model: "not configured" },
+      { role: "judge", model: "not configured" },
+      { role: "custom", model: "custom-model" },
+    ],
+  );
+  assert.deepEqual(
+    opsProviderRows(null).map((row) => row.model),
+    ["not configured", "not configured", "not configured", "not configured", "not configured"],
+  );
+});
+
+test("opsWatchdogAlerts returns the newest alerts first with fallbacks", () => {
+  const alerts = opsWatchdogAlerts(
+    {
+      alerts: [
+        { action: "no_progress", reason: "first", at: "2026-12-04T00:00:00Z", task_id: "task_1" },
+        { action: "loop_detected", reason: "second", at: "2026-12-04T00:01:00Z" },
+        { action: "provider_error", at: "2026-12-04T00:02:00Z", run_id: "run_1" },
+        { action: "backlog", reason: "fourth", at: "2026-12-04T00:03:00Z", task_id: "task_4" },
+      ],
+    },
+    3,
+  );
+  assert.deepEqual(alerts, [
+    {
+      action: "backlog",
+      reason: "fourth",
+      at: "2026-12-04T00:03:00Z",
+      taskId: "task_4",
+      runId: null,
+    },
+    {
+      action: "provider error",
+      reason: "No reason recorded.",
+      at: "2026-12-04T00:02:00Z",
+      taskId: null,
+      runId: "run_1",
+    },
+    {
+      action: "loop detected",
+      reason: "second",
+      at: "2026-12-04T00:01:00Z",
+      taskId: null,
+      runId: null,
+    },
+  ]);
+  assert.deepEqual(opsWatchdogAlerts({ alerts }, 0), []);
+  assert.deepEqual(opsWatchdogAlerts(null), []);
 });
