@@ -2,6 +2,7 @@
 
 mod browser;
 mod calendar;
+mod context;
 mod device;
 mod documents;
 mod fs;
@@ -27,6 +28,7 @@ pub use calendar::{
     CalendarWriteTool, DEFAULT_CALENDAR_PATH, due_calendar_reminders, parse_ics,
     read_calendar_file, upcoming_events,
 };
+pub use context::ReadObjectTool;
 pub use device::{
     CaptureRegion, ClipboardBackend, ClipboardReadResult, ClipboardReadTool, ClipboardWriteTool,
     CommandClipboardBackend, CommandScreenshotBackend, CommandSpec, DeviceTools,

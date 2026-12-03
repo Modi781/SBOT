@@ -13,8 +13,8 @@ use crate::builtin::{
     CalendarDeleteTool, CalendarReadTool, CalendarUpcomingTool, CalendarWriteTool, DeviceTools,
     DocxReadTool, DocxWriteTool, FsListTool, FsReadTool, FsRestoreTool, FsWriteTool, GitAddTool,
     GitCommitTool, GitDiffTool, GitLogTool, GitShowTool, GitStatusTool, HttpRequestTool,
-    PdfReadTool, PdfWriteTool, PptxReadTool, PptxWriteTool, PtyExecTool, ShellExecTool,
-    TimerCancelTool, TimerCreateTool, TimerListTool, XlsxReadTool, XlsxWriteTool,
+    PdfReadTool, PdfWriteTool, PptxReadTool, PptxWriteTool, PtyExecTool, ReadObjectTool,
+    ShellExecTool, TimerCancelTool, TimerCreateTool, TimerListTool, XlsxReadTool, XlsxWriteTool,
 };
 use crate::context::ToolContext;
 use crate::error::ToolError;
@@ -40,6 +40,7 @@ impl ToolRegistry {
             .register(FsWriteTool)
             .register(FsListTool)
             .register(FsRestoreTool)
+            .register(ReadObjectTool)
             .register(DocxReadTool)
             .register(DocxWriteTool)
             .register(XlsxReadTool)

@@ -97,6 +97,7 @@ async fn main() -> Result<()> {
         autonomy: AutonomyLevel::L2,
         risk_ceiling: RiskLevel::R2,
         memory_budget_tokens: 6_000,
+        context_budget_chars: sbot_engine::budget::DEFAULT_CONTEXT_BUDGET_CHARS,
         undo_window: std::time::Duration::from_secs(24 * 60 * 60),
         attention: attention.clone(),
         watchdog: WatchdogConfig::default(),

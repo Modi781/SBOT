@@ -28,7 +28,7 @@ use sbot_model::{
 };
 use sbot_policy::PolicyEngine;
 use sbot_store::Store;
-use sbot_tools::ToolRegistry;
+use sbot_tools::{ToolContext, ToolRegistry};
 use sbot_watchdog::WatchdogConfig;
 
 fn test_spec() -> ModelSpec {
@@ -1693,6 +1693,88 @@ async fn context_pack_file_source_is_injected_and_cited() {
         .expect("get pack")
         .expect("pack exists");
     assert_eq!(stored.task_id, Some(created.task.id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn context_budget_spills_large_reference_and_read_object_continues() {
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::TextDelta("done".to_owned()),
+        CompletionEvent::Done,
+    ]]));
+    let harness = build_harness_with(provider.clone(), "mock", |config| {
+        config.context_budget_chars = 1_200;
+    })
+    .await;
+    let large = format!("{}TAIL-MARKER-42", "A".repeat(8_000));
+    std::fs::write(harness._dir.path().join("large.txt"), &large).expect("write source file");
+    let pack = harness
+        .store
+        .create_context_pack(context_pack(
+            harness.workspace,
+            vec![file_source("large.txt", "large")],
+        ))
+        .await
+        .expect("context pack");
+
+    let mut create = request("Budgeted pack", "Use the large source");
+    create.context_pack_id = Some(pack.id);
+    let created = harness.engine.create_task(create).await.expect("create");
+    wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+
+    let requests = provider.requests();
+    let system = requests
+        .iter()
+        .flat_map(|request| request.messages.iter())
+        .filter(|message| message.role == ChatRole::System)
+        .map(|message| message.content_text().to_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(system.contains("context spilled"), "{system}");
+    assert!(system.contains("read_object"), "{system}");
+    assert!(
+        !system.contains("TAIL-MARKER-42"),
+        "spilled tail must stay out of the system prompt"
+    );
+
+    let spill_dir = harness._dir.path().join(".sbot/context");
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&spill_dir)
+        .expect("spill dir")
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.is_file())
+        .collect();
+    assert_eq!(files.len(), 1, "exactly one spill file: {files:?}");
+    let stored = std::fs::read_to_string(files.remove(0)).expect("spill content");
+    assert!(stored.contains("TAIL-MARKER-42"));
+
+    let id_marker = "read_object id=";
+    let id_start = system.find(id_marker).expect("read_object id in prompt") + id_marker.len();
+    let id: String = system[id_start..]
+        .chars()
+        .take_while(|character| character.is_ascii_hexdigit())
+        .collect();
+    let offset_marker = "offset=";
+    let offset_start = system.rfind(offset_marker).expect("offset in prompt") + offset_marker.len();
+    let offset: u64 = system[offset_start..]
+        .chars()
+        .take_while(|character| character.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .expect("offset number");
+
+    let registry = ToolRegistry::builtin();
+    let ctx = ToolContext::new(harness._dir.path()).expect("tool context");
+    let output = registry
+        .execute(
+            "read_object",
+            ctx,
+            json!({ "id": id, "offset": offset, "max_chars": 32_000 }),
+        )
+        .await
+        .expect("read_object");
+    assert!(
+        output.content.contains("TAIL-MARKER-42"),
+        "read_object must reach the spilled tail"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

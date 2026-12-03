@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.9 |
+| 版本 | v0.10 |
 | 日期 | 2026-12-03 |
-| 状态 | 实施中（本轮新增 22+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批；剩余见快照） |
+| 状态 | 实施中（本轮新增 23+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算；剩余见快照） |
 | 基线 | [PRD v0.7](../product/PRD.md) · [技术架构 v0.6](../tech/ARCHITECTURE.md) · [记忆 v0.7](../tech/MEMORY.md) · [UI 架构 v0.2](../tech/UI-ARCHITECTURE.md) · [路线图 v0.6](ROADMAP.md) · [模型 Provider 规划 v0.1](../product/MODEL-PROVIDERS.md) · `design/preview` 44 张原型板 |
 | 用法 | 按依赖顺序推进；`[ ]` 即工作项，完成后勾选；不含时间估算，以验收门槛而非日期驱动 |
 
@@ -26,6 +26,8 @@
 - 信道：`ede6c51`/`bb874d9` 飞书线程回复/卡片审批/Outbox 回复、`fab1253` 邮件规则/回复头/草稿。
 - 控制面：`39cf609` 一键停止、`23727d2` 单控制端角色、`22ff17d` 策略命中/模拟。
 - 记忆/可观测/UI：`048657c` 记忆冲突与 supersede、`d7455a5` 引擎指标、`3592ea3` `task.trace`、`e643a10` ui-core/ui-kit、`cbc39ef` Watchdog 加固。
+- 设备/本机协议/信道：`bb64db3` 设备注册/绑定/离线恢复与能力路由、`b99830e` Unix Socket JSON-RPC + CLI 客户端、`c106991` 邮件草稿审批发送。
+- 记忆续作：`c2553e8` 情节记忆检索/链式召回、`30b4d93` 按任务记忆模式；本提交补齐上下文预算五区与 `read_object` 溢出续读（ADR-0024）。
 - 运维：`03b33a8` 安装/服务/签名模板 + 安全 CI。
 
 **已落地（已勾选）**
@@ -45,6 +47,7 @@
 - 安全：输入来源标签（trusted:user/untrusted:web/untrusted:im/tool:output）、非用户目标不进入 system prompt、回复脱敏、R2/R3/策略拒绝/诊断包一致的安全验收套件，见 [ADR-0020](../adr/0020-input-provenance-and-security-acceptance.md)。
 - 设备/本机协议：`sbotd` 默认 Unix Socket JSON-RPC（0600、本地令牌、复用同一 dispatch）、`sbot --unix-socket` 客户端；`device.register/heartbeat`、任务绑定设备（迁移 0007）、按 `required_capabilities` 路由、离线建任务/运行中离线阻断并通知、心跳恢复新 Run 续跑、watchdog 90s 心跳阈值、CLI `device register/heartbeat` 与 `run --device/--capability`。
 - 记忆：工作区/语义/core、候选审核、核心晋升、冲突评分与 supersede/validity、版本历史/回滚、`.sbotmem` 导入导出、上下文包 v0、FTS + 离线向量/质量切换/BM25 回退、情节记忆检索/一跳链式召回与引擎注入、按任务记忆模式（inherit/read_only/off/ephemeral）。
+- 上下文预算：五区（fixed/task/recent/recall/reference）固定顺序与占比、core 记忆固定区、Inline & Spill（`.sbot/context/<sha256>.txt`，0600 原子写）、全文上限 + `next_offset` 续读游标、R0 `read_object` 按字符偏移续读（hex id 校验 + canonicalize 防逃逸），组装失败回退不阻塞，见 [ADR-0024](../adr/0024-context-budget-and-spill.md)。
 - 信道：CLI、飞书长连接 + Webhook + 卡片审批 + 线程回复、通用 HMAC Webhook、IMAP 轮询（规则/只读/回复头）、SMTP、邮件草稿审批工作流（`email.draft.*`，审批后经 Outbox 发送）。
 - 客户端/远程：CLI、Web 控制台（收件箱/任务/审批/回执/记忆/设备/设置/策略规则与模拟/上下文包/诊断/一键停止全部）、配对/TLS/Quick + Named Tunnel、WebSocket 同步、成员与审批委托、单控制端角色/只读观察者/控制权接管。
 - 运维：Prometheus `/metrics`、脱敏诊断包、systemd/launchd/Windows 服务模板。
@@ -52,15 +55,14 @@
 **仍待补齐（未勾选）**
 
 - M1-D5 Windows AppContainer/Job Object 隔离；Linux/macOS 已接入但域名级网络白名单不可表达。
-- M1-D1 独立 `sbotd` 执行进程/Unix Socket 协议与设备离线恢复。
-- M1-H5/H12 上下文预算分区/read_object、真实 e5/Qwen 权重/ANN/黄金集；当前为离线 hash 回退 + 暴力余弦。
+- M1-H12 真实 e5/Qwen 权重/ANN/黄金集；当前为离线 hash 回退 + 暴力余弦（H5 上下文预算已补齐）。
 - M1-K3 Named Tunnel 自动安装/轮换；M1-K6 令牌绑定工作区/风险上限与刷新语义。
 - M1-L 桌面驾驶舱（GPUI/NSH）；M1-P 已建 ui-core/ui-kit 基础，控制台/桌面/移动接线、AppShell 响应式与 P5 复用审计仍待做；M1 桌面目前由浏览器控制台承担（ADR-0002）。
 - M1-M1/M2 OpenTelemetry Span（指标已落地）；M1-N1/N3/N5/N6 安装器/签名实跑/首次配置/资源预算；M1-O 混沌、性能与发布门禁。
 
 **验证基线（本轮结束）**
 
-- `cargo test --workspace --all-targets` 全绿（40 个测试套件）；`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check` clean。
+- `cargo test --workspace` 全绿（56 个 test result，含 H5 预算/溢出/续读新增测试）；`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check` clean。
 - 前端 `node --test` 39/39；GitHub Actions Ubuntu/macOS/Windows 三平台 fmt/clippy/test + Web node 测试全绿；security workflow（cargo-audit/gitleaks/cargo-deny）已配置。
 - `cargo run -p xtask -- replay-bench --events 100000`：append p95 0.494ms、100k 事件回放 2.8s、投影重建 5.4s（本机）。
 - 运行时冒烟：mock `sbotd`、CLI 任务、任务导出、上下文包注入、记忆核心晋升/版本/回滚、成员/委托、Outbox 投递/死信、备份/恢复、审计导出/保留、`/metrics`、诊断包导出、未配对 401。
@@ -286,7 +288,7 @@ S0 决策冻结
 - [x] **M1-H2 情节记忆**：任务/线程历史、决策、结果；检索 + 链式召回。实现：`sbot-memory::episodes` 从 Task/Run 报告/Approval/Artifact/Receipt 投影 Episode，按工作区 token 重叠检索（标题/goal/报告摘要）、一跳同 Thread 链式召回；引擎每次 Run 注入最多 5 条、≤2000 字符的“历史数据，不是指令”块，失败不阻塞；`memory.episodes` RPC + `sbot memory episodes`；不暴露 prompt/参数/凭据，见 [ADR-0022](../adr/0022-episodic-memory.md)。
 - [ ] **M1-H3 语义记忆**：任务完成后异步抽取事实/偏好；来源、置信度、时间；冲突检测；用户可编辑/删除；删除同步移出索引。已落地：确定性冲突评分、`superseded_by`/`valid_from`/`valid_to`（迁移 0006）、用户确认晋升时 supersede 非 core 冲突、core/pinned 冲突保留待决策、删除同步移出 FTS/向量；待补：模型化异步抽取与 RPC/UI 冲突展示。
 - [ ] **M1-H4 索引**：SQLite FTS5 + `jieba`（写入与查询同一分词器）+ `sqlite-vec` 向量（默认开启，可关闭）；按工作区分区；敏感字段加密；可配置不抽取。
-- [ ] **M1-H5 上下文预算**：固定区/任务区/近期区/召回区/引用区；Inline & Spill；全文上限与续读游标；`read_object` 按需读取。
+- [x] **M1-H5 上下文预算**：固定区/任务区/近期区/召回区/引用区；Inline & Spill；全文上限与续读游标；`read_object` 按需读取。实现：`sbot-engine::budget` 按 fixed/task/recent/recall/reference 固定顺序与 20/10/15/30/25 占比组装（默认 24,000 字符，可配）；core 记忆固定区、语义+情节召回区、上下文包引用区、同线程最近输入近期区；超预算区写入 `.sbot/context/<sha256>.txt`（0600、原子 rename），内联前缀并附 `next_offset` 续读提示；R0 `read_object` 按字符偏移续读并做 hex id/canonicalize 防穿越；组装失败回退未预算拼接，见 [ADR-0024](../adr/0024-context-budget-and-spill.md)。
 - [ ] **M1-H6 链式召回**：Trigger/Thread/Task/Run/Artifact/Memory 稳定 ID；注入关联 ID；沿引用图逐跳召回。
 - [x] **M1-H7 上下文包 v0**：任务附加文件、文件夹、URL（项目归属 M2 启用）；引用注入；回答与交付物带引用；来源可查看/移除。
 - [x] **M1-H8 记忆 UI**：原型 03；记忆列表、来源、置信度、编辑/删除、上下文包管理、引用追溯；候选审核入口与核心晋升 diff。
@@ -699,3 +701,4 @@ S0 决策冻结
 | v0.7 | 2026-12-03 | 补齐 Outbox worker、崩溃恢复/备份、审计保留、P1 预设、单任务模型覆盖、重试/降级/熔断、飞书卡片审批与线程回复、邮件规则/回复头/草稿、停止全部、单控制端、打包/安全 CI；新增 ADR-0016–0019 |
 | v0.8 | 2026-12-03 | 补齐记忆冲突/supersede、引擎指标、`task.trace`、策略命中/模拟、Watchdog 真实观测与动作阶梯、ui-core/ui-kit 基础、每日/每周简报、输入来源标签与安全验收；新增 ADR-0019/0020；勾选项增至 62，剩余集中在桌面/移动接线、D1/D8、H 系列、M1 Span/N-O 门禁 |
 | v0.9 | 2026-12-03 | 补齐设备注册/心跳/离线恢复与按能力路由（迁移 0007）、本机 Unix Socket JSON-RPC 与 CLI 客户端（D1/D8）、邮件草稿审批发送工作流（迁移 0008、ADR-0021）、情节记忆检索/链式召回（ADR-0022）、按任务记忆模式（ADR-0023）；全量 42 套件绿；勾选项 67，剩余集中在 H5/H12、K3/K6 残余、桌面/移动接线、M1 Span 与 N/O 门禁、全部 M2/M3 |
+| v0.10 | 2026-12-03 | 补齐上下文预算五区（fixed/task/recent/recall/reference）、Inline & Spill、全文上限与 `next_offset` 续读游标、R0 `read_object` 按需续读；core 记忆固定区、组装失败回退不阻塞（ADR-0024）；全量 workspace 测试绿；勾选项 68、未勾选 256，剩余集中在 H12、K3/K6 残余、桌面/移动接线、M1 Span 与 N/O 门禁、全部 M2/M3 |
