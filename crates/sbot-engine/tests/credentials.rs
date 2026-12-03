@@ -317,6 +317,7 @@ fn request(title: &str, input: &str) -> CreateTaskRequest {
         idempotency_key: None,
         thread_id: None,
         context_pack_id: None,
+        model: None,
     }
 }
 

@@ -156,6 +156,7 @@ async fn handle(
                     ),
                     thread_id: None,
                     context_pack_id: params.context_pack_id,
+                    model: params.model,
                 })
                 .await
                 .map_err(engine_error)?;
@@ -1544,7 +1545,7 @@ fn default_endpoint(bind: SocketAddr, tls: bool) -> String {
 
 fn engine_error(error: EngineError) -> RpcError {
     let message = match &error {
-        EngineError::Validation(_) => "invalid_params",
+        EngineError::Validation(_) | EngineError::Invalid(_) => "invalid_params",
         EngineError::PolicyDenied(_) => "policy_denied",
         EngineError::NotFound(_) => "not_found",
         EngineError::InvalidState(_) => "invalid_transition",

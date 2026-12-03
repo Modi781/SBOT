@@ -188,8 +188,9 @@ async fn dispatch(ctx: Ctx, command: Command) -> anyhow::Result<()> {
             title,
             autonomy,
             risk_ceiling,
+            model,
             detach,
-        } => cmd_run(&ctx, prompt, title, autonomy, risk_ceiling, detach).await,
+        } => cmd_run(&ctx, prompt, title, autonomy, risk_ceiling, model, detach).await,
         Command::Task { command } => cmd_task(&ctx, command).await,
         Command::Approve {
             approval_id,
@@ -236,6 +237,7 @@ async fn cmd_run(
     title: Option<String>,
     autonomy: String,
     risk_ceiling: String,
+    model: Option<String>,
     detach: bool,
 ) -> anyhow::Result<()> {
     let autonomy = parse_autonomy(&autonomy)?;
@@ -254,6 +256,7 @@ async fn cmd_run(
         risk_ceiling: Some(risk),
         idempotency_key: Some(new_idempotency_key()),
         context_pack_id: None,
+        model,
     };
     let created = ctx.client.create_task(params).await.ctx(&ctx.server)?;
 

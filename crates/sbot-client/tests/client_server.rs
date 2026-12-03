@@ -210,6 +210,7 @@ async fn create_and_send_generate_idempotency_keys() {
             risk_ceiling: None,
             idempotency_key: None,
             context_pack_id: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -234,6 +235,7 @@ async fn create_and_send_generate_idempotency_keys() {
             risk_ceiling: None,
             idempotency_key: Some(supplied.clone()),
             context_pack_id: None,
+            model: None,
         })
         .await
         .unwrap();

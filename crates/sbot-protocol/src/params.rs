@@ -39,6 +39,9 @@ pub struct TaskCreateParams {
     /// Optional context pack to attach and inject into the run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_pack_id: Option<ContextPackId>,
+    /// Per-task model override: a role name or a `provider/model` reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -950,6 +953,24 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(params.context_pack_id, Some(id));
+    }
+
+    #[test]
+    fn task_create_params_round_trip_model_override() {
+        let params: TaskCreateParams =
+            serde_json::from_str(r#"{"title": "t", "input": "i", "model": "worker"}"#).unwrap();
+        assert_eq!(params.model.as_deref(), Some("worker"));
+        let encoded = serde_json::to_value(&params).unwrap();
+        assert_eq!(encoded["model"], "worker");
+
+        let params: TaskCreateParams =
+            serde_json::from_str(r#"{"title": "t", "input": "i"}"#).unwrap();
+        assert!(params.model.is_none());
+        let encoded = serde_json::to_value(&params).unwrap();
+        assert!(
+            encoded.get("model").is_none(),
+            "an absent model must stay absent on the wire"
+        );
     }
 
     #[test]

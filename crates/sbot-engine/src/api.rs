@@ -34,6 +34,11 @@ pub struct CreateTaskRequest {
     /// Optional context pack attached to the new task and injected into the run.
     #[serde(default)]
     pub context_pack_id: Option<ContextPackId>,
+    /// Per-task model override: a role name (`router`, `worker`, `utility`,
+    /// `judge`) or a `provider/model` reference. Absent keeps the configured
+    /// worker model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,6 +117,8 @@ pub enum EngineError {
     PolicyDenied(String),
     #[error("validation failed: {0}")]
     Validation(String),
+    #[error("invalid request: {0}")]
+    Invalid(String),
     #[error("store error: {0}")]
     Store(String),
     #[error("model error: {0}")]
@@ -123,7 +130,7 @@ pub enum EngineError {
 impl EngineError {
     pub fn code(&self) -> i64 {
         match self {
-            Self::Validation(_) => 40001,
+            Self::Validation(_) | Self::Invalid(_) => 40001,
             Self::PolicyDenied(_) => 40301,
             Self::NotFound(_) => 40401,
             Self::InvalidState(_) => 40902,

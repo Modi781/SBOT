@@ -28,7 +28,7 @@ use sbot_domain::{
 };
 use sbot_memory::MemoryPort;
 use sbot_model::{
-    ChatMessage, ChatRole, CompletionEvent, CompletionRequest, ModelError, ToolCall,
+    ChatMessage, ChatRole, CompletionEvent, CompletionRequest, ModelError, Role, ToolCall,
     ToolDefinition, Usage,
 };
 use sbot_policy::{
@@ -431,6 +431,43 @@ impl Engine {
             .worker_model
             .clone()
             .unwrap_or_else(|| "worker".to_owned())
+    }
+
+    /// Resolve the model stored on a new run. An explicit override must be a
+    /// known role or model; absent overrides keep the configured worker model,
+    /// then the `worker` role, then the gateway default model.
+    fn resolve_run_model(&self, requested: Option<&str>) -> Result<Option<String>, EngineError> {
+        if let Some(value) = requested.map(str::trim).filter(|value| !value.is_empty()) {
+            let resolved = self.deps.gateway.resolve(value).map_err(|error| {
+                EngineError::Invalid(format!("invalid model override '{value}': {error}"))
+            })?;
+            return Ok(Some(resolved.reference()));
+        }
+        Ok(self.default_run_model())
+    }
+
+    fn default_run_model(&self) -> Option<String> {
+        if let Some(value) = self.config.worker_model.as_deref() {
+            return Some(self.canonical_model(value));
+        }
+        if let Some(value) = self.deps.gateway.role_model(Role::Worker) {
+            return Some(self.canonical_model(value));
+        }
+        self.deps
+            .gateway
+            .resolve("")
+            .ok()
+            .map(|resolved| resolved.reference())
+    }
+
+    /// Canonical `provider/model` reference, or the raw value when the gateway
+    /// cannot resolve it (legacy role names that only fail at request time).
+    fn canonical_model(&self, value: &str) -> String {
+        self.deps
+            .gateway
+            .resolve(value)
+            .map(|resolved| resolved.reference())
+            .unwrap_or_else(|_| value.to_owned())
     }
 
     async fn resolve_workspace(
@@ -858,6 +895,7 @@ impl Engine {
             .map_err(|err| EngineError::Validation(err.to_string()))?;
         validate_text("input", &request.input, MAX_TEXT_CHARS)
             .map_err(|err| EngineError::Validation(err.to_string()))?;
+        let run_model = self.resolve_run_model(request.model.as_deref())?;
         let workspace_id = self.resolve_workspace(request.workspace_id).await?;
         let context_pack_id = request.context_pack_id;
         if let Some(pack_id) = context_pack_id {
@@ -933,7 +971,7 @@ impl Engine {
             id: RunId::new(),
             task_id: task.id,
             state: RunState::Starting,
-            model: self.config.worker_model.clone(),
+            model: run_model,
             started_at: created_at,
             ended_at: None,
             report: None,
@@ -1445,7 +1483,7 @@ impl Engine {
 
         let max_steps = self.config.max_steps.max(1);
         let deadline = tokio::time::Instant::now() + self.config.run_timeout;
-        let model = self.model_name();
+        let model = run.model.clone().unwrap_or_else(|| self.model_name());
         let mut total_cost = 0u64;
         // Per-run budget counters. A fresh worker (including a resumed run)
         // starts from zero so every task-run attempt gets its own allowance.
@@ -2823,6 +2861,18 @@ impl EngineApi for Engine {
         let created_at = now();
         let new_task_id = TaskId::new();
         let new_run_id = RunId::new();
+        let previous_model = self
+            .deps
+            .store
+            .list_runs(original.id)
+            .await
+            .map_err(map_store_error)?
+            .last()
+            .and_then(|run| run.model.clone());
+        let run_model = match previous_model.as_deref() {
+            Some(model) => Some(self.canonical_model(model)),
+            None => self.default_run_model(),
+        };
         let title = clip_chars(&format!("Retry: {}", original.title), MAX_RETRY_TITLE_CHARS);
         let task = Task {
             id: new_task_id,
@@ -2849,7 +2899,7 @@ impl EngineApi for Engine {
             id: new_run_id,
             task_id: new_task_id,
             state: RunState::Starting,
-            model: self.config.worker_model.clone(),
+            model: run_model,
             started_at: created_at,
             ended_at: None,
             report: None,
@@ -3069,6 +3119,7 @@ impl EngineApi for Engine {
                 idempotency_key: Some(format!("trigger:{}", trigger.id)),
                 thread_id: Some(thread.id),
                 context_pack_id: None,
+                model: None,
             })
             .await?;
         Ok(InboundOutcome {

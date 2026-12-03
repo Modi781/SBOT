@@ -22,6 +22,7 @@ use sbot_engine::{Engine, EngineApi, EngineConfig, EngineDeps};
 use sbot_memory::{MemoryPort, MemorySettings, StoreMemoryRepository, StoreMemoryService};
 use sbot_model::{Capabilities, CompletionEvent, Gateway, MockProvider, ModelSpec, Role, ToolCall};
 use sbot_policy::PolicyEngine;
+use sbot_protocol::app_codes;
 use sbot_server::{Server, ServerConfig};
 use sbot_store::Store;
 use sbot_tools::ToolRegistry;
@@ -113,8 +114,8 @@ async fn build_stack(scripts: Vec<Vec<CompletionEvent>>) -> Stack {
 }
 
 /// Issue one authenticated JSON-RPC call from a loopback client and return the
-/// `result` object, failing on transport or protocol errors.
-async fn rpc(stack: &Stack, method: &str, params: Value) -> Value {
+/// raw response envelope.
+async fn rpc_raw(stack: &Stack, method: &str, params: Value) -> Value {
     let body = json!({
         "jsonrpc": "2.0",
         "id": format!("full-stack-{method}"),
@@ -148,7 +149,13 @@ async fn rpc(stack: &Stack, method: &str, params: Value) -> Value {
     let bytes = to_bytes(response.into_body(), 1024 * 1024)
         .await
         .expect("read body");
-    let value: Value = serde_json::from_slice(&bytes).expect("parse rpc response");
+    serde_json::from_slice(&bytes).expect("parse rpc response")
+}
+
+/// Issue one authenticated JSON-RPC call and return the `result` object,
+/// failing on transport or protocol errors.
+async fn rpc(stack: &Stack, method: &str, params: Value) -> Value {
+    let value = rpc_raw(stack, method, params).await;
     assert!(
         value["error"].is_null(),
         "{method} failed: {}",
@@ -414,4 +421,52 @@ async fn reject_r2_shell_action_blocks_execution() {
         !kinds.contains("tool_call_finished"),
         "rejected tool must not finish; saw {kinds:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_create_round_trips_the_model_and_rejects_unknown_models() {
+    let stack = build_stack(vec![vec![
+        CompletionEvent::TextDelta("done".to_owned()),
+        CompletionEvent::Done,
+    ]])
+    .await;
+
+    let created = rpc(
+        &stack,
+        "task.create",
+        json!({
+            "title": "Model override",
+            "input": "say hi",
+            "model": "mock/test",
+        }),
+    )
+    .await;
+    assert_eq!(created["run"]["model"], "mock/test");
+
+    let task_id = created["task"]["id"].as_str().expect("task id").to_owned();
+    let detail = rpc(&stack, "task.get", json!({ "task_id": task_id })).await;
+    assert_eq!(detail["runs"][0]["model"], "mock/test");
+
+    let before = rpc(&stack, "task.list", json!({})).await["tasks"]
+        .as_array()
+        .expect("tasks array")
+        .len();
+    let response = rpc_raw(
+        &stack,
+        "task.create",
+        json!({
+            "title": "Bad model",
+            "input": "nope",
+            "model": "missing/model",
+        }),
+    )
+    .await;
+    assert_eq!(response["error"]["code"], app_codes::BAD_PARAMS);
+    assert_eq!(response["error"]["message"], "invalid_params");
+
+    let after = rpc(&stack, "task.list", json!({})).await["tasks"]
+        .as_array()
+        .expect("tasks array")
+        .len();
+    assert_eq!(after, before, "a rejected model must not create a task");
 }

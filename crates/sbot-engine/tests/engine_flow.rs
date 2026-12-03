@@ -21,7 +21,7 @@ use sbot_engine::{CreateTaskRequest, Engine, EngineApi, EngineConfig, EngineDeps
 use sbot_memory::{MemoryPort, MemoryService, MemorySettings, StoreMemoryRepository};
 use sbot_model::{
     Capabilities, ChatRole, CompletionEvent, CompletionRequest, EmbeddingRequest, Gateway,
-    MockProvider, ModelError, ModelProvider, ModelSpec, ToolCall, Usage,
+    MockProvider, ModelError, ModelProvider, ModelSpec, Pricing, Role, ToolCall, Usage,
 };
 use sbot_policy::PolicyEngine;
 use sbot_store::Store;
@@ -46,6 +46,14 @@ fn test_spec() -> ModelSpec {
     }
 }
 
+fn spec_for(id: &str, pricing: Option<Pricing>) -> ModelSpec {
+    let mut spec = test_spec();
+    spec.id = id.to_owned();
+    spec.display_name = id.to_owned();
+    spec.pricing = pricing;
+    spec
+}
+
 struct Harness {
     engine: Arc<Engine>,
     store: Arc<Store>,
@@ -62,12 +70,22 @@ async fn build_harness_with(
     provider_id: &str,
     configure: impl FnOnce(&mut EngineConfig),
 ) -> Harness {
+    build_harness_full(provider, provider_id, |_| {}, configure).await
+}
+
+async fn build_harness_full(
+    provider: Arc<dyn ModelProvider>,
+    provider_id: &str,
+    configure_gateway: impl FnOnce(&mut Gateway),
+    configure: impl FnOnce(&mut EngineConfig),
+) -> Harness {
     let dir = TempDir::new().expect("tempdir");
     let store = Arc::new(Store::open_in_memory().expect("store"));
 
     let mut gateway = Gateway::empty();
     gateway.register_provider(provider);
     gateway.register_model(provider_id, test_spec());
+    configure_gateway(&mut gateway);
     let gateway = Arc::new(gateway);
 
     let memory: Arc<dyn MemoryPort> = Arc::new(MemoryService::new(
@@ -117,6 +135,7 @@ fn request(title: &str, input: &str) -> CreateTaskRequest {
         idempotency_key: None,
         thread_id: None,
         context_pack_id: None,
+        model: None,
     }
 }
 
@@ -245,6 +264,176 @@ async fn happy_path_reaches_done_with_report_and_notification() {
     )
     .await;
     assert_eq!(completed.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_model_override_is_stored_and_used_for_cost() {
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::Usage(Usage {
+            input_tokens: 1_000_000,
+            output_tokens: 0,
+            cached_tokens: 0,
+            reasoning_tokens: 0,
+        }),
+        CompletionEvent::TextDelta("done".to_owned()),
+        CompletionEvent::Done,
+    ]]));
+    let harness = build_harness_full(
+        provider.clone(),
+        "mock",
+        |gateway| {
+            gateway.register_model(
+                "mock",
+                spec_for(
+                    "alt",
+                    Some(Pricing {
+                        input_per_mtok: 2.0,
+                        output_per_mtok: 8.0,
+                        cached_input_per_mtok: None,
+                        reasoning_per_mtok: None,
+                    }),
+                ),
+            );
+        },
+        |_| {},
+    )
+    .await;
+
+    let mut create = request("Override", "Use the alternate model");
+    create.model = Some("mock/alt".to_owned());
+    let created = harness.engine.create_task(create).await.expect("create");
+    assert_eq!(created.run.model.as_deref(), Some("mock/alt"));
+
+    wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+    let detail = harness
+        .engine
+        .task_detail(created.task.id)
+        .await
+        .expect("detail");
+    let run = detail.runs.last().expect("run");
+    assert_eq!(run.model.as_deref(), Some("mock/alt"));
+    let report = run.report.as_ref().expect("report");
+    assert_eq!(report.summary, "done");
+    assert!(
+        report.cost_micros > 0,
+        "the override model pricing must be used"
+    );
+    assert_eq!(provider.requests()[0].model.as_deref(), Some("alt"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_model_override_is_rejected_without_a_task() {
+    let provider = Arc::new(MockProvider::new("mock"));
+    let harness = build_harness(provider, "mock").await;
+
+    let mut create = request("Bad model", "Bad model");
+    create.model = Some("missing/model".to_owned());
+    let error = harness
+        .engine
+        .create_task(create)
+        .await
+        .expect_err("an unknown provider must be rejected");
+    assert!(
+        matches!(error, sbot_engine::EngineError::Invalid(_)),
+        "expected Invalid, got {error:?}"
+    );
+
+    let tasks = harness
+        .store
+        .list_tasks(harness.workspace, None, 100)
+        .await
+        .expect("tasks");
+    assert!(
+        tasks.is_empty(),
+        "a rejected model override must not create a task"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn absent_model_keeps_the_configured_worker_model() {
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::TextDelta("done".to_owned()),
+        CompletionEvent::Done,
+    ]]));
+    let harness = build_harness(provider.clone(), "mock").await;
+
+    let created = harness
+        .engine
+        .create_task(request("Default model", "Default model"))
+        .await
+        .expect("create");
+    assert_eq!(created.run.model.as_deref(), Some("mock/test"));
+
+    wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+    assert_eq!(provider.requests()[0].model.as_deref(), Some("test"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_model_role_is_stored_as_a_canonical_reference() {
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::TextDelta("done".to_owned()),
+        CompletionEvent::Done,
+    ]]));
+    let harness = build_harness_full(
+        provider.clone(),
+        "mock",
+        |gateway| {
+            gateway.register_model("mock", spec_for("alt", None));
+            gateway.set_role_model(Role::Worker, "mock/alt");
+        },
+        |config| {
+            config.worker_model = Some("worker".to_owned());
+        },
+    )
+    .await;
+
+    let created = harness
+        .engine
+        .create_task(request("Role model", "Role model"))
+        .await
+        .expect("create");
+    assert_eq!(created.run.model.as_deref(), Some("mock/alt"));
+
+    wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+    assert_eq!(provider.requests()[0].model.as_deref(), Some("alt"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_inherits_the_previous_run_model() {
+    let provider: Arc<dyn ModelProvider> = Arc::new(SlowProvider {
+        delay: Duration::from_secs(5),
+    });
+    let harness = build_harness_full(
+        provider,
+        "slow",
+        |gateway| {
+            gateway.register_model("slow", spec_for("alt", None));
+        },
+        |_| {},
+    )
+    .await;
+
+    let mut create = request("Slow override", "Do the slow thing");
+    create.model = Some("slow/alt".to_owned());
+    let created = harness.engine.create_task(create).await.expect("create");
+    assert_eq!(created.run.model.as_deref(), Some("slow/alt"));
+    harness
+        .engine
+        .stop_task(created.task.id)
+        .await
+        .expect("stop");
+
+    let retried = harness
+        .engine
+        .retry_task(created.task.id)
+        .await
+        .expect("retry");
+    assert_eq!(
+        retried.run.model.as_deref(),
+        Some("slow/alt"),
+        "a retry must inherit the previous run's model"
+    );
+    let _ = harness.engine.stop_task(retried.task.id).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

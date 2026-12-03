@@ -49,6 +49,10 @@ pub enum Command {
         /// Risk ceiling R0-R3 (default R2).
         #[arg(long, default_value = "R2")]
         risk_ceiling: String,
+        /// Model or role override for this task (e.g. `worker`,
+        /// `openai/gpt-4o`). Defaults to the configured worker model.
+        #[arg(long)]
+        model: Option<String>,
         /// Do not follow the run; print the task id and exit.
         #[arg(long)]
         detach: bool,
@@ -427,6 +431,18 @@ mod tests {
                 assert_eq!(autonomy, "L2");
                 assert_eq!(risk_ceiling, "R2");
                 assert!(!detach);
+            }
+            _ => panic!("expected run command"),
+        }
+    }
+
+    #[test]
+    fn run_accepts_model_override() {
+        let cli = Cli::try_parse_from(["sbot", "run", "do the thing", "--model", "openai/gpt-4o"])
+            .unwrap();
+        match cli.command {
+            Command::Run { model, .. } => {
+                assert_eq!(model.as_deref(), Some("openai/gpt-4o"));
             }
             _ => panic!("expected run command"),
         }
