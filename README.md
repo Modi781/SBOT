@@ -215,9 +215,12 @@ cargo fmt --all -- --check
 | Watchdog 无进展/循环检测与分级干预 | ✅ |
 | GPUI/NSH 桌面壳、原生移动端、E2EE、云端常驻 | ⏳ M2 |
 
-已知限制：shell 目前是进程级约束而非 OS 沙箱；HTTP 私有地址防护只覆盖 IP 字面量与
-localhost 名称；Quick Tunnel 无 SLA；mock Provider 不调用真实模型。安全与范围决策见
-[`docs/adr/`](docs/adr/)。
+已知限制：入站信道目前走确定性快筛后直接建任务，Router 模型的批量 Eval 与“线程直通执行器”
+完整版尚未接入；记忆检索使用 SQLite FTS5，本地向量/重嵌入待补齐；shell 是进程级约束而非
+OS 沙箱，HTTP 私有地址防护只覆盖 IP 字面量与 localhost 名称；Feishu 长连接与 IMAP 收信、
+MCP/浏览器/文档/日历工具尚未实现；Named Tunnel 需手工配置，Quick Tunnel 仅演示；mock
+Provider 不调用真实模型。桌面 GPUI/NSH、原生移动端、E2EE 与云端常驻在 M2。安全与范围
+决策见 [`docs/adr/`](docs/adr/)。
 
 ---
 

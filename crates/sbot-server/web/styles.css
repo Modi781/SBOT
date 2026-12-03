@@ -304,11 +304,9 @@ a:hover {
   white-space: nowrap;
 }
 
-.nav-toggle {
-  display: none;
-}
-
-.inspector-toggle {
+.btn.nav-toggle,
+.btn.inspector-toggle,
+.btn.inspector-close {
   display: none;
 }
 
@@ -2384,7 +2382,7 @@ pre.code {
     display: none;
   }
 
-  .nav-toggle {
+  .btn.nav-toggle {
     display: inline-flex;
   }
 
@@ -2472,7 +2470,7 @@ pre.code {
     display: block;
   }
 
-  .nav-toggle {
+  .btn.nav-toggle {
     display: none;
   }
 
@@ -2490,7 +2488,7 @@ pre.code {
     padding: 0 var(--space-2);
   }
 
-  .inspector-toggle {
+  .btn.inspector-toggle {
     display: inline-flex;
   }
 
@@ -2624,5 +2622,17 @@ pre.code {
   .running-dot,
   .delta-caret {
     animation: none !important;
+  }
+}
+
+@media (max-width: 759.98px) {
+  .workspace {
+    display: none;
+  }
+}
+
+@media (max-width: 599.98px) {
+  #refresh-btn {
+    display: none;
   }
 }

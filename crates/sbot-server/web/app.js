@@ -156,6 +156,7 @@ let bannerTimer = null;
 let modalToken = 0;
 let modalDepth = 0;
 let modalCloseCallback = null;
+let modalLastFocus = null;
 let uid = 0;
 
 class ClientError extends Error {
@@ -711,7 +712,7 @@ function button(label, onClick, options = {}) {
   if (options.variant) classes.push(`btn-${options.variant}`);
   if (options.size) classes.push(`btn-${options.size}`);
   if (options.className) classes.push(options.className);
-  return el("button", {
+  const node = el("button", {
     type: options.type || "button",
     class: classes.join(" "),
     text: label,
@@ -721,6 +722,12 @@ function button(label, onClick, options = {}) {
     dataset: options.dataset,
     onClick,
   });
+  for (const [key, value] of Object.entries(options)) {
+    if (key.startsWith("aria-") && key !== "aria-label" && value !== undefined) {
+      node.setAttribute(key, String(value));
+    }
+  }
+  return node;
 }
 
 function field(labelText, input, hint, error) {
@@ -1045,7 +1052,7 @@ function mergeApproval(approval) {
         ...state.taskDetail.approvals[detailIndex],
         ...approval,
       };
-    } else {
+    } else if (approval.task_id === state.taskDetail.task?.id) {
       state.taskDetail.approvals.push(approval);
     }
   }
@@ -1069,14 +1076,14 @@ function setupNavigation() {
     const count = el("span", { class: "nav-count", hidden: true });
     const link = el(
       "a",
-      { class: "nav-item", href: item.href, dataset: { navKey: item.key } },
+      { class: "nav-item", href: item.href, "aria-label": item.label, dataset: { navKey: item.key } },
       el("span", { class: "nav-icon", text: item.glyph, "aria-hidden": "true" }),
       el("span", { class: "nav-label", text: item.label }),
       count,
     );
     const bottomLink = el(
       "a",
-      { class: "bottom-link", href: item.href, dataset: { navKey: item.key } },
+      { class: "bottom-link", href: item.href, "aria-label": item.label, dataset: { navKey: item.key } },
       el("span", { class: "bottom-glyph", text: item.glyph, "aria-hidden": "true" }),
       el("span", { text: item.label }),
     );
@@ -1550,9 +1557,6 @@ function renderTasksScreen() {
 }
 
 function renderTaskCreatePanel() {
-  if (state.createError) {
-    /* keep the panel open through re-renders when an error occurred */
-  }
   const formError = el("div", { class: "field-error", role: "alert" });
   const title = inputField({ placeholder: "Research competitors", required: true, name: "title" });
   const input = textareaField({
@@ -4155,7 +4159,14 @@ function renderInspector() {
     nodes.push(
       inspectorSection("Health", [
         el("div", { class: "small-note", text: state.serverInfo?.version ? `SBOT ${state.serverInfo.version} · protocol ${state.serverInfo.protocol_version}` : "Server info unavailable." }),
-        el("div", { class: "small-note", text: state.watchdog?.running ? "Watchdog running." : "Watchdog not running." }),
+        el("div", {
+          class: "small-note",
+          text: state.watchdog
+            ? state.watchdog.running
+              ? "Watchdog running."
+              : "Watchdog not running."
+            : "Watchdog status unavailable.",
+        }),
       ]),
     );
   }
@@ -4169,6 +4180,7 @@ function renderInspector() {
 
 function openModal(options) {
   closeModal();
+  modalLastFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   modalToken += 1;
   modalDepth += 1;
   const titleId = nextUid("modal-title");
@@ -4208,11 +4220,16 @@ function openModal(options) {
 function closeModal() {
   const open = dom.modalRoot.querySelector(".modal-scrim");
   const callback = modalCloseCallback;
+  const restore = modalLastFocus;
   modalCloseCallback = null;
+  modalLastFocus = null;
   if (open) open.remove();
   modalToken += 1;
   if (modalDepth > 0) modalDepth -= 1;
   if (callback) callback();
+  if (restore && restore.isConnected) {
+    window.requestAnimationFrame(() => restore.focus({ preventScroll: true }));
+  }
 }
 
 function replaceModalBody(nodes) {
@@ -4265,7 +4282,6 @@ function confirmDialog(options) {
 }
 
 async function openBrief() {
-  const token = modalToken + 1;
   const result = openModal({
     title: "Daily brief",
     subtitle: "Completed work, decisions, anomalies and cost.",
@@ -4411,11 +4427,22 @@ function handleAuthLost(info) {
   state.pairingStatus = null;
   state.pairingClaimed = false;
   state.settings = null;
+  state.settingsErrors = {};
   state.policy = null;
   state.costs = null;
   state.watchdog = null;
   state.serverInfo = null;
+  state.watchdogAlerts = [];
+  state.receiptDetail = null;
+  state.brief = null;
+  state.undoFailures = {};
+  state.flashApproval = null;
+  state.actionError = null;
+  state.actionNotice = null;
+  state.localOnlyNotice = null;
   state.batchSelected.clear();
+  state.seenNotifications.clear();
+  state.seenApprovals.clear();
   state.batchErrors = [];
   state.approvalErrors.clear();
   state.approvalEdits.clear();
@@ -4431,6 +4458,9 @@ function handleAuthLost(info) {
 
 function showGate(message) {
   stopPairingPoll();
+  closeModal();
+  closeNav();
+  closeInspector();
   client.close();
   dom.boot.hidden = true;
   dom.app.hidden = true;
@@ -4575,6 +4605,7 @@ async function loadRoute(options = {}) {
   const previous = state.route;
   state.route = route;
   if (route.name !== "approvals") state.focusedApprovalId = null;
+  if (previous.name !== route.name || previous.id !== route.id) state.openSnooze = null;
   if (route.name !== "devices") stopPairingPoll();
   if (previous.name !== route.name || previous.id !== route.id) {
     state.actionError = null;
@@ -4687,6 +4718,9 @@ async function loadApprovals() {
     limit: 100,
   });
   state.approvals = Array.isArray(result?.approvals) ? result.approvals : [];
+  state.approvalErrors.clear();
+  state.batchErrors = [];
+  state.batchNotice = null;
   const valid = new Set(state.approvals.filter(canBatchApprove).map((approval) => approval.id));
   for (const id of Array.from(state.batchSelected)) {
     if (!valid.has(id)) state.batchSelected.delete(id);
@@ -4698,7 +4732,7 @@ async function loadReceipts() {
   requireWorkspace();
   const result = await client.rpc("task.list", { workspace_id: state.workspaceId, limit: 100 });
   state.tasks = Array.isArray(result?.tasks) ? result.tasks : [];
-  const candidates = state.tasks.filter((task) => isTerminalTaskState(task.state)).slice(0, 24);
+  const candidates = state.tasks.slice(0, 24);
   const found = {};
   await mapLimit(candidates, 4, async (task) => {
     try {

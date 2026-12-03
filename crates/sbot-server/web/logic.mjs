@@ -514,6 +514,7 @@ export function applyPushToState(state, push, options = {}) {
           const index = next.approvals.findIndex((item) => item?.id === approvalId);
           if (index >= 0) {
             const patch = { ...next.approvals[index] };
+            const linkedTaskId = patch.task_id;
             const decision = isObject(payload.decision) ? payload.decision : null;
             const decisionKind = decision?.kind || payload.decision_kind;
             if (typeof payload.state === "string") patch.state = payload.state;
@@ -527,12 +528,13 @@ export function applyPushToState(state, push, options = {}) {
             if (payload.decided_by !== undefined) patch.decided_by = payload.decided_by;
             if (payload.second_confirmed !== undefined) patch.second_confirmed = payload.second_confirmed;
             next.approvals[index] = patch;
+            if (envelope) addEventToTask(next, taskId || linkedTaskId, envelope, cap);
           }
         }
       }
       const task = findEntity(params, envelope, "task", looksLikeTask);
       if (task) upsertById(next.tasks, task);
-      if (envelope) addEventToTask(next, taskId || approval?.task_id, envelope, cap);
+      if (envelope && approval) addEventToTask(next, taskId || approval.task_id, envelope, cap);
       break;
     }
     case "receipt.updated": {
