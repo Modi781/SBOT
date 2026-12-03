@@ -20,10 +20,11 @@ use tokio_util::sync::CancellationToken;
 
 use sbot_domain::{
     Approval, ApprovalDecision, ApprovalId, ApprovalState, Artifact, ArtifactId, AutonomyLevel,
-    Channel, ChannelId, EventEnvelope, EventKind, Mandate, MemoryState, Notification,
+    Channel, ChannelId, ChannelKind, EventEnvelope, EventKind, Mandate, MemoryState, Notification,
     NotificationCategory, NotificationId, NotificationState, Receipt, ReceiptAction, ReceiptId,
-    RiskLevel, Run, RunId, RunState, Task, TaskId, TaskReport, TaskState, Trigger, TriggerContent,
-    TriggerDisposition, TriggerId, UndoState, WorkspaceId, now, validate_text,
+    RiskLevel, Run, RunId, RunState, Task, TaskId, TaskReport, TaskState, Thread, ThreadId,
+    Trigger, TriggerContent, TriggerDisposition, TriggerId, UndoState, WorkspaceId, now,
+    validate_text,
 };
 use sbot_memory::MemoryPort;
 use sbot_model::{
@@ -55,6 +56,14 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(60);
 /// Memory recall is advisory; never block a run on it.
 const RECALL_TIMEOUT: Duration = Duration::from_millis(500);
+/// Hard budget for one router eval. Inbound messages must never wait longer.
+const ROUTER_TIMEOUT: Duration = Duration::from_secs(4);
+/// Router-proposed titles are clamped to this many characters.
+const ROUTER_TITLE_CHARS: usize = 80;
+/// Fallback titles keep parity with the former fast-path title width.
+const FALLBACK_TITLE_CHARS: usize = 60;
+const ROUTER_SYSTEM_PROMPT: &str =
+    "You are SBOT's router. Decide whether this inbound event needs a task. Reply with only JSON.";
 
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -148,6 +157,47 @@ struct WatchdogRuntime {
     alerts: Vec<Value>,
 }
 
+/// Structured router decision. Unknown decisions never reach this enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RouterDecision {
+    Accept,
+    Ignore,
+    Unavailable,
+}
+
+impl RouterDecision {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Accept => "accept",
+            Self::Ignore => "ignore",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// Result of one router eval, including fallback bookkeeping.
+#[derive(Debug, Clone)]
+struct RouterVerdict {
+    decision: RouterDecision,
+    title: Option<String>,
+    fallback: bool,
+    /// Audit-safe category; never contains prompt or message text.
+    error: Option<String>,
+    latency_ms: u64,
+}
+
+impl RouterVerdict {
+    fn fallback(category: &str) -> Self {
+        Self {
+            decision: RouterDecision::Accept,
+            title: None,
+            fallback: true,
+            error: Some(category.to_owned()),
+            latency_ms: 0,
+        }
+    }
+}
+
 /// The execution engine. Construct with [`Engine::new`], then call
 /// [`Engine::start`] once to resolve the default workspace and spawn the
 /// background loops.
@@ -159,6 +209,10 @@ pub struct Engine {
     controls: Mutex<HashMap<TaskId, Arc<RunControl>>>,
     approvers: Mutex<HashMap<ApprovalId, oneshot::Sender<ApprovalDecision>>>,
     second_codes: Mutex<HashMap<ApprovalId, SecondConfirmation>>,
+    /// At most one router eval per thread concurrently.
+    router_locks: Mutex<HashMap<ThreadId, Arc<Mutex<()>>>>,
+    /// Active (non-terminal) task bound to each thread, for direct-pass routing.
+    thread_tasks: Mutex<HashMap<ThreadId, TaskId>>,
     limiter: Arc<Semaphore>,
     events: broadcast::Sender<EventEnvelope>,
     last_seq: Mutex<HashMap<WorkspaceId, u64>>,
@@ -183,6 +237,8 @@ impl Engine {
             controls: Mutex::new(HashMap::new()),
             approvers: Mutex::new(HashMap::new()),
             second_codes: Mutex::new(HashMap::new()),
+            router_locks: Mutex::new(HashMap::new()),
+            thread_tasks: Mutex::new(HashMap::new()),
             limiter,
             events,
             last_seq: Mutex::new(HashMap::new()),
@@ -274,13 +330,17 @@ impl Engine {
     async fn ensure_task_state(&self, id: TaskId, next: TaskState) -> Result<Task, EngineError> {
         let task = self.get_task(id).await?;
         if task.state == next {
+            self.sync_thread_task(&task).await;
             return Ok(task);
         }
-        self.deps
+        let task = self
+            .deps
             .store
             .update_task_state(id, next, Some("engine"))
             .await
-            .map_err(map_store_error)
+            .map_err(map_store_error)?;
+        self.sync_thread_task(&task).await;
+        Ok(task)
     }
 
     /// Transition a run unless it is already in the target state.
@@ -311,6 +371,251 @@ impl Engine {
         {
             tracing::warn!(error = %err, action, "failed to append audit entry");
         }
+    }
+
+    // -----------------------------------------------------------------
+    // Thread routing
+    // -----------------------------------------------------------------
+
+    /// Bind a thread to its active task so later inbound messages direct-pass.
+    async fn register_thread_task(&self, task: &Task) {
+        if let Some(thread_id) = task.thread_id {
+            self.thread_tasks.lock().await.insert(thread_id, task.id);
+        }
+    }
+
+    /// Keep `thread_tasks` consistent with the task's current state.
+    async fn sync_thread_task(&self, task: &Task) {
+        let Some(thread_id) = task.thread_id else {
+            return;
+        };
+        let mut map = self.thread_tasks.lock().await;
+        if task.state.is_terminal() {
+            if map.get(&thread_id) == Some(&task.id) {
+                map.remove(&thread_id);
+            }
+        } else {
+            map.entry(thread_id).or_insert(task.id);
+        }
+    }
+
+    async fn remove_thread_task(&self, task: &Task) {
+        let Some(thread_id) = task.thread_id else {
+            return;
+        };
+        let mut map = self.thread_tasks.lock().await;
+        if map.get(&thread_id) == Some(&task.id) {
+            map.remove(&thread_id);
+        }
+    }
+
+    /// Return the mapped task only when it still exists and is non-terminal.
+    async fn mapped_thread_task(&self, thread_id: ThreadId) -> Option<TaskId> {
+        let task_id = {
+            let map = self.thread_tasks.lock().await;
+            map.get(&thread_id).copied()?
+        };
+        match self.deps.store.get_task(task_id).await {
+            Ok(Some(task)) if !task.state.is_terminal() => Some(task_id),
+            _ => {
+                let mut map = self.thread_tasks.lock().await;
+                if map.get(&thread_id) == Some(&task_id) {
+                    map.remove(&thread_id);
+                }
+                None
+            }
+        }
+    }
+
+    async fn router_eval_lock(&self, thread_id: ThreadId) -> Arc<Mutex<()>> {
+        let mut locks = self.router_locks.lock().await;
+        Arc::clone(
+            locks
+                .entry(thread_id)
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    // -----------------------------------------------------------------
+    // Router eval
+    // -----------------------------------------------------------------
+
+    async fn router_eval(
+        &self,
+        workspace_id: WorkspaceId,
+        channel: &ChannelKind,
+        thread: &Thread,
+        trigger: &Trigger,
+    ) -> RouterVerdict {
+        let prompt = self
+            .router_prompt(workspace_id, channel, thread, trigger)
+            .await;
+        let request = CompletionRequest::new(vec![
+            ChatMessage::system(ROUTER_SYSTEM_PROMPT),
+            ChatMessage::user(prompt),
+        ])
+        .with_temperature(0.0)
+        .with_max_tokens(200);
+
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            ROUTER_TIMEOUT,
+            self.deps.gateway.complete("router", request),
+        )
+        .await;
+        let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        let mut verdict = match result {
+            Ok(Ok(completion)) => parse_router_reply(&completion.text),
+            Ok(Err(error)) => RouterVerdict::fallback(error.code()),
+            Err(_) => RouterVerdict::fallback("timeout"),
+        };
+        verdict.latency_ms = latency_ms;
+        verdict
+    }
+
+    async fn router_prompt(
+        &self,
+        workspace_id: WorkspaceId,
+        channel: &ChannelKind,
+        thread: &Thread,
+        trigger: &Trigger,
+    ) -> String {
+        let active: Vec<Task> = self
+            .deps
+            .store
+            .list_tasks(workspace_id, None, 200)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|task| !task.state.is_terminal())
+            .collect();
+        let recent = self
+            .deps
+            .store
+            .list_triggers(thread.id)
+            .await
+            .unwrap_or_default();
+
+        let mut prompt = String::from("Workspace summary:\n");
+        prompt.push_str(&format!(
+            "- policy_version: {}\n",
+            self.deps.policy.version()
+        ));
+        prompt.push_str(&format!("- active_tasks: {}\n", active.len()));
+        prompt.push_str("- active_task_titles:\n");
+        if active.is_empty() {
+            prompt.push_str("  (none)\n");
+        }
+        for task in active.iter().take(20) {
+            prompt.push_str(&format!(
+                "  - {}\n",
+                clip_chars(&task.title, ROUTER_TITLE_CHARS)
+            ));
+        }
+        prompt.push_str(&format!(
+            "- thread: {} ({})\n",
+            thread.external_id,
+            channel.as_str()
+        ));
+
+        prompt.push_str("Recent triggers in this thread:\n");
+        if recent.is_empty() {
+            prompt.push_str("  (none)\n");
+        }
+        let start = recent.len().saturating_sub(5);
+        for item in &recent[start..] {
+            prompt.push_str(&format!(
+                "  - channel={} thread={} actor={} text={}\n",
+                channel.as_str(),
+                thread.external_id,
+                item.actor.as_deref().unwrap_or("unknown"),
+                clip_chars(&item.content.text, 300),
+            ));
+        }
+
+        prompt.push_str("Current inbound:\n");
+        prompt.push_str(&format!("- channel: {}\n", channel.as_str()));
+        prompt.push_str(&format!("- thread: {}\n", thread.external_id));
+        prompt.push_str(&format!(
+            "- external_id: {}\n",
+            trigger.external_id.as_deref().unwrap_or("")
+        ));
+        prompt.push_str(&format!(
+            "- actor: {}\n",
+            trigger.actor.as_deref().unwrap_or("unknown")
+        ));
+        prompt.push_str(&format!(
+            "- text: {}\n",
+            clip_chars(&trigger.content.text, 4_000)
+        ));
+        prompt.push_str(
+            "Reply with only JSON: \
+             {\"decision\":\"accept|ignore|unavailable\",\"title\":\"<=80 chars\",\"reason\":\"...\"}\n",
+        );
+        prompt
+    }
+
+    /// Deliver an inbound message straight to the thread's active task.
+    ///
+    /// Returns `None` when there is no eligible active task, in which case the
+    /// caller proceeds with router eval.
+    async fn try_thread_direct(
+        &self,
+        workspace_id: WorkspaceId,
+        trigger: &Trigger,
+    ) -> Result<Option<InboundOutcome>, EngineError> {
+        let Some(task_id) = self.mapped_thread_task(trigger.thread_id).await else {
+            return Ok(None);
+        };
+        let task = self.get_task(task_id).await?;
+        if task.state.is_terminal() {
+            self.remove_thread_task(&task).await;
+            return Ok(None);
+        }
+        match task.state {
+            TaskState::Running
+            | TaskState::Paused
+            | TaskState::WaitingInput
+            | TaskState::Blocked => {}
+            // A pending approval or proposed task cannot take a follow-up; let
+            // the router decide instead of silently dropping the message.
+            _ => return Ok(None),
+        }
+
+        let (trigger, inserted) = self
+            .deps
+            .store
+            .insert_trigger(trigger.clone())
+            .await
+            .map_err(map_store_error)?;
+        if !inserted {
+            return Ok(Some(InboundOutcome {
+                accepted: false,
+                task_id: None,
+                disposition: "duplicate".to_owned(),
+            }));
+        }
+
+        let text = trigger.content.text.clone();
+        self.send_task(task_id, text).await?;
+        self.audit(
+            workspace_id,
+            "thread_direct",
+            task_id.to_string(),
+            json!({
+                "task_id": task_id,
+                "thread_id": trigger.thread_id,
+                "trigger_id": trigger.id,
+                "task_state": task.state,
+            }),
+        )
+        .await;
+        Ok(Some(InboundOutcome {
+            accepted: true,
+            task_id: Some(task_id),
+            disposition: "direct".to_owned(),
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -467,6 +772,7 @@ impl Engine {
             json!({ "task_id": task.id, "run_id": run.id, "title": task.title }),
         )
         .await;
+        self.register_thread_task(&task).await;
         self.spawn_worker(task.id, run.id, None).await;
         Ok(CreatedTask { task, run })
     }
@@ -643,6 +949,7 @@ impl Engine {
             json!({ "task_id": task.id, "run_id": run.id }),
         )
         .await;
+        self.remove_thread_task(task).await;
     }
 
     async fn fail_run_by_ids(&self, task_id: TaskId, run_id: RunId, reason: &str) {
@@ -703,6 +1010,9 @@ impl Engine {
             json!({ "task_id": task.id, "run_id": run.id, "reason": reason }),
         )
         .await;
+        // A failed run leaves the task Blocked (non-terminal), so the thread
+        // keeps its direct-pass binding.
+        self.sync_thread_task(task).await;
     }
 
     async fn finish_done(
@@ -765,6 +1075,7 @@ impl Engine {
             json!({ "task_id": task.id, "run_id": run.id, "cost_micros": cost_micros }),
         )
         .await;
+        self.sync_thread_task(&task).await;
         Ok(())
     }
 
@@ -1896,6 +2207,7 @@ impl EngineApi for Engine {
                 }
             }
         };
+        self.remove_thread_task(&task).await;
         let runs = self.deps.store.list_runs(task_id).await.unwrap_or_default();
         for run in runs {
             if run.state.is_terminal() {
@@ -1963,8 +2275,10 @@ impl EngineApi for Engine {
         Ok(task)
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn submit_inbound(&self, event: InboundEvent) -> Result<InboundOutcome, EngineError> {
         let workspace_id = self.resolve_workspace(event.workspace_id).await?;
+        let channel_kind = event.channel.clone();
         let channel = self
             .deps
             .store
@@ -1997,25 +2311,99 @@ impl EngineApi for Engine {
                 .get("from_self")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-        let disposition = if filtered {
-            TriggerDisposition::Filtered
-        } else {
-            TriggerDisposition::Accepted
-        };
+
         let trigger = Trigger {
             id: TriggerId::new(),
             workspace_id,
             channel_id: channel.id,
             thread_id: thread.id,
-            external_id: Some(event.external_id.clone()),
-            actor: event.actor.clone(),
+            external_id: Some(event.external_id),
+            actor: event.actor,
             content: TriggerContent {
-                text: event.text.clone(),
+                text: event.text,
                 attachments: Vec::new(),
                 metadata: event.metadata,
             },
-            disposition,
+            disposition: if filtered {
+                TriggerDisposition::Filtered
+            } else {
+                TriggerDisposition::Accepted
+            },
             received_at: now(),
+        };
+
+        // Fast path: deterministic filters persist immediately, before any
+        // model call.
+        if filtered {
+            let (_trigger, inserted) = self
+                .deps
+                .store
+                .insert_trigger(trigger)
+                .await
+                .map_err(map_store_error)?;
+            return Ok(InboundOutcome {
+                accepted: false,
+                task_id: None,
+                disposition: if inserted { "filtered" } else { "duplicate" }.to_owned(),
+            });
+        }
+
+        // Slow path 1: a thread with an active task skips the router entirely.
+        if let Some(outcome) = self.try_thread_direct(workspace_id, &trigger).await? {
+            return Ok(outcome);
+        }
+
+        // Slow path 2: serialize eval per thread. The trigger is buffered in
+        // memory until the decision is known because the store cannot update
+        // a persisted disposition.
+        let eval_lock = self.router_eval_lock(thread.id).await;
+        let _eval_guard = eval_lock.lock().await;
+
+        // A task may have been registered for this thread while we waited;
+        // direct-pass instead of evaluating or creating a second task.
+        if let Some(outcome) = self.try_thread_direct(workspace_id, &trigger).await? {
+            return Ok(outcome);
+        }
+
+        let verdict = self
+            .router_eval(workspace_id, &channel_kind, &thread, &trigger)
+            .await;
+        self.audit(
+            workspace_id,
+            "router_eval",
+            trigger.id.to_string(),
+            json!({
+                "trigger_id": trigger.id,
+                "thread_id": trigger.thread_id,
+                "decision": verdict.decision.as_str(),
+                "fallback": verdict.fallback,
+                "latency_ms": verdict.latency_ms,
+                "error": verdict.error,
+            }),
+        )
+        .await;
+        if verdict.fallback {
+            self.audit(
+                workspace_id,
+                "router_fallback",
+                trigger.id.to_string(),
+                json!({
+                    "trigger_id": trigger.id,
+                    "thread_id": trigger.thread_id,
+                    "category": verdict.error.as_deref().unwrap_or("unknown"),
+                }),
+            )
+            .await;
+        }
+
+        let ignore = verdict.decision == RouterDecision::Ignore;
+        let trigger = Trigger {
+            disposition: if ignore {
+                TriggerDisposition::Filtered
+            } else {
+                TriggerDisposition::Accepted
+            },
+            ..trigger
         };
         let (trigger, inserted) = self
             .deps
@@ -2023,13 +2411,6 @@ impl EngineApi for Engine {
             .insert_trigger(trigger)
             .await
             .map_err(map_store_error)?;
-        if filtered {
-            return Ok(InboundOutcome {
-                accepted: false,
-                task_id: None,
-                disposition: "filtered".to_owned(),
-            });
-        }
         if !inserted {
             return Ok(InboundOutcome {
                 accepted: false,
@@ -2037,13 +2418,22 @@ impl EngineApi for Engine {
                 disposition: "duplicate".to_owned(),
             });
         }
+        if ignore {
+            return Ok(InboundOutcome {
+                accepted: false,
+                task_id: None,
+                disposition: "filtered".to_owned(),
+            });
+        }
 
-        let title = event.text.trim().chars().take(60).collect::<String>();
+        let title = verdict
+            .title
+            .unwrap_or_else(|| fallback_title(&trigger.content.text));
         let created = self
             .create_task(CreateTaskRequest {
                 workspace_id: Some(workspace_id),
                 title,
-                input: event.text,
+                input: trigger.content.text.clone(),
                 autonomy: None,
                 risk_ceiling: None,
                 idempotency_key: Some(format!("trigger:{}", trigger.id)),
@@ -2316,6 +2706,88 @@ fn parse_arguments(value: &Value) -> Result<Value, String> {
         }
         Value::Null => Ok(json!({})),
         other => Ok(other.clone()),
+    }
+}
+
+/// Parse a router reply defensively. Anything unusable becomes a fallback
+/// accept so inbound messages are never dropped.
+fn parse_router_reply(raw: &str) -> RouterVerdict {
+    let Some(value) = extract_json_object(raw) else {
+        return RouterVerdict::fallback("invalid_response");
+    };
+    let decision = value
+        .get("decision")
+        .and_then(Value::as_str)
+        .map(|decision| decision.trim().to_ascii_lowercase());
+    let title = value
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .map(|title| clip_chars(title, ROUTER_TITLE_CHARS));
+
+    match decision.as_deref() {
+        Some("accept") => RouterVerdict {
+            decision: RouterDecision::Accept,
+            title,
+            fallback: false,
+            error: None,
+            latency_ms: 0,
+        },
+        Some("ignore") => RouterVerdict {
+            decision: RouterDecision::Ignore,
+            title: None,
+            fallback: false,
+            error: None,
+            latency_ms: 0,
+        },
+        Some("unavailable") => RouterVerdict {
+            decision: RouterDecision::Unavailable,
+            title: None,
+            fallback: true,
+            error: Some("unavailable".to_owned()),
+            latency_ms: 0,
+        },
+        Some(_) => RouterVerdict::fallback("invalid_decision"),
+        None => RouterVerdict::fallback("invalid_decision"),
+    }
+}
+
+/// Strip Markdown fences and trailing prose, then parse the first JSON object.
+fn extract_json_object(text: &str) -> Option<Value> {
+    let trimmed = text.trim();
+    let trimmed = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .unwrap_or(trimmed)
+        .trim();
+    let trimmed = trimmed.strip_suffix("```").unwrap_or(trimmed).trim();
+    let start = trimmed.find('{')?;
+    let candidate = &trimmed[start..];
+    for (index, character) in candidate.char_indices() {
+        if character != '}' {
+            continue;
+        }
+        if let Ok(value) = serde_json::from_str::<Value>(&candidate[..=index])
+            && value.is_object()
+        {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// Clamp to a character count without appending an ellipsis.
+fn clip_chars(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+fn fallback_title(text: &str) -> String {
+    let title = clip_chars(text.trim(), FALLBACK_TITLE_CHARS);
+    if title.is_empty() {
+        "Inbound message".to_owned()
+    } else {
+        title
     }
 }
 
