@@ -86,6 +86,26 @@ flowchart LR
 
 预设共享同一 API Key，但 `id` 必须唯一。
 
+内置预设（`Preset`）可直接通过 `ProviderConfig::preset("<id>")` 或 `GatewayConfig::presets()` 获取；括号内为 `Preset::parse` 接受的可选别名：
+
+| preset id | Provider | 协议 | Base URL | Key 环境变量 |
+|---|---|---|---|---|
+| `opencode-go`（`opencode`） | OpenCode Go | OpenAI Chat | `https://opencode.ai/inference/openai/v1` | `OPENCODE_API_KEY` |
+| `opencode-go-responses`（`opencode-responses`） | OpenCode Go | OpenAI Responses | `https://opencode.ai/inference/openai/v1` | `OPENCODE_API_KEY` |
+| `deepseek` | DeepSeek 官方 | OpenAI Chat | `https://api.deepseek.com` | `DEEPSEEK_API_KEY` |
+| `openai` | OpenAI | OpenAI Chat | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
+| `anthropic`（`claude`） | Anthropic | Anthropic Messages | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` |
+| `gemini`（`google`） | Google Gemini | Gemini native | `https://generativelanguage.googleapis.com/v1beta` | `GEMINI_API_KEY` |
+| `openrouter`（`open-router`） | OpenRouter | OpenAI Chat | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` |
+| `ollama` | Ollama（本地） | OpenAI Chat | `http://localhost:11434/v1` | 无需（`auth = "none"`） |
+| `qwen`（`dashscope`、`tongyi`） | 通义千问 / DashScope | OpenAI Chat | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `DASHSCOPE_API_KEY` |
+| `moonshot`（`kimi`） | Moonshot / Kimi | OpenAI Chat | `https://api.moonshot.cn/v1` | `MOONSHOT_API_KEY` |
+| `zhipu`（`glm`） | 智谱 GLM | OpenAI Chat | `https://open.bigmodel.cn/api/paas/v4` | `ZHIPU_API_KEY` |
+| `siliconflow`（`silicon-flow`） | SiliconFlow | OpenAI Chat | `https://api.siliconflow.cn/v1` | `SILICONFLOW_API_KEY` |
+| `volcengine`（`ark`、`doubao`） | 火山方舟 Ark | OpenAI Chat | `https://ark.cn-beijing.volces.com/api/v3` | `ARK_API_KEY` |
+
+> `GatewayConfig::defaults()` 默认启用 P0 五家（`opencode-go`、`deepseek`、`openai`、`anthropic`、`gemini`）；`opencode-go-responses` 与 P1 预设通过 `GatewayConfig::presets()` 获取，或按 id 单独解析。
+
 ---
 
 ## 3. 第一批 Provider 范围
@@ -110,15 +130,15 @@ flowchart LR
 
 ### 3.3 P1：常见厂商（建议同期验证）
 
-| # | Provider | 协议 | 默认 Base URL（以官方为准） | Key 环境变量 |
-|---|---|---|---|---|
-| 6 | OpenRouter | OpenAI Chat | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` |
-| 7 | Ollama（本地） | OpenAI Chat | `http://localhost:11434/v1` | 无需 |
-| 8 | 通义千问 / DashScope | OpenAI Chat | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `DASHSCOPE_API_KEY` |
-| 9 | Moonshot / Kimi | OpenAI Chat | `https://api.moonshot.cn/v1` | `MOONSHOT_API_KEY` |
-| 10 | 智谱 GLM | OpenAI Chat | `https://open.bigmodel.cn/api/paas/v4` | `ZHIPU_API_KEY` |
-| 11 | SiliconFlow | OpenAI Chat | `https://api.siliconflow.cn/v1` | `SILICONFLOW_API_KEY` |
-| 12 | 火山方舟 Ark | OpenAI Chat / Responses | `https://ark.cn-beijing.volces.com/api/v3` | `ARK_API_KEY` |
+| # | preset id | Provider | 协议 | 默认 Base URL（以官方为准） | Key 环境变量 |
+|---|---|---|---|---|---|
+| 6 | `openrouter` | OpenRouter | OpenAI Chat | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` |
+| 7 | `ollama` | Ollama（本地） | OpenAI Chat | `http://localhost:11434/v1` | 无需（`auth = "none"`） |
+| 8 | `qwen` | 通义千问 / DashScope | OpenAI Chat | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `DASHSCOPE_API_KEY` |
+| 9 | `moonshot` | Moonshot / Kimi | OpenAI Chat | `https://api.moonshot.cn/v1` | `MOONSHOT_API_KEY` |
+| 10 | `zhipu` | 智谱 GLM | OpenAI Chat | `https://open.bigmodel.cn/api/paas/v4` | `ZHIPU_API_KEY` |
+| 11 | `siliconflow` | SiliconFlow | OpenAI Chat | `https://api.siliconflow.cn/v1` | `SILICONFLOW_API_KEY` |
+| 12 | `volcengine` | 火山方舟 Ark | OpenAI Chat | `https://ark.cn-beijing.volces.com/api/v3` | `ARK_API_KEY` |
 
 ### 3.4 P2：企业与长尾
 
@@ -170,18 +190,18 @@ flowchart LR
 
 ### 4.3 其他厂商默认值
 
-| Provider | Base URL | 鉴权 | 备注 |
-|---|---|---|---|
-| OpenAI | `https://api.openai.com/v1` | `Authorization: Bearer` | Chat / Responses / Embeddings |
-| Anthropic | `https://api.anthropic.com` | `x-api-key` + `anthropic-version: 2023-06-01` | Messages |
-| Gemini | `https://generativelanguage.googleapis.com/v1beta` | `x-goog-api-key` | 原生 + 嵌入 |
-| OpenRouter | `https://openrouter.ai/api/v1` | Bearer | 可选 `HTTP-Referer`、`X-Title` |
-| Ollama | `http://localhost:11434/v1` | 无 | 本地模型 |
-| 通义 DashScope | `https://dashscope.aliyuncs.com/compatible-mode/v1` | Bearer | OpenAI 兼容模式 |
-| Moonshot | `https://api.moonshot.cn/v1` | Bearer | OpenAI 兼容 |
-| 智谱 GLM | `https://open.bigmodel.cn/api/paas/v4` | Bearer | OpenAI 兼容 |
-| SiliconFlow | `https://api.siliconflow.cn/v1` | Bearer | OpenAI 兼容 |
-| 火山方舟 | `https://ark.cn-beijing.volces.com/api/v3` | Bearer | 另有 `/api/coding/v3` 形态 |
+| preset id | Provider | Base URL | 鉴权 | 备注 |
+|---|---|---|---|---|
+| `openai` | OpenAI | `https://api.openai.com/v1` | `Authorization: Bearer` | Chat / Responses / Embeddings |
+| `anthropic` | Anthropic | `https://api.anthropic.com` | `x-api-key` + `anthropic-version: 2023-06-01` | Messages |
+| `gemini` | Gemini | `https://generativelanguage.googleapis.com/v1beta` | `x-goog-api-key` | 原生 + 嵌入 |
+| `openrouter` | OpenRouter | `https://openrouter.ai/api/v1` | Bearer | 可选 `HTTP-Referer`、`X-Title` |
+| `ollama` | Ollama | `http://localhost:11434/v1` | 无（`auth = "none"`） | 本地模型 |
+| `qwen` | 通义 DashScope | `https://dashscope.aliyuncs.com/compatible-mode/v1` | Bearer | OpenAI 兼容模式 |
+| `moonshot` | Moonshot | `https://api.moonshot.cn/v1` | Bearer | OpenAI 兼容 |
+| `zhipu` | 智谱 GLM | `https://open.bigmodel.cn/api/paas/v4` | Bearer | OpenAI 兼容 |
+| `siliconflow` | SiliconFlow | `https://api.siliconflow.cn/v1` | Bearer | OpenAI 兼容 |
+| `volcengine` | 火山方舟 | `https://ark.cn-beijing.volces.com/api/v3` | Bearer | 另有 `/api/coding/v3` 形态 |
 
 > 除 OpenCode Go / DeepSeek 外，其余 Base URL 为行业默认值，落地前需以各厂商当期文档复核；配置必须允许覆盖。
 
@@ -243,6 +263,13 @@ flowchart LR
 | OpenAI | `gpt-6.1-sol`、`gpt-6-astra`、`gpt-5.5` | Chat/Responses；工具/视觉/推理 |
 | Anthropic | `claude-sonnet-4-5`、`claude-opus-4-1` | Messages；工具/视觉/扩展思考 |
 | Gemini | `gemini-2.5-pro`、`gemini-2.5-flash` | 原生工具/视觉/长上下文 |
+| OpenRouter | `openai/gpt-5.5`、`anthropic/claude-sonnet-4-5`、`deepseek/deepseek-v4-pro` | 模型 ID 含 `/`，按第一个 `/` 切分 Provider |
+| Ollama | `qwen3:8b`、`llama3.3:70b` | 本地；能力保守默认，按需显式开启 |
+| 通义 DashScope | `qwen3-max`、`qwen-plus` | 工具、JSON；长上下文 |
+| Moonshot | `kimi-k3`、`moonshot-v1-128k` | 工具、JSON；Kimi K3 支持推理 |
+| 智谱 GLM | `glm-4.6` | 工具、推理、JSON |
+| SiliconFlow | `deepseek-ai/DeepSeek-V3` | 工具、JSON |
+| 火山方舟 Ark | `doubao-seed-1.6` | 工具、视觉、推理 |
 
 > 模型目录是**可配置的默认值**，不承诺长期准确；发布前用当期厂商文档校准。
 
@@ -278,7 +305,66 @@ protocol = "openai_chat"
 base_url = "https://api.deepseek.com"
 auth = "bearer"
 api_key_env = "DEEPSEEK_API_KEY"
+
+[[providers]]
+id = "gemini"
+protocol = "gemini"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+auth = "x_api_key"
+api_key_env = "GEMINI_API_KEY"
+
+# P1：OpenAI Chat 兼容预设（OpenRouter / Ollama / 通义 / Kimi / GLM / SiliconFlow / 火山方舟）
+[[providers]]
+id = "openrouter"
+protocol = "openai_chat"
+base_url = "https://openrouter.ai/api/v1"
+auth = "bearer"
+api_key_env = "OPENROUTER_API_KEY"
+headers = { "X-Title" = "SBOT" }   # 可选：OpenRouter 归因头
+
+[[providers]]
+id = "ollama"
+protocol = "openai_chat"
+base_url = "http://localhost:11434/v1"
+auth = "none"                      # 本地无鉴权，不设置 api_key_env
+
+[[providers]]
+id = "qwen"
+protocol = "openai_chat"
+base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+auth = "bearer"
+api_key_env = "DASHSCOPE_API_KEY"
+
+[[providers]]
+id = "moonshot"
+protocol = "openai_chat"
+base_url = "https://api.moonshot.cn/v1"
+auth = "bearer"
+api_key_env = "MOONSHOT_API_KEY"
+
+[[providers]]
+id = "zhipu"
+protocol = "openai_chat"
+base_url = "https://open.bigmodel.cn/api/paas/v4"
+auth = "bearer"
+api_key_env = "ZHIPU_API_KEY"
+
+[[providers]]
+id = "siliconflow"
+protocol = "openai_chat"
+base_url = "https://api.siliconflow.cn/v1"
+auth = "bearer"
+api_key_env = "SILICONFLOW_API_KEY"
+
+[[providers]]
+id = "volcengine"
+protocol = "openai_chat"
+base_url = "https://ark.cn-beijing.volces.com/api/v3"
+auth = "bearer"
+api_key_env = "ARK_API_KEY"
 ```
+
+> 上述 P1 条目也可以省略 Base URL/协议/模型，直接使用内置预设：`ProviderConfig::preset("openrouter")`、`Preset::parse("kimi")` 等。别名见 2.2 节。
 
 ### 6.2 配置规则
 

@@ -149,7 +149,7 @@ cargo build --release
 
 ```bash
 cp config/providers.example.toml ~/.sbot/providers.toml
-export OPENCODE_API_KEY=...        # 或 DEEPSEEK_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY
+export OPENCODE_API_KEY=...        # 或 DEEPSEEK_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY
 ./target/release/sbotd \
   --workspace-root ~/sbot-workspace \
   --model opencode-go/deepseek-v4.1-flash

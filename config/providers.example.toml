@@ -96,3 +96,119 @@ tool_calls = true
 parallel_tool_calls = true
 vision = true
 reasoning = true
+
+[[providers]]
+id = "gemini"
+protocol = "gemini"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+auth = "x_api_key"
+api_key_env = "GEMINI_API_KEY"
+timeout_secs = 120
+
+[[providers.models]]
+id = "gemini-2.5-pro"
+display_name = "Gemini 2.5 Pro"
+context_window = 1048576
+max_output_tokens = 65536
+[providers.models.capabilities]
+streaming = true
+tool_calls = true
+parallel_tool_calls = true
+vision = true
+reasoning = true
+json_mode = true
+
+# --- P1 presets (OpenAI Chat compatible) -----------------------------------
+# Built-in preset ids: openrouter, ollama, qwen, moonshot, zhipu, siliconflow,
+# volcengine. Uncomment a block to add the provider; keys are read from the
+# environment. See docs/product/MODEL-PROVIDERS.md for capabilities.
+#
+# [[providers]]
+# id = "openrouter"
+# protocol = "openai_chat"
+# base_url = "https://openrouter.ai/api/v1"
+# auth = "bearer"
+# api_key_env = "OPENROUTER_API_KEY"
+#
+# [[providers.models]]
+# id = "openai/gpt-5.5"
+# display_name = "GPT-5.5 (OpenRouter)"
+# context_window = 400000
+# max_output_tokens = 128000
+#
+# [[providers]]
+# id = "ollama"
+# protocol = "openai_chat"
+# base_url = "http://localhost:11434/v1"
+# auth = "none"                  # local, no key
+#
+# [[providers.models]]
+# id = "qwen3:8b"
+# display_name = "Qwen3 8B (Ollama)"
+# context_window = 32768
+# max_output_tokens = 8192
+#
+# [[providers]]
+# id = "qwen"
+# protocol = "openai_chat"
+# base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+# auth = "bearer"
+# api_key_env = "DASHSCOPE_API_KEY"
+#
+# [[providers.models]]
+# id = "qwen3-max"
+# display_name = "Qwen3 Max"
+# context_window = 262144
+# max_output_tokens = 32768
+#
+# [[providers]]
+# id = "moonshot"
+# protocol = "openai_chat"
+# base_url = "https://api.moonshot.cn/v1"
+# auth = "bearer"
+# api_key_env = "MOONSHOT_API_KEY"
+#
+# [[providers.models]]
+# id = "kimi-k3"
+# display_name = "Kimi K3"
+# context_window = 256000
+# max_output_tokens = 32768
+#
+# [[providers]]
+# id = "zhipu"
+# protocol = "openai_chat"
+# base_url = "https://open.bigmodel.cn/api/paas/v4"
+# auth = "bearer"
+# api_key_env = "ZHIPU_API_KEY"
+#
+# [[providers.models]]
+# id = "glm-4.6"
+# display_name = "GLM-4.6"
+# context_window = 200000
+# max_output_tokens = 65536
+#
+# [[providers]]
+# id = "siliconflow"
+# protocol = "openai_chat"
+# base_url = "https://api.siliconflow.cn/v1"
+# auth = "bearer"
+# api_key_env = "SILICONFLOW_API_KEY"
+#
+# [[providers.models]]
+# id = "deepseek-ai/DeepSeek-V3"
+# display_name = "DeepSeek V3 (SiliconFlow)"
+# context_window = 128000
+# max_output_tokens = 8192
+#
+# [[providers]]
+# id = "volcengine"
+# protocol = "openai_chat"
+# base_url = "https://ark.cn-beijing.volces.com/api/v3"
+# auth = "bearer"
+# api_key_env = "ARK_API_KEY"
+#
+# [[providers.models]]
+# id = "doubao-seed-1.6"
+# display_name = "Doubao Seed 1.6"
+# context_window = 256000
+# max_output_tokens = 32768

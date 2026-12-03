@@ -244,8 +244,7 @@ impl ProviderConfig {
         self.models.iter().find(|spec| spec.id == model_id)
     }
 
-    /// Built-in preset by name (`opencode-go`, `opencode-go-responses`,
-    /// `deepseek`, `openai`, `anthropic`, `gemini`).
+    /// Built-in preset by id or documented alias (see [`Preset::parse`]).
     pub fn preset(name: &str) -> Option<Self> {
         Preset::parse(name).map(Preset::provider_config)
     }
@@ -373,11 +372,11 @@ impl GatewayConfig {
         }
     }
 
-    /// Default configuration: implemented OpenAI Chat providers, a default model
-    /// and role mappings. The Gemini native and OpenAI Responses presets are
+    /// Default configuration: all five P0 vendors, a default model and role
+    /// mappings. The OpenCode Go OpenAI Responses variant and the P1 presets are
     /// available via [`Self::presets`].
     pub fn defaults() -> Self {
-        let providers = ["opencode-go", "deepseek", "openai", "anthropic"]
+        let providers = ["opencode-go", "deepseek", "openai", "anthropic", "gemini"]
             .into_iter()
             .filter_map(ProviderConfig::preset)
             .collect();
@@ -404,8 +403,8 @@ impl GatewayConfig {
         }
     }
 
-    /// All six built-in vendor presets, including Gemini native and the
-    /// OpenCode Go OpenAI Responses variant.
+    /// All built-in vendor presets, including Gemini native, the OpenCode Go
+    /// OpenAI Responses variant and the P1 OpenAI-compatible vendors.
     pub fn presets() -> Vec<ProviderConfig> {
         Preset::ALL
             .iter()
@@ -469,16 +468,30 @@ pub enum Preset {
     OpenAi,
     Anthropic,
     Gemini,
+    OpenRouter,
+    Ollama,
+    Qwen,
+    Moonshot,
+    Zhipu,
+    SiliconFlow,
+    Volcengine,
 }
 
 impl Preset {
-    pub const ALL: [Preset; 6] = [
+    pub const ALL: [Preset; 13] = [
         Preset::OpencodeGo,
         Preset::OpencodeGoResponses,
         Preset::Deepseek,
         Preset::OpenAi,
         Preset::Anthropic,
         Preset::Gemini,
+        Preset::OpenRouter,
+        Preset::Ollama,
+        Preset::Qwen,
+        Preset::Moonshot,
+        Preset::Zhipu,
+        Preset::SiliconFlow,
+        Preset::Volcengine,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -491,6 +504,13 @@ impl Preset {
             "openai" => Self::OpenAi,
             "anthropic" | "claude" => Self::Anthropic,
             "gemini" | "google" => Self::Gemini,
+            "openrouter" | "open-router" | "open_router" => Self::OpenRouter,
+            "ollama" => Self::Ollama,
+            "qwen" | "dashscope" | "tongyi" | "qwen-dashscope" => Self::Qwen,
+            "moonshot" | "kimi" | "moonshot-ai" => Self::Moonshot,
+            "zhipu" | "glm" | "zhipuai" | "bigmodel" => Self::Zhipu,
+            "siliconflow" | "silicon-flow" | "silicon_flow" => Self::SiliconFlow,
+            "volcengine" | "ark" | "volcengine-ark" | "doubao" => Self::Volcengine,
             _ => return None,
         })
     }
@@ -503,12 +523,28 @@ impl Preset {
             Self::OpenAi => "openai",
             Self::Anthropic => "anthropic",
             Self::Gemini => "gemini",
+            Self::OpenRouter => "openrouter",
+            Self::Ollama => "ollama",
+            Self::Qwen => "qwen",
+            Self::Moonshot => "moonshot",
+            Self::Zhipu => "zhipu",
+            Self::SiliconFlow => "siliconflow",
+            Self::Volcengine => "volcengine",
         }
     }
 
     pub fn protocol(self) -> Protocol {
         match self {
-            Self::OpencodeGo | Self::Deepseek | Self::OpenAi => Protocol::OpenAiChat,
+            Self::OpencodeGo
+            | Self::Deepseek
+            | Self::OpenAi
+            | Self::OpenRouter
+            | Self::Ollama
+            | Self::Qwen
+            | Self::Moonshot
+            | Self::Zhipu
+            | Self::SiliconFlow
+            | Self::Volcengine => Protocol::OpenAiChat,
             Self::OpencodeGoResponses => Protocol::OpenAiResponses,
             Self::Anthropic => Protocol::Anthropic,
             Self::Gemini => Protocol::Gemini,
@@ -525,25 +561,48 @@ impl Preset {
             Self::OpenAi => "https://api.openai.com/v1",
             Self::Anthropic => "https://api.anthropic.com",
             Self::Gemini => "https://generativelanguage.googleapis.com/v1beta",
+            Self::OpenRouter => "https://openrouter.ai/api/v1",
+            Self::Ollama => "http://localhost:11434/v1",
+            Self::Qwen => "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            Self::Moonshot => "https://api.moonshot.cn/v1",
+            Self::Zhipu => "https://open.bigmodel.cn/api/paas/v4",
+            Self::SiliconFlow => "https://api.siliconflow.cn/v1",
+            Self::Volcengine => "https://ark.cn-beijing.volces.com/api/v3",
         }
     }
 
     pub fn auth(self) -> AuthKind {
         match self {
             Self::Anthropic | Self::Gemini => AuthKind::XApiKey,
-            Self::OpencodeGo | Self::OpencodeGoResponses | Self::Deepseek | Self::OpenAi => {
-                AuthKind::Bearer
-            }
+            Self::Ollama => AuthKind::None,
+            Self::OpencodeGo
+            | Self::OpencodeGoResponses
+            | Self::Deepseek
+            | Self::OpenAi
+            | Self::OpenRouter
+            | Self::Qwen
+            | Self::Moonshot
+            | Self::Zhipu
+            | Self::SiliconFlow
+            | Self::Volcengine => AuthKind::Bearer,
         }
     }
 
-    pub fn api_key_env(self) -> &'static str {
+    /// Key environment variable, or `None` for keyless local endpoints.
+    pub fn api_key_env(self) -> Option<&'static str> {
         match self {
-            Self::OpencodeGo | Self::OpencodeGoResponses => "OPENCODE_API_KEY",
-            Self::Deepseek => "DEEPSEEK_API_KEY",
-            Self::OpenAi => "OPENAI_API_KEY",
-            Self::Anthropic => "ANTHROPIC_API_KEY",
-            Self::Gemini => "GEMINI_API_KEY",
+            Self::OpencodeGo | Self::OpencodeGoResponses => Some("OPENCODE_API_KEY"),
+            Self::Deepseek => Some("DEEPSEEK_API_KEY"),
+            Self::OpenAi => Some("OPENAI_API_KEY"),
+            Self::Anthropic => Some("ANTHROPIC_API_KEY"),
+            Self::Gemini => Some("GEMINI_API_KEY"),
+            Self::OpenRouter => Some("OPENROUTER_API_KEY"),
+            Self::Ollama => None,
+            Self::Qwen => Some("DASHSCOPE_API_KEY"),
+            Self::Moonshot => Some("MOONSHOT_API_KEY"),
+            Self::Zhipu => Some("ZHIPU_API_KEY"),
+            Self::SiliconFlow => Some("SILICONFLOW_API_KEY"),
+            Self::Volcengine => Some("ARK_API_KEY"),
         }
     }
 
@@ -554,7 +613,7 @@ impl Preset {
             base_url: self.base_url().to_owned(),
             auth: self.auth(),
             api_key: None,
-            api_key_env: Some(self.api_key_env().to_owned()),
+            api_key_env: self.api_key_env().map(str::to_owned),
             headers: BTreeMap::new(),
             timeout_secs: default_timeout_secs(),
             models: self.models(),
@@ -674,6 +733,110 @@ impl Preset {
                     pricing: None,
                 },
             ],
+            Self::OpenRouter => vec![
+                ModelSpec {
+                    id: "openai/gpt-5.5".into(),
+                    display_name: "GPT-5.5 (OpenRouter)".into(),
+                    context_window: 400_000,
+                    max_output_tokens: 128_000,
+                    capabilities: capabilities(true, true, true, true, true),
+                    pricing: None,
+                },
+                ModelSpec {
+                    id: "anthropic/claude-sonnet-4-5".into(),
+                    display_name: "Claude Sonnet 4.5 (OpenRouter)".into(),
+                    context_window: 200_000,
+                    max_output_tokens: 64_000,
+                    capabilities: capabilities(true, true, true, true, true),
+                    pricing: None,
+                },
+                ModelSpec {
+                    id: "deepseek/deepseek-v4-pro".into(),
+                    display_name: "DeepSeek V4 Pro (OpenRouter)".into(),
+                    context_window: 256_000,
+                    max_output_tokens: 64_000,
+                    capabilities: capabilities(true, true, false, true, true),
+                    pricing: None,
+                },
+            ],
+            Self::Ollama => vec![
+                ModelSpec {
+                    id: "qwen3:8b".into(),
+                    display_name: "Qwen3 8B (Ollama)".into(),
+                    context_window: 32_768,
+                    max_output_tokens: 8_192,
+                    capabilities: capabilities(true, false, false, false, true),
+                    pricing: None,
+                },
+                ModelSpec {
+                    id: "llama3.3:70b".into(),
+                    display_name: "Llama 3.3 70B (Ollama)".into(),
+                    context_window: 131_072,
+                    max_output_tokens: 8_192,
+                    capabilities: capabilities(true, false, false, false, true),
+                    pricing: None,
+                },
+            ],
+            Self::Qwen => vec![
+                ModelSpec {
+                    id: "qwen3-max".into(),
+                    display_name: "Qwen3 Max".into(),
+                    context_window: 262_144,
+                    max_output_tokens: 32_768,
+                    capabilities: capabilities(true, false, false, true, true),
+                    pricing: None,
+                },
+                ModelSpec {
+                    id: "qwen-plus".into(),
+                    display_name: "Qwen Plus".into(),
+                    context_window: 131_072,
+                    max_output_tokens: 16_384,
+                    capabilities: capabilities(true, false, false, false, true),
+                    pricing: None,
+                },
+            ],
+            Self::Moonshot => vec![
+                ModelSpec {
+                    id: "kimi-k3".into(),
+                    display_name: "Kimi K3".into(),
+                    context_window: 256_000,
+                    max_output_tokens: 32_768,
+                    capabilities: capabilities(true, false, false, true, true),
+                    pricing: None,
+                },
+                ModelSpec {
+                    id: "moonshot-v1-128k".into(),
+                    display_name: "Moonshot V1 128K".into(),
+                    context_window: 128_000,
+                    max_output_tokens: 8_192,
+                    capabilities: capabilities(true, false, false, false, true),
+                    pricing: None,
+                },
+            ],
+            Self::Zhipu => vec![ModelSpec {
+                id: "glm-4.6".into(),
+                display_name: "GLM-4.6".into(),
+                context_window: 200_000,
+                max_output_tokens: 65_536,
+                capabilities: capabilities(true, false, false, true, true),
+                pricing: None,
+            }],
+            Self::SiliconFlow => vec![ModelSpec {
+                id: "deepseek-ai/DeepSeek-V3".into(),
+                display_name: "DeepSeek V3 (SiliconFlow)".into(),
+                context_window: 128_000,
+                max_output_tokens: 8_192,
+                capabilities: capabilities(true, false, false, false, true),
+                pricing: None,
+            }],
+            Self::Volcengine => vec![ModelSpec {
+                id: "doubao-seed-1.6".into(),
+                display_name: "Doubao Seed 1.6".into(),
+                context_window: 256_000,
+                max_output_tokens: 32_768,
+                capabilities: capabilities(true, false, true, true, true),
+                pricing: None,
+            }],
         }
     }
 }
@@ -816,7 +979,7 @@ auth = "x_api_key"
     #[test]
     fn presets_have_documented_urls_and_models() {
         let presets = GatewayConfig::presets();
-        assert_eq!(presets.len(), 6);
+        assert_eq!(presets.len(), 13);
         let gemini = ProviderConfig::preset("gemini").expect("gemini preset");
         assert_eq!(gemini.protocol, Protocol::Gemini);
         assert_eq!(gemini.api_key_env.as_deref(), Some("GEMINI_API_KEY"));
@@ -848,14 +1011,107 @@ auth = "x_api_key"
         );
 
         let defaults = GatewayConfig::defaults();
-        assert_eq!(defaults.providers.len(), 4);
-        assert!(
+        assert_eq!(defaults.providers.len(), 5);
+        assert_eq!(
             defaults
                 .providers
                 .iter()
-                .all(|p| p.protocol != Protocol::Gemini)
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["opencode-go", "deepseek", "openai", "anthropic", "gemini"]
+        );
+        assert_eq!(
+            defaults.provider("gemini").unwrap().protocol,
+            Protocol::Gemini
         );
         defaults.validate().expect("defaults validate");
+    }
+
+    #[test]
+    fn defaults_include_all_p0_provider_ids() {
+        let defaults = GatewayConfig::defaults();
+        for id in ["opencode-go", "deepseek", "openai", "anthropic", "gemini"] {
+            assert!(defaults.provider(id).is_some(), "missing P0 provider {id}");
+        }
+        assert_eq!(defaults.providers.len(), 5);
+        defaults.validate().expect("defaults validate");
+    }
+
+    #[test]
+    fn every_preset_is_complete_and_round_trips() {
+        assert_eq!(Preset::ALL.len(), 13);
+        for preset in Preset::ALL {
+            let provider = preset.provider_config();
+            assert!(!preset.id().is_empty());
+            assert!(!preset.base_url().is_empty());
+            assert!(
+                !preset.models().is_empty(),
+                "preset {} has no models",
+                preset.id()
+            );
+            assert_eq!(Preset::parse(preset.id()), Some(preset));
+            assert_eq!(ProviderConfig::preset(preset.id()), Some(provider.clone()));
+            provider
+                .validate()
+                .unwrap_or_else(|error| panic!("preset {} is invalid: {error}", preset.id()));
+        }
+    }
+
+    #[test]
+    fn p1_presets_parse_and_validate() {
+        let expected = [
+            (
+                "openrouter",
+                "https://openrouter.ai/api/v1",
+                Some("OPENROUTER_API_KEY"),
+            ),
+            ("ollama", "http://localhost:11434/v1", None),
+            (
+                "qwen",
+                "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                Some("DASHSCOPE_API_KEY"),
+            ),
+            (
+                "moonshot",
+                "https://api.moonshot.cn/v1",
+                Some("MOONSHOT_API_KEY"),
+            ),
+            (
+                "zhipu",
+                "https://open.bigmodel.cn/api/paas/v4",
+                Some("ZHIPU_API_KEY"),
+            ),
+            (
+                "siliconflow",
+                "https://api.siliconflow.cn/v1",
+                Some("SILICONFLOW_API_KEY"),
+            ),
+            (
+                "volcengine",
+                "https://ark.cn-beijing.volces.com/api/v3",
+                Some("ARK_API_KEY"),
+            ),
+        ];
+        for (id, base_url, api_key_env) in expected {
+            let preset = Preset::parse(id).unwrap_or_else(|| panic!("missing preset {id}"));
+            let provider = ProviderConfig::preset(id).expect("provider preset");
+            assert_eq!(preset.id(), id);
+            assert_eq!(provider.protocol, Protocol::OpenAiChat);
+            assert_eq!(provider.base_url, base_url);
+            assert_eq!(provider.api_key_env.as_deref(), api_key_env);
+            assert!(!provider.models.is_empty());
+            provider.validate().expect("P1 preset validates");
+        }
+
+        assert_eq!(Preset::parse("open-router"), Some(Preset::OpenRouter));
+        assert_eq!(Preset::parse("dashscope"), Some(Preset::Qwen));
+        assert_eq!(Preset::parse("kimi"), Some(Preset::Moonshot));
+        assert_eq!(Preset::parse("glm"), Some(Preset::Zhipu));
+        assert_eq!(Preset::parse("ark"), Some(Preset::Volcengine));
+        assert_eq!(
+            ProviderConfig::preset("ollama").unwrap().auth,
+            AuthKind::None
+        );
     }
 
     #[test]

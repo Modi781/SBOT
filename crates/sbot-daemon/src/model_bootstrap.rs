@@ -143,6 +143,7 @@ mod tests {
             && std::env::var("DEEPSEEK_API_KEY").is_err()
             && std::env::var("OPENAI_API_KEY").is_err()
             && std::env::var("ANTHROPIC_API_KEY").is_err()
+            && std::env::var("GEMINI_API_KEY").is_err()
         {
             assert!(matches!(
                 build_gateway(&config),
