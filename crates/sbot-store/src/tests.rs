@@ -366,6 +366,89 @@ async fn event_seq_is_workspace_monotonic_and_ordered() {
 }
 
 #[tokio::test]
+async fn aggregate_event_query_matches_ids_and_payload_references() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, _thread) = seed(&store).await;
+
+    let task_event = store
+        .append_event(
+            workspace.id,
+            EventKind::TaskStateChanged,
+            "task_a",
+            json!({"task_id": "task_a", "from": "running", "to": "done"}),
+        )
+        .await
+        .unwrap();
+    let tool_event = store
+        .append_event(
+            workspace.id,
+            EventKind::ToolCallStarted,
+            "call_1",
+            json!({"task_id": "task_a", "run_id": "run_a", "tool": "fs.list"}),
+        )
+        .await
+        .unwrap();
+    let run_event = store
+        .append_event(
+            workspace.id,
+            EventKind::RunStateChanged,
+            "run_a",
+            json!({"task_id": "task_a", "run_id": "run_a", "to": "completed"}),
+        )
+        .await
+        .unwrap();
+    let unrelated = store
+        .append_event(
+            workspace.id,
+            EventKind::WatchdogAlert,
+            "watchdog",
+            json!({"message": "stale run"}),
+        )
+        .await
+        .unwrap();
+
+    let ids = vec!["task_a".to_owned(), "run_a".to_owned(), "task_a".to_owned()];
+    let events = store
+        .list_aggregate_events(workspace.id, &ids, 100)
+        .await
+        .unwrap();
+    assert_eq!(
+        events.iter().map(|event| event.seq).collect::<Vec<_>>(),
+        vec![task_event.seq, tool_event.seq, run_event.seq],
+        "events are ascending and duplicate ids are ignored"
+    );
+    assert!(events.iter().all(|event| event.seq != unrelated.seq));
+
+    let bounded = store
+        .list_aggregate_events(workspace.id, &ids, 2)
+        .await
+        .unwrap();
+    assert_eq!(bounded.len(), 2);
+
+    assert!(
+        store
+            .list_aggregate_events(workspace.id, &[], 100)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .list_aggregate_events(workspace.id, &["missing".to_owned()], 100)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .list_aggregate_events(workspace.id, &ids, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn task_and_run_transitions_are_validated() {
     let store = Store::open_in_memory().unwrap();
     let (workspace, _channel, thread) = seed(&store).await;

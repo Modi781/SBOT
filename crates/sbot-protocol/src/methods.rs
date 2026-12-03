@@ -12,6 +12,8 @@ pub const TASK_PAUSE: &str = "task.pause";
 pub const TASK_RESUME: &str = "task.resume";
 pub const TASK_LIST: &str = "task.list";
 pub const TASK_GET: &str = "task.get";
+/// Explain what a task did from its durable event trace.
+pub const TASK_TRACE: &str = "task.trace";
 /// Create a fresh task/run from a failed, cancelled, rejected or blocked task.
 pub const TASK_RETRY: &str = "task.retry";
 /// Local-only: render a task's record to a file (markdown or JSON).

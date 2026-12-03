@@ -279,6 +279,18 @@ impl EngineApi for FakeEngine {
         })
     }
 
+    async fn task_trace(&self, task_id: TaskId) -> Result<sbot_engine::TaskTrace, EngineError> {
+        self.record("task_trace");
+        let detail = self.task_detail(task_id).await?;
+        Ok(sbot_engine::build_task_trace(
+            &detail.task,
+            &detail.runs,
+            &detail.events,
+            &detail.approvals,
+            detail.receipt.as_ref(),
+        ))
+    }
+
     async fn watchdog_status(&self) -> Result<WatchdogSnapshot, EngineError> {
         Ok(WatchdogSnapshot {
             running: true,
@@ -717,6 +729,35 @@ async fn task_create_maps_to_engine_and_lists_from_store() {
     .await;
     assert_eq!(detail["result"]["task"]["id"], task_id);
     assert_eq!(detail["result"]["runs"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn task_trace_returns_why_and_runs() {
+    let harness = harness().await;
+    let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 5010)));
+    let (_, _, created) = rpc_call(
+        &harness,
+        rpc_body(
+            "task.create",
+            json!({"title": "Trace", "input": "trace me"}),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    let task_id = created["result"]["task"]["id"].as_str().unwrap().to_owned();
+    let (status, _, trace) = rpc_call(
+        &harness,
+        rpc_body("task.trace", json!({"task_id": task_id})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(trace["result"]["task_id"], task_id);
+    assert!(trace["result"]["why"].as_str().is_some());
+    assert_eq!(trace["result"]["runs"].as_array().unwrap().len(), 1);
+    assert!(harness.engine.called("task_trace"));
 }
 
 #[tokio::test]

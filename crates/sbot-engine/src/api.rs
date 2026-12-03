@@ -193,6 +193,13 @@ pub trait EngineApi: Send + Sync {
     async fn metrics_snapshot(&self) -> EngineMetricsSnapshot {
         EngineMetricsSnapshot::default()
     }
+    /// Explain what a task did: durable, redacted steps and totals.
+    async fn task_trace(&self, task_id: TaskId) -> Result<crate::trace::TaskTrace, EngineError> {
+        let _ = task_id;
+        Err(EngineError::Invalid(
+            "task trace is not supported by this engine".to_owned(),
+        ))
+    }
     async fn pause_task(&self, task_id: TaskId) -> Result<Task, EngineError>;
     async fn resume_task(&self, task_id: TaskId) -> Result<Task, EngineError>;
     /// Create a fresh task/run from a failed, cancelled, rejected or blocked

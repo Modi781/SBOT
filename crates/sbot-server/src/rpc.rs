@@ -82,6 +82,7 @@ fn required_capability(method: &str) -> Option<&'static str> {
         methods::WORKSPACE_LIST
         | methods::TASK_LIST
         | methods::TASK_GET
+        | methods::TASK_TRACE
         | methods::APPROVAL_LIST
         | methods::MEMBER_LIST
         | methods::DELEGATION_LIST
@@ -328,6 +329,19 @@ async fn handle(
                 receipt: detail.receipt,
                 events: detail.events,
             })
+        }
+        methods::TASK_TRACE => {
+            let params: TaskTraceParams = parse_params(request)?;
+            let trace = state
+                .engine
+                .task_trace(params.task_id)
+                .await
+                .map_err(engine_error)?;
+            let value = serde_json::to_value(trace)
+                .map_err(|_| RpcError::new(app_codes::INTERNAL, "internal_error"))?;
+            let result: TaskTraceResult = serde_json::from_value(value)
+                .map_err(|_| RpcError::new(app_codes::INTERNAL, "internal_error"))?;
+            encode(result)
         }
         methods::TASK_EXPORT => {
             let params: TaskExportParams = parse_params(request)?;

@@ -217,6 +217,14 @@ impl SbotClient {
         self.call(methods::TASK_GET, &params).await
     }
 
+    /// `task.trace`.
+    pub async fn task_trace(
+        &self,
+        params: TaskTraceParams,
+    ) -> Result<TaskTraceResult, ClientError> {
+        self.call(methods::TASK_TRACE, &params).await
+    }
+
     /// `task.stop`.
     pub async fn stop_task(&self, params: TaskIdParams) -> Result<(), ClientError> {
         self.call_unit(methods::TASK_STOP, &params).await

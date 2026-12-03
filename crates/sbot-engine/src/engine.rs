@@ -3040,6 +3040,17 @@ impl EngineApi for Engine {
         Engine::metrics_snapshot(self).await
     }
 
+    async fn task_trace(&self, task_id: TaskId) -> Result<crate::trace::TaskTrace, EngineError> {
+        let detail = self.task_detail(task_id).await?;
+        Ok(crate::trace::build_task_trace(
+            &detail.task,
+            &detail.runs,
+            &detail.events,
+            &detail.approvals,
+            detail.receipt.as_ref(),
+        ))
+    }
+
     async fn stop_all_tasks(
         &self,
         workspace_id: Option<WorkspaceId>,

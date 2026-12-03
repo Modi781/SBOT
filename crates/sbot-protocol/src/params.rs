@@ -7,7 +7,7 @@ use serde_json::Value;
 use sbot_domain::{
     Approval, ApprovalDecision, ApprovalDelegation, Artifact, AutonomyLevel, ContextPack,
     ContextPackId, ContextSource, DelegationId, DelegationScope, EventEnvelope, MemberRole,
-    Notification, Receipt, RiskLevel, Run, Task, TaskState, WorkspaceId, WorkspaceMember,
+    Notification, Receipt, RiskLevel, Run, RunState, Task, TaskState, WorkspaceId, WorkspaceMember,
 };
 
 fn default_limit() -> usize {
@@ -81,6 +81,69 @@ pub struct StopAllFailure {
 pub struct TaskStopAllResult {
     pub stopped: Vec<sbot_domain::TaskId>,
     pub failed: Vec<StopAllFailure>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskTraceParams {
+    pub task_id: sbot_domain::TaskId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct TaskTraceTotals {
+    pub cost_micros: u64,
+    pub tokens: u64,
+    pub tool_calls: u64,
+    pub approvals: u64,
+    pub approval_wait_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskTraceStep {
+    pub at: DateTime<Utc>,
+    pub kind: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk: Option<RiskLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_rule_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<sbot_domain::ApprovalId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_micros: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskTraceRun {
+    pub run_id: sbot_domain::RunId,
+    pub state: RunState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub started_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    pub steps: Vec<TaskTraceStep>,
+    pub totals: TaskTraceTotals,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskTraceResult {
+    pub task_id: sbot_domain::TaskId,
+    pub state: TaskState,
+    pub why: String,
+    pub runs: Vec<TaskTraceRun>,
+    pub totals: TaskTraceTotals,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -962,6 +1025,55 @@ mod tests {
         assert_eq!(decoded.failed.len(), 1);
         assert_eq!(decoded.failed[0].error, result.failed[0].error);
         assert_eq!(decoded.failed[0].task_id, result.failed[0].task_id);
+    }
+
+    #[test]
+    fn task_trace_params_and_result_round_trip() {
+        let task_id = sbot_domain::TaskId::new();
+        let params: TaskTraceParams =
+            serde_json::from_str(&format!(r#"{{"task_id": "{task_id}"}}"#)).unwrap();
+        assert_eq!(params.task_id, task_id);
+
+        let result = TaskTraceResult {
+            task_id,
+            state: TaskState::Done,
+            why: "1 tool, 0 approvals".to_owned(),
+            runs: vec![TaskTraceRun {
+                run_id: sbot_domain::RunId::new(),
+                state: RunState::Completed,
+                model: Some("mock/test".to_owned()),
+                started_at: Utc::now(),
+                ended_at: Some(Utc::now()),
+                duration_ms: Some(12),
+                steps: vec![TaskTraceStep {
+                    at: Utc::now(),
+                    kind: "tool".to_owned(),
+                    summary: "fs.list ok".to_owned(),
+                    tool: Some("fs.list".to_owned()),
+                    risk: Some(RiskLevel::R0),
+                    policy_rule_id: None,
+                    approval_id: None,
+                    decided_by: None,
+                    status: Some("ok".to_owned()),
+                    duration_ms: Some(3),
+                    cost_micros: Some(0),
+                    tokens: None,
+                }],
+                totals: TaskTraceTotals {
+                    tool_calls: 1,
+                    ..TaskTraceTotals::default()
+                },
+            }],
+            totals: TaskTraceTotals {
+                tool_calls: 1,
+                ..TaskTraceTotals::default()
+            },
+        };
+        let decoded: TaskTraceResult =
+            serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap();
+        assert_eq!(decoded.task_id, task_id);
+        assert_eq!(decoded.runs[0].steps[0].tool.as_deref(), Some("fs.list"));
+        assert_eq!(decoded.totals.tool_calls, 1);
     }
 
     #[test]

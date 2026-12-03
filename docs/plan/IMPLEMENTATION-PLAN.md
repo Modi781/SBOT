@@ -27,6 +27,7 @@
 - 审计：哈希链 + 锚点保留策略、时间/动作过滤、JSONL 导出（脱敏）、`audit.list/verify/export/prune` RPC 与 `sbot audit` CLI，见 [ADR-0018](../adr/0018-audit-retention-and-export.md)。
 - 运维/打包：install/uninstall 脚本、systemd/launchd/Windows 服务（sbotd + cloudflared）、logrotate、macOS 签名/公证与 Windows 签名模板、`deny.toml` + cargo-audit/gitleaks/cargo-deny CI、Web `node --test` CI。
 - 共享 UI：`packages/ui-core` + `packages/ui-kit`（P0 组件/四屏/画廊、transport-free 导入守卫、100 个 node 测试、独立 UI CI）；控制台/GPUI/NSH 接线仍待做。
+- 可观测：`EngineMetrics` + `/metrics`（runs/工具/模型错误/审批/Token/成本/队列/成功率）、`task.trace` “为什么” API + `sbot task trace`，见 [ADR-0014](../adr/0014-observability.md)。
 - 模型：`ModelProvider` trait、四协议适配器（OpenAI Chat/Responses、Anthropic、Gemini）、P0 五家预设 + P1 七家配置预设（OpenRouter/Ollama/Qwen/Moonshot/GLM/SiliconFlow/Volcengine）、单任务模型覆盖（`task.create.model` / `sbot run --model`，precedence：任务 > worker 角色 > default）、重试 + 抖动、fallback 链、每 Provider 并发与熔断、Mock 契约测试、能力目录、模型网关测试与配置文档。
 - 工具：fs/shell/http、MCP（stdio/HTTP-SSE）、DOCX/XLSX/PPTX/PDF、日历/定时器、Git、浏览器 CDP、剪贴板、截图、PTY；补偿元数据/回执。
 - 引擎：Run 循环、任务时间/Token/成本/工具调用预算、审批生命周期、策略优先级/L0–L4/R0–R3、能力令牌、收据/撤销、Router Eval + 线程直通、注意力预算/DND/摘要、Watchdog。
@@ -344,7 +345,7 @@ S0 决策冻结
 
 - [ ] **M1-M1 结构化日志**：JSON；`workspace_id/task_id/run_id/trace_id`；默认脱敏；审计日志与业务日志分离。
 - [ ] **M1-M2 追踪与指标**：OpenTelemetry Span 覆盖 Trigger→Eval→Task→Run→Tool→Model；本地指标：任务数、成功率、时延、Token、成本、队列、错误率。已落地：`EngineMetrics` + `/metrics`（runs 状态、工具调用、模型错误、审批、Token、成本、队列、成功率）；待补：OTel Span 与时延直方图。
-- [ ] **M1-M3 运行轨迹面板**：时间线、工具耗时、成本、审批等待；任务可回答“为什么这样做”。
+- [x] **M1-M3 运行轨迹面板**：时间线、工具耗时、成本、审批等待；任务可回答“为什么这样做”。实现：`task.trace` 从事件/回执重建 Run 步骤（state/model/tool/approval/report/error）、工具耗时与成本、审批等待/策略规则/决策人、任务级 `why`；`sbot task trace` + `--json`；文本截断且不读取参数/输出正文。Web 面板展示留待接线。
 - [x] **M1-M4 诊断包**：一键导出，脱敏；含配置、事件摘要、日志、指标快照；导出前用户确认。
 - [ ] **M1-M5 成本与预算 UI**：原型 31 的 MVP 子集；任务/工作区成本、预算进度、导出账本；超限暂停提示。
 - [ ] **M1-M6 告警**：Watchdog → 桌面/手机/飞书；隧道异常、设备离线、预算超限、密钥即将过期。

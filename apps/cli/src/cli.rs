@@ -166,6 +166,8 @@ pub enum TaskCommand {
     },
     /// Show a task's timeline, approvals, artifacts and receipt.
     Get { task_id: String },
+    /// Explain what a task did (tools, approvals, policy rules, cost).
+    Trace { task_id: String },
     /// Follow a task's events until it reaches a terminal state.
     Attach { task_id: String },
     /// Stop a task.
@@ -912,6 +914,17 @@ mod tests {
                 assert_eq!(reason.as_deref(), Some("revert bad edit"));
             }
             _ => panic!("expected memory rollback"),
+        }
+    }
+
+    #[test]
+    fn task_trace_parses() {
+        let cli = Cli::try_parse_from(["sbot", "task", "trace", "tsk_1"]).unwrap();
+        match cli.command {
+            Command::Task {
+                command: TaskCommand::Trace { task_id },
+            } => assert_eq!(task_id, "tsk_1"),
+            _ => panic!("expected task trace"),
         }
     }
 

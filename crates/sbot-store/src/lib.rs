@@ -238,6 +238,58 @@ impl Store {
         .await
     }
 
+    /// Read events related to any of `aggregate_ids`, ordered by ascending
+    /// `seq` and bounded by `limit`.
+    ///
+    /// An event belongs to an aggregate when its `aggregate_id` is one of the
+    /// ids, or when its payload references one of them through `task_id` or
+    /// `run_id`. The payload join is required because tool-call events are
+    /// aggregated by `call_id` while still naming the owning task and run.
+    /// Duplicate ids are ignored and an empty id list returns no events.
+    pub async fn list_aggregate_events(
+        &self,
+        workspace_id: WorkspaceId,
+        aggregate_ids: &[String],
+        limit: usize,
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut seen = std::collections::HashSet::new();
+        let ids: Vec<&str> = aggregate_ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !id.is_empty())
+            .filter(|id| seen.insert(*id))
+            .collect();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids_json = serde_json::to_string(&ids)?;
+        let limit = codec::sql_limit(limit);
+        self.with_read(|conn| {
+            codec::query_vec(
+                conn,
+                "SELECT id, v, workspace_id, seq, kind, aggregate_id, causation_id,
+                        correlation_id, payload_json, created_at
+                 FROM events
+                 WHERE workspace_id = ?1
+                   AND (
+                       aggregate_id IN (SELECT value FROM json_each(?2))
+                       OR json_extract(payload_json, '$.task_id')
+                          IN (SELECT value FROM json_each(?2))
+                       OR json_extract(payload_json, '$.run_id')
+                          IN (SELECT value FROM json_each(?2))
+                   )
+                 ORDER BY seq ASC
+                 LIMIT ?3",
+                params![workspace_id.as_str(), ids_json, limit],
+                rows::event,
+            )
+        })
+        .await
+    }
+
     /// Highest event sequence for a workspace, or 0 when no events exist.
     pub async fn latest_seq(&self, workspace_id: WorkspaceId) -> Result<u64, StoreError> {
         self.with_read(|conn| {

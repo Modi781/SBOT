@@ -345,6 +345,60 @@ async fn cmd_task(ctx: &Ctx, command: TaskCommand) -> anyhow::Result<()> {
             print_task_detail(&result, Utc::now());
             Ok(())
         }
+        TaskCommand::Trace { task_id } => {
+            let task_id = parse_task_id(&task_id)?;
+            let trace = ctx
+                .client
+                .task_trace(TaskTraceParams { task_id })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&trace);
+            }
+            println!("Task {} [{:?}]: {}", trace.task_id, trace.state, trace.why);
+            for run in &trace.runs {
+                println!(
+                    "  Run {} ({:?}, model {})",
+                    run.run_id,
+                    run.state,
+                    run.model.as_deref().unwrap_or("-")
+                );
+                for step in &run.steps {
+                    let mut extras = Vec::new();
+                    if let Some(duration) = step.duration_ms {
+                        extras.push(format!("{duration}ms"));
+                    }
+                    if let Some(cost) = step.cost_micros {
+                        extras.push(format!("${:.4}", cost as f64 / 1_000_000.0));
+                    }
+                    if !extras.is_empty() {
+                        println!(
+                            "    {} {:<8} {} ({})",
+                            step.at.format("%H:%M:%S"),
+                            step.kind,
+                            step.summary,
+                            extras.join(", ")
+                        );
+                    } else {
+                        println!(
+                            "    {} {:<8} {}",
+                            step.at.format("%H:%M:%S"),
+                            step.kind,
+                            step.summary
+                        );
+                    }
+                }
+                println!(
+                    "    totals: {} tools, {} approvals, {}ms wait, {} tokens, ${:.4}",
+                    run.totals.tool_calls,
+                    run.totals.approvals,
+                    run.totals.approval_wait_ms,
+                    run.totals.tokens,
+                    run.totals.cost_micros as f64 / 1_000_000.0
+                );
+            }
+            Ok(())
+        }
         TaskCommand::Attach { task_id } => cmd_attach(ctx, &task_id).await,
         TaskCommand::Stop { task_id } => change_task(ctx, &task_id, TaskOp::Stop).await,
         TaskCommand::Pause { task_id } => change_task(ctx, &task_id, TaskOp::Pause).await,

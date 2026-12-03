@@ -5,6 +5,7 @@ pub mod attention;
 mod context;
 pub mod credentials;
 pub mod engine;
+pub mod trace;
 
 pub use api::{
     ApprovalOutcome, CreateTaskRequest, CreatedTask, EngineApi, EngineError, EngineMetricsSnapshot,
@@ -21,3 +22,4 @@ pub use credentials::{
     substitute_handles,
 };
 pub use engine::{Engine, EngineConfig, EngineDeps, RecoveryReport};
+pub use trace::{TaskTrace, TraceRun, TraceStep, TraceTotals, build_task_trace};
