@@ -9,7 +9,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
@@ -33,6 +33,7 @@ use sbot_store::Store;
 
 use crate::auth::{AuthContext, AuthError, Authorizer, is_loopback};
 use crate::rpc::dispatch;
+use crate::webhooks::{self, WebhookAdapterCache, WebhookIngressConfig};
 
 /// Embedded console assets. These are served exactly as built; the server
 /// never writes to the web directory.
@@ -113,6 +114,10 @@ pub struct ServerState {
     pub public_endpoint: Option<String>,
     pub started_at: Instant,
     pub rate_limiter: RateLimiter,
+    /// Per-source-IP budget for the public webhook ingress routes.
+    pub webhook_rate_limiter: RateLimiter,
+    webhook_config: Arc<RwLock<WebhookIngressConfig>>,
+    pub(crate) webhook_adapters: WebhookAdapterCache,
 }
 
 impl ServerState {
@@ -133,6 +138,12 @@ impl ServerState {
             public_endpoint: None,
             started_at: Instant::now(),
             rate_limiter: RateLimiter::default(),
+            webhook_rate_limiter: RateLimiter::new(
+                webhooks::WEBHOOK_RATE_LIMIT_PER_MINUTE,
+                RATE_WINDOW,
+            ),
+            webhook_config: Arc::new(RwLock::new(WebhookIngressConfig::from_env())),
+            webhook_adapters: WebhookAdapterCache::default(),
         }
     }
 
@@ -156,6 +167,12 @@ impl ServerState {
             public_endpoint: config.public_endpoint.clone(),
             started_at: config.started_at,
             rate_limiter: RateLimiter::default(),
+            webhook_rate_limiter: RateLimiter::new(
+                webhooks::WEBHOOK_RATE_LIMIT_PER_MINUTE,
+                RATE_WINDOW,
+            ),
+            webhook_config: Arc::new(RwLock::new(WebhookIngressConfig::from_env())),
+            webhook_adapters: WebhookAdapterCache::default(),
         }
     }
 
@@ -187,6 +204,25 @@ impl ServerState {
         self.model_name = config.model_name.clone();
         self.attention = config.attention.clone();
         self.started_at = config.started_at;
+    }
+
+    /// Current inbound webhook configuration.
+    pub fn webhook_config(&self) -> WebhookIngressConfig {
+        match self.webhook_config.read() {
+            Ok(config) => config.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Replace the inbound webhook configuration.
+    ///
+    /// Intended for tests and local configuration overrides. Adapter caches
+    /// invalidate themselves when the token or secret differs.
+    pub fn set_webhook_config(&self, config: WebhookIngressConfig) {
+        match self.webhook_config.write() {
+            Ok(mut current) => *current = config,
+            Err(poisoned) => *poisoned.into_inner() = config,
+        }
     }
 }
 
@@ -289,6 +325,8 @@ impl Server {
             .route("/tokens.css", get(tokens_css))
             .route("/api/session", get(api_session))
             .route("/rpc", post(rpc_handler))
+            .route("/webhook/feishu", post(webhooks::feishu_webhook))
+            .route("/webhook/generic", post(webhooks::generic_webhook))
             .route("/ws", get(ws_handler))
             .route("/health", get(health_handler))
             .fallback(not_found)
@@ -664,7 +702,7 @@ fn trusted_remote(request: &Request) -> Option<IpAddr> {
 
 /// Best-effort client address for rate limiting. Proxy headers are not trusted
 /// for authorization, only used to avoid one shared bucket for all tunnel users.
-fn request_ip(request: &Request) -> Option<IpAddr> {
+pub(crate) fn request_ip(request: &Request) -> Option<IpAddr> {
     let headers = request.headers();
     for name in ["cf-connecting-ip", "x-real-ip"] {
         if let Some(ip) = headers
