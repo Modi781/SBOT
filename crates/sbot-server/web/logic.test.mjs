@@ -8,6 +8,8 @@ import {
   backoffDelay,
   budgetStatus,
   canBatchApprove,
+  canRetryTask,
+  contextPackSourceCounts,
   countdownText,
   countdownUrgency,
   escapeHtml,
@@ -19,15 +21,21 @@ import {
   formatRisk,
   formatState,
   groupNotifications,
+  groupReportCitations,
   isTerminalTaskState,
+  memoryVersionSummary,
   mergeTaskEvents,
   normalizeCategory,
+  normalizeContextSourceKind,
+  parseContextSourceRows,
   parseRpcError,
   safeJsonParse,
   sliceTimeline,
   sortInboxByNeed,
+  suggestTaskExportPath,
   taskActions,
   truncate,
+  validateContextSourceDraft,
 } from "./logic.mjs";
 
 const NOW = 1_700_000_000_000;
@@ -540,4 +548,100 @@ test("applyPushToState tolerates missing or malformed pushes", () => {
   assert.equal(applyPushToState(state, null).lastSeq, 0);
   assert.equal(applyPushToState(undefined, { method: "heartbeat", params: {} }).lastSeq, 0);
   assert.equal(applyPushToState(state, { method: 42 }).tasks.length, 0);
+});
+
+test("canRetryTask covers failed, cancelled, rejected and blocked states", () => {
+  for (const state of ["failed", "cancelled", "rejected", "blocked"]) {
+    assert.equal(canRetryTask(state), true, state);
+  }
+  for (const state of ["done", "running", "paused", "waiting_input", "proposed"]) {
+    assert.equal(canRetryTask(state), false, state);
+  }
+  assert.equal(canRetryTask(null), false);
+});
+
+test("suggestTaskExportPath sanitizes ids and switches extensions", () => {
+  assert.equal(suggestTaskExportPath("task_01 ABC", "markdown"), "~/sbot-task-task_01-ABC.md");
+  assert.equal(suggestTaskExportPath("task_01", "json"), "~/sbot-task-task_01.json");
+  assert.equal(suggestTaskExportPath("", "unknown"), "~/sbot-task-task.md");
+});
+
+test("groupReportCitations deduplicates labels and counts runs", () => {
+  const groups = groupReportCitations([
+    { report: { citations: ["pricing.md", "  ", "pricing.md", "brief.pdf"] } },
+    { report: { citations: ["brief.pdf", "notes.txt"] } },
+    { report: { citations: ["brief.pdf", 42] } },
+    { report: null },
+  ]);
+  assert.deepEqual(groups, [
+    { label: "pricing.md", count: 1 },
+    { label: "brief.pdf", count: 3 },
+    { label: "notes.txt", count: 1 },
+  ]);
+  assert.deepEqual(groupReportCitations(null), []);
+});
+
+test("memoryVersionSummary formats version rows with a fallback", () => {
+  const summary = memoryVersionSummary(
+    {
+      version: 4,
+      title: "Deployment target",
+      state: "active",
+      edited_by: "alice",
+      created_at: ago(120_000),
+    },
+    NOW,
+  );
+  assert.equal(summary.label, "v4");
+  assert.equal(summary.title, "Deployment target");
+  assert.equal(summary.meta, "alice · 2m ago");
+  assert.equal(summary.state, "active");
+  const fallback = memoryVersionSummary({}, NOW);
+  assert.equal(fallback.label, "v?");
+  assert.equal(fallback.title, "Untitled memory");
+  assert.equal(fallback.meta, "unknown · —");
+});
+
+test("context source validation mirrors daemon path and URL rules", () => {
+  assert.equal(validateContextSourceDraft("file", "docs/brief.md"), null);
+  assert.equal(validateContextSourceDraft("folder", "docs/research"), null);
+  assert.equal(validateContextSourceDraft("file", "/etc/passwd"), "File and folder sources must be workspace-relative.");
+  assert.equal(validateContextSourceDraft("file", "../secrets"), "Parent-directory segments are not allowed.");
+  assert.equal(validateContextSourceDraft("folder", "docs\\research"), "Use forward slashes in workspace-relative paths.");
+  assert.equal(validateContextSourceDraft("url", "https://example.com/brief"), null);
+  assert.equal(validateContextSourceDraft("url", "ftp://example.com/brief"), "Only http(s) URLs are allowed.");
+  assert.equal(validateContextSourceDraft("url", "https://user:pass@example.com"), "URL credentials are not allowed.");
+  assert.equal(normalizeContextSourceKind("URL"), "url");
+  assert.equal(normalizeContextSourceKind("nonsense"), "file");
+});
+
+test("parseContextSourceRows skips blanks and reports labelled errors", () => {
+  const parsed = parseContextSourceRows([
+    { kind: "file", uri: " docs/brief.md ", label: "Brief" },
+    { kind: "folder", uri: "docs/research" },
+    { kind: "url", uri: "" },
+    { kind: "url", uri: "", label: "Broken" },
+    { kind: "url", uri: "https://example.com" },
+  ]);
+  assert.equal(parsed.ok, false);
+  assert.equal(parsed.sources.length, 3);
+  assert.deepEqual(parsed.sources[0], { kind: "file", uri: "docs/brief.md", label: "Brief" });
+  assert.deepEqual(parsed.sources[1], { kind: "folder", uri: "docs/research" });
+  assert.deepEqual(parsed.errors, ["Source 4: enter a URI."]);
+  assert.deepEqual(parseContextSourceRows(null).ok, false);
+});
+
+test("contextPackSourceCounts counts by kind and total", () => {
+  assert.deepEqual(
+    contextPackSourceCounts({
+      sources: [
+        { kind: "file", uri: "a.md" },
+        { kind: "folder", uri: "docs" },
+        { kind: "url", uri: "https://example.com" },
+        { kind: "file", uri: "b.md" },
+      ],
+    }),
+    { file: 2, folder: 1, url: 1, total: 4 },
+  );
+  assert.deepEqual(contextPackSourceCounts(null), { file: 0, folder: 0, url: 0, total: 0 });
 });

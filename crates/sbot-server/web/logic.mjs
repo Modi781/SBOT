@@ -818,3 +818,138 @@ export function taskActions(state) {
     canSend: !terminal,
   };
 }
+
+const RETRYABLE_TASK_STATES = new Set(["failed", "cancelled", "rejected", "blocked"]);
+
+/** Retry creates a fresh task from a failed, cancelled, rejected or blocked one. */
+export function canRetryTask(state) {
+  return RETRYABLE_TASK_STATES.has(String(state ?? ""));
+}
+
+/** Suggested local destination for a task export; the user can edit it. */
+export function suggestTaskExportPath(taskId, format) {
+  const safe = String(taskId ?? "")
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "") || "task";
+  const extension = String(format ?? "").toLowerCase() === "json" ? "json" : "md";
+  return `~/sbot-task-${safe}.${extension}`;
+}
+
+/**
+ * Group report citation labels across runs, counting how many runs cited each
+ * label while preserving first-seen order.
+ */
+export function groupReportCitations(items) {
+  const groups = new Map();
+  for (const item of Array.isArray(items) ? items : []) {
+    const citations = Array.isArray(item?.report?.citations)
+      ? item.report.citations
+      : Array.isArray(item?.citations)
+        ? item.citations
+        : [];
+    const seen = new Set();
+    for (const raw of citations) {
+      if (typeof raw !== "string") continue;
+      const label = raw.trim();
+      if (!label || seen.has(label)) continue;
+      seen.add(label);
+      const entry = groups.get(label) || { label, count: 0 };
+      entry.count += 1;
+      groups.set(label, entry);
+    }
+  }
+  return Array.from(groups.values());
+}
+
+/** Label helpers for one row in the memory version history. */
+export function memoryVersionSummary(version, now = Date.now()) {
+  const number = Math.trunc(asNumber(version?.version) ?? 0);
+  const label = number > 0 ? `v${number}` : "v?";
+  const title =
+    typeof version?.title === "string" && version.title.trim() !== ""
+      ? version.title.trim()
+      : String(version?.id || "Untitled memory");
+  const editedBy =
+    typeof version?.edited_by === "string" && version.edited_by.trim() !== ""
+      ? version.edited_by.trim()
+      : "unknown";
+  const state = String(version?.state || "unknown");
+  return {
+    label,
+    title,
+    editedBy,
+    state,
+    meta: `${editedBy} · ${formatRelativeTime(version?.created_at, now)}`,
+  };
+}
+
+/** Normalize a context-pack source kind to the three wire values. */
+export function normalizeContextSourceKind(value) {
+  const kind = String(value ?? "").trim().toLowerCase();
+  return kind === "folder" || kind === "url" ? kind : "file";
+}
+
+/** Validate one context source before sending it to the daemon. */
+export function validateContextSourceDraft(kind, uri) {
+  const value = String(uri ?? "").trim();
+  if (!value) return "Enter a source path or URL.";
+  if (normalizeContextSourceKind(kind) === "url") {
+    let url;
+    try {
+      url = new URL(value);
+    } catch {
+      return "Enter a valid HTTP(S) URL.";
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      return "Only http(s) URLs are allowed.";
+    }
+    if (!url.hostname) return "The URL needs a host.";
+    if (url.username || url.password) return "URL credentials are not allowed.";
+    return null;
+  }
+  if (value.startsWith("/") || value.startsWith("\\")) {
+    return "File and folder sources must be workspace-relative.";
+  }
+  if (value.includes("\\")) return "Use forward slashes in workspace-relative paths.";
+  if (value.split("/").includes("..")) return "Parent-directory segments are not allowed.";
+  return null;
+}
+
+/**
+ * Turn repeated source rows from the form into `ContextSource` wire objects.
+ * Completely blank rows are ignored; labelled rows without a URI are errors.
+ */
+export function parseContextSourceRows(rows) {
+  const sources = [];
+  const errors = [];
+  if (!Array.isArray(rows)) {
+    return { sources, errors: ["Sources must be a list."], ok: false };
+  }
+  rows.forEach((row, index) => {
+    const uri = String(row?.uri ?? "").trim();
+    const label = String(row?.label ?? "").trim();
+    if (!uri) {
+      if (label) errors.push(`Source ${index + 1}: enter a URI.`);
+      return;
+    }
+    const kind = normalizeContextSourceKind(row?.kind);
+    const problem = validateContextSourceDraft(kind, uri);
+    if (problem) {
+      errors.push(`Source ${index + 1}: ${problem}`);
+      return;
+    }
+    sources.push(label ? { kind, uri, label } : { kind, uri });
+  });
+  return { sources, errors, ok: errors.length === 0 };
+}
+
+/** Counts used by the context-pack list ("2 files · 1 URL"). */
+export function contextPackSourceCounts(pack) {
+  const counts = { file: 0, folder: 0, url: 0, total: 0 };
+  for (const source of Array.isArray(pack?.sources) ? pack.sources : []) {
+    counts[normalizeContextSourceKind(source?.kind)] += 1;
+    counts.total += 1;
+  }
+  return counts;
+}

@@ -6,6 +6,8 @@ import {
   backoffDelay,
   budgetStatus,
   canBatchApprove,
+  canRetryTask,
+  contextPackSourceCounts,
   countdownUrgency,
   eventKindToPushMethod,
   formatCost,
@@ -16,11 +18,16 @@ import {
   formatState,
   formatTimestamp,
   groupNotifications,
+  groupReportCitations,
+  memoryVersionSummary,
   mergeTaskEvents,
   normalizeCategory,
+  normalizeContextSourceKind,
+  parseContextSourceRows,
   parseRpcError,
   safeJsonParse,
   sliceTimeline,
+  suggestTaskExportPath,
   taskActions,
   truncate,
 } from "./logic.mjs";
@@ -38,6 +45,7 @@ const NAV_ITEMS = [
   { key: "tasks", label: "Tasks", glyph: "Tk", href: "#/tasks" },
   { key: "approvals", label: "Approvals", glyph: "Ap", href: "#/approvals" },
   { key: "receipts", label: "Receipts", glyph: "Rc", href: "#/receipts" },
+  { key: "context-packs", label: "Context", glyph: "Cp", href: "#/context-packs" },
   { key: "memory", label: "Memory", glyph: "Mm", href: "#/memory" },
   { key: "devices", label: "Devices", glyph: "Dv", href: "#/devices" },
   { key: "settings", label: "Settings", glyph: "St", href: "#/settings" },
@@ -118,6 +126,14 @@ let state = {
   memoryFilter: "active",
   memoryQuery: "",
   memoryQueryDraft: "",
+
+  contextPacks: [],
+  contextPacksError: null,
+  contextPackDetail: null,
+
+  diagnosticsPath: "",
+  diagnosticsExport: null,
+  diagnosticsError: null,
 
   devices: [],
   pairedClients: [],
@@ -659,6 +675,9 @@ function parseRoute() {
   if (head === "tasks") return id ? { name: "task", id, query } : { name: "tasks", id: null, query };
   if (head === "approvals") return { name: "approvals", id: null, query };
   if (head === "receipts") return id ? { name: "receipt", id, query } : { name: "receipts", id: null, query };
+  if (head === "context-packs") {
+    return id ? { name: "context-pack", id, query } : { name: "context-packs", id: null, query };
+  }
   if (head === "memory") return { name: "memory", id: null, query };
   if (head === "devices") return { name: "devices", id: null, query };
   if (head === "settings") return { name: "settings", id: null, query };
@@ -668,6 +687,7 @@ function parseRoute() {
 function routeKey(route = state.route) {
   if (route.name === "task") return "tasks";
   if (route.name === "receipt") return "receipts";
+  if (route.name === "context-pack") return "context-packs";
   return route.name;
 }
 
@@ -805,6 +825,10 @@ function selectField(labelText, options, value, onChange) {
 
 function badge(text, className, title) {
   return el("span", { class: ["badge", className].filter(Boolean).join(" "), text, title });
+}
+
+function localOnlyTag() {
+  return el("span", { class: "local-only", text: "local only" });
 }
 
 function riskBadge(risk) {
@@ -1207,6 +1231,12 @@ function renderCurrentScreen() {
     case "receipt":
       nodes = renderReceiptScreen(route.id);
       break;
+    case "context-packs":
+      nodes = renderContextPacksScreen();
+      break;
+    case "context-pack":
+      nodes = renderContextPackScreen(route.id);
+      break;
     case "memory":
       nodes = renderMemoryScreen();
       break;
@@ -1602,6 +1632,43 @@ function renderTaskCreatePanel() {
       }),
     ),
   );
+  const requestedPack = state.route.query?.context_pack || "";
+  const activePacks = state.contextPacks.filter((pack) => pack?.state === "active");
+  const packSelect = el(
+    "select",
+    { class: "select", name: "context_pack_id", disabled: !activePacks.length },
+    [
+      el("option", {
+        value: "",
+        text: activePacks.length ? "No context pack" : "No active context packs",
+      }),
+      ...activePacks.map((pack) =>
+        el("option", {
+          value: pack.id,
+          text: `${pack.name || pack.id} · ${contextPackSourceCounts(pack).total} source${contextPackSourceCounts(pack).total === 1 ? "" : "s"}`,
+          selected: pack.id === requestedPack,
+        }),
+      ),
+    ],
+  );
+  const packField = el(
+    "div",
+    { class: "field" },
+    el("span", { class: "field-label", text: "Context pack" }),
+    packSelect,
+    el("span", {
+      class: "field-hint",
+      text: "Optional sources injected into the run and cited in the report.",
+    }),
+    el(
+      "span",
+      { class: "field-hint" },
+      el("a", { href: "#/context-packs", text: "Manage context packs" }),
+    ),
+    state.contextPacksError
+      ? el("span", { class: "field-hint", text: `Context packs unavailable: ${state.contextPacksError}` })
+      : null,
+  );
   const submit = button("Create task", null, { type: "submit", variant: "primary" });
   const form = el(
     "form",
@@ -1610,6 +1677,7 @@ function renderTaskCreatePanel() {
     el("div", { class: "span-all" }, field("Goal / input", input)),
     field("Autonomy", autonomy, "L2 asks before acting; L4 runs unattended within policy."),
     field("Risk ceiling", risk, "R2/R3 actions still require approval."),
+    el("div", { class: "span-all" }, packField),
     el("div", { class: "form-actions span-all" }, submit, formError),
   );
   form.addEventListener("submit", async (event) => {
@@ -1630,6 +1698,7 @@ function renderTaskCreatePanel() {
         input: inputValue,
         autonomy: autonomy.value,
         risk_ceiling: risk.value,
+        context_pack_id: packSelect.value || undefined,
       };
       const result = await client.rpc("task.create", params);
       if (result?.task) {
@@ -1648,7 +1717,11 @@ function renderTaskCreatePanel() {
   });
   return el(
     "details",
-    { class: "card create-panel", id: "task-create" },
+    {
+      class: "card create-panel",
+      id: "task-create",
+      open: Boolean(state.route.query?.context_pack),
+    },
     el("summary", { class: "create-summary", text: "Create a task" }),
     el("div", { class: "card-body" }, form),
   );
@@ -1802,6 +1875,48 @@ function renderTaskScreen(taskId) {
       ),
     );
   }
+  if (canRetryTask(task.state)) {
+    actionRow.append(
+      button(
+        "Retry",
+        async (event) => {
+          const btn = event.currentTarget;
+          setBusy(btn, true);
+          try {
+            const result = await client.rpc("task.retry", { task_id: task.id });
+            if (result?.task) {
+              mergeTask(result.task);
+              state.eventsByTask[result.task.id] = [];
+              navigate(taskHref(result.task.id));
+            } else {
+              setBusy(btn, false);
+              setNotice("Retry started, but the new task was not returned.");
+              renderAll({ force: true });
+            }
+          } catch (error) {
+            setBusy(btn, false);
+            reportError(error);
+          }
+        },
+        { size: "sm", variant: "primary", title: "Create a fresh task from this one" },
+      ),
+    );
+  }
+  actionRow.append(
+    button(
+      "Export",
+      () => openTaskExportDialog(task),
+      {
+        size: "sm",
+        variant: "quiet",
+        disabled: !state.isLocal,
+        title: state.isLocal
+          ? "Write this task's record to a local file"
+          : "Task export is available only from the local console",
+      },
+    ),
+  );
+  if (!state.isLocal) actionRow.append(localOnlyTag());
   actionRow.append(
     button(
       "Refresh",
@@ -1844,9 +1959,127 @@ function renderTaskScreen(taskId) {
   if (isCurrent && Array.isArray(detail.artifacts) && detail.artifacts.length) {
     nodes.push(renderTaskArtifacts(detail.artifacts));
   }
+  if (isCurrent) nodes.push(renderTaskReport(detail));
   nodes.push(renderTimeline(taskId, detail));
   nodes.push(renderMessageForm(task));
-  return nodes;
+  return nodes.filter(Boolean);
+}
+
+function renderTaskReport(detail) {
+  const runs = Array.isArray(detail?.runs) ? detail.runs : [];
+  const reports = runs.map((run) => (isObj(run?.report) ? run.report : null)).filter(Boolean);
+  const citations = groupReportCitations(runs);
+  const summaryReport = reports
+    .slice()
+    .reverse()
+    .find((report) => typeof report.summary === "string" && report.summary.trim() !== "");
+  if (!summaryReport && !citations.length) return null;
+  const body = [];
+  if (summaryReport) body.push(el("p", { class: "report-summary", text: summaryReport.summary.trim() }));
+  if (citations.length) {
+    body.push(
+      el(
+        "div",
+        { class: "citation-list", "aria-label": "Report citations" },
+        el("div", { class: "summary-label", text: "Sources cited" }),
+        el(
+          "div",
+          { class: "chips mt-2" },
+          citations.map((citation) =>
+            el("span", {
+              class: "chip citation-chip",
+              text: `[source: ${citation.label}]`,
+              title: citation.count > 1 ? `Cited in ${citation.count} runs` : "Cited in the report",
+            }),
+          ),
+        ),
+      ),
+    );
+  }
+  return el(
+    "section",
+    { class: "card mt-3" },
+    el("h2", { class: "section-title", text: "Report" }),
+    body,
+  );
+}
+
+function openTaskExportDialog(task) {
+  if (!state.isLocal) {
+    state.localOnlyNotice = "Task export is available only from the local desktop console.";
+    renderAll({ force: true });
+    return;
+  }
+  let suggestion = suggestTaskExportPath(task.id, "markdown");
+  const pathInput = inputField({
+    value: suggestion,
+    placeholder: "/absolute/path/sbot-task.md",
+    ariaLabel: "Export destination path",
+  });
+  const format = el(
+    "select",
+    { class: "select", name: "export_format" },
+    [
+      el("option", { value: "markdown", text: "Markdown" }),
+      el("option", { value: "json", text: "JSON" }),
+    ],
+  );
+  const error = el("div", { class: "field-error", role: "alert" });
+  const result = el("div", { class: "inline-status", role: "status" });
+  format.addEventListener("change", () => {
+    const next = suggestTaskExportPath(task.id, format.value);
+    if (pathInput.value.trim() === suggestion) pathInput.value = next;
+    suggestion = next;
+  });
+  const exportButton = button("Export", () => run(), { variant: "primary" });
+  const dialog = openModal({
+    title: "Export task",
+    subtitle: task.title || task.id,
+    body: [
+      el(
+        "div",
+        { class: "stack" },
+        field("Destination path", pathInput, "The parent folder must exist. Replace ~ with an absolute path if needed; the daemon does not expand it."),
+        field("Format", format),
+      ),
+      error,
+      result,
+    ],
+    foot: [button("Close", () => closeModal(), { variant: "quiet" }), exportButton],
+  });
+
+  async function run() {
+    error.textContent = "";
+    result.textContent = "";
+    const path = pathInput.value.trim();
+    if (!path) {
+      error.textContent = "Enter a destination path.";
+      pathInput.focus();
+      return;
+    }
+    setBusy(exportButton, true);
+    result.textContent = "Exporting…";
+    try {
+      const data = await client.rpc("task.export", {
+        task_id: task.id,
+        path,
+        format: format.value,
+      });
+      result.textContent = `Exported ${Number(data?.bytes) || 0} bytes to ${data?.path || path} (${data?.format || format.value}).`;
+      announce("Task exported.");
+    } catch (err) {
+      result.textContent = "";
+      const info = extractInfo(err);
+      if (info.authRequired) return;
+      error.textContent = info.message;
+      if (info.localOnly) {
+        error.append(el("div", { class: "local-only-note", text: "Task export is available only from the local desktop console." }));
+      }
+      setBusy(exportButton, false);
+    } finally {
+      if (dialog.modal.isConnected) setBusy(exportButton, false);
+    }
+  }
 }
 
 function renderTaskArtifacts(artifacts) {
@@ -3162,6 +3395,459 @@ function renderReceiptScreen(taskId) {
   return nodes;
 }
 
+/* ------------------------------------------------------- context packs */
+
+function contextPackHref(id) {
+  return `#/context-packs/${encodeURIComponent(id)}`;
+}
+
+function contextPackLabel(pack) {
+  return pack?.name || pack?.id || "Untitled pack";
+}
+
+function contextPackCountsText(pack) {
+  const counts = contextPackSourceCounts(pack);
+  if (counts.total === 0) return "No sources";
+  const parts = [];
+  if (counts.file) parts.push(`${counts.file} file${counts.file === 1 ? "" : "s"}`);
+  if (counts.folder) parts.push(`${counts.folder} folder${counts.folder === 1 ? "" : "s"}`);
+  if (counts.url) parts.push(`${counts.url} URL${counts.url === 1 ? "" : "s"}`);
+  return parts.join(" · ");
+}
+
+function renderContextPacksScreen() {
+  const nodes = [
+    screenHead("Context", "Context Packs", "Workspace sources injected into runs and cited in reports.", [
+      button(
+        "New pack",
+        () => {
+          const panel = dom.screen.querySelector("#context-pack-create");
+          if (panel) {
+            panel.open = true;
+            panel.querySelector("input")?.focus();
+          }
+        },
+        { variant: "primary" },
+      ),
+    ]),
+  ];
+  nodes.push(...screenAlerts());
+  nodes.push(renderContextPackCreatePanel());
+  if (loadingOrError(nodes, state.contextPacks.length > 0)) return nodes;
+  if (state.contextPacksError) {
+    nodes.push(errorBlock({ message: state.contextPacksError }, () => loadRoute({ quiet: true })));
+    return nodes;
+  }
+  if (!state.contextPacks.length) {
+    nodes.push(
+      emptyBlock(
+        "No context packs",
+        "Create a pack of workspace files, folders or public URLs to ground runs and reports.",
+        state.isLocal
+          ? [
+              button(
+                "Create a pack",
+                () => {
+                  const panel = dom.screen.querySelector("#context-pack-create");
+                  if (panel) {
+                    panel.open = true;
+                    panel.querySelector("input")?.focus();
+                  }
+                },
+                { variant: "primary" },
+              ),
+            ]
+          : [],
+      ),
+    );
+    return nodes;
+  }
+  nodes.push(
+    el(
+      "div",
+      { class: "pack-list", role: "list" },
+      state.contextPacks.map((pack) => renderContextPackCard(pack)),
+    ),
+  );
+  return nodes;
+}
+
+function renderContextPackCard(pack) {
+  const counts = contextPackSourceCounts(pack);
+  const sourcePreview = Array.isArray(pack.sources) ? pack.sources.slice(0, 3) : [];
+  return el(
+    "div",
+    { role: "listitem" },
+    el(
+      "a",
+      { class: "pack-card", href: contextPackHref(pack.id) },
+      el(
+        "div",
+        { class: "pack-card-top" },
+        el("span", { class: "pack-title", text: contextPackLabel(pack) }),
+        stateBadge(pack.state),
+      ),
+      el("div", { class: "pack-id mono", text: pack.id }),
+      el(
+        "div",
+        { class: "pack-meta" },
+        badge(contextPackCountsText(pack), "mono"),
+        pack.task_id ? el("span", { class: "chip", text: "attached to task" }) : null,
+        el("span", { class: "chip", text: formatRelativeTime(pack.created_at) }),
+      ),
+      sourcePreview.length
+        ? el(
+            "div",
+            { class: "chips mt-2" },
+            sourcePreview.map((source) =>
+              el("span", {
+                class: "chip",
+                text: `${normalizeContextSourceKind(source.kind)}: ${source.label || source.uri}`,
+              }),
+            ),
+            counts.total > sourcePreview.length
+              ? el("span", { class: "chip", text: `+${counts.total - sourcePreview.length} more` })
+              : null,
+          )
+        : el("div", { class: "small-note mt-2", text: "Empty pack — add sources to make it useful." }),
+    ),
+  );
+}
+
+function renderContextPackCreatePanel() {
+  const error = el("div", { class: "field-error", role: "alert" });
+  const createPanel = el("details", { class: "card create-panel", id: "context-pack-create" });
+  createPanel.append(el("summary", { class: "create-summary", text: "Create context pack" }));
+  if (!state.isLocal) {
+    createPanel.append(
+      el(
+        "div",
+        { class: "card-body" },
+        el("div", { class: "row" }, el("span", { text: "Creating context packs is local-only." }), localOnlyTag()),
+        el("div", {
+          class: "small-note mt-2",
+          text: "You can list and inspect packs from this remote session. Create, edit and delete from the local desktop console.",
+        }),
+      ),
+    );
+    return createPanel;
+  }
+  const name = inputField({ placeholder: "Release research", required: true, name: "pack_name" });
+  const editor = renderSourceEditor([]);
+  const submit = button("Create pack", null, { type: "submit", variant: "primary", size: "sm" });
+  const form = el(
+    "form",
+    { class: "form-grid", novalidate: true },
+    el("div", { class: "span-all" }, field("Name", name)),
+    el("div", { class: "span-all" }, editor.node),
+    el("div", { class: "form-actions span-all" }, submit, error),
+  );
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    error.textContent = "";
+    const nameValue = name.value.trim();
+    if (!nameValue) {
+      error.textContent = "Name is required.";
+      name.focus();
+      return;
+    }
+    const parsed = parseContextSourceRows(collectSourceRows(editor.rows));
+    if (!parsed.ok) {
+      error.textContent = parsed.errors.join(" ");
+      return;
+    }
+    if (!parsed.sources.length) {
+      error.textContent = "Add at least one source.";
+      editor.rows.querySelector("input")?.focus();
+      return;
+    }
+    setBusy(submit, true);
+    try {
+      const result = await client.rpc("context_pack.create", {
+        workspace_id: state.workspaceId || undefined,
+        name: nameValue,
+        sources: parsed.sources,
+      });
+      const pack = result?.context_pack;
+      if (pack) {
+        state.contextPacks = [pack, ...state.contextPacks.filter((item) => item.id !== pack.id)];
+        state.contextPackDetail = pack;
+        setNotice("Context pack created.");
+        navigate(contextPackHref(pack.id));
+      } else {
+        setBusy(submit, false);
+        await loadRoute({ quiet: true });
+      }
+    } catch (err) {
+      setBusy(submit, false);
+      const info = extractInfo(err);
+      if (info.authRequired) return;
+      error.textContent = info.message;
+      if (info.localOnly) {
+        state.localOnlyNotice = "Creating context packs is available only from the local desktop console.";
+        renderAll({ force: true });
+      }
+    }
+  });
+  createPanel.append(el("div", { class: "card-body" }, form));
+  return createPanel;
+}
+
+function renderContextPackScreen(packId) {
+  const nodes = [];
+  const cached = state.contextPackDetail?.id === packId ? state.contextPackDetail : null;
+  const pack = cached || state.contextPacks.find((item) => item.id === packId) || null;
+  nodes.push(
+    screenHead("Context pack", contextPackLabel(pack || { id: packId }), pack ? `Pack ${pack.id}` : "Loading pack", [
+      el("a", { class: "btn btn-ghost btn-sm", href: "#/context-packs", text: "Back to packs" }),
+    ]),
+  );
+  nodes.push(...screenAlerts());
+  if (loadingOrError(nodes, Boolean(pack))) return nodes;
+  if (!cached && state.loading) {
+    nodes.push(loadingBlock("Loading context pack"));
+    return nodes;
+  }
+  if (!pack) {
+    nodes.push(emptyBlock("Context pack not found", "It may have been deleted, or the id is incorrect."));
+    return nodes;
+  }
+
+  const counts = contextPackSourceCounts(pack);
+  const actions = el("div", { class: "card-actions" });
+  actions.append(
+    el("a", {
+      class: "btn btn-sm",
+      href: `#/tasks?context_pack=${encodeURIComponent(pack.id)}`,
+      text: "Create task with this pack",
+    }),
+  );
+  if (state.isLocal) {
+    actions.append(
+      button(
+        "Delete pack",
+        () => deleteContextPack(pack),
+        { size: "sm", variant: "danger" },
+      ),
+    );
+  } else {
+    actions.append(localOnlyTag());
+  }
+  actions.append(
+    button("Archive", () => {}, {
+      size: "sm",
+      disabled: true,
+      title: "This daemon build has no context_pack.archive RPC",
+    }),
+  );
+
+  nodes.push(
+    el(
+      "section",
+      { class: "card" },
+      el(
+        "div",
+        { class: "card-head" },
+        el(
+          "div",
+          {},
+          el("div", { class: "card-title", text: contextPackLabel(pack) }),
+          el("div", { class: "card-sub mono", text: pack.id }),
+        ),
+        el("span", { class: "spacer" }),
+        stateBadge(pack.state),
+      ),
+      el(
+        "div",
+        { class: "pack-meta mt-2" },
+        chip("sources", String(counts.total)),
+        chip("created", formatTimestamp(pack.created_at)),
+        pack.task_id
+          ? el("a", { class: "chip", href: taskHref(pack.task_id), text: `task ${pack.task_id}` })
+          : null,
+      ),
+      actions,
+      el("div", {
+        class: "small-note mt-2",
+        text: "Archive is unavailable until the daemon exposes context_pack.archive; delete removes the pack permanently.",
+      }),
+    ),
+  );
+
+  nodes.push(renderContextPackSources(pack));
+  if (state.isLocal) nodes.push(renderContextPackUpdatePanel(pack));
+  else {
+    nodes.push(
+      el(
+        "section",
+        { class: "card mt-3" },
+        el("h2", { class: "section-title", text: "Update sources" }),
+        el("div", { class: "row mt-2" }, el("span", { text: "Editing packs is local-only." }), localOnlyTag()),
+      ),
+    );
+  }
+  return nodes;
+}
+
+function renderContextPackSources(pack) {
+  const sources = Array.isArray(pack.sources) ? pack.sources : [];
+  return el(
+    "section",
+    { class: "card mt-3" },
+    el("h2", { class: "section-title", text: `Sources · ${sources.length}` }),
+    sources.length
+      ? el(
+          "div",
+          { class: "statelist" },
+          sources.map((source) =>
+            el(
+              "div",
+              { class: "row source-item" },
+              badge(normalizeContextSourceKind(source.kind), "mono"),
+              el("span", { class: "mono source-uri", text: source.uri }),
+              source.label ? chip("label", source.label) : null,
+            ),
+          ),
+        )
+      : el("div", { class: "small-note", text: "No sources in this pack." }),
+  );
+}
+
+function renderContextPackUpdatePanel(pack) {
+  const error = el("div", { class: "field-error", role: "alert" });
+  const editor = renderSourceEditor(Array.isArray(pack.sources) ? pack.sources : []);
+  const submit = button("Save sources", null, { type: "submit", variant: "primary", size: "sm" });
+  const form = el(
+    "form",
+    { class: "form-grid", novalidate: true },
+    el("div", { class: "span-all" }, editor.node),
+    el("div", { class: "form-actions span-all" }, submit, error),
+  );
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    error.textContent = "";
+    const parsed = parseContextSourceRows(collectSourceRows(editor.rows));
+    if (!parsed.ok) {
+      error.textContent = parsed.errors.join(" ");
+      return;
+    }
+    setBusy(submit, true);
+    try {
+      const result = await client.rpc("context_pack.update", {
+        context_pack_id: pack.id,
+        sources: parsed.sources,
+      });
+      if (result?.context_pack) {
+        state.contextPackDetail = result.context_pack;
+        const index = state.contextPacks.findIndex((item) => item.id === result.context_pack.id);
+        if (index >= 0) state.contextPacks[index] = result.context_pack;
+        setNotice("Context pack sources updated.");
+      } else {
+        await loadRoute({ quiet: true });
+      }
+      renderAll({ force: true });
+    } catch (err) {
+      setBusy(submit, false);
+      const info = extractInfo(err);
+      if (info.authRequired) return;
+      error.textContent = info.message;
+      if (info.localOnly) {
+        state.localOnlyNotice = "Updating context packs is available only from the local desktop console.";
+        renderAll({ force: true });
+      }
+    }
+  });
+  return el(
+    "section",
+    { class: "card mt-3" },
+    el("h2", { class: "section-title", text: "Update sources" }),
+    el("div", { class: "small-note", text: "Replacing the list replaces every source on the pack. Paths are workspace-relative." }),
+    form,
+  );
+}
+
+async function deleteContextPack(pack) {
+  const confirmed = await confirmDialog({
+    title: "Delete this context pack?",
+    body: `“${contextPackLabel(pack)}” and its source list will be removed. Tasks that used it keep their existing report citations.`,
+    confirmLabel: "Delete pack",
+    danger: true,
+  });
+  if (!confirmed) return;
+  try {
+    await client.rpc("context_pack.delete", { context_pack_id: pack.id });
+    state.contextPacks = state.contextPacks.filter((item) => item.id !== pack.id);
+    if (state.contextPackDetail?.id === pack.id) state.contextPackDetail = null;
+    setNotice("Context pack deleted.");
+    navigate("#/context-packs");
+  } catch (error) {
+    reportError(error);
+  }
+}
+
+function renderSourceEditor(initialSources) {
+  const sources = Array.isArray(initialSources) ? initialSources : [];
+  const rows = el("div", { class: "source-rows" });
+  const addRowButton = button("Add source", () => addRow({ kind: "file", uri: "", label: "" }), {
+    size: "sm",
+  });
+  const node = el(
+    "div",
+    { class: "source-editor" },
+    el("div", { class: "row" }, el("span", { class: "summary-label", text: "Sources" }), el("span", { class: "spacer" }), addRowButton),
+    rows,
+    el("div", {
+      class: "field-hint",
+      text: "Files and folders are workspace-relative; URLs must be public HTTP(S). Blank rows are ignored.",
+    }),
+  );
+
+  function addRow(source) {
+    const kind = el(
+      "select",
+      { class: "select source-kind", "aria-label": "Source kind" },
+      ["file", "folder", "url"].map((value) =>
+        el("option", { value, text: value, selected: normalizeContextSourceKind(source?.kind) === value }),
+      ),
+    );
+    const uri = el("input", {
+      class: "input source-uri",
+      type: "text",
+      value: source?.uri || "",
+      placeholder: "docs/brief.md or https://example.com",
+      "aria-label": "Source URI",
+    });
+    const label = el("input", {
+      class: "input source-label",
+      type: "text",
+      value: source?.label || "",
+      placeholder: "Label (optional)",
+      "aria-label": "Source label",
+    });
+    const remove = button("Remove", () => row.remove(), {
+      size: "sm",
+      variant: "quiet",
+      ariaLabel: "Remove source",
+    });
+    const row = el("div", { class: "source-row" }, kind, uri, label, remove);
+    rows.append(row);
+    return row;
+  }
+
+  if (sources.length) sources.forEach((source) => addRow(source));
+  else addRow({ kind: "file", uri: "", label: "" });
+  return { node, rows, addRow };
+}
+
+function collectSourceRows(rows) {
+  if (!rows) return [];
+  return Array.from(rows.querySelectorAll(".source-row")).map((row) => ({
+    kind: row.querySelector(".source-kind")?.value,
+    uri: row.querySelector(".source-uri")?.value,
+    label: row.querySelector(".source-label")?.value,
+  }));
+}
+
 /* -------------------------------------------------------------- memory */
 
 const MEMORY_KINDS = ["fact", "preference", "decision", "constraint", "summary", "skill"];
@@ -3343,6 +4029,7 @@ function renderMemoryCard(memory) {
       chip("scope", memory.scope || "workspace"),
       chip("confidence", Number.isFinite(Number(memory.confidence)) ? Number(memory.confidence).toFixed(2) : "—"),
       memory.source ? chip("source", memory.source) : null,
+      memory.source_ref ? chip("source ref", memory.source_ref) : null,
       chip("updated", formatRelativeTime(memory.updated_at)),
     ),
   );
@@ -3370,8 +4057,11 @@ function renderMemoryCard(memory) {
       { size: "sm", variant: "ghost" },
     ),
   );
+  actions.append(button("Versions", () => openMemoryVersions(memory), { size: "sm", variant: "ghost" }));
   if (memory.state === "candidate") {
     actions.append(
+      memoryReviewButton(memory, true, card),
+      memoryReviewButton(memory, false, card),
       memoryStateButton(memory, "active", "Activate"),
       memoryStateButton(memory, "archived", "Archive"),
     );
@@ -3379,6 +4069,12 @@ function renderMemoryCard(memory) {
     actions.append(memoryStateButton(memory, "active", "Restore"));
   } else {
     actions.append(memoryStateButton(memory, "archived", "Archive"));
+  }
+  if (
+    (memory.state === "active" || memory.state === "candidate") &&
+    String(memory.tier || "") !== "core"
+  ) {
+    actions.append(memoryPromoteButton(memory, card));
   }
   actions.append(
     button(
@@ -3435,6 +4131,215 @@ function memoryStateButton(memory, nextState, label) {
     },
     { size: "sm" },
   );
+}
+
+function memoryReviewButton(memory, approve, card) {
+  return button(
+    approve ? "Approve" : "Reject",
+    async (event) => {
+      const btn = event.currentTarget;
+      setBusy(btn, true);
+      try {
+        const result = await client.rpc("memory.review", {
+          memory_id: memory.id,
+          approve,
+        });
+        if (result?.memory) replaceMemory(result.memory);
+        setNotice(approve ? "Candidate approved." : "Candidate rejected and archived.");
+        await loadRoute({ quiet: true });
+      } catch (error) {
+        setBusy(btn, false);
+        const info = extractInfo(error);
+        if (info.authRequired) return;
+        showCardError(card, info.message);
+        if (info.localOnly) {
+          state.localOnlyNotice = "Candidate review is available only from the local desktop console.";
+          renderAll({ force: true });
+        }
+      }
+    },
+    {
+      size: "sm",
+      variant: approve ? "primary" : "danger",
+      disabled: !state.isLocal,
+      title: state.isLocal ? undefined : "Candidate review is local-only",
+    },
+  );
+}
+
+function memoryPromoteButton(memory, card) {
+  return button(
+    "Promote to core",
+    async (event) => {
+      const btn = event.currentTarget;
+      if (!memory.source_ref || !String(memory.source_ref).trim()) {
+        showCardError(card, "Promote requires a source reference (source_ref) on this memory.");
+        return;
+      }
+      const confirmed = await confirmDialog({
+        title: "Promote this memory to core?",
+        body: `“${memory.title || memory.id}” will be pinned and injected as trusted core context. Source: ${memory.source_ref}`,
+        confirmLabel: "Promote to core",
+      });
+      if (!confirmed) return;
+      setBusy(btn, true);
+      try {
+        const result = await client.rpc("memory.promote", { memory_id: memory.id });
+        if (result?.memory) replaceMemory(result.memory);
+        setNotice("Memory promoted to core.");
+        await loadRoute({ quiet: true });
+      } catch (error) {
+        setBusy(btn, false);
+        const info = extractInfo(error);
+        if (info.authRequired) return;
+        showCardError(card, info.message);
+        if (info.localOnly) {
+          state.localOnlyNotice = "Promotion to core is available only from the local desktop console.";
+          renderAll({ force: true });
+        }
+      }
+    },
+    {
+      size: "sm",
+      disabled: !state.isLocal,
+      title: state.isLocal
+        ? "Requires source_ref; pins the memory and marks it core"
+        : "Promotion to core is local-only",
+    },
+  );
+}
+
+function openMemoryVersions(memory) {
+  const dialog = openModal({
+    title: "Version history",
+    subtitle: memory.title || memory.id,
+    wide: true,
+    body: loadingBlock("Loading versions"),
+    foot: [button("Close", () => closeModal(), { variant: "quiet" })],
+  });
+  const token = dialog.token;
+
+  async function load() {
+    replaceModalBody(loadingBlock("Loading versions"));
+    try {
+      const result = await client.rpc("memory.versions", { memory_id: memory.id, limit: 100 });
+      if (token !== modalToken) return;
+      const versions = Array.isArray(result?.versions) ? result.versions : [];
+      if (!versions.length) {
+        replaceModalBody(emptyBlock("No versions", "This memory has no recorded history yet."));
+        return;
+      }
+      replaceModalBody(
+        el(
+          "div",
+          { class: "version-list", role: "list" },
+          versions.map((version) => renderMemoryVersionRow(memory, version)),
+        ),
+      );
+    } catch (error) {
+      if (token !== modalToken) return;
+      const info = extractInfo(error);
+      if (info.authRequired) {
+        closeModal();
+        handleAuthLost(info);
+        return;
+      }
+      replaceModalBody(errorBlock(info, load));
+    }
+  }
+
+  load();
+}
+
+function renderMemoryVersionRow(memory, version) {
+  const summary = memoryVersionSummary(version);
+  return el(
+    "div",
+    { class: "version-row", role: "listitem" },
+    el(
+      "div",
+      { class: "version-head" },
+      badge(summary.label, "mono"),
+      stateBadge(summary.state),
+      el("span", { class: "version-title", text: summary.title }),
+      el("span", { class: "spacer" }),
+      button(
+        "Roll back",
+        () => openMemoryRollbackDialog(memory, version),
+        {
+          size: "sm",
+          variant: "ghost",
+          disabled: !state.isLocal,
+          title: state.isLocal ? "Restore this snapshot as a new version" : "Rollback is local-only",
+        },
+      ),
+    ),
+    el(
+      "div",
+      { class: "version-meta" },
+      chip("edited by", summary.editedBy),
+      chip("created", formatTimestamp(version.created_at)),
+      version.source_ref ? chip("source ref", version.source_ref) : null,
+    ),
+    version.reason
+      ? el("div", { class: "small-note mt-2", text: `Reason: ${version.reason}` })
+      : null,
+  );
+}
+
+function openMemoryRollbackDialog(memory, version) {
+  const number = Number(version?.version);
+  if (!Number.isFinite(number) || number < 1) {
+    reportError(new ClientError({
+      kind: "bad_params",
+      message: "That version cannot be restored.",
+      localOnly: false,
+      authRequired: false,
+    }));
+    return;
+  }
+  const reason = textareaField({
+    placeholder: "Optional reason recorded in the new version",
+    rows: 2,
+    ariaLabel: "Rollback reason",
+  });
+  const error = el("div", { class: "field-error", role: "alert" });
+  const rollback = button("Roll back", async () => {
+    error.textContent = "";
+    setBusy(rollback, true);
+    try {
+      const result = await client.rpc("memory.rollback", {
+        memory_id: memory.id,
+        version: number,
+        reason: reason.value.trim() || undefined,
+      });
+      if (result?.memory) replaceMemory(result.memory);
+      closeModal();
+      setNotice(`Memory rolled back to v${number}.`);
+      await loadRoute({ quiet: true });
+    } catch (err) {
+      setBusy(rollback, false);
+      const info = extractInfo(err);
+      if (info.authRequired) return;
+      error.textContent = info.message;
+      if (info.localOnly) {
+        error.append(el("div", { class: "local-only-note", text: "Rollback is available only from the local desktop console." }));
+      }
+    }
+  }, { variant: "danger" });
+  openModal({
+    title: `Roll back to v${number}?`,
+    subtitle: memory.title || memory.id,
+    body: [
+      el("p", { class: "muted", text: "The snapshot becomes the current memory as a new version. Existing versions are preserved." }),
+      el("div", { class: "stack mt-3" },
+        el("div", { class: "row" }, badge(`v${number}`, "mono"), el("span", { text: version.title || "Untitled memory" })),
+        field("Reason (optional)", reason),
+      ),
+      error,
+    ],
+    foot: [button("Cancel", () => closeModal(), { variant: "quiet" }), rollback],
+  });
 }
 
 /* -------------------------------------------------------------- devices */
@@ -3922,8 +4827,226 @@ function renderSettingsScreen() {
   }
   nodes.push(policy);
 
+  nodes.push(renderDiagnosticsExportCard());
+  nodes.push(renderMetricsCard());
   nodes.push(renderSettingsEditor());
   return nodes;
+}
+
+function renderDiagnosticsExportCard() {
+  const section = el(
+    "section",
+    { class: "settings-section" },
+    el(
+      "h2",
+      { class: "settings-title" },
+      el("span", { text: "Diagnostics" }),
+      state.isLocal ? null : localOnlyTag(),
+    ),
+  );
+  const error = el("div", { class: "field-error", role: "alert", text: state.diagnosticsError || "" });
+  const pathInput = inputField({
+    value: state.diagnosticsPath,
+    placeholder: "sbot-diagnostics.json",
+    ariaLabel: "Diagnostics bundle path",
+    onInput: (event) => {
+      state.diagnosticsPath = event.currentTarget.value;
+    },
+  });
+  if (!state.isLocal) pathInput.disabled = true;
+  const submit = button("Export diagnostics", null, {
+    type: "submit",
+    variant: "primary",
+    size: "sm",
+    disabled: !state.isLocal,
+  });
+  const form = el(
+    "form",
+    { class: "form-grid" },
+    el(
+      "div",
+      { class: "span-all" },
+      field(
+        "Bundle path",
+        pathInput,
+        "Absolute path, or relative to the daemon working directory. The parent folder must exist.",
+      ),
+    ),
+    el("div", { class: "form-actions span-all" }, submit, error),
+  );
+  if (!state.isLocal) {
+    form.prepend(
+      el("div", {
+        class: "local-only-note span-all",
+        text: "Diagnostics export is available only from the local desktop console. Listing and viewing remain available remotely.",
+      }),
+    );
+  }
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    error.textContent = "";
+    const path = pathInput.value.trim();
+    if (!path) {
+      error.textContent = "Enter a destination path.";
+      pathInput.focus();
+      return;
+    }
+    setBusy(submit, true);
+    try {
+      const result = await client.rpc("diagnostics.export", {
+        workspace_id: state.workspaceId || undefined,
+        path,
+      });
+      state.diagnosticsPath = path;
+      state.diagnosticsExport = result;
+      state.diagnosticsError = null;
+      setNotice("Diagnostics bundle exported.");
+      renderAll({ force: true });
+    } catch (err) {
+      setBusy(submit, false);
+      const info = extractInfo(err);
+      if (info.authRequired) return;
+      state.diagnosticsError = info.message;
+      state.actionNotice = null;
+      state.localOnlyNotice = info.localOnly
+        ? "Diagnostics export is available only from the local desktop console."
+        : null;
+      renderAll({ force: true });
+    }
+  });
+
+  section.append(form);
+  if (!state.isLocal) section.append(el("div", { class: "small-note mt-2", text: "The path field is disabled for remote sessions." }));
+  if (state.diagnosticsExport) {
+    const data = state.diagnosticsExport;
+    const sections = Array.isArray(data.sections) ? data.sections : [];
+    section.append(
+      el(
+        "div",
+        { class: "diagnostics-result mt-3", role: "status" },
+        el(
+          "div",
+          { class: "kv-grid" },
+          kv("Path", data.path),
+          kv("Bytes", String(data.bytes ?? "—")),
+          kv("Generated", data.generated_at ? formatTimestamp(data.generated_at) : "—"),
+          kv("Sections", String(sections.length)),
+        ),
+        sections.length
+          ? el(
+              "div",
+              { class: "chips mt-2" },
+              sections.map((name) => el("span", { class: "chip", text: name })),
+            )
+          : null,
+      ),
+    );
+  }
+  return section;
+}
+
+function renderMetricsCard() {
+  const section = el(
+    "section",
+    { class: "settings-section" },
+    el("h2", { class: "settings-title", text: "Metrics" }),
+    el("p", {
+      class: "small-note",
+      text: "Prometheus text exposition for task, approval, notification, watchdog and cost gauges.",
+    }),
+    el(
+      "div",
+      { class: "card-actions mt-2" },
+      button("View metrics", openMetricsModal, { size: "sm", variant: "primary" }),
+      el("a", {
+        class: "btn btn-sm",
+        href: "/metrics",
+        target: "_blank",
+        rel: "noreferrer noopener",
+        text: "Open /metrics in a new tab",
+      }),
+    ),
+    el("div", {
+      class: "small-note mt-2",
+      text: "Metrics accept the local token or a paired token with task.read. A new tab cannot attach the Authorization header, so it may return 401 on remote sessions — use View metrics instead.",
+    }),
+  );
+  return section;
+}
+
+function openMetricsModal() {
+  const dialog = openModal({
+    title: "Metrics",
+    subtitle: "/metrics · Prometheus text format",
+    wide: true,
+    body: loadingBlock("Fetching /metrics"),
+    foot: [button("Close", () => closeModal(), { variant: "quiet" })],
+  });
+  const token = dialog.token;
+
+  async function load() {
+    replaceModalBody(loadingBlock("Fetching /metrics"));
+    try {
+      const headers = { Accept: "text/plain" };
+      if (client.token) headers.Authorization = `Bearer ${client.token}`;
+      const response = await fetch("/metrics", {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers,
+      });
+      const text = await response.text();
+      if (token !== modalToken) return;
+      if (!response.ok) {
+        const parsed = safeJsonParse(text);
+        const message =
+          parsed.ok && isObj(parsed.value)
+            ? parsed.value.error || `HTTP ${response.status}`
+            : truncate(text || `HTTP ${response.status}`, 300);
+        replaceModalBody(
+          el(
+            "div",
+            { class: "error-panel", role: "alert" },
+            el(
+              "div",
+              { class: "row" },
+              el("strong", { text: "Metrics unavailable" }),
+              badge(String(response.status), "mono"),
+              el("span", { class: "spacer" }),
+              button("Retry", load, { size: "sm" }),
+            ),
+            el("div", { class: "mt-2", text: message }),
+            el("div", {
+              class: "local-only-note",
+              text: "The daemon requires the local token or a paired token with task.read. This console sent its session token; a plain new-tab link cannot.",
+            }),
+          ),
+        );
+        return;
+      }
+      replaceModalBody(
+        el("pre", { class: "code metrics-text", text: text || "(empty metrics body)" }),
+      );
+    } catch (err) {
+      if (token !== modalToken) return;
+      replaceModalBody(
+        el(
+          "div",
+          { class: "error-panel", role: "alert" },
+          el(
+            "div",
+            { class: "row" },
+            el("strong", { text: "Could not load metrics" }),
+            el("span", { class: "spacer" }),
+            button("Retry", load, { size: "sm" }),
+          ),
+          el("div", { class: "mt-2", text: err?.message || "Network request failed." }),
+        ),
+      );
+    }
+  }
+
+  load();
 }
 
 function renderCostBuckets(title, buckets) {
@@ -4158,10 +5281,21 @@ function renderInspector() {
         ),
       ]),
     );
+  } else if (route.name === "context-packs" || route.name === "context-pack") {
+    const packs = state.contextPacks;
+    const active = packs.filter((pack) => pack?.state === "active").length;
+    nodes.push(
+      inspectorSection("Context packs", [
+        el("div", { class: "small-note", text: `${packs.length} pack${packs.length === 1 ? "" : "s"} · ${active} active.` }),
+        el("div", { class: "small-note", text: "Packs are injected into runs; reports cite each source label as [source: label]." }),
+        el("div", { class: "small-note", text: "Creating, editing and deleting are local-only. Archive is not exposed by this daemon build." }),
+      ]),
+    );
   } else if (route.name === "memory") {
     nodes.push(
       inspectorSection("Memory governance", [
-        el("div", { class: "small-note", text: "Candidates need review. Pin core facts. Archive unused memories. Hard delete is permanent and removes recall." }),
+        el("div", { class: "small-note", text: "Candidates need review (approve/reject). Promote needs a source reference and marks a memory core. Rollback restores a snapshot as a new version." }),
+        el("div", { class: "small-note", text: "Pin core facts. Archive unused memories. Hard delete is permanent and removes recall." }),
       ]),
     );
   } else if (route.name === "devices") {
@@ -4182,6 +5316,8 @@ function renderInspector() {
     nodes.push(
       inspectorSection("Health", [
         el("div", { class: "small-note", text: state.serverInfo?.version ? `SBOT ${state.serverInfo.version} · protocol ${state.serverInfo.protocol_version}` : "Server info unavailable." }),
+        el("div", { class: "small-note", text: "Metrics: /metrics accepts the local token or a remote token with task.read." }),
+        el("div", { class: "small-note", text: "Diagnostics bundles are redacted and local-only." }),
         el("div", {
           class: "small-note",
           text: state.watchdog
@@ -4436,6 +5572,12 @@ function resetSessionData() {
   state.taskDetail = null;
   state.inboxSummary = null;
   state.memories = [];
+  state.contextPacks = [];
+  state.contextPacksError = null;
+  state.contextPackDetail = null;
+  state.diagnosticsPath = "";
+  state.diagnosticsExport = null;
+  state.diagnosticsError = null;
   state.devices = [];
   state.pairedClients = [];
   state.pairing = null;
@@ -4692,6 +5834,12 @@ async function loadForRoute(route) {
     case "receipt":
       await loadReceiptDetail(route.id);
       break;
+    case "context-packs":
+      await loadContextPacks();
+      break;
+    case "context-pack":
+      await loadContextPackDetail(route.id);
+      break;
     case "memory":
       await loadMemories();
       break;
@@ -4725,8 +5873,22 @@ async function loadInbox() {
 
 async function loadTasks() {
   requireWorkspace();
-  const result = await client.rpc("task.list", { workspace_id: state.workspaceId, limit: 100 });
-  state.tasks = Array.isArray(result?.tasks) ? result.tasks : [];
+  const [taskResult, packResult] = await Promise.allSettled([
+    client.rpc("task.list", { workspace_id: state.workspaceId, limit: 100 }),
+    client.rpc("context_pack.list", { workspace_id: state.workspaceId }),
+  ]);
+  if (taskResult.status === "rejected") throw taskResult.reason;
+  state.tasks = Array.isArray(taskResult.value?.tasks) ? taskResult.value.tasks : [];
+  if (packResult.status === "fulfilled") {
+    state.contextPacks = Array.isArray(packResult.value?.context_packs)
+      ? packResult.value.context_packs
+      : [];
+    state.contextPacksError = null;
+  } else {
+    const info = extractInfo(packResult.reason);
+    if (info.authRequired) throw packResult.reason;
+    state.contextPacksError = info.message;
+  }
 }
 
 async function loadTaskDetail(taskId) {
@@ -4743,6 +5905,47 @@ async function loadTaskDetail(taskId) {
   state.taskDetail = { ...data, events: merged };
   mergeTask(data.task);
   state.timelineVisible[taskId] = state.timelineVisible[taskId] || TIMELINE_PAGE;
+}
+
+async function loadContextPacks() {
+  requireWorkspace();
+  const result = await client.rpc("context_pack.list", { workspace_id: state.workspaceId });
+  state.contextPacks = Array.isArray(result?.context_packs) ? result.context_packs : [];
+  state.contextPacksError = null;
+}
+
+async function loadContextPackDetail(packId) {
+  requireWorkspace();
+  if (!packId) {
+    throw new ClientError({
+      message: "Missing context pack id.",
+      kind: "bad_params",
+      localOnly: false,
+      authRequired: false,
+    });
+  }
+  let pack = null;
+  try {
+    const result = await client.rpc("context_pack.get", { context_pack_id: packId });
+    pack = result?.context_pack || null;
+  } catch (error) {
+    const info = extractInfo(error);
+    if (info.authRequired) throw error;
+    if (info.code !== 40401) throw error;
+  }
+  if (!pack) {
+    throw new ClientError({
+      code: 40401,
+      kind: "not_found",
+      message: "Context pack not found.",
+      localOnly: false,
+      authRequired: false,
+    });
+  }
+  state.contextPackDetail = pack;
+  const index = state.contextPacks.findIndex((item) => item.id === pack.id);
+  if (index >= 0) state.contextPacks[index] = pack;
+  else state.contextPacks.push(pack);
 }
 
 async function loadApprovals() {
