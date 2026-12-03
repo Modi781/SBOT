@@ -154,6 +154,50 @@ impl Store {
         .await
     }
 
+    /// Append a fresh run for an existing task and emit `run_started`.
+    ///
+    /// Used when the watchdog restarts a stalled run without creating a new
+    /// task. The task row is untouched; callers are responsible for the task
+    /// lifecycle state.
+    pub async fn create_run(&self, run: Run) -> Result<Run, StoreError> {
+        let run = Run {
+            started_at: codec::truncate(run.started_at),
+            ended_at: codec::opt_truncate(run.ended_at),
+            ..run
+        };
+        self.with_write(|conn| {
+            let task = fetch_task(conn, run.task_id)?;
+            let report_json = match &run.report {
+                Some(report) => Some(codec::to_json(report, "run.report")?),
+                None => None,
+            };
+            conn.execute(
+                "INSERT INTO runs
+                     (id, task_id, state, model, started_at, ended_at, report_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    run.id.as_str(),
+                    run.task_id.as_str(),
+                    codec::wire(&run.state)?,
+                    &run.model,
+                    codec::millis(run.started_at),
+                    codec::opt_millis(run.ended_at),
+                    report_json,
+                ],
+            )
+            .map_err(|err| codec::conflict(err, format!("run already exists: {}", run.id)))?;
+            append_event_tx(
+                conn,
+                task.workspace_id,
+                EventKind::RunStarted,
+                run.id.as_str(),
+                codec::to_value(&run, "run")?,
+            )?;
+            Ok(run)
+        })
+        .await
+    }
+
     /// Fetch a task by id.
     pub async fn get_task(&self, id: TaskId) -> Result<Option<Task>, StoreError> {
         self.with_read(|conn| {

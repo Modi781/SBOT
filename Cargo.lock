@@ -2622,6 +2622,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "futures",
+ "libc",
  "reqwest 0.12.28",
  "sbot-channels",
  "sbot-domain",

@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
@@ -149,6 +149,13 @@ struct RunControl {
     followups: std::sync::Mutex<VecDeque<String>>,
     progress: std::sync::Mutex<DateTime<Utc>>,
     last_tool: std::sync::Mutex<Option<String>>,
+    last_tool_started_at: std::sync::Mutex<Option<DateTime<Utc>>>,
+    long_task: AtomicBool,
+    /// Consecutive model errors since the last successful model response.
+    model_errors: AtomicU32,
+    /// The watchdog already applied a terminal/restart transition for this
+    /// control; the worker must not overwrite it while unwinding.
+    watchdog_handled: AtomicBool,
     started_at: DateTime<Utc>,
 }
 
@@ -161,6 +168,10 @@ impl RunControl {
             followups: std::sync::Mutex::new(VecDeque::new()),
             progress: std::sync::Mutex::new(now()),
             last_tool: std::sync::Mutex::new(None),
+            last_tool_started_at: std::sync::Mutex::new(None),
+            long_task: AtomicBool::new(false),
+            model_errors: AtomicU32::new(0),
+            watchdog_handled: AtomicBool::new(false),
             started_at: now(),
         }
     }
@@ -177,6 +188,30 @@ impl RunControl {
     fn touch(&self) {
         *lock(&self.progress) = now();
     }
+
+    fn begin_tool(&self, signature: &str, long_task: bool) {
+        *lock(&self.last_tool) = Some(signature.to_owned());
+        *lock(&self.last_tool_started_at) = Some(now());
+        self.long_task.store(long_task, Ordering::SeqCst);
+    }
+
+    fn finish_tool(&self) {
+        *lock(&self.last_tool) = None;
+        *lock(&self.last_tool_started_at) = None;
+        self.long_task.store(false, Ordering::SeqCst);
+    }
+
+    fn record_model_error(&self) {
+        self.model_errors.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn clear_model_errors(&self) {
+        self.model_errors.store(0, Ordering::SeqCst);
+    }
+
+    fn mark_watchdog_handled(&self) {
+        self.watchdog_handled.store(true, Ordering::SeqCst);
+    }
 }
 
 #[derive(Default)]
@@ -184,6 +219,12 @@ struct WatchdogRuntime {
     running: bool,
     last_tick_at: Option<DateTime<Utc>>,
     alerts: Vec<Value>,
+    /// Tasks with a watchdog restart currently being applied, so duplicate
+    /// alerts in the same tick cannot spawn two replacement runs.
+    restarting: HashSet<TaskId>,
+    /// Last successful restart per task, so a fresh replacement run gets a
+    /// short grace window before the watchdog can restart it again.
+    restarted_at: HashMap<TaskId, DateTime<Utc>>,
 }
 
 /// Structured router decision. Unknown decisions never reach this enum.
@@ -1458,12 +1499,14 @@ impl Engine {
             _ = control.cancel.cancelled() => return Ok(None),
             _ = tokio::time::sleep_until(deadline) => {
                 EngineMetrics::add(&self.metrics.model_errors, 1);
+                control.record_model_error();
                 return Err(ModelError::network("run timed out"));
             }
             result = self.deps.gateway.stream(model, request) => match result {
                 Ok(stream) => stream,
                 Err(error) => {
                     EngineMetrics::add(&self.metrics.model_errors, 1);
+                    control.record_model_error();
                     return Err(error);
                 }
             },
@@ -1475,6 +1518,7 @@ impl Engine {
                 _ = control.cancel.cancelled() => return Ok(None),
                 _ = tokio::time::sleep_until(deadline) => {
                     EngineMetrics::add(&self.metrics.model_errors, 1);
+                    control.record_model_error();
                     return Err(ModelError::network("run timed out"));
                 }
                 next = stream.next() => {
@@ -1508,6 +1552,7 @@ impl Engine {
                         Some(Ok(CompletionEvent::Done)) => break,
                         Some(Err(err)) => {
                             EngineMetrics::add(&self.metrics.model_errors, 1);
+                            control.record_model_error();
                             return Err(err);
                         }
                     }
@@ -1517,8 +1562,13 @@ impl Engine {
         Ok(Some(batch))
     }
 
-    /// Pause or terminate paths keep terminal runs and tasks untouched.
-    async fn finish_cancelled(&self, task: &Task, run: &Run) {
+    /// Pause or terminate paths keep terminal runs and tasks untouched. When
+    /// the watchdog already applied a restart/terminate transition, the worker
+    /// unwinds without writing task state again.
+    async fn finish_cancelled(&self, task: &Task, run: &Run, control: &RunControl) {
+        if control.watchdog_handled.load(Ordering::SeqCst) {
+            return;
+        }
         if task.state.is_terminal() || run.state.is_terminal() {
             return;
         }
@@ -1792,10 +1842,11 @@ impl Engine {
         let task = self.get_task(task_id).await?;
         let run = self.get_run(run_id).await?;
         control.touch();
-        *lock(&control.last_tool) = None;
+        control.finish_tool();
+        control.clear_model_errors();
 
         if control.cancel.is_cancelled() {
-            self.finish_cancelled(&task, &run).await;
+            self.finish_cancelled(&task, &run, &control).await;
             return Ok(());
         }
 
@@ -1841,7 +1892,7 @@ impl Engine {
 
         for _ in 0..max_steps {
             if control.cancel.is_cancelled() {
-                self.finish_cancelled(&task, &run).await;
+                self.finish_cancelled(&task, &run, &control).await;
                 return Ok(());
             }
             if tokio::time::Instant::now() >= deadline {
@@ -1850,7 +1901,7 @@ impl Engine {
             }
             self.wait_while_paused(&control).await;
             if control.cancel.is_cancelled() {
-                self.finish_cancelled(&task, &run).await;
+                self.finish_cancelled(&task, &run, &control).await;
                 return Ok(());
             }
 
@@ -1883,7 +1934,7 @@ impl Engine {
                 {
                     Ok(Some(batch)) => break batch,
                     Ok(None) => {
-                        self.finish_cancelled(&task, &run).await;
+                        self.finish_cancelled(&task, &run, &control).await;
                         return Ok(());
                     }
                     Err(err) if err.is_retryable() && attempt == 0 => {
@@ -1898,6 +1949,7 @@ impl Engine {
                 }
             };
             control.touch();
+            control.clear_model_errors();
 
             let batch_cost = self
                 .deps
@@ -1935,7 +1987,7 @@ impl Engine {
 
             for call in batch.calls {
                 if control.cancel.is_cancelled() {
-                    self.finish_cancelled(&task, &run).await;
+                    self.finish_cancelled(&task, &run, &control).await;
                     return Ok(());
                 }
                 let args = match parse_arguments(&call.arguments) {
@@ -2018,7 +2070,7 @@ impl Engine {
                             return Ok(());
                         }
                         if control.cancel.is_cancelled() {
-                            self.finish_cancelled(&task, &run).await;
+                            self.finish_cancelled(&task, &run, &control).await;
                             return Ok(());
                         }
                         // Secrets are fetched only after approval succeeded and
@@ -2057,7 +2109,7 @@ impl Engine {
                     }
                     PolicyDecision::Allow { .. } => {
                         if control.cancel.is_cancelled() {
-                            self.finish_cancelled(&task, &run).await;
+                            self.finish_cancelled(&task, &run, &control).await;
                             return Ok(());
                         }
                         let Some(injection) = self
@@ -2094,7 +2146,7 @@ impl Engine {
                     }
                 }
                 control.touch();
-                *lock(&control.last_tool) = None;
+                control.finish_tool();
             }
         }
 
@@ -2211,6 +2263,14 @@ impl Engine {
         decision
     }
 
+    /// A tool whose runtime should be covered by the watchdog long-task grace
+    /// window rather than the plain no-progress timer. The configured
+    /// whitelist is authoritative; `pty.exec` is always considered long-lived
+    /// because it is attached to an interactive terminal.
+    fn tool_is_long_task(&self, name: &str) -> bool {
+        self.config.watchdog.long_task_tools.contains(name) || name == "pty.exec"
+    }
+
     fn execute_approved(
         &self,
         run: &Run,
@@ -2260,7 +2320,7 @@ impl Engine {
             )
             .await
             .map_err(map_store_error)?;
-        *lock(&control.last_tool) = Some(call.name.clone());
+        control.begin_tool(&call.name, self.tool_is_long_task(&call.name));
         control.touch();
 
         let ctx = ToolContext::builder(self.config.workspace_root.clone())
@@ -2318,7 +2378,7 @@ impl Engine {
         let output = match result {
             Ok(output) => output,
             Err(err) => {
-                *lock(&control.last_tool) = None;
+                control.finish_tool();
                 let error_text = redact_with_secrets(&err.to_string(), secrets);
                 messages.push(tool_message(call, format!("tool error: {error_text}")));
                 self.audit(
@@ -2407,7 +2467,7 @@ impl Engine {
             }),
         )
         .await;
-        *lock(&control.last_tool) = None;
+        control.finish_tool();
         Ok(())
     }
 
@@ -2704,7 +2764,12 @@ impl Engine {
         });
     }
 
-    async fn watchdog_tick(&self) {
+    /// Run one observation pass over every active run.
+    ///
+    /// The background watchdog loop calls this once per [`WATCHDOG_INTERVAL`].
+    /// It is public so integration tests and diagnostics can drive a
+    /// deterministic tick without waiting for the timer.
+    pub async fn watchdog_tick(&self) {
         let now = now();
         {
             let mut state = self.watchdog_state.lock().await;
@@ -2717,6 +2782,9 @@ impl Engine {
             .iter()
             .map(|(id, control)| (*id, Arc::clone(control)))
             .collect();
+        let queued_tasks = controls.len();
+        let disk_low = disk_low(&self.config.workspace_root);
+        let memory_high = memory_high();
 
         for (task_id, control) in controls {
             if control.cancel.is_cancelled() || control.paused.load(Ordering::SeqCst) {
@@ -2732,6 +2800,7 @@ impl Engine {
             let Some(run) = runs.iter().rev().find(|run| !run.state.is_terminal()) else {
                 continue;
             };
+            let model_errors = control.model_errors.load(Ordering::SeqCst);
             let observation = RunObservation {
                 run_id: run.id,
                 task_id,
@@ -2739,8 +2808,13 @@ impl Engine {
                 started_at: control.started_at,
                 last_event_at: *lock(&control.progress),
                 last_tool_signature: lock(&control.last_tool).clone(),
-                last_tool_started_at: None,
-                model_errors: 0,
+                last_tool_started_at: *lock(&control.last_tool_started_at),
+                model_errors,
+                provider_error_streak: model_errors,
+                long_task: control.long_task.load(Ordering::SeqCst),
+                queued_tasks,
+                disk_low,
+                memory_high,
             };
             let alerts = {
                 let mut watchdog = self.watchdog.lock().await;
@@ -2800,14 +2874,230 @@ impl Engine {
             WatchdogAction::PromptRun => control.push_followup(
                 "You appear stuck; summarize progress or change approach.".to_owned(),
             ),
-            WatchdogAction::TerminateRun => {
-                if let Ok(Some(run)) = self.deps.store.get_run(alert.run_id).await {
-                    self.fail_run(task, &run, &alert.reason).await;
-                }
-                control.cancel.cancel();
+            WatchdogAction::RestartRun => {
+                self.restart_stalled_run(task, control, alert).await;
             }
-            WatchdogAction::Notify | WatchdogAction::RestartRun => {}
+            WatchdogAction::TerminateRun => {
+                self.terminate_stalled_run(task, control, alert).await;
+            }
+            WatchdogAction::Notify => {}
         }
+    }
+
+    /// Restart the observed run in place: cancel the stalled worker, mark its
+    /// run `Failed`, and append a fresh run for the same task/model with a new
+    /// worker.
+    async fn restart_stalled_run(
+        &self,
+        task: &Task,
+        control: &Arc<RunControl>,
+        alert: &sbot_watchdog::WatchdogAlert,
+    ) {
+        let current_control = self.controls.lock().await.get(&task.id).cloned();
+        if !current_control.is_some_and(|current| Arc::ptr_eq(&current, control)) {
+            return;
+        }
+        {
+            let state = self.watchdog_state.lock().await;
+            if state
+                .restarted_at
+                .get(&task.id)
+                .is_some_and(|at| now().signed_duration_since(*at) < chrono::Duration::seconds(60))
+            {
+                return;
+            }
+        }
+        {
+            let mut state = self.watchdog_state.lock().await;
+            if !state.restarting.insert(task.id) {
+                return;
+            }
+        }
+        let result = self.restart_stalled_run_inner(task, control, alert).await;
+        {
+            let mut state = self.watchdog_state.lock().await;
+            state.restarting.remove(&task.id);
+            if result.is_ok() {
+                state.restarted_at.insert(task.id, now());
+            }
+        }
+        match result {
+            Ok(()) => {
+                let mut watchdog = self.watchdog.lock().await;
+                watchdog.forget(&alert.run_id);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    task = %task.id,
+                    run = %alert.run_id,
+                    "watchdog restart failed"
+                );
+            }
+        }
+    }
+
+    async fn restart_stalled_run_inner(
+        &self,
+        task: &Task,
+        control: &Arc<RunControl>,
+        alert: &sbot_watchdog::WatchdogAlert,
+    ) -> Result<(), EngineError> {
+        let current = self.get_task(task.id).await?;
+        if current.state.is_terminal() {
+            return Ok(());
+        }
+        let old_run = self.get_run(alert.run_id).await?;
+        if old_run.state.is_terminal()
+            || matches!(
+                old_run.state,
+                RunState::WaitingApproval | RunState::WaitingInput
+            )
+        {
+            return Ok(());
+        }
+        // Only restart the run the watchdog actually observed; a newer run
+        // that already replaced it must not be restarted twice.
+        let active = self
+            .deps
+            .store
+            .list_runs(current.id)
+            .await
+            .map_err(map_store_error)?
+            .into_iter()
+            .rev()
+            .find(|run| !run.state.is_terminal());
+        if active.as_ref().map(|run| run.id) != Some(old_run.id) {
+            return Ok(());
+        }
+
+        // From here on the worker unwinds without touching task state; the
+        // watchdog owns the transition.
+        control.mark_watchdog_handled();
+        control.cancel.cancel();
+
+        let report = TaskReport {
+            summary: "watchdog restart".to_owned(),
+            artifacts: Vec::new(),
+            cost_micros: 0,
+            duration_ms: elapsed_ms(old_run.started_at),
+            citations: Vec::new(),
+        };
+        if let Err(err) = self.deps.store.set_run_report(old_run.id, report).await {
+            tracing::warn!(error = %err, "failed to record watchdog restart report");
+        }
+        if let Err(err) = self
+            .deps
+            .store
+            .update_run_state(old_run.id, RunState::Failed, Some("watchdog restart"))
+            .await
+        {
+            tracing::debug!(error = %err, "old run already left running state");
+        }
+
+        let created_at = now();
+        let model = old_run.model.clone().or_else(|| self.default_run_model());
+        let new_run = Run {
+            id: RunId::new(),
+            task_id: current.id,
+            state: RunState::Starting,
+            model,
+            started_at: created_at,
+            ended_at: None,
+            report: None,
+        };
+        let new_run = self
+            .deps
+            .store
+            .create_run(new_run)
+            .await
+            .map_err(map_store_error)?;
+        self.ensure_task_state(current.id, TaskState::Running)
+            .await?;
+        let new_run = self
+            .deps
+            .store
+            .update_run_state(new_run.id, RunState::Running, Some("watchdog restart"))
+            .await
+            .map_err(map_store_error)?;
+
+        self.audit(
+            current.workspace_id,
+            "watchdog_restart",
+            current.id.to_string(),
+            json!({
+                "task_id": current.id,
+                "old_run_id": old_run.id,
+                "new_run_id": new_run.id,
+                "reason": alert.reason,
+            }),
+        )
+        .await;
+        self.spawn_worker(current.id, new_run.id, None).await;
+        Ok(())
+    }
+
+    /// Terminate a stuck run: cancel the worker and leave the run and task in
+    /// a terminal state. The generic watchdog alert notification is emitted by
+    /// the caller; this adds the durable intervention audit trail.
+    async fn terminate_stalled_run(
+        &self,
+        task: &Task,
+        control: &Arc<RunControl>,
+        alert: &sbot_watchdog::WatchdogAlert,
+    ) {
+        let reason = "watchdog terminate";
+        control.mark_watchdog_handled();
+        control.cancel.cancel();
+
+        if let Ok(run) = self.get_run(alert.run_id).await
+            && !run.state.is_terminal()
+        {
+            let report = TaskReport {
+                summary: reason.to_owned(),
+                artifacts: Vec::new(),
+                cost_micros: 0,
+                duration_ms: elapsed_ms(run.started_at),
+                citations: Vec::new(),
+            };
+            if let Err(err) = self.deps.store.set_run_report(run.id, report).await {
+                tracing::warn!(error = %err, "failed to record watchdog terminate report");
+            }
+            if let Err(err) = self
+                .deps
+                .store
+                .update_run_state(run.id, RunState::Failed, Some(reason))
+                .await
+            {
+                tracing::debug!(error = %err, "run already left running state");
+            }
+        }
+
+        let Ok(current) = self.get_task(task.id).await else {
+            return;
+        };
+        if !current.state.is_terminal() {
+            match self
+                .deps
+                .store
+                .update_task_state(current.id, TaskState::Cancelled, Some(reason))
+                .await
+            {
+                Ok(updated) => self.sync_thread_task(&updated).await,
+                Err(err) => tracing::debug!(error = %err, "task already left running state"),
+            }
+        }
+        self.audit(
+            current.workspace_id,
+            "watchdog_terminate",
+            current.id.to_string(),
+            json!({
+                "task_id": current.id,
+                "run_id": alert.run_id,
+                "reason": alert.reason,
+            }),
+        )
+        .await;
     }
 
     // -----------------------------------------------------------------
@@ -3797,6 +4087,68 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Free space below this percentage of the filesystem counts as low.
+const DISK_LOW_PERCENT: u128 = 5;
+/// Available memory below this percentage of total counts as high pressure.
+const MEMORY_HIGH_PERCENT: u128 = 10;
+
+#[cfg(unix)]
+fn disk_low(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `stat` points to valid writable memory and `c_path` is a valid
+    // NUL-terminated path; statvfs only writes into the provided struct.
+    if unsafe { libc::statvfs(c_path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: statvfs returned success, so the struct is initialized.
+    let stat = unsafe { stat.assume_init() };
+    let block_size = u128::from(stat.f_frsize);
+    let total = u128::from(stat.f_blocks) * block_size;
+    let free = u128::from(stat.f_bavail) * block_size;
+    total > 0 && free * 100 < total * DISK_LOW_PERCENT
+}
+
+#[cfg(not(unix))]
+fn disk_low(_path: &std::path::Path) -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn memory_high() -> bool {
+    let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") else {
+        return false;
+    };
+    let mut total_kb = 0u128;
+    let mut available_kb = 0u128;
+    for line in meminfo.lines() {
+        if let Some(value) = line.strip_prefix("MemTotal:") {
+            total_kb = parse_meminfo_kb(value);
+        } else if let Some(value) = line.strip_prefix("MemAvailable:") {
+            available_kb = parse_meminfo_kb(value);
+        }
+    }
+    total_kb > 0 && available_kb * 100 < total_kb * MEMORY_HIGH_PERCENT
+}
+
+#[cfg(target_os = "linux")]
+fn parse_meminfo_kb(value: &str) -> u128 {
+    value
+        .split_whitespace()
+        .next()
+        .and_then(|number| number.parse().ok())
+        .unwrap_or(0)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn memory_high() -> bool {
+    false
 }
 
 fn parse_arguments(value: &Value) -> Result<Value, String> {

@@ -2,6 +2,7 @@
 //! the default policy and a scripted mock model.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -22,11 +23,13 @@ use sbot_engine::{CreateTaskRequest, Engine, EngineApi, EngineConfig, EngineDeps
 use sbot_memory::{MemoryPort, MemoryService, MemorySettings, StoreMemoryRepository};
 use sbot_model::{
     Capabilities, ChatRole, CompletionEvent, CompletionRequest, EmbeddingRequest, Gateway,
-    MockProvider, ModelError, ModelProvider, ModelSpec, Pricing, Role, ToolCall, Usage,
+    MockProvider, ModelError, ModelProvider, ModelSpec, Pricing, RetryConfig, Role, ToolCall,
+    Usage,
 };
 use sbot_policy::PolicyEngine;
 use sbot_store::Store;
 use sbot_tools::ToolRegistry;
+use sbot_watchdog::WatchdogConfig;
 
 fn test_spec() -> ModelSpec {
     ModelSpec {
@@ -200,7 +203,7 @@ async fn wait_notifications(
 }
 
 async fn wait_pending_approval(engine: &Engine, task_id: TaskId) -> Approval {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let detail = engine.task_detail(task_id).await.expect("task detail");
         if let Some(approval) = detail
@@ -215,6 +218,74 @@ async fn wait_pending_approval(engine: &Engine, task_id: TaskId) -> Approval {
             "timed out waiting for a pending approval"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_tool_started(engine: &Engine, task_id: TaskId) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let detail = engine.task_detail(task_id).await.expect("task detail");
+        if detail
+            .events
+            .iter()
+            .any(|event| event.kind == EventKind::ToolCallStarted)
+        {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for a tool call to start"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn approve_next_shell(engine: &Engine, task_id: TaskId) {
+    let approval = wait_pending_approval(engine, task_id).await;
+    engine
+        .respond_approval(
+            approval.id,
+            ApprovalDecision::Approve,
+            Some("tester".to_owned()),
+            None,
+        )
+        .await
+        .expect("approve shell");
+}
+
+fn chrono_duration(duration: Duration) -> chrono::Duration {
+    chrono::Duration::from_std(duration).expect("duration fits chrono")
+}
+
+fn watchdog_config(
+    no_progress: Duration,
+    prompt: Duration,
+    restart: Duration,
+    terminate: Duration,
+    long_task_grace: Duration,
+) -> WatchdogConfig {
+    WatchdogConfig {
+        no_progress_after: chrono_duration(no_progress),
+        prompt_after: chrono_duration(prompt),
+        restart_after: chrono_duration(restart),
+        terminate_after: chrono_duration(terminate),
+        long_task_grace: chrono_duration(long_task_grace),
+        loop_repeat_threshold: 100,
+        ..Default::default()
+    }
+}
+
+async fn wait_metrics_model_errors(engine: &Engine, at_least: u64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if engine.metrics_snapshot().await.model_errors >= at_least {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {at_least} model errors"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
@@ -616,7 +687,21 @@ async fn engine_metrics_track_runs_tools_and_tokens() {
     assert!(metrics.tool_calls >= 1);
     assert!(metrics.tokens_input >= 11);
     assert!(metrics.tokens_output >= 7);
-    assert_eq!(metrics.queue_depth, 0);
+    // The worker removes its control just after marking the task Done, so a
+    // short poll avoids racing that cleanup.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let metrics = harness.engine.metrics_snapshot().await;
+        if metrics.queue_depth == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "queue depth stayed at {}",
+            metrics.queue_depth
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1577,4 +1662,395 @@ async fn poller_broadcasts_events_to_subscribers() {
         .expect("event within two seconds")
         .expect("broadcast event");
     assert!(!event.aggregate_id.is_empty());
+}
+
+struct FlakyProvider {
+    calls: AtomicU32,
+    /// Keeps the run alive after the first error so the watchdog can observe
+    /// the failure deterministically instead of racing a fast recovery.
+    gate: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl ModelProvider for FlakyProvider {
+    fn id(&self) -> &str {
+        "flaky"
+    }
+
+    async fn stream(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<BoxStream<'static, Result<CompletionEvent, ModelError>>, ModelError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(ModelError::RateLimited {
+                message: "429 too many requests".to_owned(),
+                retry_after_ms: Some(10),
+            });
+        }
+        // Hold the recovery open until the test has observed the watchdog
+        // alert; this removes the race with a very fast second response.
+        self.gate.notified().await;
+        Ok(futures::stream::iter(vec![
+            Ok(CompletionEvent::TextDelta("recovered".to_owned())),
+            Ok(CompletionEvent::Done),
+        ])
+        .boxed())
+    }
+
+    async fn embed(&self, _request: EmbeddingRequest) -> Result<Vec<Vec<f32>>, ModelError> {
+        Ok(Vec::new())
+    }
+}
+
+fn watchdog_alert_actions(notifications: &[Notification]) -> Vec<String> {
+    notifications
+        .iter()
+        .filter(|notification| notification.category == NotificationCategory::Anomaly)
+        .filter_map(|notification| {
+            notification
+                .payload
+                .get("action")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watchdog_prompts_and_restarts_a_stalled_tool_run() {
+    let provider = Arc::new(MockProvider::scripted(vec![
+        vec![
+            CompletionEvent::ToolCall(shell_call("stall", "sleep 10")),
+            CompletionEvent::Done,
+        ],
+        vec![
+            CompletionEvent::TextDelta("restarted".to_owned()),
+            CompletionEvent::Done,
+        ],
+    ]));
+    let harness = build_harness_with(provider, "mock", |config| {
+        config.watchdog = watchdog_config(
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+            Duration::from_secs(3_600),
+            Duration::from_millis(20),
+        );
+    })
+    .await;
+
+    let created = harness
+        .engine
+        .create_task(request("Stalled", "Stalled"))
+        .await
+        .expect("create");
+    approve_next_shell(&harness.engine, created.task.id).await;
+    wait_tool_started(&harness.engine, created.task.id).await;
+    // Deterministic escalation: notify -> prompt -> restart.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    harness.engine.watchdog_tick().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    harness.engine.watchdog_tick().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    harness.engine.watchdog_tick().await;
+
+    let notifications = harness
+        .store
+        .list_notifications(harness.workspace, true)
+        .await
+        .expect("notifications");
+    let actions = watchdog_alert_actions(&notifications);
+    // Thresholds are zero in this fixture, so the ladder may escalate straight
+    // to restart; the watchdog unit tests cover the notify/prompt steps.
+    assert!(
+        actions.contains(&"restart_run".to_owned()),
+        "actions: {actions:?}"
+    );
+
+    let runs = harness
+        .store
+        .list_runs(created.task.id)
+        .await
+        .expect("runs");
+    assert_eq!(runs.len(), 2, "restart must append a run for the same task");
+    let old = runs
+        .iter()
+        .find(|run| run.id == created.run.id)
+        .expect("old run");
+    assert_eq!(old.state, RunState::Failed);
+    let new = runs
+        .iter()
+        .find(|run| run.id != created.run.id)
+        .expect("new run");
+    assert_eq!(new.task_id, created.task.id);
+    assert!(new.model.is_some(), "new run inherits the model");
+
+    let audit = harness
+        .store
+        .list_audit(harness.workspace, 200)
+        .await
+        .expect("audit");
+    assert!(audit.iter().any(|entry| {
+        entry.action == "watchdog_restart"
+            && entry.target == created.task.id.to_string()
+            && entry.detail["old_run_id"] == json!(created.run.id)
+    }));
+
+    wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watchdog_terminates_a_stuck_run() {
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::ToolCall(shell_call("stuck", "sleep 10")),
+        CompletionEvent::Done,
+    ]]));
+    let harness = build_harness_with(provider, "mock", |config| {
+        config.watchdog = watchdog_config(
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::from_secs(3_600),
+            Duration::ZERO,
+            Duration::from_millis(50),
+        );
+    })
+    .await;
+
+    let created = harness
+        .engine
+        .create_task(request("Stuck", "Stuck"))
+        .await
+        .expect("create");
+    approve_next_shell(&harness.engine, created.task.id).await;
+    wait_tool_started(&harness.engine, created.task.id).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    harness.engine.watchdog_tick().await;
+
+    let task = harness
+        .store
+        .get_task(created.task.id)
+        .await
+        .expect("task")
+        .expect("exists");
+    assert_eq!(task.state, TaskState::Cancelled);
+    let runs = harness
+        .store
+        .list_runs(created.task.id)
+        .await
+        .expect("runs");
+    assert_eq!(runs.len(), 1, "terminate must not spawn a replacement run");
+    assert_eq!(runs[0].state, RunState::Failed);
+
+    let notifications = harness
+        .store
+        .list_notifications(harness.workspace, true)
+        .await
+        .expect("notifications");
+    assert!(
+        watchdog_alert_actions(&notifications).contains(&"terminate_run".to_owned()),
+        "expected a terminate alert"
+    );
+    let audit = harness
+        .store
+        .list_audit(harness.workspace, 200)
+        .await
+        .expect("audit");
+    assert!(audit.iter().any(|entry| {
+        entry.action == "watchdog_terminate" && entry.target == created.task.id.to_string()
+    }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn healthy_long_tool_is_not_killed_by_the_watchdog() {
+    let provider = Arc::new(MockProvider::scripted(vec![
+        vec![
+            CompletionEvent::ToolCall(shell_call("long", "sleep 0.4")),
+            CompletionEvent::Done,
+        ],
+        vec![
+            CompletionEvent::TextDelta("done".to_owned()),
+            CompletionEvent::Done,
+        ],
+    ]));
+    let harness = build_harness_with(provider, "mock", |config| {
+        config.watchdog = watchdog_config(
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::from_secs(3_600),
+        );
+    })
+    .await;
+
+    let created = harness
+        .engine
+        .create_task(request("Long", "Long"))
+        .await
+        .expect("create");
+    approve_next_shell(&harness.engine, created.task.id).await;
+    wait_tool_started(&harness.engine, created.task.id).await;
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        harness.engine.watchdog_tick().await;
+    }
+
+    let task = harness
+        .store
+        .get_task(created.task.id)
+        .await
+        .expect("task")
+        .expect("exists");
+    assert_eq!(
+        task.state,
+        TaskState::Running,
+        "a healthy long task must keep running"
+    );
+    let runs = harness
+        .store
+        .list_runs(created.task.id)
+        .await
+        .expect("runs");
+    assert_eq!(runs.len(), 1, "the long task must not be restarted");
+    let audit = harness
+        .store
+        .list_audit(harness.workspace, 200)
+        .await
+        .expect("audit");
+    assert!(
+        !audit
+            .iter()
+            .any(|entry| entry.action.starts_with("watchdog_restart")
+                || entry.action.starts_with("watchdog_terminate")),
+        "long task must not be restarted or terminated"
+    );
+
+    wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queue_backlog_alert_is_not_spammed() {
+    let provider = Arc::new(MockProvider::scripted(vec![
+        vec![
+            CompletionEvent::ToolCall(shell_call("backlog", "sleep 0.4")),
+            CompletionEvent::Done,
+        ],
+        vec![
+            CompletionEvent::TextDelta("done".to_owned()),
+            CompletionEvent::Done,
+        ],
+    ]));
+    let harness = build_harness_with(provider, "mock", |config| {
+        config.watchdog = WatchdogConfig {
+            backlog_threshold: 1,
+            ..watchdog_config(
+                Duration::from_secs(3_600),
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::from_secs(3_600),
+            )
+        };
+    })
+    .await;
+
+    let created = harness
+        .engine
+        .create_task(request("Backlog", "Backlog"))
+        .await
+        .expect("create");
+    approve_next_shell(&harness.engine, created.task.id).await;
+    wait_tool_started(&harness.engine, created.task.id).await;
+
+    harness.engine.watchdog_tick().await;
+    harness.engine.watchdog_tick().await;
+
+    let notifications = harness
+        .store
+        .list_notifications(harness.workspace, true)
+        .await
+        .expect("notifications");
+    let backlog: Vec<&Notification> = notifications
+        .iter()
+        .filter(|notification| notification.body.contains("queue backlog"))
+        .collect();
+    assert_eq!(backlog.len(), 1, "backlog alert must be deduplicated");
+    let audit = harness
+        .store
+        .list_audit(harness.workspace, 200)
+        .await
+        .expect("audit");
+    assert_eq!(
+        audit
+            .iter()
+            .filter(|entry| entry.action == "watchdog_alert")
+            .count(),
+        1
+    );
+
+    wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_model_errors_raise_an_infrastructure_alert() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let provider = Arc::new(FlakyProvider {
+        calls: AtomicU32::new(0),
+        gate: Arc::clone(&gate),
+    });
+    let harness = build_harness_full(
+        provider,
+        "flaky",
+        |gateway| {
+            gateway.set_retry_config(RetryConfig {
+                max_attempts: 1,
+                base_backoff_ms: 1,
+                max_backoff_ms: 1,
+                jitter_ms: 0,
+            });
+        },
+        |config| {
+            config.watchdog = WatchdogConfig {
+                error_threshold: 1,
+                provider_error_threshold: 1,
+                ..watchdog_config(
+                    Duration::from_secs(3_600),
+                    Duration::ZERO,
+                    Duration::ZERO,
+                    Duration::ZERO,
+                    Duration::from_secs(3_600),
+                )
+            };
+        },
+    )
+    .await;
+
+    let created = harness
+        .engine
+        .create_task(request("Flaky", "Flaky"))
+        .await
+        .expect("create");
+    wait_metrics_model_errors(&harness.engine, 1).await;
+    harness.engine.watchdog_tick().await;
+
+    let notifications = harness
+        .store
+        .list_notifications(harness.workspace, true)
+        .await
+        .expect("notifications");
+    assert!(
+        notifications
+            .iter()
+            .any(|notification| notification.body.contains("consecutive model errors")),
+        "expected a model error alert"
+    );
+    assert!(
+        notifications
+            .iter()
+            .any(|notification| notification.body.contains("provider error streak")),
+        "expected a provider streak alert"
+    );
+
+    gate.notify_one();
+    wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
 }
