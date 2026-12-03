@@ -17,6 +17,7 @@ reqwest = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 subtle = { workspace = true }
+feishu-ws = { version = "0.1", default-features = false, features = ["ring"] }
 hmac = "0.12"
 http = "1"
 async-imap = { version = "0.12", default-features = false, features = [

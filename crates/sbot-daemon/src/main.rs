@@ -149,6 +149,13 @@ async fn main() -> Result<()> {
     );
     let _scheduler_shutdown = scheduler_cancel.drop_guard();
 
+    // Feishu long-connection ingress is opt-in via SBOT_FEISHU_APP_ID/SECRET.
+    // The drop guard cancels the task when main exits.
+    let feishu_cancel = CancellationToken::new();
+    let _feishu_long =
+        sbot_daemon::spawn_feishu_long_connection(engine.clone(), feishu_cancel.clone());
+    let _feishu_shutdown = feishu_cancel.drop_guard();
+
     let bind: SocketAddr = config
         .bind
         .parse()

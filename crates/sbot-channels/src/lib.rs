@@ -8,16 +8,17 @@
 //! Implemented here:
 //! - CLI capture adapter for local runs and tests
 //! - HMAC/timestamp/nonce verified webhook ingress
-//! - Feishu v2 message normalization and text egress
+//! - Feishu v2 message normalization, text egress and long-connection ingress
 //! - SMTP email egress plus JSON inbound normalization
 //! - IMAP polling ingress (`UNSEEN` search, RFC 822 parsing, thread mapping)
 //!
-//! Deferred: Feishu long-connection subscriber, WebSocket event loop, IMAP
-//! IDLE, and the generic rate limiter (owned by the ingress server).
+//! Deferred: IMAP IDLE and the generic rate limiter (owned by the ingress
+//! server).
 
 pub mod cli;
 pub mod email;
 pub mod feishu;
+pub mod feishu_long;
 pub mod helpers;
 pub mod imap;
 pub mod registry;
@@ -27,6 +28,12 @@ pub mod webhook;
 pub use cli::CliAdapter;
 pub use email::{EmailAdapter, EmailConfig, parse_email_event};
 pub use feishu::{DEFAULT_FEISHU_BASE_URL, FeishuAdapter, FeishuConfig};
+pub use feishu_long::{
+    DEFAULT_FEISHU_LONG_DEDUP_CAPACITY, DEFAULT_FEISHU_LONG_MAX_QUEUE, ENV_FEISHU_APP_ID,
+    ENV_FEISHU_APP_SECRET, ENV_FEISHU_SELF_IDS, ENV_FEISHU_VERIFICATION_TOKEN,
+    FeishuLongConnection, FeishuLongConnectionConfig, FeishuLongConnectionStats,
+    FeishuPayloadFilter, HandleOutcome,
+};
 pub use helpers::{
     MAX_TEXT_CHARS, ReadPosition, is_self_message, read_position, validate_source_event,
     validate_text, validate_thread_id,
