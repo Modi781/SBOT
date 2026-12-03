@@ -82,6 +82,10 @@ pub struct ServerConfig {
     pub model_name: Option<String>,
     pub tls: Option<TlsSettings>,
     pub public_endpoint: Option<String>,
+    /// Selected tunnel mode: `"off"`, `"quick"` or `"named"`.
+    pub tunnel_mode: Option<String>,
+    /// Whether the selected tunnel mode is demo-only (Quick Tunnel).
+    pub tunnel_demo_only: bool,
     pub attention: AttentionConfig,
     pub started_at: Instant,
 }
@@ -96,6 +100,8 @@ impl ServerConfig {
             model_name: None,
             tls: None,
             public_endpoint: None,
+            tunnel_mode: None,
+            tunnel_demo_only: false,
             attention: AttentionConfig::default(),
             started_at: Instant::now(),
         }
@@ -112,6 +118,10 @@ pub struct ServerState {
     pub tls: bool,
     pub bind: SocketAddr,
     pub public_endpoint: Option<String>,
+    /// Selected tunnel mode: `"off"`, `"quick"` or `"named"`.
+    pub tunnel_mode: Option<String>,
+    /// Whether the selected tunnel mode is demo-only (Quick Tunnel).
+    pub tunnel_demo_only: bool,
     pub started_at: Instant,
     pub rate_limiter: RateLimiter,
     /// Per-source-IP budget for the public webhook ingress routes.
@@ -136,6 +146,8 @@ impl ServerState {
             tls: false,
             bind: SocketAddr::from(([127, 0, 0, 1], 8787)),
             public_endpoint: None,
+            tunnel_mode: None,
+            tunnel_demo_only: false,
             started_at: Instant::now(),
             rate_limiter: RateLimiter::default(),
             webhook_rate_limiter: RateLimiter::new(
@@ -165,6 +177,8 @@ impl ServerState {
             tls: config.tls.is_some(),
             bind: config.bind,
             public_endpoint: config.public_endpoint.clone(),
+            tunnel_mode: config.tunnel_mode.clone(),
+            tunnel_demo_only: config.tunnel_demo_only,
             started_at: config.started_at,
             rate_limiter: RateLimiter::default(),
             webhook_rate_limiter: RateLimiter::new(
@@ -200,6 +214,8 @@ impl ServerState {
     pub fn apply_config(&mut self, config: &ServerConfig) {
         self.bind = config.bind;
         self.public_endpoint = config.public_endpoint.clone();
+        self.tunnel_mode = config.tunnel_mode.clone();
+        self.tunnel_demo_only = config.tunnel_demo_only;
         self.tls = config.tls.is_some();
         self.model_name = config.model_name.clone();
         self.attention = config.attention.clone();

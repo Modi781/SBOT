@@ -14,8 +14,13 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::ConnectInfo;
 use axum::http::{Request as HttpRequest, StatusCode, header};
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::tungstenite::Error as WsError;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use tower::ServiceExt;
 
 use sbot_engine::{Engine, EngineApi, EngineConfig, EngineDeps};
@@ -469,4 +474,151 @@ async fn task_create_round_trips_the_model_and_rejects_unknown_models() {
         .expect("tasks array")
         .len();
     assert_eq!(after, before, "a rejected model must not create a task");
+}
+
+type ClientWs = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Serve a built router on an ephemeral loopback port for wire-level tests.
+async fn serve_router(app: Router) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral test listener");
+    let addr = listener.local_addr().expect("ephemeral listener address");
+    let handle = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .expect("test control-plane listener");
+    });
+    (addr, handle)
+}
+
+/// Read JSON frames until the response carrying `request_id` arrives, ignoring
+/// event pushes and keepalives that share the socket.
+async fn ws_response(socket: &mut ClientWs, request_id: &str) -> Value {
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match socket.next().await {
+                Some(Ok(WsMessage::Text(text))) => {
+                    let value: Value =
+                        serde_json::from_str(text.as_str()).expect("parse ws json frame");
+                    if value["id"].as_str() == Some(request_id) {
+                        return value;
+                    }
+                }
+                Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_) | WsMessage::Binary(_))) => {}
+                Some(Ok(WsMessage::Close(_))) => {
+                    panic!("websocket closed before {request_id} response")
+                }
+                Some(Ok(_)) => {}
+                Some(Err(error)) => panic!("websocket read failed: {error}"),
+                None => panic!("websocket ended before {request_id} response"),
+            }
+        }
+    })
+    .await;
+    match result {
+        Ok(value) => value,
+        Err(_) => panic!("timed out waiting for websocket response {request_id}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_roundtrip_and_auth() {
+    let stack = build_stack(Vec::new()).await;
+    let (addr, server) = serve_router(stack.app.clone()).await;
+
+    let (mut socket, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        connect_async(format!("ws://{addr}/ws?token={TOKEN}")),
+    )
+    .await
+    .expect("ws connect timed out")
+    .expect("ws handshake with local token");
+
+    socket
+        .send(WsMessage::Text(
+            json!({
+                "jsonrpc": "2.0",
+                "id": "hb",
+                "method": "heartbeat",
+                "params": {},
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send heartbeat");
+    let heartbeat = ws_response(&mut socket, "hb").await;
+    assert!(
+        heartbeat["result"]["latest_seq"].is_number(),
+        "heartbeat result is missing latest_seq: {heartbeat}"
+    );
+
+    socket
+        .send(WsMessage::Text(
+            json!({
+                "jsonrpc": "2.0",
+                "id": "info",
+                "method": "server.info",
+                "params": {},
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send server.info");
+    let info = ws_response(&mut socket, "info").await;
+    assert!(
+        info["result"].get("tunnel_mode").is_some(),
+        "server.info must expose tunnel_mode: {info}"
+    );
+    assert!(
+        info["result"].get("tunnel_demo_only").is_some(),
+        "server.info must expose tunnel_demo_only: {info}"
+    );
+    socket.close(None).await.ok();
+    drop(socket);
+
+    let bad = tokio::time::timeout(
+        Duration::from_secs(5),
+        connect_async(format!("ws://{addr}/ws?token=wrong")),
+    )
+    .await
+    .expect("bad-token handshake timed out");
+    let error = match bad {
+        Ok(_) => panic!("bad token unexpectedly opened a websocket"),
+        Err(error) => error,
+    };
+    match error {
+        WsError::Http(response) => {
+            assert_eq!(
+                response.status().as_u16(),
+                401,
+                "bad token must be rejected during the handshake"
+            );
+        }
+        other => panic!("expected HTTP 401 for a bad token, got {other:?}"),
+    }
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("test http client");
+    let events = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.get(format!("http://{addr}/events")).send(),
+    )
+    .await
+    .expect("GET /events timed out")
+    .expect("GET /events failed");
+    assert_eq!(
+        events.status().as_u16(),
+        404,
+        "M1-K4 intentionally exposes no SSE endpoint"
+    );
+
+    server.abort();
 }

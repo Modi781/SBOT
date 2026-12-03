@@ -2138,6 +2138,8 @@ async fn secondary_methods_are_wired() {
     assert_eq!(info["result"]["model"], "fake-model");
     assert_eq!(info["result"]["tls"], false);
     assert!(info["result"]["workspace_id"].as_str().is_some());
+    assert!(info["result"]["tunnel_mode"].is_null());
+    assert_eq!(info["result"]["tunnel_demo_only"], false);
 
     let (_, _, watchdog) = rpc_call(
         &harness,

@@ -42,3 +42,6 @@ tempfile = "3"
 reqwest = { workspace = true }
 tower = { version = "0.5", features = ["util"] }
 async-trait = { workspace = true }
+# Wire-compatible with axum 0.8's own tokio-tungstenite; used by the WS test
+# only, as a real WebSocket client over loopback.
+tokio-tungstenite = { version = "0.29", features = ["connect"] }

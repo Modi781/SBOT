@@ -244,6 +244,8 @@ async fn main() -> Result<()> {
         model_name: Some(model.model.clone()),
         tls,
         public_endpoint: None,
+        tunnel_mode: None,
+        tunnel_demo_only: false,
         attention,
         started_at: Instant::now(),
     };
@@ -304,6 +306,11 @@ async fn main() -> Result<()> {
         }
     }
     let _tunnel = tunnel;
+
+    // The selected mode is advertised through `server.info` so the console can
+    // label demo-only Quick Tunnels even when `cloudflared` failed to start.
+    server_config.tunnel_mode = Some(tunnel_mode.clone());
+    server_config.tunnel_demo_only = tunnel_mode.eq_ignore_ascii_case("quick");
 
     let scheme = if server_config.tls.is_some() {
         "https"

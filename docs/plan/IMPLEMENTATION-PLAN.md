@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.23 |
+| 版本 | v0.24 |
 | 日期 | 2026-12-04 |
-| 状态 | 实施中（本轮新增 36+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置；剩余见快照） |
+| 状态 | 实施中（本轮新增 37+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏；剩余见快照） |
 | 基线 | [PRD v0.7](../product/PRD.md) · [技术架构 v0.6](../tech/ARCHITECTURE.md) · [记忆 v0.7](../tech/MEMORY.md) · [UI 架构 v0.2](../tech/UI-ARCHITECTURE.md) · [路线图 v0.6](ROADMAP.md) · [模型 Provider 规划 v0.1](../product/MODEL-PROVIDERS.md) · `design/preview` 44 张原型板 |
 | 用法 | 按依赖顺序推进；`[ ]` 即工作项，完成后勾选；不含时间估算，以验收门槛而非日期驱动 |
 
@@ -38,7 +38,8 @@
 - 可观测：`45789f2` ingress/router/task/run/tool/model span 的 `workspace_id/task_id/run_id/trace_id` 字段、JSON 默认脱敏 writer（值级、JSON 安全）与审计/业务日志分离说明（ADR-0030）；`09baca3` OTLP 可选导出与 run/tool/model 时延直方图（ADR-0031）。
 - Watchdog：`23614db` 规则优先的自然语言诊断（任务状态/审批/设备/告警/重复工具/预算 + 可选模型摘要）、`watchdog.diagnose` RPC、`sbot watchdog status|diagnose`、Web 告警卡诊断弹窗（ADR-0032）；`23e053f` 独立 Watchdog 屏（状态/告警+诊断/干预审计/规则与宽限期，ADR-0033）。
 - 资源/清理：`14d2805` 保留期清理（context/undo/logs/backups/temp，启动 + 每日、`--clean` 一次性/`SBOT_CLEANUP_DAYS`）与 `scripts/resource-budget.sh` release 门禁（ADR-0034）。
-- 首次配置：本提交新增 `onboarding.status/start/complete`、`#/welcome` 检查清单与 `sbot onboard`，按 workspace/model/channel/remote/complete 给出可操作提示、离线/无域名/无 Key 降级路径与冻结的耗时字段（ADR-0035）。
+- 首次配置：`6c834a4` `onboarding.status/start/complete`、`#/welcome` 检查清单与 `sbot onboard`，按 workspace/model/channel/remote/complete 给出可操作提示、离线/无域名/无 Key 降级路径与冻结的耗时字段（ADR-0035）。
+- 远程：本提交补齐 Quick Tunnel 的 `demo_only`/note、`server.info.tunnel_mode`、Settings 仅演示横幅、真实 WebSocket 往返/鉴权测试与无 SSE 路由断言（ADR-0036）。
 - 运维：`03b33a8` 安装/服务/签名模板 + 安全 CI。
 
 **已落地（已勾选）**
@@ -62,7 +63,7 @@
 - 记忆：工作区/语义/core、候选审核、核心晋升、确定性/可选模型化异步抽取、冲突评分与 supersede/validity、`memory.conflicts` RPC/CLI/Web 展示、版本历史/回滚、`.sbotmem` 导入导出、上下文包 v0、FTS + 离线向量/质量切换/BM25 回退、情节记忆检索与多跳链式召回（稳定 ID/引用图/深度上限）及引擎注入、按任务记忆模式（inherit/read_only/off/ephemeral）。
 - 上下文预算：五区（fixed/task/recent/recall/reference）固定顺序与占比、core 记忆固定区、Inline & Spill（`.sbot/context/<sha256>.txt`，0600 原子写）、全文上限 + `next_offset` 续读游标、R0 `read_object` 按字符偏移续读（hex id 校验 + canonicalize 防逃逸），组装失败回退不阻塞，见 [ADR-0024](../adr/0024-context-budget-and-spill.md)。
 - 信道：CLI、飞书长连接 + Webhook + 卡片审批 + 线程回复、通用 HMAC Webhook、IMAP 轮询（规则/只读/回复头）、SMTP、邮件草稿审批工作流（`email.draft.*`，审批后经 Outbox 发送）。
-- 客户端/远程：CLI、Web 控制台（收件箱/任务/审批/回执/记忆/设备/设置/策略规则与模拟/上下文包/诊断/一键停止全部）、配对/TLS/Quick + Named Tunnel、WebSocket 同步、成员与审批委托、单控制端角色/只读观察者/控制权接管。
+- 客户端/远程：CLI、Web 控制台（收件箱/任务/审批/回执/记忆/设备/设置/策略规则与模拟/上下文包/诊断/一键停止全部/Watchdog/欢迎向导）、配对/TLS/Quick + Named Tunnel、WebSocket 同步（真实往返/鉴权测试，无 SSE 路由）、成员与审批委托、单控制端角色/只读观察者/控制权接管；Quick Tunnel 标记 `demo_only` 并在 `server.info`/Settings 明示“仅演示、无 SLA”。
 - 令牌约束：配对会话/令牌绑定工作区与风险上限（默认 R2）；`dispatch` 注入/拒绝跨工作区请求，按对象 id 反查工作区，`task.create` 与 approve/modify 审批强制风险上限；过期令牌返回 `40102 reauth_required`，不静默刷新，见 [ADR-0025](../adr/0025-capability-token-scope.md)。
 - 运维：Prometheus `/metrics`、脱敏诊断包、systemd/launchd/Windows 服务模板；磁盘/日志保留期清理（context 溢出、undo 备份、日志、备份、临时文件；启动 + 每日，`SBOT_CLEANUP_DAYS`/`--clean`/`--clean-dry-run`）；`scripts/resource-budget.sh` release 门禁实测冷启动 63ms、空闲 RSS 16.8MB（预算 2s/80MB），见 [ADR-0034](../adr/0034-resource-budgets-and-cleanup.md)。
 
@@ -338,7 +339,7 @@ S0 决策冻结
 - [ ] **M1-K1 配对完整流程**：QR + 6 位码 5 分钟 TTL；配对请求提交、人工比对、浏览器会话注册；可选账号登录；解除配对。
 - [ ] **M1-K2 局域网直连（M2）**：同 Wi-Fi mDNS/直连 WS；延迟展示；Web 本地 TLS 证书方案；M1 不纳入验收。
 - [ ] **M1-K3 Cloudflare Named Tunnel**：接入向导、域名路由、开机自启、健康检查、异常重启、token Keychain、轮换/吊销。
-- [ ] **M1-K4 Quick Tunnel**：演示模式；随机 URL、无 SLA、无 SSE、WebSocket 实测；产品内明确标注“仅演示”。
+- [x] **M1-K4 Quick Tunnel**：演示模式；随机 URL、无 SLA、无 SSE、WebSocket 实测；产品内明确标注“仅演示”。实现：`TunnelStatus`/`NamedTunnelStatus` 新增 `demo_only` + `note`，Quick 所有状态路径固定 `demo_only=true` 与 `QUICK_TUNNEL_DEMO_NOTE`（随机 URL、无 SLA/uptime），Named 为 false；`ServerConfig/State` 与 `server.info` 暴露 `tunnel_mode`/`tunnel_demo_only`（cloudflared 启动失败也如实标注），Settings 显示仅演示横幅；`full_stack` 用 `tokio-tungstenite` 真实 `axum::serve` 测 heartbeat/server.info、错误 token 握手 401，并断言 `/events` 404（无 SSE），见 [ADR-0036](../adr/0036-quick-tunnel-guardrails.md)。
 - [ ] **M1-K5 TLS 会话与令牌完整化**：HTTPS/WSS、短期能力令牌、限流与重放防护、会话轮换；E2EE（X25519 + HKDF + ChaCha20-Poly1305）在 M2 实现。
 - [x] **M1-K6 能力令牌**：工作区、动作、风险上限、TTL；M1 刷新需重新配对/账号认证；R3 使用独立 6 位确认码；吊销会话与一键停止全部任务。实现：动作能力 + TTL、R3 独立 6 位确认码、会话吊销、`task.stop_all` 已有；新增配对会话/令牌 `workspace_id` + `max_risk`（默认 R2，`pairing.create` 可指定且校验工作区存在），`dispatch` 注入/拒绝跨工作区请求并按 `task_id`/`approval_id`/`memory_id`/`device_id`/`context_pack_id`/`draft_id` 反查归属，无参方法只返回绑定工作区；`task.create` 按有效风险、approve/modify 审批按审批风险强制上限（reject 不受限），批量逐项跳过；过期令牌返回 `40102 reauth_required`，刷新即重新配对，见 [ADR-0025](../adr/0025-capability-token-scope.md)。
 - [ ] **M1-K7 同步与离线**：心跳 20–30s；指数退避；`sync.since`；命令队列；重连按序提交；幂等防重复；冲突以服务端事件为准。
@@ -729,3 +730,4 @@ S0 决策冻结
 | v0.21 | 2026-12-04 | 新增独立 Watchdog 屏（状态、告警+诊断、`watchdog_*` 干预审计、规则/宽限期、长任务白名单）与 `watchdog.status` 配置视图（ADR-0033）；全量 workspace 58 个 test result 绿、Web logic 40/40；勾选项 79、未勾选 245，剩余集中在 H4/H12、K3、N5/N6、O 门禁、桌面/移动接线、全部 M2/M3 |
 | v0.22 | 2026-12-04 | 新增保留期清理（context/undo/logs/backups/temp，启动+每日，`--clean`/dry-run/`SBOT_CLEANUP_DAYS`）与 release 资源门禁脚本（实测冷启动 63ms、空闲 RSS 16.8MB，预算 2s/80MB，ADR-0034）；全量 workspace 58 个 test result 绿；勾选项 80、未勾选 244，剩余集中在 H4/H12、K3、O 门禁、桌面/移动接线、全部 M2/M3 |
 | v0.23 | 2026-12-04 | 新增首次配置检查清单（`onboarding.status/start/complete`、workspace/model/channel/remote/complete、离线/无域名/无 Key 降级、冻结耗时、`#/welcome` 向导与 `sbot onboard`，ADR-0035）；全量 workspace 58 个 test result 绿、Web logic 40/40；勾选项 81、未勾选 243，剩余集中在 H4/H12、K3、O 门禁、桌面/移动接线、全部 M2/M3 |
+| v0.24 | 2026-12-04 | Quick Tunnel 仅演示护栏：`demo_only`/note、`server.info.tunnel_mode`、Settings 横幅、真实 WebSocket 往返/鉴权测试、无 SSE 路由断言（ADR-0036）；全量 workspace 58 个 test result 绿；勾选项 82、未勾选 242，剩余集中在 H4/H12、K3、K5/K7、O 门禁、桌面/移动接线、全部 M2/M3 |

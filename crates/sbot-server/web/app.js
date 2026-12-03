@@ -5293,6 +5293,8 @@ function renderSettingsScreen() {
   if (state.settingsErrors.server) {
     server.append(errorBlock({ message: state.settingsErrors.server }, () => loadRoute({ quiet: true })));
   } else if (state.serverInfo) {
+    const quickTunnelDemo =
+      Boolean(state.serverInfo.tunnel_demo_only) || state.serverInfo.tunnel_mode === "quick";
     server.append(
       el(
         "div",
@@ -5305,6 +5307,15 @@ function renderSettingsScreen() {
         kv("Tunnel", state.serverInfo.tunnel || "direct"),
       ),
     );
+    if (quickTunnelDemo) {
+      server.append(
+        el("div", {
+          class: "demo-warning",
+          role: "note",
+          text: "Quick Tunnel is demo-only: random URL, no SLA, no uptime guarantee. Use a Named Tunnel for everyday remote access.",
+        }),
+      );
+    }
   } else {
     server.append(el("div", { class: "small-note", text: "No server information." }));
   }

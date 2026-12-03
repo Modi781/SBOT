@@ -2118,6 +2118,8 @@ async fn handle(
                 model: state.model_name.clone(),
                 tls: state.tls,
                 tunnel: state.public_endpoint.clone(),
+                tunnel_mode: state.tunnel_mode.clone(),
+                tunnel_demo_only: state.tunnel_demo_only,
             })
         }
         _ => Err(RpcError::new(

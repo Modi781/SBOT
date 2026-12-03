@@ -29,6 +29,14 @@ const TUNNEL_TOKEN_ENV: &str = "TUNNEL_TOKEN";
 /// Default environment variable consulted for a Named Tunnel token.
 pub const DEFAULT_TOKEN_ENV: &str = "CLOUDFLARED_TOKEN";
 
+/// Guardrail note attached to every Quick Tunnel status.
+///
+/// Quick Tunnels use a random `trycloudflare.com` URL provided without an SLA or
+/// uptime guarantee. The product must label them as demo-only wherever tunnel
+/// status is displayed.
+pub const QUICK_TUNNEL_DEMO_NOTE: &str =
+    "Quick Tunnel is for demos only: random URL, no SLA, and no uptime guarantee.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TunnelState {
@@ -52,6 +60,10 @@ pub struct TunnelStatus {
     pub url: Option<String>,
     pub message: Option<String>,
     pub binary: Option<String>,
+    /// Quick Tunnels are always demo-only: random URL, no SLA, no uptime guarantee.
+    pub demo_only: bool,
+    /// Operator-facing guardrail note; `Some` for every Quick Tunnel status.
+    pub note: Option<String>,
 }
 
 impl TunnelStatus {
@@ -145,6 +157,10 @@ pub struct NamedTunnelStatus {
     pub hostname: String,
     pub message: Option<String>,
     pub binary: Option<String>,
+    /// Named Tunnels are not demo-only: the hostname is stable and operator-owned.
+    pub demo_only: bool,
+    /// Optional availability note; `None` for Named Tunnels.
+    pub note: Option<String>,
 }
 
 impl NamedTunnelStatus {
@@ -280,6 +296,8 @@ impl TunnelManager {
             url: inner.url.clone(),
             message: inner.message.clone(),
             binary: inner.binary.as_ref().map(|path| path.display().to_string()),
+            demo_only: true,
+            note: Some(QUICK_TUNNEL_DEMO_NOTE.to_owned()),
         }
     }
 
@@ -452,6 +470,8 @@ impl TunnelManager {
             hostname: config.hostname,
             message: None,
             binary: Some(binary.display().to_string()),
+            demo_only: false,
+            note: None,
         })
     }
 
@@ -470,6 +490,8 @@ impl TunnelManager {
             url: None,
             message: inner.message.clone(),
             binary: inner.binary.as_ref().map(|path| path.display().to_string()),
+            demo_only: true,
+            note: Some(QUICK_TUNNEL_DEMO_NOTE.to_owned()),
         })
     }
 
@@ -522,6 +544,8 @@ fn named_snapshot(inner: &Inner) -> NamedTunnelStatus {
         hostname: inner.hostname.clone().unwrap_or_default(),
         message: inner.message.clone(),
         binary: inner.binary.as_ref().map(|path| path.display().to_string()),
+        demo_only: false,
+        note: None,
     }
 }
 
@@ -768,5 +792,28 @@ mod tests {
         assert_eq!(format!("{token:?}"), "RedactedToken([redacted])");
         assert_eq!(format!("{token}"), "[redacted]");
         assert_eq!(token.expose(), "super-secret-token");
+    }
+
+    #[test]
+    fn quick_status_is_marked_demo_only() {
+        let manager = TunnelManager::new(8787);
+        let status = manager.status();
+        assert_eq!(status.state, TunnelState::Disabled);
+        assert!(status.demo_only);
+        assert_eq!(status.note.as_deref(), Some(QUICK_TUNNEL_DEMO_NOTE));
+
+        let stopped = manager.stop().expect("stop quick tunnel");
+        assert_eq!(stopped.state, TunnelState::Stopped);
+        assert!(stopped.demo_only);
+        assert_eq!(stopped.note.as_deref(), Some(QUICK_TUNNEL_DEMO_NOTE));
+    }
+
+    #[test]
+    fn named_status_is_not_marked_demo_only() {
+        let manager = TunnelManager::new(8787);
+        let status = manager.named_status();
+        assert_eq!(status.state, TunnelState::Disabled);
+        assert!(!status.demo_only);
+        assert!(status.note.is_none());
     }
 }

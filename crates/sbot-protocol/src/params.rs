@@ -1134,6 +1134,12 @@ pub struct ServerInfoResult {
     pub model: Option<String>,
     pub tls: bool,
     pub tunnel: Option<String>,
+    /// Selected tunnel mode: `"off"`, `"quick"` or `"named"`.
+    #[serde(default)]
+    pub tunnel_mode: Option<String>,
+    /// Whether the selected tunnel mode is demo-only (Quick Tunnel).
+    #[serde(default)]
+    pub tunnel_demo_only: bool,
 }
 
 /// Parameters for the local-only `diagnostics.export` method.
