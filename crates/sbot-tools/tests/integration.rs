@@ -577,6 +577,12 @@ fn registry_exposes_model_definitions_and_lookup() {
             "fs.read",
             "fs.restore",
             "fs.write",
+            "git.add",
+            "git.commit",
+            "git.diff",
+            "git.log",
+            "git.show",
+            "git.status",
             "http.request",
             "pdf.read",
             "pdf.write",
@@ -590,12 +596,12 @@ fn registry_exposes_model_definitions_and_lookup() {
             "xlsx.write",
         ]
     );
-    assert_eq!(registry.list().len(), 21);
+    assert_eq!(registry.list().len(), 27);
     assert!(registry.get("fs.read").is_some());
     assert!(registry.definition("fs.read").is_some());
 
     let definitions = registry.definitions();
-    assert_eq!(definitions.len(), 21);
+    assert_eq!(definitions.len(), 27);
     for definition in &definitions {
         assert!(definition["name"].as_str().is_some());
         assert!(definition["description"].as_str().is_some());
@@ -603,7 +609,7 @@ fn registry_exposes_model_definitions_and_lookup() {
     }
 
     let openai = registry.openai_definitions();
-    assert_eq!(openai.len(), 21);
+    assert_eq!(openai.len(), 27);
     for definition in &openai {
         assert_eq!(definition["type"], "function");
         assert!(definition["function"]["name"].as_str().is_some());

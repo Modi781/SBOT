@@ -10,9 +10,10 @@ use sbot_domain::RiskLevel;
 
 use crate::builtin::{
     CalendarDeleteTool, CalendarReadTool, CalendarUpcomingTool, CalendarWriteTool, DocxReadTool,
-    DocxWriteTool, FsListTool, FsReadTool, FsRestoreTool, FsWriteTool, HttpRequestTool,
-    PdfReadTool, PdfWriteTool, PptxReadTool, PptxWriteTool, ShellExecTool, TimerCancelTool,
-    TimerCreateTool, TimerListTool, XlsxReadTool, XlsxWriteTool,
+    DocxWriteTool, FsListTool, FsReadTool, FsRestoreTool, FsWriteTool, GitAddTool, GitCommitTool,
+    GitDiffTool, GitLogTool, GitShowTool, GitStatusTool, HttpRequestTool, PdfReadTool,
+    PdfWriteTool, PptxReadTool, PptxWriteTool, ShellExecTool, TimerCancelTool, TimerCreateTool,
+    TimerListTool, XlsxReadTool, XlsxWriteTool,
 };
 use crate::context::ToolContext;
 use crate::error::ToolError;
@@ -54,7 +55,13 @@ impl ToolRegistry {
             .register(TimerListTool)
             .register(TimerCancelTool)
             .register(ShellExecTool)
-            .register(HttpRequestTool);
+            .register(HttpRequestTool)
+            .register(GitStatusTool)
+            .register(GitDiffTool)
+            .register(GitLogTool)
+            .register(GitShowTool)
+            .register(GitAddTool)
+            .register(GitCommitTool);
         registry
     }
 
