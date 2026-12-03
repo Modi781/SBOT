@@ -1,0 +1,112 @@
+# SBOT embedded default policy.
+#
+# Precedence is deny > ask > allow > default. An explicit `ask` can never be
+# overridden by an `allow`. Rule `risk` is the highest action risk the rule
+# covers; higher-risk actions fall through to the engine defaults.
+#
+# Tools that no rule names are "unknown": R0-R2 unknown tools ask for
+# approval and R3 unknown tools are denied. That behavior is an engine
+# default, not a catch-all rule, because a catch-all ask rule would shadow
+# every explicit allow. Defaults for risks that no rule matches:
+#   L0/L1: allow R0, deny > R0 (observe/suggest only)
+#   L2:    allow R0/R1, ask R2, deny R3 without an explicit ask/allow rule
+#   L3/L4: allow <= R2, ask R3 (approval plus second confirmation)
+#
+# Paths are matched workspace-relative. `**` matches any depth. Channel and
+# user matchers are exact strings; tool, path, domain and command matchers
+# are globs.
+
+version = 1
+
+[defaults]
+autonomy = "L2"
+risk_ceiling = "R2"
+ttl_r2_secs = 1800
+ttl_r3_secs = 600
+
+[[rules]]
+id = "allow-fs-read"
+effect = "allow"
+risk = "R0"
+reason = "Reading files has no external side effects."
+match = { tool = "fs.read" }
+
+[[rules]]
+id = "allow-fs-list"
+effect = "allow"
+risk = "R0"
+reason = "Listing directories has no external side effects."
+match = { tool = "fs.list" }
+
+[[rules]]
+id = "allow-http-get"
+effect = "allow"
+risk = "R0"
+reason = "HTTP GET is read-only."
+match = { tool = "http.get" }
+
+[[rules]]
+id = "allow-fs-write-workspace"
+effect = "allow"
+risk = "R1"
+reason = "Workspace writes are reversible local writes; the fs tool is sandboxed to the workspace."
+match = { tool = "fs.write", path = "**" }
+
+[[rules]]
+id = "ask-shell-exec"
+effect = "ask"
+risk = "R2"
+reason = "Shell commands can modify the system outside the workspace."
+approvers = ["owner"]
+match = { tool = "shell.exec" }
+
+[[rules]]
+id = "ask-http-mutation"
+effect = "ask"
+risk = "R2"
+reason = "HTTP mutations create external side effects."
+approvers = ["owner"]
+match = { tool = "http.{post,put,patch,delete}" }
+
+[[rules]]
+id = "ask-email-send"
+effect = "ask"
+risk = "R2"
+reason = "Sending email is an external, hard-to-recall side effect."
+approvers = ["owner"]
+match = { tool = "email.send", domain = "*" }
+
+[[rules]]
+id = "deny-shell-rm-rf-root"
+effect = "deny"
+risk = "R3"
+reason = "Recursive deletion under the filesystem root is forbidden."
+match = { tool = "shell.exec", command = "*rm -rf /*" }
+
+[[rules]]
+id = "deny-shell-sudo"
+effect = "deny"
+risk = "R3"
+reason = "Privilege escalation via sudo is forbidden."
+match = { tool = "shell.exec", command = "{sudo *,*sudo *}" }
+
+[[rules]]
+id = "deny-shell-mkfs"
+effect = "deny"
+risk = "R3"
+reason = "Formatting filesystems is destructive and forbidden."
+match = { tool = "shell.exec", command = "*mkfs*" }
+
+[[rules]]
+id = "deny-shell-dd"
+effect = "deny"
+risk = "R3"
+reason = "Raw device writes with dd are destructive and forbidden."
+match = { tool = "shell.exec", command = "*dd if=*" }
+
+[[rules]]
+id = "deny-shell-curl-pipe-shell"
+effect = "deny"
+risk = "R3"
+reason = "Piping downloaded content into a shell is forbidden."
+match = { tool = "shell.exec", command = "{*curl*|*sh*,*curl*|*bash*,*wget*|*sh*,*wget*|*bash*}" }
