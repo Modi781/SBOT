@@ -216,25 +216,28 @@ cargo fmt --all -- --check
 | 能力 | 状态 |
 |---|---|
 | Domain 状态机、ULID、事件信封 | ✅ |
-| SQLite 事件日志、投影、FTS 记忆、审计哈希链 | ✅ |
-| OpenAI Chat / Anthropic Messages / Mock Provider | ✅（Gemini/Responses 适配器待 M2） |
-| fs / shell / http 工具、风险分级、取消、撤销备份 | ✅（OS 级沙箱待加固） |
-| 策略 deny>ask>allow、L0–L4、R3 二次确认、能力令牌 | ✅ |
-| Trigger→Eval→Task→Run→Tool→Report、并发、暂停/停止 | ✅ |
-| 审批、回执/撤销、注意力预算、每日简报 | ✅ |
-| 记忆召回/候选/删除不再召回、`.sbotmem` 导入导出/dry-run | ✅（向量检索待补齐） |
+| SQLite 事件日志、投影、FTS/向量记忆、审计哈希链 | ✅ |
+| OpenAI Chat / Anthropic Messages / Mock Provider | ✅（Gemini/Responses 适配器补齐中） |
+| fs/shell/http、DOCX/XLSX/PPTX/PDF、日历/定时器、Git 工具 | ✅（OS 级沙箱加固中） |
+| 策略 deny>ask>allow、L0–L4、R3 二次确认、能力令牌、`cred://` 凭据代理 | ✅ |
+| Trigger→Eval→Task→Run→Tool→Report、并发、暂停/停止、Router 模型筛选/线程直通 | ✅ |
+| 审批、回执/撤销、注意力预算/DND/摘要、每日简报 | ✅ |
+| 记忆召回/候选/删除不再召回、`.sbotmem` 导入导出/dry-run、向量质量切换 | ✅（默认为离线 hash 向量） |
 | MCP 客户端：stdio/HTTP-SSE、握手、列工具、schema/风险映射 | ✅ |
 | 飞书 Webhook、通用 HMAC Webhook、IMAP 轮询、SMTP 发送 | ✅（飞书长连接后续） |
 | 浏览器控制台（收件箱/任务/审批/回执/记忆/设备/设置） | ✅ |
-| 配对、本地/远程认证、WebSocket 同步、Quick Tunnel | ✅ |
+| 配对、本地/远程认证、WebSocket 同步、Quick/Named Tunnel | ✅ |
 | Watchdog 无进展/循环检测与分级干预 | ✅ |
+| systemd/launchd/Windows 服务模板 | ✅（签名安装包/自动更新后续） |
 | GPUI/NSH 桌面壳、原生移动端、E2EE、云端常驻 | ⏳ M2 |
 
 已知限制：Router 模型 Eval 与线程直通已接入入站路径，但批量合并/策略失效重排仍为简化实现；
-记忆检索使用 SQLite FTS5，本地向量/重嵌入待补齐；shell 是进程级约束而非 OS 沙箱，HTTP
-私有地址防护只覆盖 IP 字面量与 localhost 名称；飞书长连接、浏览器/文档/日历工具仍在补齐；
-Named Tunnel 需手工配置，Quick Tunnel 仅演示；mock Provider 不调用真实模型。桌面 GPUI/NSH、
-原生移动端、E2EE 与云端常驻在 M2。安全与范围决策见 [`docs/adr/`](docs/adr/)。
+向量默认使用确定性离线 hash（非 e5/Qwen 语义权重），ANN/真实模型下载待接入；OS 级沙箱
+（Landlock/Seatbelt/Job Object）正在加固，完成后才可宣称完整隔离；浏览器/剪贴板/PTY/
+截图工具、飞书长连接与上下文包仍在补齐；HTTP 私有地址防护只覆盖 IP 字面量与 localhost
+名称；Named Tunnel 需要预先配置 cloudflared 与域名，Quick Tunnel 仅演示；mock Provider
+不调用真实模型。桌面 GPUI/NSH、原生移动端、E2EE 与云端常驻在 M2。安全与范围决策见
+[`docs/adr/`](docs/adr/)。
 
 ---
 
