@@ -784,6 +784,7 @@ impl MemoryVectorService {
                 Ok(memories) => {
                     match self.store.count_memory_vectors(workspace, model).await {
                         Ok(0) => degraded = true,
+                        Ok(_) if memories.is_empty() => degraded = true,
                         Ok(_) => {}
                         Err(_) => degraded = true,
                     }
