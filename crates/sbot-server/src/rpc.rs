@@ -1188,7 +1188,12 @@ async fn handle(
             let service = sbot_memory::episodes::EpisodicMemory::new(Arc::clone(&state.store));
             if let Some(task_id) = params.task_id {
                 let chain = service
-                    .chain(task_id)
+                    .chain_with_depth(
+                        task_id,
+                        params
+                            .depth
+                            .unwrap_or(sbot_memory::episodes::DEFAULT_CHAIN_DEPTH),
+                    )
                     .await
                     .map_err(store_error)?
                     .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "task_not_found"))?;
@@ -1198,6 +1203,9 @@ async fn handle(
                     episodes,
                     runs: chain.runs,
                     related,
+                    nodes: value_array(&chain.nodes)?,
+                    edges: value_array(&chain.edges)?,
+                    truncated: chain.truncated,
                 })
             } else {
                 let hits = service
@@ -1217,6 +1225,9 @@ async fn handle(
                     episodes: episode_values(&hits)?,
                     runs: Vec::new(),
                     related: Vec::new(),
+                    nodes: Vec::new(),
+                    edges: Vec::new(),
+                    truncated: false,
                 })
             }
         }
@@ -2409,7 +2420,13 @@ fn default_endpoint(bind: SocketAddr, tls: bool) -> String {
 
 /// Reject empty, overlong or header-injecting email header values.
 fn episode_values(episodes: &[sbot_memory::episodes::Episode]) -> Result<Vec<Value>, RpcError> {
-    Ok(serde_json::to_value(episodes)
+    value_array(episodes)
+}
+
+/// Serialize a slice of records into a JSON array for `Value`-typed result
+/// fields.
+fn value_array<T: serde::Serialize>(values: &[T]) -> Result<Vec<Value>, RpcError> {
+    Ok(serde_json::to_value(values)
         .map_err(|_| RpcError::new(app_codes::INTERNAL, "internal_error"))?
         .as_array()
         .cloned()

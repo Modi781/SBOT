@@ -265,6 +265,9 @@ pub enum MemoryCommand {
         task: Option<String>,
         #[arg(long, default_value_t = 10)]
         limit: usize,
+        /// Chain traversal depth (1-3) when `--task` is set.
+        #[arg(long, default_value_t = 2)]
+        depth: usize,
     },
     /// Create a memory (user-confirmed, active).
     Create {
@@ -1089,12 +1092,28 @@ mod tests {
                         limit,
                         task,
                         thread,
+                        depth,
                     },
             } => {
                 assert_eq!(query.as_deref(), Some("deploy"));
                 assert_eq!(limit, 5);
+                assert_eq!(depth, 2);
                 assert!(task.is_none());
                 assert!(thread.is_none());
+            }
+            _ => panic!("expected memory episodes"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "sbot", "memory", "episodes", "--task", "task_1", "--depth", "3",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Memory {
+                command: MemoryCommand::Episodes { task, depth, .. },
+            } => {
+                assert_eq!(task.as_deref(), Some("task_1"));
+                assert_eq!(depth, 3);
             }
             _ => panic!("expected memory episodes"),
         }

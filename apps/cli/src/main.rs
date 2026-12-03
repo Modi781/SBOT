@@ -1646,6 +1646,7 @@ async fn cmd_memory(ctx: &Ctx, command: MemoryCommand) -> anyhow::Result<()> {
             thread,
             task,
             limit,
+            depth,
         } => {
             let thread_id = match thread {
                 Some(value) => Some(
@@ -1671,11 +1672,20 @@ async fn cmd_memory(ctx: &Ctx, command: MemoryCommand) -> anyhow::Result<()> {
                     thread_id,
                     task_id,
                     limit: Some(limit),
+                    depth: Some(depth),
                 })
                 .await
                 .ctx(&ctx.server)?;
             if ctx.out.json {
                 return ctx.out.result(&result);
+            }
+            if task_id.is_some() {
+                println!(
+                    "Chain: {} nodes, {} edges (truncated: {})",
+                    result.nodes.len(),
+                    result.edges.len(),
+                    if result.truncated { "yes" } else { "no" }
+                );
             }
             println!("Episodes ({})", result.episodes.len());
             for episode in &result.episodes {

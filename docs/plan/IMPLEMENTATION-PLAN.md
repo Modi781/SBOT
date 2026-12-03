@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.11 |
+| 版本 | v0.12 |
 | 日期 | 2026-12-03 |
-| 状态 | 实施中（本轮新增 24+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束；剩余见快照） |
+| 状态 | 实施中（本轮新增 25+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回；剩余见快照） |
 | 基线 | [PRD v0.7](../product/PRD.md) · [技术架构 v0.6](../tech/ARCHITECTURE.md) · [记忆 v0.7](../tech/MEMORY.md) · [UI 架构 v0.2](../tech/UI-ARCHITECTURE.md) · [路线图 v0.6](ROADMAP.md) · [模型 Provider 规划 v0.1](../product/MODEL-PROVIDERS.md) · `design/preview` 44 张原型板 |
 | 用法 | 按依赖顺序推进；`[ ]` 即工作项，完成后勾选；不含时间估算，以验收门槛而非日期驱动 |
 
@@ -28,7 +28,8 @@
 - 记忆/可观测/UI：`048657c` 记忆冲突与 supersede、`d7455a5` 引擎指标、`3592ea3` `task.trace`、`e643a10` ui-core/ui-kit、`cbc39ef` Watchdog 加固。
 - 设备/本机协议/信道：`bb64db3` 设备注册/绑定/离线恢复与能力路由、`b99830e` Unix Socket JSON-RPC + CLI 客户端、`c106991` 邮件草稿审批发送。
 - 记忆续作：`c2553e8` 情节记忆检索/链式召回、`30b4d93` 按任务记忆模式；`61f5b14` 上下文预算五区与 `read_object` 溢出续读（ADR-0024）。
-- 安全/远程：本提交补齐能力令牌的工作区绑定、风险上限（默认 R2）、过期必须重新配对（`reauth_required`）与对象 id 跨工作区校验（ADR-0025）。
+- 安全/远程：`16db982` 能力令牌工作区绑定、风险上限（默认 R2）、过期必须重新配对（`reauth_required`）与对象 id 跨工作区校验（ADR-0025）。
+- 记忆续作：本提交补齐 Trigger/Thread/Task/Run/Artifact/Approval/Memory 稳定 ID、按引用图逐跳召回（默认深度 2、上限 3、100 节点）与提示词关联 ID 注入（ADR-0026）。
 - 运维：`03b33a8` 安装/服务/签名模板 + 安全 CI。
 
 **已落地（已勾选）**
@@ -47,7 +48,7 @@
 - 注意力：收件箱/打断预算/DND/摘要之外，新增每日/每周简报调度（本地时间可配）、通知入库与飞书/邮件 Outbox 投递、按日期幂等。
 - 安全：输入来源标签（trusted:user/untrusted:web/untrusted:im/tool:output）、非用户目标不进入 system prompt、回复脱敏、R2/R3/策略拒绝/诊断包一致的安全验收套件，见 [ADR-0020](../adr/0020-input-provenance-and-security-acceptance.md)。
 - 设备/本机协议：`sbotd` 默认 Unix Socket JSON-RPC（0600、本地令牌、复用同一 dispatch）、`sbot --unix-socket` 客户端；`device.register/heartbeat`、任务绑定设备（迁移 0007）、按 `required_capabilities` 路由、离线建任务/运行中离线阻断并通知、心跳恢复新 Run 续跑、watchdog 90s 心跳阈值、CLI `device register/heartbeat` 与 `run --device/--capability`。
-- 记忆：工作区/语义/core、候选审核、核心晋升、冲突评分与 supersede/validity、版本历史/回滚、`.sbotmem` 导入导出、上下文包 v0、FTS + 离线向量/质量切换/BM25 回退、情节记忆检索/一跳链式召回与引擎注入、按任务记忆模式（inherit/read_only/off/ephemeral）。
+- 记忆：工作区/语义/core、候选审核、核心晋升、冲突评分与 supersede/validity、版本历史/回滚、`.sbotmem` 导入导出、上下文包 v0、FTS + 离线向量/质量切换/BM25 回退、情节记忆检索与多跳链式召回（稳定 ID/引用图/深度上限）及引擎注入、按任务记忆模式（inherit/read_only/off/ephemeral）。
 - 上下文预算：五区（fixed/task/recent/recall/reference）固定顺序与占比、core 记忆固定区、Inline & Spill（`.sbot/context/<sha256>.txt`，0600 原子写）、全文上限 + `next_offset` 续读游标、R0 `read_object` 按字符偏移续读（hex id 校验 + canonicalize 防逃逸），组装失败回退不阻塞，见 [ADR-0024](../adr/0024-context-budget-and-spill.md)。
 - 信道：CLI、飞书长连接 + Webhook + 卡片审批 + 线程回复、通用 HMAC Webhook、IMAP 轮询（规则/只读/回复头）、SMTP、邮件草稿审批工作流（`email.draft.*`，审批后经 Outbox 发送）。
 - 客户端/远程：CLI、Web 控制台（收件箱/任务/审批/回执/记忆/设备/设置/策略规则与模拟/上下文包/诊断/一键停止全部）、配对/TLS/Quick + Named Tunnel、WebSocket 同步、成员与审批委托、单控制端角色/只读观察者/控制权接管。
@@ -291,7 +292,7 @@ S0 决策冻结
 - [ ] **M1-H3 语义记忆**：任务完成后异步抽取事实/偏好；来源、置信度、时间；冲突检测；用户可编辑/删除；删除同步移出索引。已落地：确定性冲突评分、`superseded_by`/`valid_from`/`valid_to`（迁移 0006）、用户确认晋升时 supersede 非 core 冲突、core/pinned 冲突保留待决策、删除同步移出 FTS/向量；待补：模型化异步抽取与 RPC/UI 冲突展示。
 - [ ] **M1-H4 索引**：SQLite FTS5 + `jieba`（写入与查询同一分词器）+ `sqlite-vec` 向量（默认开启，可关闭）；按工作区分区；敏感字段加密；可配置不抽取。
 - [x] **M1-H5 上下文预算**：固定区/任务区/近期区/召回区/引用区；Inline & Spill；全文上限与续读游标；`read_object` 按需读取。实现：`sbot-engine::budget` 按 fixed/task/recent/recall/reference 固定顺序与 20/10/15/30/25 占比组装（默认 24,000 字符，可配）；core 记忆固定区、语义+情节召回区、上下文包引用区、同线程最近输入近期区；超预算区写入 `.sbot/context/<sha256>.txt`（0600、原子 rename），内联前缀并附 `next_offset` 续读提示；R0 `read_object` 按字符偏移续读并做 hex id/canonicalize 防穿越；组装失败回退未预算拼接，见 [ADR-0024](../adr/0024-context-budget-and-spill.md)。
-- [ ] **M1-H6 链式召回**：Trigger/Thread/Task/Run/Artifact/Memory 稳定 ID；注入关联 ID；沿引用图逐跳召回。
+- [x] **M1-H6 链式召回**：Trigger/Thread/Task/Run/Artifact/Memory 稳定 ID；注入关联 ID；沿引用图逐跳召回。实现：`sbot-memory::episodes::chain_with_depth` 以 `kind:<id>` 稳定 ID 构建 Task/Run/Thread/Trigger/Artifact/Approval/Memory 引用图，BFS 默认深度 2、上限 3、100 节点并带 `truncated`；Thread 作为枢纽连接触发消息与同线程任务，兄弟任务在下一跳展开；上下文块为每条情节注入 `task:/thread:/run:/artifact:` ID；`memory.episodes --depth` 与结果 `nodes/edges/truncated` 暴露图，见 [ADR-0026](../adr/0026-chain-of-recall.md)。
 - [x] **M1-H7 上下文包 v0**：任务附加文件、文件夹、URL（项目归属 M2 启用）；引用注入；回答与交付物带引用；来源可查看/移除。
 - [x] **M1-H8 记忆 UI**：原型 03；记忆列表、来源、置信度、编辑/删除、上下文包管理、引用追溯；候选审核入口与核心晋升 diff。
 - [ ] **M1-H9 记忆验收**：跨任务引用先前结论；删除后不再召回；上下文包引用可追溯；候选审核与核心晋升可操作。
@@ -705,3 +706,4 @@ S0 决策冻结
 | v0.9 | 2026-12-03 | 补齐设备注册/心跳/离线恢复与按能力路由（迁移 0007）、本机 Unix Socket JSON-RPC 与 CLI 客户端（D1/D8）、邮件草稿审批发送工作流（迁移 0008、ADR-0021）、情节记忆检索/链式召回（ADR-0022）、按任务记忆模式（ADR-0023）；全量 42 套件绿；勾选项 67，剩余集中在 H5/H12、K3/K6 残余、桌面/移动接线、M1 Span 与 N/O 门禁、全部 M2/M3 |
 | v0.10 | 2026-12-03 | 补齐上下文预算五区（fixed/task/recent/recall/reference）、Inline & Spill、全文上限与 `next_offset` 续读游标、R0 `read_object` 按需续读；core 记忆固定区、组装失败回退不阻塞（ADR-0024）；全量 workspace 测试绿；勾选项 68、未勾选 256，剩余集中在 H12、K3/K6 残余、桌面/移动接线、M1 Span 与 N/O 门禁、全部 M2/M3 |
 | v0.11 | 2026-12-03 | 补齐能力令牌工作区绑定与风险上限（默认 R2）、dispatch 级跨工作区拒绝与对象 id 归属校验、无参方法按绑定工作区过滤、审批 approve/modify 风险上限、过期令牌 `reauth_required`（ADR-0025）；全量 workspace 测试绿；勾选项 69、未勾选 255，剩余集中在 H 系列余项、K3、桌面/移动接线、M1 Span 与 N/O 门禁、全部 M2/M3 |
+| v0.12 | 2026-12-03 | 补齐 Trigger/Thread/Task/Run/Artifact/Approval/Memory 稳定 ID、多跳引用图链式召回（默认深度 2/上限 3/100 节点/truncated）、上下文关联 ID 注入、`memory.episodes --depth` 与图结果（ADR-0026）；全量 workspace 测试绿；勾选项 70、未勾选 254，剩余集中在 H 系列余项、K3、桌面/移动接线、M1 Span 与 N/O 门禁、全部 M2/M3 |

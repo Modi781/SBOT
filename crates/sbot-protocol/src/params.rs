@@ -580,6 +580,9 @@ pub struct MemoryEpisodesParams {
     pub task_id: Option<sbot_domain::TaskId>,
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Chained-recall traversal depth; ignored for plain searches.
+    #[serde(default)]
+    pub depth: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -590,6 +593,15 @@ pub struct MemoryEpisodesResult {
     pub runs: Vec<sbot_domain::Run>,
     #[serde(default)]
     pub related: Vec<Value>,
+    /// Chain reference-graph nodes (empty for searches).
+    #[serde(default)]
+    pub nodes: Vec<Value>,
+    /// Chain reference-graph edges (empty for searches).
+    #[serde(default)]
+    pub edges: Vec<Value>,
+    /// Whether a depth or node cap cut the chain traversal short.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
