@@ -18,6 +18,7 @@
 //! in the same child hook. They are best-effort kernel limits, not a security
 //! boundary on their own.
 
+#[cfg(unix)]
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -32,7 +33,7 @@ pub const DEFAULT_MAX_CPU_SECS: u64 = 60;
 /// Default per-process tree limit (`RLIMIT_NPROC`).
 pub const DEFAULT_MAX_PROCESSES: u32 = 256;
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const SANDBOX_ERROR_PREFIX: &str = "sbot-sandbox:";
 
 /// Network access policy for sandboxed children.
@@ -777,6 +778,7 @@ pub fn default_read_roots() -> Vec<PathBuf> {
 
 /// System read/execute roots for the platform.
 pub fn system_read_roots() -> Vec<PathBuf> {
+    #[allow(unused_mut)]
     let mut roots = Vec::new();
     #[cfg(unix)]
     {
@@ -805,6 +807,7 @@ pub fn default_write_roots() -> Vec<PathBuf> {
     vec![std::env::temp_dir()]
 }
 
+#[cfg(unix)]
 fn push_if_exists(roots: &mut Vec<PathBuf>, path: &Path) {
     if path.exists() {
         push_unique(roots, path.to_path_buf());
@@ -982,8 +985,8 @@ fn current_user_task_count() -> u64 {
 
 #[cfg(target_os = "macos")]
 fn current_user_task_count() -> u64 {
-    // Safari... libproc reports the pid buffer size; over-estimating only adds
-    // headroom, which is safe for a per-UID limit.
+    // libproc reports the pid buffer size; over-estimating only adds headroom,
+    // which is safe for a per-UID limit.
     // SAFETY: a null buffer with zero size is the documented size query.
     let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
     if count <= 0 {
@@ -993,8 +996,7 @@ fn current_user_task_count() -> u64 {
     let size = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
     // SAFETY: the buffer is valid for `size` bytes.
     let listed = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast::<libc::c_void>(), size) };
-    let listed = u64::try_from(listed.max(count)).unwrap_or(0);
-    listed
+    u64::try_from(listed.max(count)).unwrap_or(0)
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
@@ -1002,7 +1004,7 @@ fn current_user_task_count() -> u64 {
     0
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn sandbox_io_error(message: impl Into<String>) -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
