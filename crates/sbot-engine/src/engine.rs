@@ -1880,8 +1880,21 @@ impl EngineApi for Engine {
         let task = if task.state.is_terminal() {
             task
         } else {
-            self.ensure_task_state(task.id, TaskState::Cancelled)
-                .await?
+            match self.ensure_task_state(task.id, TaskState::Cancelled).await {
+                Ok(task) => task,
+                Err(err) => {
+                    // The worker observes the same cancellation token and may
+                    // transition the task to Cancelled concurrently. Treat
+                    // that outcome as success rather than a spurious
+                    // `Cancelled -> Cancelled` conflict.
+                    let current = self.get_task(task_id).await?;
+                    if current.state == TaskState::Cancelled {
+                        current
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
         };
         let runs = self.deps.store.list_runs(task_id).await.unwrap_or_default();
         for run in runs {
