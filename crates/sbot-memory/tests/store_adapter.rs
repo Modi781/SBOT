@@ -43,7 +43,11 @@ async fn deleted_memory_is_removed_from_store_and_recall() {
         MemorySettings::default(),
     );
 
-    let target = memory(workspace.id, "Project Aurora launch code is 7781", MemoryTier::Semantic);
+    let target = memory(
+        workspace.id,
+        "Project Aurora launch code is 7781",
+        MemoryTier::Semantic,
+    );
     let id = target.id;
     service.remember(target).await.unwrap();
 
@@ -52,12 +56,19 @@ async fn deleted_memory_is_removed_from_store_and_recall() {
 
     service.forget(id).await.unwrap();
     assert!(store.get_memory(id).await.unwrap().is_none());
-    assert!(store
-        .search_memories(workspace.id, "Aurora", 10)
-        .await
-        .unwrap()
-        .is_empty());
-    assert!(service.recall(workspace.id, "Aurora", 2_000).await.is_empty());
+    assert!(
+        store
+            .search_memories(workspace.id, "Aurora", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        service
+            .recall(workspace.id, "Aurora", 2_000)
+            .await
+            .is_empty()
+    );
 }
 
 #[tokio::test]
