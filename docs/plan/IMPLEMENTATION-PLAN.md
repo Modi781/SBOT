@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.6 |
+| 版本 | v0.7 |
 | 日期 | 2026-12-03 |
-| 状态 | 实施中（M0 基座 + M1 本地主链路已落地，勾选项有代码/测试证据） |
+| 状态 | 实施中（M0 基座 + M1 本地主链路大部分落地；投递/恢复/审计/模型韧性/信道/打包已补，剩余见快照） |
 | 基线 | [PRD v0.7](../product/PRD.md) · [技术架构 v0.6](../tech/ARCHITECTURE.md) · [记忆 v0.7](../tech/MEMORY.md) · [UI 架构 v0.2](../tech/UI-ARCHITECTURE.md) · [路线图 v0.6](ROADMAP.md) · [模型 Provider 规划 v0.1](../product/MODEL-PROVIDERS.md) · `design/preview` 44 张原型板 |
 | 用法 | 按依赖顺序推进；`[ ]` 即工作项，完成后勾选；不含时间估算，以验收门槛而非日期驱动 |
 
@@ -46,9 +46,10 @@
 
 **验证基线（本轮结束）**
 
-- `cargo test --workspace --all-targets` 全绿；`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check` clean。
-- 前端 `node --test` 39/39；GitHub Actions Ubuntu/macOS/Windows 三平台 fmt/clippy/test 全绿。
-- 运行时冒烟：mock `sbotd`、CLI 任务、任务导出、上下文包注入、记忆核心晋升/版本/回滚、成员/委托、`/metrics`、诊断包导出、未配对 401。
+- `cargo test --workspace --all-targets` 全绿（40 个测试套件）；`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check` clean。
+- 前端 `node --test` 39/39；GitHub Actions Ubuntu/macOS/Windows 三平台 fmt/clippy/test + Web node 测试全绿；security workflow（cargo-audit/gitleaks/cargo-deny）已配置。
+- `cargo run -p xtask -- replay-bench --events 100000`：append p95 0.494ms、100k 事件回放 2.8s、投影重建 5.4s（本机）。
+- 运行时冒烟：mock `sbotd`、CLI 任务、任务导出、上下文包注入、记忆核心晋升/版本/回滚、成员/委托、Outbox 投递/死信、备份/恢复、审计导出/保留、`/metrics`、诊断包导出、未配对 401。
 
 ---
 
