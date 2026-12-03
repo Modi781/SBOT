@@ -131,6 +131,32 @@ async fn main() -> Result<()> {
     );
     let _scheduler_shutdown = scheduler_cancel.drop_guard();
 
+    // Scheduled daily/weekly briefs are enabled by default and disabled with
+    // SBOT_BRIEF_ENABLED=0. The last-run file lives in the data directory so a
+    // restart cannot duplicate the same day's brief; invalid configuration or
+    // delivery failures are logged and never abort the daemon.
+    let brief_cancel = CancellationToken::new();
+    let brief_schedule = match sbot_daemon::BriefSchedule::from_env_optional() {
+        Ok(Some(schedule)) => Some(schedule),
+        Ok(None) => {
+            tracing::info!("scheduled briefs disabled by SBOT_BRIEF_ENABLED");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "scheduled briefs disabled: invalid configuration");
+            None
+        }
+    };
+    let _brief_scheduler = brief_schedule.map(|schedule| {
+        sbot_daemon::spawn_brief_scheduler(
+            store.clone(),
+            config.data_dir.join(sbot_daemon::BRIEF_STATE_FILE),
+            schedule,
+            brief_cancel.clone(),
+        )
+    });
+    let _brief_shutdown = _brief_scheduler.as_ref().map(|_| brief_cancel.drop_guard());
+
     // Outbox delivery runs after commit; rows left in `sending` by a previous
     // crash are requeued before the first drain. The drop guard cancels the
     // worker when main exits.
