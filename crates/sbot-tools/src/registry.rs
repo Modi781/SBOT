@@ -9,9 +9,10 @@ use serde_json::{Value, json};
 use sbot_domain::RiskLevel;
 
 use crate::builtin::{
-    DocxReadTool, DocxWriteTool, FsListTool, FsReadTool, FsRestoreTool, FsWriteTool,
-    HttpRequestTool, PdfReadTool, PdfWriteTool, PptxReadTool, PptxWriteTool, ShellExecTool,
-    XlsxReadTool, XlsxWriteTool,
+    CalendarDeleteTool, CalendarReadTool, CalendarUpcomingTool, CalendarWriteTool, DocxReadTool,
+    DocxWriteTool, FsListTool, FsReadTool, FsRestoreTool, FsWriteTool, HttpRequestTool,
+    PdfReadTool, PdfWriteTool, PptxReadTool, PptxWriteTool, ShellExecTool, TimerCancelTool,
+    TimerCreateTool, TimerListTool, XlsxReadTool, XlsxWriteTool,
 };
 use crate::context::ToolContext;
 use crate::error::ToolError;
@@ -45,6 +46,13 @@ impl ToolRegistry {
             .register(PptxWriteTool)
             .register(PdfReadTool)
             .register(PdfWriteTool)
+            .register(CalendarReadTool)
+            .register(CalendarWriteTool)
+            .register(CalendarDeleteTool)
+            .register(CalendarUpcomingTool)
+            .register(TimerCreateTool)
+            .register(TimerListTool)
+            .register(TimerCancelTool)
             .register(ShellExecTool)
             .register(HttpRequestTool);
         registry

@@ -22,9 +22,13 @@ pub mod tool;
 pub mod types;
 
 pub use builtin::{
-    DocxReadTool, DocxWriteTool, FsListTool, FsReadTool, FsRestoreTool, FsWriteTool,
-    HttpRequestTool, PdfReadTool, PdfWriteTool, PptxReadTool, PptxWriteTool, ShellExecTool,
-    XlsxReadTool, XlsxWriteTool, classify_shell_command,
+    CalendarDeleteTool, CalendarEvent, CalendarReadTool, CalendarReminder, CalendarUpcomingTool,
+    CalendarWriteTool, DEFAULT_CALENDAR_PATH, DocxReadTool, DocxWriteTool, FsListTool, FsReadTool,
+    FsRestoreTool, FsWriteTool, HttpRequestTool, MAX_TIMERS, PdfReadTool, PdfWriteTool,
+    PptxReadTool, PptxWriteTool, ShellExecTool, TIMER_FILE, Timer, TimerCancelTool,
+    TimerCreateTool, TimerListTool, TimerStore, XlsxReadTool, XlsxWriteTool,
+    classify_shell_command, due_calendar_reminders, due_timers, mark_fired, parse_ics,
+    read_calendar_file, upcoming_events,
 };
 pub use context::{DEFAULT_TOOL_TIMEOUT, ToolContext, ToolContextBuilder};
 pub use error::ToolError;

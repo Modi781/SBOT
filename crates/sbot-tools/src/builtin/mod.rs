@@ -1,9 +1,11 @@
 //! Built-in tools and shared helpers.
 
+mod calendar;
 mod documents;
 mod fs;
 mod http;
 mod shell;
+mod timer;
 
 use std::time::Duration;
 
@@ -12,6 +14,11 @@ use serde_json::Value;
 
 use crate::error::ToolError;
 
+pub use calendar::{
+    CalendarDeleteTool, CalendarEvent, CalendarReadTool, CalendarReminder, CalendarUpcomingTool,
+    CalendarWriteTool, DEFAULT_CALENDAR_PATH, due_calendar_reminders, parse_ics,
+    read_calendar_file, upcoming_events,
+};
 pub use documents::{
     DocxReadTool, DocxWriteTool, PdfReadTool, PdfWriteTool, PptxReadTool, PptxWriteTool,
     XlsxReadTool, XlsxWriteTool,
@@ -19,6 +26,10 @@ pub use documents::{
 pub use fs::{FsListTool, FsReadTool, FsRestoreTool, FsWriteTool};
 pub use http::HttpRequestTool;
 pub use shell::{ShellExecTool, classify_shell_command};
+pub use timer::{
+    MAX_TIMERS, TIMER_FILE, Timer, TimerCancelTool, TimerCreateTool, TimerListTool, TimerStore,
+    due_timers, mark_fired,
+};
 
 /// Parse a JSON argument object into a typed struct, reporting the tool name.
 pub(crate) fn parse_args<T: DeserializeOwned>(tool: &str, args: Value) -> Result<T, ToolError> {
