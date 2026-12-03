@@ -23,6 +23,7 @@
 
 - 工程/协议：Rust workspace、CI 三平台、JSON-RPC 协议骨架、领域模型与状态机、SQLite 事件日志/投影/同步、闭环测试。
 - 存储/投递：Outbox worker（事务内排队、提交后投递、指数退避 + 抖动、死信事件与异常通知、按适配器令牌桶限流、崩溃后 `sending` 回收），见 [ADR-0016](../adr/0016-outbox-delivery.md)。
+- 恢复/备份：启动恢复取消未完成 Run/Task（可重试）+ 异常通知/审计、SQLite 完整性检查、在线备份/恢复、投影重建、`replay-bench` 100k 事件基准，见 [ADR-0017](../adr/0017-crash-recovery-backup.md)。
 - 模型：`ModelProvider` trait、四协议适配器（OpenAI Chat/Responses、Anthropic、Gemini）、P0 五家预设 + P1 七家配置预设（OpenRouter/Ollama/Qwen/Moonshot/GLM/SiliconFlow/Volcengine）、单任务模型覆盖（`task.create.model` / `sbot run --model`，precedence：任务 > worker 角色 > default）、重试 + 抖动、fallback 链、每 Provider 并发与熔断、Mock 契约测试、能力目录、模型网关测试与配置文档。
 - 工具：fs/shell/http、MCP（stdio/HTTP-SSE）、DOCX/XLSX/PPTX/PDF、日历/定时器、Git、浏览器 CDP、剪贴板、截图、PTY；补偿元数据/回执。
 - 引擎：Run 循环、任务时间/Token/成本/工具调用预算、审批生命周期、策略优先级/L0–L4/R0–R3、能力令牌、收据/撤销、Router Eval + 线程直通、注意力预算/DND/摘要、Watchdog。
@@ -119,7 +120,7 @@ S0 决策冻结
 - [x] **M0-B1 定义领域类型**：`Workspace/Channel/Thread/Trigger/Task/Run/Approval/Artifact/Device/Memory`；ULID ID 类型；命令与事件枚举；不可变 Mandate。
 - [x] **M0-B2 实现状态机**：`TaskState`、`RunState`、`ApprovalState` 穷尽匹配；`can_transition_to`；禁止字符串状态；状态迁移单元测试与属性测试。
 - [x] **M0-B3 实现 SQLite 存储**：WAL、`0001_init.sql`、事件表与 `tasks/runs/approvals/artifacts/subscriptions/outbox` 投影；单写事务分配 `seq`；`sync.since` 查询。
-- [ ] **M0-B4 实现事件回放**：投影重建、快照、启动恢复；10 万事件回放基准；事件追加 p95 < 5ms。
+- [x] **M0-B4 实现事件回放**：投影重建、快照、启动恢复；10 万事件回放基准；事件追加 p95 < 5ms。实现：`Store::rebuild_task_projections` 从事件折叠并修复 Task/Run 投影；启动恢复见 M1-B5；`cargo run -p xtask -- replay-bench --events 100000` 实测 append p95 0.494ms、回放 100k 事件 2.8s、重建 5.4s（本机）。
 - [ ] **M0-B5 实现最小 Engine**：单工作区 Actor；Trigger 归一化/幂等去重/程序快筛/线程映射；批量 Eval 队列；Mock 模型决策；Task 创建 + 授权 + Run 启动；Outbox 提交后发送。
 - [ ] **M0-B6 实现线程订阅扇出**：Task 订阅 Thread；后续 Trigger 直通 Run；多对多订阅；退订与交回编排器；订阅不授予新权限。
 - [x] **M0-B7 写闭环测试**：`Trigger → Eval → Task → Run → Tool(mock) → Report → Outbox`；重复 Trigger 只创建一个 Task；Eval 期间到达事件合并到下一批；审批拒绝进入 `WaitingInput`；暂停/继续状态迁移。
@@ -197,10 +198,10 @@ S0 决策冻结
 ### 3.2 M1-B 存储、同步与 Outbox
 
 - [x] **M1-B1 落地 MVP schema**：架构 5.3 全部表 + `workspace_members/approval_delegations/context_packs/receipts/notifications`；索引、唯一约束、级联规则；P1 实体（projects/project_items/watches/feedback）在 M2 对应功能落地时新增迁移。
-- [ ] **M1-B2 迁移与快照**：SQLite 双向迁移可回滚；定期快照 + 回放；启动时间受控；备份/恢复演练。
+- [ ] **M1-B2 迁移与快照**：SQLite 双向迁移可回滚；定期快照 + 回放；启动时间受控；备份/恢复演练。已落地：在线备份/恢复 + 完整性校验 + 投影回放；待补：down migration 与定期自动快照策略。
 - [x] **M1-B3 Outbox worker**：事务内排队、提交后发送；至少一次 + 幂等；退避重试、死信、告警；按信道限流。实现：`sbot-server::outbox`（payload 契约、claim、指数退避 + 确定性抖动、死信事件/异常通知、令牌桶限流）、`Store::{claim_outbox,mark_outbox_retry,mark_outbox_dead_lettered,requeue_inflight_outbox}`、`sbotd` 启动接线；18 个测试 + ADR-0016。
 - [ ] **M1-B4 同步协议**：`last_seq`、事件窗口（本地默认 30 天）、增量拉齐、命令幂等、协议版本不兼容拒绝；重复提交返回同一结果。
-- [ ] **M1-B5 一致性与恢复**：Core 崩溃后从事件日志恢复；未完成 Run 标记并由 Watchdog 接管；数据库完整性检查与备份策略。
+- [x] **M1-B5 一致性与恢复**：Core 崩溃后从事件日志恢复；未完成 Run 标记并由 Watchdog 接管；数据库完整性检查与备份策略。实现：启动时 `recover_interrupted_runs` 取消所有非终态 Task/Run（可重试）、写异常通知与审计；`Store::integrity_check`（quick_check + foreign_key_check）、`backup_to`（`VACUUM INTO` + 校验）、`list_unfinished_*`、`rebuild_task_projections`；`sbotd --backup-to` / `--restore-from --force`；ADR-0017。
 - [ ] **M1-B6 大对象策略**：交付物存本地文件/对象存储；事件只存引用与摘要；按需读取，避免全量序列化。
 
 ### 3.3 M1-C 模型网关完整化

@@ -68,6 +68,8 @@ const ROUTER_TIMEOUT: Duration = Duration::from_secs(4);
 const ROUTER_TITLE_CHARS: usize = 80;
 /// Fallback titles keep parity with the former fast-path title width.
 const FALLBACK_TITLE_CHARS: usize = 60;
+/// Reason recorded on runs/tasks cancelled by startup recovery.
+const RECOVERY_REASON: &str = "daemon restarted before completion";
 const ROUTER_SYSTEM_PROMPT: &str =
     "You are SBOT's router. Decide whether this inbound event needs a task. Reply with only JSON.";
 
@@ -115,6 +117,17 @@ impl Default for EngineConfig {
             max_tool_calls_per_task: None,
         }
     }
+}
+
+/// Outcome of the startup recovery pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RecoveryReport {
+    /// Runs transitioned to `Cancelled`.
+    pub cancelled_runs: usize,
+    /// Tasks transitioned to `Cancelled`.
+    pub cancelled_tasks: usize,
+    /// Interruption notifications persisted.
+    pub notifications: usize,
 }
 
 /// Infrastructure the engine depends on. All handles are cheap to clone.
@@ -241,6 +254,9 @@ pub struct Engine {
     /// engine instance: restarting the engine resets the count. That is an
     /// accepted M1 limitation; the durable inbox/brief remains authoritative.
     attention: Mutex<AttentionGate>,
+    /// Guards the one-time startup recovery pass so calling `start` again (or
+    /// after in-process workers exist) never cancels runs this process owns.
+    recovery_done: AtomicBool,
     self_ref: OnceLock<Weak<Engine>>,
 }
 
@@ -271,14 +287,16 @@ impl Engine {
             tokens: TokenIssuer::new(secret),
             credential_broker: std::sync::RwLock::new(credential_broker),
             attention: Mutex::new(attention),
+            recovery_done: AtomicBool::new(false),
             self_ref: OnceLock::new(),
         });
         let _ = engine.self_ref.set(Arc::downgrade(&engine));
         engine
     }
 
-    /// Resolve (and create when absent) the default workspace, then start the
-    /// event poller and watchdog loop. Safe to call more than once.
+    /// Resolve (and create when absent) the default workspace, recover any
+    /// runs left behind by a previous process, then start the event poller and
+    /// watchdog loop. Safe to call more than once.
     pub async fn start(self: &Arc<Self>) -> Result<(), EngineError> {
         tokio::fs::create_dir_all(&self.config.workspace_root)
             .await
@@ -291,6 +309,21 @@ impl Engine {
             .map_err(map_store_error)?;
         *self.workspace.write().await = Some(workspace.id);
 
+        // Recovery must run exactly once, before any worker of this process is
+        // spawned. Later `start` calls are no-ops even if in-process runs are
+        // still active.
+        if !self.recovery_done.swap(true, Ordering::SeqCst) {
+            let report = self.recover_interrupted_runs().await;
+            if report.cancelled_runs > 0 || report.cancelled_tasks > 0 {
+                tracing::warn!(
+                    cancelled_runs = report.cancelled_runs,
+                    cancelled_tasks = report.cancelled_tasks,
+                    notifications = report.notifications,
+                    "recovered runs interrupted by a previous daemon process"
+                );
+            }
+        }
+
         if self.watchdog_state.lock().await.running {
             return Ok(());
         }
@@ -298,6 +331,126 @@ impl Engine {
         self.spawn_poller();
         self.spawn_watchdog_loop();
         Ok(())
+    }
+
+    /// Cancel every persisted non-terminal run and task left by a previous
+    /// process, then leave a notification and audit trail for each task.
+    ///
+    /// Call this only during startup, before this process spawns workers.
+    /// Store errors and rejected transitions are logged and skipped so a bad
+    /// row never prevents the daemon from starting.
+    pub async fn recover_interrupted_runs(&self) -> RecoveryReport {
+        let mut report = RecoveryReport::default();
+        let mut interrupted: HashMap<TaskId, (Task, Option<RunId>)> = HashMap::new();
+
+        let runs = match self.deps.store.list_unfinished_runs(None).await {
+            Ok(runs) => runs,
+            Err(err) => {
+                tracing::warn!(error = %err, "recovery: failed to list unfinished runs");
+                Vec::new()
+            }
+        };
+        for run in runs {
+            match self.deps.store.get_task(run.task_id).await {
+                Ok(Some(task)) if !task.state.is_terminal() => {
+                    interrupted
+                        .entry(task.id)
+                        .or_insert_with(|| (task, Some(run.id)));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        run_id = %run.id,
+                        task_id = %run.task_id,
+                        "recovery: task lookup failed"
+                    );
+                }
+            }
+            match self
+                .deps
+                .store
+                .update_run_state(run.id, RunState::Cancelled, Some(RECOVERY_REASON))
+                .await
+            {
+                Ok(_) => report.cancelled_runs += 1,
+                Err(err) => {
+                    tracing::warn!(error = %err, run_id = %run.id, "recovery: run cancellation skipped");
+                }
+            }
+        }
+
+        let tasks = match self.deps.store.list_unfinished_tasks(None).await {
+            Ok(tasks) => tasks,
+            Err(err) => {
+                tracing::warn!(error = %err, "recovery: failed to list unfinished tasks");
+                Vec::new()
+            }
+        };
+        for task in tasks {
+            interrupted.entry(task.id).or_insert((task, None));
+        }
+
+        for (task, run_id) in interrupted.values() {
+            match self
+                .deps
+                .store
+                .update_task_state(task.id, TaskState::Cancelled, Some(RECOVERY_REASON))
+                .await
+            {
+                Ok(_) => report.cancelled_tasks += 1,
+                Err(err) => {
+                    tracing::warn!(error = %err, task_id = %task.id, "recovery: task cancellation skipped");
+                }
+            }
+
+            let why = format!(
+                "daemon restarted before completion; task {} was cancelled and can be retried",
+                task.id
+            );
+            match self
+                .create_notification(
+                    task.workspace_id,
+                    NotificationCategory::Anomaly,
+                    format!("Interrupted: {}", task.title),
+                    "The daemon restarted before this task finished. Its run was cancelled; retry the task to continue.",
+                    why,
+                    json!({
+                        "task_id": task.id,
+                        "run_id": run_id,
+                        "reason": RECOVERY_REASON,
+                        "recovery": "startup",
+                    }),
+                )
+                .await
+            {
+                Ok(_) => report.notifications += 1,
+                Err(err) => {
+                    tracing::warn!(error = %err, task_id = %task.id, "recovery: notification failed");
+                }
+            }
+
+            if let Err(err) = self
+                .deps
+                .store
+                .append_audit(
+                    task.workspace_id,
+                    "watchdog",
+                    "recovery.interrupt",
+                    &task.id.to_string(),
+                    json!({
+                        "task_id": task.id,
+                        "run_id": run_id,
+                        "reason": RECOVERY_REASON,
+                    }),
+                )
+                .await
+            {
+                tracing::warn!(error = %err, task_id = %task.id, "recovery: audit append failed");
+            }
+        }
+
+        report
     }
 
     /// Replace the credential broker after construction.
@@ -3729,5 +3882,181 @@ mod attention_tests {
                 .expect("count"),
             1
         );
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use sbot_memory::{MemoryService, MemorySettings, StoreMemoryRepository};
+
+    async fn build() -> (Arc<Engine>, Arc<Store>, WorkspaceId) {
+        let store = Arc::new(Store::open_in_memory().expect("store"));
+        let workspace = store
+            .get_or_create_default_workspace()
+            .await
+            .expect("workspace")
+            .id;
+        let memory: Arc<dyn MemoryPort> = Arc::new(MemoryService::new(
+            Arc::new(StoreMemoryRepository::new(Arc::clone(&store))),
+            MemorySettings::default(),
+        ));
+        let engine = Engine::new(
+            EngineDeps {
+                store: Arc::clone(&store),
+                gateway: Arc::new(sbot_model::Gateway::empty()),
+                tools: Arc::new(ToolRegistry::builtin()),
+                policy: Arc::new(PolicyEngine::from_default_toml().expect("policy")),
+                memory,
+            },
+            EngineConfig::default(),
+        );
+        (engine, store, workspace)
+    }
+
+    async fn seed_task(
+        store: &Store,
+        workspace: WorkspaceId,
+        task_state: TaskState,
+        run_state: RunState,
+    ) -> (Task, Run) {
+        let created_at = now();
+        let task = Task {
+            id: TaskId::new(),
+            workspace_id: workspace,
+            thread_id: None,
+            title: "Interrupted task".to_owned(),
+            state: TaskState::Proposed,
+            mandate: Mandate::for_task("finish the interrupted work", "test"),
+            policy_version: 1,
+            created_at,
+            ended_at: None,
+        };
+        let run = Run {
+            id: RunId::new(),
+            task_id: task.id,
+            state: RunState::Starting,
+            model: Some("mock/test".to_owned()),
+            started_at: created_at,
+            ended_at: None,
+            report: None,
+        };
+        let (task, run) = store
+            .create_task_with_run(task, run)
+            .await
+            .expect("task and run");
+        let task = store
+            .update_task_state(task.id, task_state, Some("test"))
+            .await
+            .expect("task state");
+        let run = store
+            .update_run_state(run.id, RunState::Running, Some("test"))
+            .await
+            .expect("run running state");
+        let run = if run_state == RunState::Running {
+            run
+        } else {
+            store
+                .update_run_state(run.id, run_state, Some("test"))
+                .await
+                .expect("run state")
+        };
+        (task, run)
+    }
+
+    #[tokio::test]
+    async fn start_cancels_interrupted_runs_and_retry_works() {
+        let (engine, store, workspace) = build().await;
+        let (task, run) = seed_task(&store, workspace, TaskState::Running, RunState::Running).await;
+
+        engine.start().await.expect("start");
+
+        let stored_task = store
+            .get_task(task.id)
+            .await
+            .expect("task lookup")
+            .expect("task exists");
+        assert_eq!(stored_task.state, TaskState::Cancelled);
+        assert!(stored_task.ended_at.is_some());
+        let stored_run = store
+            .get_run(run.id)
+            .await
+            .expect("run lookup")
+            .expect("run exists");
+        assert_eq!(stored_run.state, RunState::Cancelled);
+        assert!(stored_run.ended_at.is_some());
+
+        let notifications = store
+            .list_notifications(workspace, true)
+            .await
+            .expect("notifications");
+        let alert = notifications
+            .iter()
+            .find(|notification| {
+                notification.category == NotificationCategory::Anomaly
+                    && notification.payload["task_id"] == json!(task.id)
+            })
+            .expect("interruption notification");
+        assert!(alert.why.contains(&task.id.to_string()));
+        assert_eq!(alert.payload["reason"], RECOVERY_REASON);
+
+        let audit = store.list_audit(workspace, 100).await.expect("audit");
+        assert!(audit.iter().any(|entry| {
+            entry.actor == "watchdog"
+                && entry.action == "recovery.interrupt"
+                && entry.target == task.id.to_string()
+        }));
+
+        // A second start must not re-run recovery or add another trail.
+        engine.start().await.expect("second start");
+        assert_eq!(
+            store
+                .list_notifications(workspace, true)
+                .await
+                .expect("notifications")
+                .len(),
+            notifications.len()
+        );
+        assert_eq!(
+            store.list_audit(workspace, 100).await.expect("audit").len(),
+            audit.len()
+        );
+        assert_eq!(
+            store
+                .get_task(task.id)
+                .await
+                .expect("task lookup")
+                .expect("task exists")
+                .state,
+            TaskState::Cancelled
+        );
+
+        let retried = engine.retry_task(task.id).await.expect("retry");
+        assert_eq!(retried.task.state, TaskState::Running);
+        assert_ne!(retried.task.id, task.id);
+    }
+
+    #[tokio::test]
+    async fn start_cancels_unfinished_task_without_unfinished_run() {
+        let (engine, store, workspace) = build().await;
+        let (task, _run) =
+            seed_task(&store, workspace, TaskState::Running, RunState::Completed).await;
+
+        engine.start().await.expect("start");
+
+        let stored_task = store
+            .get_task(task.id)
+            .await
+            .expect("task lookup")
+            .expect("task exists");
+        assert_eq!(stored_task.state, TaskState::Cancelled);
+        let notifications = store
+            .list_notifications(workspace, true)
+            .await
+            .expect("notifications");
+        assert!(notifications.iter().any(|notification| {
+            notification.category == NotificationCategory::Anomaly
+                && notification.payload["task_id"] == json!(task.id)
+        }));
     }
 }

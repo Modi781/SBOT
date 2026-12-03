@@ -2008,3 +2008,275 @@ async fn recording_a_delegation_survives_the_approval_decision() {
         StoreError::Conflict(_)
     ));
 }
+
+#[tokio::test]
+async fn integrity_check_reports_ok_and_schema_version() {
+    let store = Store::open_in_memory().expect("store");
+    store
+        .get_or_create_default_workspace()
+        .await
+        .expect("workspace");
+    let report = store.integrity_check().await.expect("integrity");
+    assert_eq!(report.quick_check, "ok");
+    assert_eq!(report.foreign_key_violations, 0);
+    assert_eq!(report.schema_version, 4);
+    assert!(report.ok);
+}
+
+#[tokio::test]
+async fn backup_copies_events_and_refuses_overwrite() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = dir.path().join("sbot.db");
+    let store = Store::open(&database).expect("store");
+    let workspace = store
+        .get_or_create_default_workspace()
+        .await
+        .expect("workspace");
+    let latest = store.latest_seq(workspace.id).await.expect("seq");
+    assert!(latest > 0);
+
+    let destination = dir.path().join("nested/backups/sbot-backup.db");
+    let bytes = store.backup_to(&destination, false).await.expect("backup");
+    assert!(bytes > 0);
+    assert!(destination.exists());
+
+    let copy = Store::open(&destination).expect("open backup");
+    assert_eq!(
+        copy.latest_seq(workspace.id).await.expect("backup seq"),
+        latest
+    );
+    let report = copy.integrity_check().await.expect("backup integrity");
+    assert!(report.ok);
+
+    assert!(matches!(
+        store.backup_to(&destination, false).await,
+        Err(StoreError::Conflict(_))
+    ));
+}
+
+#[tokio::test]
+async fn rebuild_repairs_corrupt_projection_and_preserves_events() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = dir.path().join("sbot.db");
+    let store = Store::open(&database).expect("store");
+    let workspace = store
+        .get_or_create_default_workspace()
+        .await
+        .expect("workspace");
+
+    let draft = task(workspace.id, None);
+    let (task, run) = store
+        .create_task_with_run(draft.clone(), run(draft.id))
+        .await
+        .expect("task and run");
+    let task = store
+        .update_task_state(task.id, TaskState::Running, Some("test"))
+        .await
+        .expect("task running");
+    let run = store
+        .update_run_state(run.id, RunState::Running, Some("test"))
+        .await
+        .expect("run running");
+    let report = TaskReport {
+        summary: "completed by test".to_owned(),
+        ..TaskReport::default()
+    };
+    store
+        .set_run_report(run.id, report.clone())
+        .await
+        .expect("report");
+    let run = store
+        .update_run_state(run.id, RunState::Completed, Some("test"))
+        .await
+        .expect("run completed");
+    let task = store
+        .update_task_state(task.id, TaskState::Done, Some("test"))
+        .await
+        .expect("task done");
+    let latest = store.latest_seq(workspace.id).await.expect("seq");
+    let events_before = store
+        .events_since(workspace.id, 0, usize::MAX)
+        .await
+        .expect("events");
+
+    {
+        let conn = Connection::open(&database).expect("raw connection");
+        conn.execute(
+            "UPDATE tasks SET state = 'running', title = 'corrupted', ended_at = NULL
+             WHERE id = ?1",
+            params![task.id.as_str()],
+        )
+        .expect("corrupt task");
+        conn.execute(
+            "UPDATE runs SET state = 'waiting_input', report_json = NULL, ended_at = NULL
+             WHERE id = ?1",
+            params![run.id.as_str()],
+        )
+        .expect("corrupt run");
+    }
+
+    let rebuilt = store
+        .rebuild_task_projections(workspace.id)
+        .await
+        .expect("rebuild");
+    assert!(rebuilt.scanned_events >= 7);
+    assert_eq!(rebuilt.repaired_tasks, 1);
+    assert_eq!(rebuilt.repaired_runs, 1);
+
+    let repaired_task = store
+        .get_task(task.id)
+        .await
+        .expect("task")
+        .expect("task exists");
+    assert_eq!(repaired_task.state, TaskState::Done);
+    assert_eq!(repaired_task.title, "Investigate incident");
+    assert!(repaired_task.ended_at.is_some());
+    let repaired_run = store
+        .get_run(run.id)
+        .await
+        .expect("run")
+        .expect("run exists");
+    assert_eq!(repaired_run.state, RunState::Completed);
+    assert_eq!(repaired_run.report, Some(report));
+    assert!(repaired_run.ended_at.is_some());
+
+    let events_after = store
+        .events_since(workspace.id, 0, usize::MAX)
+        .await
+        .expect("events");
+    assert_eq!(events_after, events_before);
+    assert_eq!(
+        store.latest_seq(workspace.id).await.expect("seq"),
+        latest,
+        "events are never rewritten by a rebuild"
+    );
+
+    let again = store
+        .rebuild_task_projections(workspace.id)
+        .await
+        .expect("second rebuild");
+    assert_eq!(again.repaired_tasks, 0);
+    assert_eq!(again.repaired_runs, 0);
+}
+
+#[tokio::test]
+async fn unfinished_queries_filter_terminal_states_and_workspace() {
+    let store = Store::open_in_memory().expect("store");
+    let alpha = store
+        .get_or_create_default_workspace()
+        .await
+        .expect("alpha");
+    let beta = store
+        .create_workspace(Workspace {
+            id: WorkspaceId::new(),
+            name: "Beta".to_owned(),
+            settings: json!({}),
+            created_at: now_ms(),
+        })
+        .await
+        .expect("beta");
+
+    let draft = task(alpha.id, None);
+    let (alpha_task, alpha_run) = store
+        .create_task_with_run(draft.clone(), run(draft.id))
+        .await
+        .expect("alpha task");
+    store
+        .update_task_state(alpha_task.id, TaskState::Running, Some("test"))
+        .await
+        .expect("alpha task running");
+    store
+        .update_run_state(alpha_run.id, RunState::Running, Some("test"))
+        .await
+        .expect("alpha run running");
+
+    let draft = task(beta.id, None);
+    let (beta_task, beta_run) = store
+        .create_task_with_run(draft.clone(), run(draft.id))
+        .await
+        .expect("beta task");
+    store
+        .update_task_state(beta_task.id, TaskState::Running, Some("test"))
+        .await
+        .expect("beta task running");
+    store
+        .update_run_state(beta_run.id, RunState::Running, Some("test"))
+        .await
+        .expect("beta run running");
+
+    let draft = task(alpha.id, None);
+    let (done_task, done_run) = store
+        .create_task_with_run(draft.clone(), run(draft.id))
+        .await
+        .expect("done task");
+    store
+        .update_task_state(done_task.id, TaskState::Running, Some("test"))
+        .await
+        .expect("done task running");
+    store
+        .update_run_state(done_run.id, RunState::Running, Some("test"))
+        .await
+        .expect("done run running");
+    store
+        .update_run_state(done_run.id, RunState::Completed, Some("test"))
+        .await
+        .expect("done run completed");
+    store
+        .update_task_state(done_task.id, TaskState::Done, Some("test"))
+        .await
+        .expect("done task done");
+
+    let all_tasks = store.list_unfinished_tasks(None).await.expect("all tasks");
+    assert_eq!(all_tasks.len(), 2);
+    let alpha_tasks = store
+        .list_unfinished_tasks(Some(alpha.id))
+        .await
+        .expect("alpha tasks");
+    assert_eq!(alpha_tasks.len(), 1);
+    assert_eq!(alpha_tasks[0].id, alpha_task.id);
+
+    let all_runs = store.list_unfinished_runs(None).await.expect("all runs");
+    assert_eq!(all_runs.len(), 2);
+    let beta_runs = store
+        .list_unfinished_runs(Some(beta.id))
+        .await
+        .expect("beta runs");
+    assert_eq!(beta_runs.len(), 1);
+    assert_eq!(beta_runs[0].id, beta_run.id);
+}
+
+#[tokio::test]
+async fn replay_workspace_visits_every_event_in_order() {
+    let store = Store::open_in_memory().expect("store");
+    let workspace = store
+        .get_or_create_default_workspace()
+        .await
+        .expect("workspace");
+    for _ in 0..5 {
+        store
+            .append_event(
+                workspace.id,
+                EventKind::TriggerFiltered,
+                "replay-test",
+                json!({}),
+            )
+            .await
+            .expect("event");
+    }
+
+    let mut seqs = Vec::new();
+    let visited = store
+        .replay_workspace(workspace.id, |event| {
+            seqs.push(event.seq);
+            Ok(())
+        })
+        .await
+        .expect("replay");
+    assert_eq!(visited as usize, seqs.len());
+    assert_eq!(visited, 6, "workspace_created plus five events");
+    assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(
+        seqs.last().copied(),
+        Some(store.latest_seq(workspace.id).await.expect("seq"))
+    );
+}

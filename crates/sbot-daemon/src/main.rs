@@ -1,5 +1,4 @@
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -9,6 +8,7 @@ use tracing_subscriber::EnvFilter;
 
 use sbot_channels::ChannelError;
 use sbot_channels::imap::{EmailPoller, ImapConfig, ImapMailbox, MailboxSource};
+use sbot_daemon::cli::Args;
 use sbot_domain::{AutonomyLevel, ChannelKind, RiskLevel};
 use sbot_engine::attention::AttentionConfig;
 use sbot_engine::{Engine, EngineApi, EngineConfig, EngineDeps, InboundEvent};
@@ -21,38 +21,6 @@ use sbot_store::Store;
 use sbot_tools::ToolRegistry;
 use sbot_watchdog::WatchdogConfig;
 use tokio_util::sync::CancellationToken;
-
-#[derive(Debug, Parser)]
-#[command(name = "sbotd", version, about = "SBOT resident agent daemon")]
-struct Args {
-    /// TOML config file (also SBOT_CONFIG).
-    #[arg(long, env = "SBOT_CONFIG")]
-    config: Option<PathBuf>,
-    /// Listen address, e.g. 127.0.0.1:8787.
-    #[arg(long)]
-    bind: Option<String>,
-    /// Data directory for SQLite, token and backups.
-    #[arg(long)]
-    data_dir: Option<PathBuf>,
-    /// Directory tools are allowed to read/write.
-    #[arg(long)]
-    workspace_root: Option<PathBuf>,
-    /// Model reference provider/model (overrides config).
-    #[arg(long)]
-    model: Option<String>,
-    /// Force the offline deterministic mock provider.
-    #[arg(long)]
-    mock: bool,
-    /// Enable TLS with a self-signed certificate (or configured cert/key).
-    #[arg(long)]
-    tls: bool,
-    /// Start a Cloudflare Quick Tunnel after binding.
-    #[arg(long)]
-    tunnel: bool,
-    /// Enable debug logging.
-    #[arg(long)]
-    verbose: bool,
-}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -69,6 +37,15 @@ async fn main() -> Result<()> {
     };
     apply_overrides(&mut config, &args);
     init_tracing(&config, args.verbose);
+
+    // Backup and restore are one-shot maintenance commands: they run before
+    // any engine/server construction and exit without starting the daemon.
+    if args.backup_to.is_some() || args.restore_from.is_some() {
+        sbot_daemon::run_cli(&args, &config)
+            .await
+            .context("database maintenance command failed")?;
+        return Ok(());
+    }
 
     let local_token = config
         .ensure_data_dir()

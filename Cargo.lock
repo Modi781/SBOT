@@ -2601,6 +2601,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "ulid",
 ]
 
 [[package]]
@@ -4045,6 +4046,15 @@ dependencies = [
 [[package]]
 name = "xtask"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "sbot-domain",
+ "sbot-store",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
 
 [[package]]
 name = "yasna"

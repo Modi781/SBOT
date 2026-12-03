@@ -1,14 +1,18 @@
 //! `sbotd` daemon: configuration, local token management and process wiring.
 
+pub mod cli;
 pub mod config;
 pub mod feishu;
+pub mod maintenance;
 pub mod model_bootstrap;
 pub mod outbox;
 pub mod replies;
 pub mod scheduler;
 
+pub use cli::Args;
 pub use config::{DaemonConfig, ModelConfig, TlsConfig, TunnelConfig};
 pub use feishu::spawn_feishu_long_connection;
+pub use maintenance::{BackupSummary, MaintenanceError, RestoreSummary, backup, restore, run_cli};
 pub use model_bootstrap::{ModelBootstrap, build_gateway, mock_bootstrap};
 pub use outbox::{build_channel_registry, spawn_outbox_worker};
 pub use replies::{

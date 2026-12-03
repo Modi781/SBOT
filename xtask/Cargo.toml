@@ -7,3 +7,12 @@ license.workspace = true
 [[bin]]
 name = "xtask"
 path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+serde_json = { workspace = true }
+sbot-domain = { workspace = true }
+sbot-store = { workspace = true }
+tempfile = "3"
+tokio = { workspace = true }

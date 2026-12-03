@@ -19,4 +19,4 @@ pub use credentials::{
     REDACTED_CREDENTIAL, Secret, SecretString, collect_handles, redact_secrets, redact_value,
     substitute_handles,
 };
-pub use engine::{Engine, EngineConfig, EngineDeps};
+pub use engine::{Engine, EngineConfig, EngineDeps, RecoveryReport};

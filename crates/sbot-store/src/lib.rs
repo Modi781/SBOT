@@ -23,6 +23,7 @@ use tokio::sync::Mutex;
 
 mod codec;
 mod context_packs;
+mod maintenance;
 mod members;
 mod memories;
 mod ops;
@@ -34,6 +35,8 @@ mod workspaces;
 
 #[cfg(test)]
 mod tests;
+
+pub use maintenance::{IntegrityReport, ProjectionRebuildReport};
 
 const MIGRATION_0001: &str = include_str!("../../../migrations/sqlite/0001_init.sql");
 const MIGRATION_0002: &str = include_str!("../../../migrations/sqlite/0002_memory_vectors.sql");

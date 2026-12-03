@@ -32,6 +32,7 @@ toml = { workspace = true }
 chrono = { workspace = true }
 rand = { workspace = true }
 base64 = { workspace = true }
+ulid = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
