@@ -6,6 +6,14 @@
 //! core memory only rather than failing the task.
 
 pub mod archive;
+pub mod embeddings;
+pub mod vectors;
+
+pub use embeddings::{
+    EmbeddingProvider, EmbeddingQuality, HashingEmbeddingProvider, ModelFileCheck, ModelManifest,
+    VectorError, verify_model_file,
+};
+pub use vectors::{HybridResult, MemoryVectorService, Source, VectorState, VectorStatus};
 
 use std::sync::Arc;
 

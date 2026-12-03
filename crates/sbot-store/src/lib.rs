@@ -27,12 +27,23 @@ mod ops;
 mod rows;
 mod tasks;
 mod triggers;
+mod vectors;
 mod workspaces;
 
 #[cfg(test)]
 mod tests;
 
 const MIGRATION_0001: &str = include_str!("../../../migrations/sqlite/0001_init.sql");
+const MIGRATION_0002: &str = include_str!("../../../migrations/sqlite/0002_memory_vectors.sql");
+
+/// Upper bound for embedding dimensions accepted by the store.
+///
+/// The limit is deliberately conservative: it catches corrupt BLOBs and
+/// runaway allocations while leaving room for current and near-future local
+/// embedding models (384/512/1024 dimensions).
+pub const MAX_VECTOR_DIM: usize = 8_192;
+
+pub use vectors::{VectorRecord, decode_embedding, encode_embedding};
 
 /// Errors surfaced by the store.
 #[derive(Debug, Error)]
@@ -210,24 +221,26 @@ fn migrate(conn: &Connection) -> Result<(), StoreError> {
              applied_at INTEGER NOT NULL
          );",
     )?;
-    let applied = conn
-        .query_row(
-            "SELECT version FROM schema_migrations WHERE version = 1",
-            [],
-            |_| Ok(()),
-        )
-        .optional()?;
-    if applied.is_some() {
-        return Ok(());
-    }
+    for (version, sql) in [(1_i64, MIGRATION_0001), (2, MIGRATION_0002)] {
+        let applied = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = ?1",
+                params![version],
+                |_| Ok(()),
+            )
+            .optional()?;
+        if applied.is_some() {
+            continue;
+        }
 
-    let tx = conn.unchecked_transaction()?;
-    tx.execute_batch(MIGRATION_0001)?;
-    tx.execute(
-        "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
-        params![epoch_millis(now())],
-    )?;
-    tx.commit()?;
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(sql)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            params![version, epoch_millis(now())],
+        )?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
