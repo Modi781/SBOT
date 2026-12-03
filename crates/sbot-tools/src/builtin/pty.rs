@@ -38,12 +38,16 @@ use serde_json::{Value, json};
 
 use sbot_domain::RiskLevel;
 
+use super::parse_args;
 use super::shell::classify_shell_command;
-use super::{millis, parse_args, truncate_utf8};
+#[cfg(unix)]
+use super::{millis, truncate_utf8};
 use crate::context::ToolContext;
 use crate::error::ToolError;
 use crate::tool::Tool;
-use crate::types::{ToolOutput, ToolStart};
+#[cfg(unix)]
+use crate::types::ToolOutput;
+use crate::types::ToolStart;
 
 #[cfg(unix)]
 use std::ffi::OsString;

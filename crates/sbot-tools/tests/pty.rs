@@ -12,9 +12,7 @@ use std::time::Instant;
 use serde_json::json;
 
 use sbot_domain::RiskLevel;
-#[cfg(unix)]
-use sbot_tools::ToolContext;
-use sbot_tools::{PtyExecTool, Tool, ToolError, ToolRegistry};
+use sbot_tools::{PtyExecTool, Tool, ToolContext, ToolError, ToolRegistry};
 
 #[cfg(unix)]
 fn script_available() -> bool {
