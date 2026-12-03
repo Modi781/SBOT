@@ -1,3 +1,1859 @@
-fn main() {
-    println!("sbot placeholder");
+//! `sbot` command-line client.
+//!
+//! `--json` behaviour: every command prints the pretty-printed typed RPC result
+//! or raw JSON result. `run` additionally prints the `task.create` result first;
+//! unless `--detach`, it then emits one compact `task.get` result per poll that
+//! contained new events (JSON Lines). Human hints while following (waiting for
+//! approval/input, detach, failure) are sent to stderr so stdout stays
+//! machine-readable.
+
+mod cli;
+mod render;
+mod token;
+
+use std::io::Write as _;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, anyhow, bail};
+use chrono::{DateTime, TimeDelta, Utc};
+use clap::Parser;
+use sbot_client::{ClientConfig, ClientError, SbotClient, new_idempotency_key};
+use sbot_domain::{
+    Approval, ApprovalDecision, ApprovalId, ApprovalState, AutonomyLevel, Memory, MemoryId,
+    MemoryKind, MemoryState, MemoryTier, Notification, NotificationId, NotificationState, Receipt,
+    RiskLevel, TaskId, TaskReport, TaskState, WorkspaceId,
+};
+use sbot_protocol::methods;
+use sbot_protocol::params::*;
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::cli::{
+    Cli, Command, DeviceCommand, InboxCommand, MemoryCommand, ReceiptCommand, TaskCommand,
+};
+use crate::render::RenderedEvent;
+
+const FOLLOW_INTERVAL: Duration = Duration::from_millis(500);
+const FOLLOW_MAX: Duration = Duration::from_secs(600);
+
+#[tokio::main]
+async fn main() {
+    if let Err(error) = run().await {
+        eprintln!("error: {error:#}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+
+    // Validate command-specific enums before any network access.
+    if let Command::Run {
+        autonomy,
+        risk_ceiling,
+        ..
+    } = &cli.command
+    {
+        parse_autonomy(autonomy)?;
+        parse_risk(risk_ceiling)?;
+    }
+
+    let explicit_workspace = match cli.workspace.as_deref() {
+        Some(raw) => Some(parse_workspace(raw)?),
+        None => None,
+    };
+    let token = token::resolve(cli.token);
+
+    let mut builder = ClientConfig::builder().base_url(&cli.url);
+    if let Some(token) = token {
+        builder = builder.token(token);
+    }
+    if let Some(workspace_id) = explicit_workspace {
+        builder = builder.workspace_id(workspace_id);
+    }
+    let config = builder
+        .build()
+        .map_err(|error| map_client_error(error, &cli.url))?;
+    let server = sanitize_url(&config.base_url);
+    if config.token.is_none() && !token::is_loopback_url(&config.base_url) {
+        bail!(
+            "no token found for {server}: pass --token, set SBOT_TOKEN, or pair this device with `sbot device pair`"
+        );
+    }
+    let client = SbotClient::new(config).map_err(|error| map_client_error(error, &server))?;
+
+    // `--workspace` wins; otherwise default to the first workspace, as the CLI
+    // help promises. Commands that do not touch workspace data skip the lookup.
+    let workspace = if explicit_workspace.is_some() || !needs_default_workspace(&cli.command) {
+        explicit_workspace
+    } else {
+        match client.list_workspaces().await {
+            Ok(result) => result.workspaces.first().map(|workspace| workspace.id),
+            Err(_) => None,
+        }
+    };
+
+    let ctx = Ctx {
+        client,
+        workspace,
+        out: Output { json: cli.json },
+        server,
+    };
+    dispatch(ctx, cli.command).await
+}
+
+fn needs_default_workspace(command: &Command) -> bool {
+    !matches!(
+        command,
+        Command::Workspaces
+            | Command::Device {
+                command: DeviceCommand::Pair { .. }
+                    | DeviceCommand::Status { .. }
+                    | DeviceCommand::Revoke { .. },
+            }
+    )
+}
+
+struct Ctx {
+    client: SbotClient,
+    workspace: Option<WorkspaceId>,
+    out: Output,
+    server: String,
+}
+
+#[derive(Clone, Copy)]
+struct Output {
+    json: bool,
+}
+
+impl Output {
+    fn result<T: Serialize>(&self, value: &T) -> anyhow::Result<()> {
+        println!("{}", serde_json::to_string_pretty(value)?);
+        Ok(())
+    }
+
+    fn line<T: Serialize>(&self, value: &T) -> anyhow::Result<()> {
+        println!("{}", serde_json::to_string(value)?);
+        Ok(())
+    }
+
+    fn ack(&self, message: &str) -> anyhow::Result<()> {
+        if self.json {
+            self.result(&json!({"ok": true}))
+        } else {
+            println!("{message}");
+            Ok(())
+        }
+    }
+
+    fn notice(&self, message: &str) {
+        if self.json {
+            eprintln!("{message}");
+        } else {
+            println!("{message}");
+        }
+    }
+
+    fn emit_lines(&self, lines: &[String]) {
+        if self.json {
+            for line in lines {
+                eprintln!("{line}");
+            }
+        } else {
+            for line in lines {
+                println!("{line}");
+            }
+        }
+    }
+}
+
+trait ClientResultExt<T> {
+    fn ctx(self, server: &str) -> anyhow::Result<T>;
+}
+
+impl<T> ClientResultExt<T> for Result<T, ClientError> {
+    fn ctx(self, server: &str) -> anyhow::Result<T> {
+        self.map_err(|error| map_client_error(error, server))
+    }
+}
+
+async fn dispatch(ctx: Ctx, command: Command) -> anyhow::Result<()> {
+    match command {
+        Command::Run {
+            prompt,
+            title,
+            autonomy,
+            risk_ceiling,
+            detach,
+        } => cmd_run(&ctx, prompt, title, autonomy, risk_ceiling, detach).await,
+        Command::Task { command } => cmd_task(&ctx, command).await,
+        Command::Approve {
+            approval_id,
+            approve,
+            reject,
+            modify_args,
+            by,
+            second_code,
+        } => {
+            cmd_approve(
+                &ctx,
+                approval_id,
+                approve,
+                reject,
+                modify_args,
+                by,
+                second_code,
+            )
+            .await
+        }
+        Command::Inbox { command } => cmd_inbox(&ctx, command).await,
+        Command::Receipt { command } => cmd_receipt(&ctx, command).await,
+        Command::Workspaces => cmd_workspaces(&ctx).await,
+        Command::Memory { command } => cmd_memory(&ctx, command).await,
+        Command::Device { command } => cmd_device(&ctx, command).await,
+        Command::Status => cmd_status(&ctx).await,
+        Command::Brief => cmd_brief(&ctx).await,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// run / task
+// ---------------------------------------------------------------------------
+
+async fn cmd_run(
+    ctx: &Ctx,
+    prompt: String,
+    title: Option<String>,
+    autonomy: String,
+    risk_ceiling: String,
+    detach: bool,
+) -> anyhow::Result<()> {
+    let autonomy = parse_autonomy(&autonomy)?;
+    let risk = parse_risk(&risk_ceiling)?;
+    let title = match title {
+        Some(title) if !title.trim().is_empty() => title,
+        _ => render::default_title(&prompt),
+    };
+
+    let params = TaskCreateParams {
+        workspace_id: ctx.workspace,
+        title,
+        input: prompt,
+        device: None,
+        autonomy: Some(autonomy),
+        risk_ceiling: Some(risk),
+        idempotency_key: Some(new_idempotency_key()),
+    };
+    let created = ctx.client.create_task(params).await.ctx(&ctx.server)?;
+
+    if ctx.out.json {
+        ctx.out.result(&created)?;
+    } else {
+        println!(
+            "Created task {} (run {}, state {})",
+            created.task.id,
+            created.run.id,
+            render::state_badge(created.task.state)
+        );
+    }
+
+    if detach {
+        if !ctx.out.json {
+            println!(
+                "Detached. Follow with: sbot task attach {}",
+                created.task.id
+            );
+        }
+        return Ok(());
+    }
+
+    let outcome = follow_task(ctx, created.task.id, 0, true).await?;
+    finish_follow(created.task.id, outcome)
+}
+
+async fn cmd_task(ctx: &Ctx, command: TaskCommand) -> anyhow::Result<()> {
+    match command {
+        TaskCommand::List { state, limit } => {
+            let state = match state {
+                Some(raw) => Some(parse_task_state(&raw)?),
+                None => None,
+            };
+            let result = ctx
+                .client
+                .list_tasks(TaskListParams {
+                    workspace_id: ctx.workspace,
+                    state,
+                    limit,
+                })
+                .await
+                .ctx(&ctx.server)?;
+
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            if result.tasks.is_empty() {
+                println!("No tasks.");
+                return Ok(());
+            }
+
+            let now = Utc::now();
+            println!(
+                "{:<28} {:<18} {:<40} {:>8} UPDATED",
+                "ID", "STATE", "TITLE", "COST"
+            );
+            for task in result.tasks {
+                // `task.list` returns projections without run costs; the cost
+                // column stays `-` and is available from `task get`.
+                let updated = task.ended_at.unwrap_or(task.created_at);
+                println!(
+                    "{:<28} {:<18} {:<40} {:>8} {}",
+                    task.id,
+                    render::state_badge(task.state),
+                    render::truncate(&task.title, 40),
+                    "-",
+                    render::format_relative(updated, now)
+                );
+            }
+            Ok(())
+        }
+        TaskCommand::Get { task_id } => {
+            let task_id = parse_task_id(&task_id)?;
+            let result = ctx
+                .client
+                .get_task(TaskIdParams { task_id })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            print_task_detail(&result, Utc::now());
+            Ok(())
+        }
+        TaskCommand::Attach { task_id } => cmd_attach(ctx, &task_id).await,
+        TaskCommand::Stop { task_id } => change_task(ctx, &task_id, TaskOp::Stop).await,
+        TaskCommand::Pause { task_id } => change_task(ctx, &task_id, TaskOp::Pause).await,
+        TaskCommand::Resume { task_id } => change_task(ctx, &task_id, TaskOp::Resume).await,
+        TaskCommand::Send { task_id, message } => {
+            let task_id = parse_task_id(&task_id)?;
+            let params = TaskSendParams {
+                task_id,
+                message,
+                idempotency_key: Some(new_idempotency_key()),
+            };
+            ctx.client.send_task(params).await.ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&json!({"ok": true, "task_id": task_id}));
+            }
+            println!("Message sent to task {task_id}.");
+            println!("Follow with: sbot task attach {task_id}");
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_attach(ctx: &Ctx, raw_task_id: &str) -> anyhow::Result<()> {
+    let task_id = parse_task_id(raw_task_id)?;
+    let result = ctx
+        .client
+        .get_task(TaskIdParams { task_id })
+        .await
+        .ctx(&ctx.server)?;
+
+    if ctx.out.json {
+        ctx.out.result(&result)?;
+    } else {
+        println!(
+            "Task {} [{}] {}",
+            result.task.id,
+            render::state_badge(result.task.state),
+            result.task.title
+        );
+    }
+
+    let next_seq = result
+        .events
+        .iter()
+        .map(|event| event.seq)
+        .max()
+        .unwrap_or(0);
+    let state = result.task.state;
+
+    if state.is_terminal() {
+        if !ctx.out.json {
+            print_final_details(&result);
+        }
+        let outcome = match state {
+            TaskState::Failed => FollowEnd::Failed,
+            TaskState::Done => FollowEnd::Done,
+            _ => FollowEnd::Stopped,
+        };
+        return finish_follow(task_id, outcome);
+    }
+
+    if state == TaskState::WaitingApproval || state == TaskState::WaitingInput {
+        print_waiting(ctx, &result);
+        return Ok(());
+    }
+
+    if !ctx.out.json {
+        println!("Following from seq {next_seq} (Ctrl-C to detach, 10 minute limit)...");
+    }
+    let outcome = follow_task(ctx, task_id, next_seq, false).await?;
+    finish_follow(task_id, outcome)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum TaskOp {
+    Stop,
+    Pause,
+    Resume,
+}
+
+async fn change_task(ctx: &Ctx, raw_task_id: &str, op: TaskOp) -> anyhow::Result<()> {
+    let task_id = parse_task_id(raw_task_id)?;
+    let params = TaskIdParams { task_id };
+    match op {
+        TaskOp::Stop => ctx.client.stop_task(params).await.ctx(&ctx.server)?,
+        TaskOp::Pause => ctx.client.pause_task(params).await.ctx(&ctx.server)?,
+        TaskOp::Resume => ctx.client.resume_task(params).await.ctx(&ctx.server)?,
+    }
+    let task = ctx
+        .client
+        .get_task(TaskIdParams { task_id })
+        .await
+        .ctx(&ctx.server)?
+        .task;
+
+    if ctx.out.json {
+        ctx.out.result(&task)
+    } else {
+        println!(
+            "Task {} is now {}.",
+            task.id,
+            render::state_badge(task.state)
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FollowEnd {
+    Done,
+    Failed,
+    Stopped,
+    Waiting,
+    Detached,
+    TimedOut,
+}
+
+fn finish_follow(task_id: TaskId, outcome: FollowEnd) -> anyhow::Result<()> {
+    if outcome == FollowEnd::Failed {
+        bail!("task {task_id} failed; inspect with `sbot task get {task_id}`");
+    }
+    Ok(())
+}
+
+/// Poll `task.get` every 500ms and print new events by sequence.
+///
+/// Delta events are concatenated on stdout. Polls are capped at ten minutes;
+/// Ctrl-C detaches without stopping the task.
+async fn follow_task(
+    ctx: &Ctx,
+    task_id: TaskId,
+    mut last_seq: u64,
+    mut first_json_poll: bool,
+) -> anyhow::Result<FollowEnd> {
+    let started = Instant::now();
+    let mut delta_open = false;
+    let interrupt = tokio::signal::ctrl_c();
+    tokio::pin!(interrupt);
+
+    loop {
+        if started.elapsed() >= FOLLOW_MAX {
+            if delta_open {
+                println!();
+            }
+            ctx.out.notice(&format!(
+                "Still running after 10 minutes. Follow later with: sbot task attach {task_id}"
+            ));
+            return Ok(FollowEnd::TimedOut);
+        }
+
+        let result = tokio::select! {
+            _ = &mut interrupt => {
+                return Ok(detach_notice(ctx, task_id, delta_open));
+            }
+            result = ctx.client.get_task(TaskIdParams { task_id }) => result.ctx(&ctx.server)?,
+        };
+        let mut events: Vec<_> = result
+            .events
+            .iter()
+            .filter(|event| event.seq > last_seq)
+            .collect();
+        events.sort_by_key(|event| event.seq);
+        let had_events = !events.is_empty();
+
+        if ctx.out.json {
+            for event in &events {
+                last_seq = last_seq.max(event.seq);
+            }
+            if had_events || first_json_poll {
+                ctx.out.line(&result)?;
+            }
+        } else {
+            for event in &events {
+                last_seq = last_seq.max(event.seq);
+                match render::render_event(event) {
+                    RenderedEvent::Delta(text) => {
+                        print!("{text}");
+                        std::io::stdout().flush()?;
+                        delta_open = true;
+                    }
+                    RenderedEvent::Lines(lines) => {
+                        if delta_open {
+                            println!();
+                            delta_open = false;
+                        }
+                        for line in lines {
+                            println!("{line}");
+                        }
+                    }
+                    RenderedEvent::Ignored => {}
+                }
+            }
+        }
+        first_json_poll = false;
+
+        match result.task.state {
+            TaskState::Done => {
+                if delta_open {
+                    println!();
+                }
+                if !ctx.out.json {
+                    println!("Task {task_id} done.");
+                    print_final_details(&result);
+                }
+                return Ok(FollowEnd::Done);
+            }
+            TaskState::Failed => {
+                if delta_open {
+                    println!();
+                }
+                if !ctx.out.json {
+                    println!("Task {task_id} failed.");
+                    print_final_details(&result);
+                }
+                return Ok(FollowEnd::Failed);
+            }
+            TaskState::Cancelled | TaskState::Rejected => {
+                if delta_open {
+                    println!();
+                }
+                if !ctx.out.json {
+                    println!("Task {task_id} {}.", render::state_badge(result.task.state));
+                    print_final_details(&result);
+                }
+                return Ok(FollowEnd::Stopped);
+            }
+            TaskState::WaitingApproval | TaskState::WaitingInput => {
+                if delta_open {
+                    println!();
+                }
+                print_waiting(ctx, &result);
+                return Ok(FollowEnd::Waiting);
+            }
+            _ => {}
+        }
+
+        tokio::select! {
+            _ = &mut interrupt => {
+                return Ok(detach_notice(ctx, task_id, delta_open));
+            }
+            _ = tokio::time::sleep(FOLLOW_INTERVAL) => {}
+        }
+    }
+}
+
+fn detach_notice(ctx: &Ctx, task_id: TaskId, delta_open: bool) -> FollowEnd {
+    if delta_open {
+        println!();
+    }
+    ctx.out.notice(&format!(
+        "Stopped following. The task continues; reattach with: sbot task attach {task_id}"
+    ));
+    FollowEnd::Detached
+}
+
+fn latest_report(result: &TaskGetResult) -> Option<&TaskReport> {
+    result.runs.iter().rev().find_map(|run| run.report.as_ref())
+}
+
+fn print_final_report(report: &TaskReport) {
+    let summary = if report.summary.trim().is_empty() {
+        "(no summary)"
+    } else {
+        report.summary.trim()
+    };
+    println!("Final report: {summary}");
+    println!(
+        "  cost {}  duration {}  artifacts {}",
+        render::format_cost(report.cost_micros),
+        render::format_duration(report.duration_ms),
+        report.artifacts.len()
+    );
+}
+
+fn print_final_details(result: &TaskGetResult) {
+    if let Some(report) = latest_report(result) {
+        print_final_report(report);
+    }
+    if !result.artifacts.is_empty() {
+        println!("Artifacts ({}):", result.artifacts.len());
+        for artifact in &result.artifacts {
+            println!("  {} {} {}", artifact.id, artifact.kind, artifact.uri);
+        }
+    }
+}
+
+fn print_waiting(ctx: &Ctx, result: &TaskGetResult) {
+    let task_id = result.task.id;
+    let mut lines = Vec::new();
+    match result.task.state {
+        TaskState::WaitingApproval => {
+            let pending: Vec<&Approval> = result
+                .approvals
+                .iter()
+                .filter(|approval| approval.state == ApprovalState::Pending)
+                .collect();
+            lines.push("Waiting for approval. Review and respond:".to_owned());
+            if pending.is_empty() {
+                lines.push("  sbot approve".to_owned());
+            } else {
+                for approval in pending {
+                    let mut command = format!("  sbot approve {} --approve", approval.id);
+                    if approval.risk == RiskLevel::R3 {
+                        command.push_str(" --second-code <code>");
+                    }
+                    command.push_str(&format!(
+                        "   # {} {} — {}",
+                        render::risk_badge(approval.risk),
+                        approval.action.tool,
+                        render::truncate(&approval.action.summary, 60)
+                    ));
+                    lines.push(command);
+                }
+            }
+            lines.push(format!("Then follow again: sbot task attach {task_id}"));
+        }
+        TaskState::WaitingInput => {
+            lines.push("Waiting for input. Continue with:".to_owned());
+            lines.push(format!("  sbot task send {task_id} \"your reply\""));
+            lines.push(format!("Then follow again: sbot task attach {task_id}"));
+        }
+        _ => return,
+    }
+    ctx.out.emit_lines(&lines);
+}
+
+fn print_task_detail(result: &TaskGetResult, now: DateTime<Utc>) {
+    let task = &result.task;
+    println!("Task {}  [{}]", task.id, render::state_badge(task.state));
+    println!("  title: {}", task.title);
+    println!("  workspace: {}", task.workspace_id);
+    println!(
+        "  created: {} ({})",
+        render::format_timestamp(task.created_at),
+        render::format_relative(task.created_at, now)
+    );
+    if let Some(ended_at) = task.ended_at {
+        println!(
+            "  ended: {} ({})",
+            render::format_timestamp(ended_at),
+            render::format_relative(ended_at, now)
+        );
+    }
+    println!(
+        "  autonomy: {}  risk ceiling: {}  policy v{}",
+        task.mandate.autonomy, task.mandate.risk_ceiling, task.policy_version
+    );
+
+    println!("Runs ({})", result.runs.len());
+    for run in &result.runs {
+        print_run(run, now);
+    }
+
+    println!("Approvals ({})", result.approvals.len());
+    for approval in &result.approvals {
+        println!(
+            "  {}  [{}]  {}  task {}",
+            approval.id,
+            render::approval_state_label(approval.state),
+            render::risk_badge(approval.risk),
+            approval.task_id
+        );
+        println!("    {} — {}", approval.action.tool, approval.action.summary);
+        println!(
+            "    expires {} ({})",
+            render::format_timestamp(approval.expires_at),
+            render::format_remaining(approval.expires_at, now)
+        );
+        if let Some(decided_by) = approval.decided_by.as_deref() {
+            println!("    decided by {decided_by}");
+        }
+    }
+
+    println!("Artifacts ({})", result.artifacts.len());
+    for artifact in &result.artifacts {
+        println!("  {} {} {}", artifact.id, artifact.kind, artifact.uri);
+    }
+
+    match result.receipt.as_ref() {
+        Some(receipt) => print_receipt(receipt, "", now),
+        None => println!("Receipt: none"),
+    }
+
+    println!("Timeline ({})", result.events.len());
+    let mut delta_buffer = String::new();
+    for event in &result.events {
+        match render::render_event(event) {
+            RenderedEvent::Delta(text) => delta_buffer.push_str(&text),
+            RenderedEvent::Lines(lines) => {
+                flush_delta_buffer(&mut delta_buffer);
+                for line in lines {
+                    println!("  {line}");
+                }
+            }
+            RenderedEvent::Ignored => {}
+        }
+    }
+    flush_delta_buffer(&mut delta_buffer);
+}
+
+fn flush_delta_buffer(buffer: &mut String) {
+    if !buffer.is_empty() {
+        println!("  [text] {buffer}");
+        buffer.clear();
+    }
+}
+
+fn print_run(run: &sbot_domain::Run, now: DateTime<Utc>) {
+    let duration = run
+        .report
+        .as_ref()
+        .map(|report| report.duration_ms)
+        .or_else(|| {
+            run.ended_at
+                .map(|ended_at| (ended_at - run.started_at).num_milliseconds().max(0) as u64)
+        });
+    let mut parts = vec![
+        run.id.to_string(),
+        render::run_state_label(run.state).to_owned(),
+    ];
+    if let Some(model) = run.model.as_deref() {
+        parts.push(model.to_owned());
+    }
+    parts.push(format!(
+        "started {} ({})",
+        render::format_timestamp(run.started_at),
+        render::format_relative(run.started_at, now)
+    ));
+    if let Some(duration) = duration {
+        parts.push(render::format_duration(duration));
+    }
+    if let Some(report) = run.report.as_ref() {
+        parts.push(render::format_cost(report.cost_micros));
+    }
+    println!("  {}", parts.join("  "));
+    if let Some(summary) = run
+        .report
+        .as_ref()
+        .map(|report| report.summary.trim())
+        .filter(|summary| !summary.is_empty())
+    {
+        println!("    report: {summary}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// approvals
+// ---------------------------------------------------------------------------
+
+async fn cmd_approve(
+    ctx: &Ctx,
+    approval_id: Option<String>,
+    approve: bool,
+    reject: bool,
+    modify_args: Option<String>,
+    by: String,
+    second_code: Option<String>,
+) -> anyhow::Result<()> {
+    let second_code = second_code
+        .map(|code| code.trim().to_owned())
+        .filter(|code| !code.is_empty());
+
+    let Some(raw_id) = approval_id else {
+        let result = ctx
+            .client
+            .list_approvals(ApprovalListParams {
+                workspace_id: ctx.workspace,
+                state: Some(ApprovalState::Pending),
+                limit: 100,
+            })
+            .await
+            .ctx(&ctx.server)?;
+        if ctx.out.json {
+            return ctx.out.result(&result);
+        }
+        print_approval_list(&result.approvals, Utc::now());
+        return Ok(());
+    };
+
+    let approval_id = parse_approval_id(&raw_id)?;
+    let approval = find_approval(ctx, approval_id).await?.with_context(|| {
+        format!("approval {approval_id} not found; run `sbot approve` to list pending approvals")
+    })?;
+
+    let decision = if approve {
+        Some(ApprovalDecision::Approve)
+    } else if reject {
+        Some(ApprovalDecision::Reject { reason: None })
+    } else if let Some(raw) = modify_args {
+        let arguments: Value = serde_json::from_str(&raw)
+            .with_context(|| format!("--modify-args is not valid JSON: {raw}"))?;
+        Some(ApprovalDecision::ModifyApprove { arguments })
+    } else {
+        None
+    };
+
+    let Some(decision) = decision else {
+        if ctx.out.json {
+            return ctx.out.result(&approval);
+        }
+        print_approval_detail(&approval, Utc::now());
+        return Ok(());
+    };
+
+    if approval.risk == RiskLevel::R3 && second_code.is_none() {
+        bail!(
+            "approval {approval_id} is R3 and requires a second confirmation code; pass --second-code <code> or set SBOT_SECOND_CODE"
+        );
+    }
+
+    let result = ctx
+        .client
+        .respond_approval(ApprovalRespondParams {
+            approval_id,
+            decision,
+            decided_by: Some(by),
+            second_code,
+        })
+        .await
+        .ctx(&ctx.server)?;
+
+    if ctx.out.json {
+        return ctx.out.result(&result);
+    }
+    println!(
+        "Approval {approval_id}: {}.",
+        render::approval_state_label(result.approval.state)
+    );
+    println!(
+        "Task {} is now {}.",
+        result.task.id,
+        render::state_badge(result.task.state)
+    );
+    if result.task.state == TaskState::WaitingInput {
+        println!(
+            "Continue with: sbot task send {} \"your reply\"",
+            result.task.id
+        );
+    } else {
+        println!("Follow with: sbot task attach {}", result.task.id);
+    }
+    Ok(())
+}
+
+async fn find_approval(ctx: &Ctx, approval_id: ApprovalId) -> anyhow::Result<Option<Approval>> {
+    let result = ctx
+        .client
+        .list_approvals(ApprovalListParams {
+            workspace_id: ctx.workspace,
+            state: None,
+            limit: 500,
+        })
+        .await
+        .ctx(&ctx.server)?;
+    Ok(result
+        .approvals
+        .into_iter()
+        .find(|approval| approval.id == approval_id))
+}
+
+fn print_approval_list(approvals: &[Approval], now: DateTime<Utc>) {
+    if approvals.is_empty() {
+        println!("No pending approvals.");
+        return;
+    }
+    println!("Pending approvals ({})", approvals.len());
+    for approval in approvals {
+        println!(
+            "{}  {}  task {}",
+            approval.id,
+            render::risk_badge(approval.risk),
+            approval.task_id
+        );
+        println!("  {} — {}", approval.action.tool, approval.action.summary);
+        println!(
+            "  expires {} ({})",
+            render::format_timestamp(approval.expires_at),
+            render::format_remaining(approval.expires_at, now)
+        );
+        if approval.risk == RiskLevel::R3 {
+            println!("  R3 requires --second-code <code> when responding.");
+        }
+    }
+}
+
+fn print_approval_detail(approval: &Approval, now: DateTime<Utc>) {
+    println!(
+        "Approval {}  [{}]  {}",
+        approval.id,
+        render::approval_state_label(approval.state),
+        render::risk_badge(approval.risk)
+    );
+    println!("  task: {}", approval.task_id);
+    println!("  run: {}", approval.run_id);
+    println!(
+        "  requested: {} ({})",
+        render::format_timestamp(approval.requested_at),
+        render::format_relative(approval.requested_at, now)
+    );
+    println!(
+        "  expires: {} ({})",
+        render::format_timestamp(approval.expires_at),
+        render::format_remaining(approval.expires_at, now)
+    );
+    if let Some(rule) = approval.policy_rule_id.as_deref() {
+        println!("  policy rule: {rule}");
+    }
+    println!("  tool: {}", approval.action.tool);
+    println!("  summary: {}", approval.action.summary);
+    println!("  impact: {}", approval.action.impact);
+    println!(
+        "  reversible: {}",
+        render::yes_no(approval.action.reversible)
+    );
+    if let Some(compensator) = approval.action.compensator.as_deref() {
+        println!("  compensator: {compensator}");
+    }
+    if let Some(preview) = approval.action.preview.as_deref() {
+        println!("  preview:");
+        for line in preview.lines() {
+            println!("    {line}");
+        }
+    }
+    println!("  arguments:");
+    let arguments = serde_json::to_string_pretty(&approval.action.arguments)
+        .unwrap_or_else(|_| approval.action.arguments.to_string());
+    for line in arguments.lines() {
+        println!("    {line}");
+    }
+
+    if approval.state == ApprovalState::Pending {
+        println!("Respond:");
+        println!("  sbot approve {} --approve", approval.id);
+        println!("  sbot approve {} --reject", approval.id);
+        println!("  sbot approve {} --modify-args '<json>'", approval.id);
+        if approval.risk == RiskLevel::R3 {
+            println!(
+                "  R3 requires a second confirmation code: add --second-code <code> (or SBOT_SECOND_CODE)."
+            );
+        }
+    } else {
+        if let Some(decided_by) = approval.decided_by.as_deref() {
+            println!("  decided by: {decided_by}");
+        }
+        if let Some(decided_at) = approval.decided_at {
+            println!(
+                "  decided at: {} ({})",
+                render::format_timestamp(decided_at),
+                render::format_relative(decided_at, now)
+            );
+        }
+        if let Some(decision) = approval.decision.as_ref() {
+            println!("  decision: {}", decision_label(decision));
+        }
+    }
+}
+
+fn decision_label(decision: &ApprovalDecision) -> String {
+    match decision {
+        ApprovalDecision::Approve => "approved".to_owned(),
+        ApprovalDecision::Reject { reason } => match reason {
+            Some(reason) => format!("rejected ({reason})"),
+            None => "rejected".to_owned(),
+        },
+        ApprovalDecision::ModifyApprove { .. } => "modified and approved".to_owned(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// inbox / receipt
+// ---------------------------------------------------------------------------
+
+async fn cmd_inbox(ctx: &Ctx, command: InboxCommand) -> anyhow::Result<()> {
+    match command {
+        InboxCommand::List { all, limit } => {
+            let result = ctx
+                .client
+                .list_notifications(NotificationListParams {
+                    workspace_id: ctx.workspace,
+                    include_dismissed: all,
+                    limit,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            print_inbox(&result.notifications, Utc::now());
+            Ok(())
+        }
+        InboxCommand::Ack { notification_id } => {
+            let notification_id = parse_notification_id(&notification_id)?;
+            ctx.client
+                .ack_notification(NotificationAckParams { notification_id })
+                .await
+                .ctx(&ctx.server)?;
+            ctx.out
+                .ack(&format!("Acknowledged notification {notification_id}."))
+        }
+        InboxCommand::Snooze {
+            notification_id,
+            hours,
+        } => {
+            let notification_id = parse_notification_id(&notification_id)?;
+            let hours = i64::try_from(hours).context("--hours is too large")?;
+            let delta = TimeDelta::try_hours(hours).context("--hours is out of range")?;
+            let until = Utc::now()
+                .checked_add_signed(delta)
+                .context("snooze time is out of range")?;
+            ctx.client
+                .snooze_notification(NotificationSnoozeParams {
+                    notification_id,
+                    until,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&json!({
+                    "ok": true,
+                    "notification_id": notification_id,
+                    "until": until,
+                }));
+            }
+            println!(
+                "Snoozed notification {notification_id} until {} ({}).",
+                render::format_timestamp(until),
+                render::format_relative(until, Utc::now())
+            );
+            Ok(())
+        }
+        InboxCommand::Summary => {
+            let result = ctx
+                .client
+                .inbox_summary(InboxSummaryParams {
+                    workspace_id: ctx.workspace,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Interruptions today: {}/{}",
+                result.interruptions_today, result.interruption_budget
+            );
+            println!("Do not disturb: {}", render::yes_no(result.do_not_disturb));
+            println!("Groups:");
+            if result.groups.is_empty() {
+                println!("  none");
+            } else {
+                for group in &result.groups {
+                    println!(
+                        "  {}: {}",
+                        render::category_label(group.category),
+                        group.count
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn print_inbox(notifications: &[Notification], now: DateTime<Utc>) {
+    if notifications.is_empty() {
+        println!("Inbox is empty.");
+        return;
+    }
+
+    const ORDER: [sbot_domain::NotificationCategory; 6] = [
+        sbot_domain::NotificationCategory::NeedsDecision,
+        sbot_domain::NotificationCategory::NeedsInput,
+        sbot_domain::NotificationCategory::PendingApproval,
+        sbot_domain::NotificationCategory::Silenced,
+        sbot_domain::NotificationCategory::Completed,
+        sbot_domain::NotificationCategory::Anomaly,
+    ];
+
+    for category in ORDER {
+        let items: Vec<&Notification> = notifications
+            .iter()
+            .filter(|notification| notification.category == category)
+            .collect();
+        if items.is_empty() {
+            continue;
+        }
+        println!("{} ({})", render::category_label(category), items.len());
+        for notification in items {
+            let dismissed = if notification.state == NotificationState::Dismissed {
+                " [dismissed]"
+            } else {
+                ""
+            };
+            println!(
+                "  [{}] {}  {}{}",
+                render::priority_label(notification.priority),
+                notification.id,
+                notification.title,
+                dismissed
+            );
+            println!("      why: {}", notification.why);
+            println!(
+                "      created: {} ({})",
+                render::format_timestamp(notification.created_at),
+                render::format_relative(notification.created_at, now)
+            );
+        }
+    }
+}
+
+async fn cmd_receipt(ctx: &Ctx, command: ReceiptCommand) -> anyhow::Result<()> {
+    match command {
+        ReceiptCommand::Get { task_id } => {
+            let task_id = parse_task_id(&task_id)?;
+            let result = ctx
+                .client
+                .get_receipt(ReceiptGetParams { task_id })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            match result.receipt.as_ref() {
+                Some(receipt) => print_receipt(receipt, "", Utc::now()),
+                None => println!("No receipt for task {task_id}."),
+            }
+            Ok(())
+        }
+        ReceiptCommand::Undo { task_id, action } => {
+            let task_id = parse_task_id(&task_id)?;
+            let result = ctx
+                .client
+                .undo_receipt(ReceiptUndoParams {
+                    task_id,
+                    action_index: action,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Undo complete: {} action(s) undone, {} failure(s).",
+                result.undone,
+                result.failures.len()
+            );
+            println!(
+                "Receipt {} is now {}.",
+                result.receipt.id,
+                render::undo_state_label(result.receipt.state)
+            );
+            for failure in &result.failures {
+                println!("  failure: {failure}");
+            }
+            Ok(())
+        }
+    }
+}
+
+fn print_receipt(receipt: &Receipt, indent: &str, now: DateTime<Utc>) {
+    println!(
+        "{indent}Receipt {}  [{}]  actions {}",
+        receipt.id,
+        render::undo_state_label(receipt.state),
+        receipt.actions.len()
+    );
+    match receipt.undo_expires_at {
+        Some(until) => println!(
+            "{indent}  undo window: {} ({})",
+            render::format_timestamp(until),
+            render::format_remaining(until, now)
+        ),
+        None => println!("{indent}  undo window: none"),
+    }
+    if let Some(undone_at) = receipt.undone_at {
+        println!(
+            "{indent}  undone at: {} ({})",
+            render::format_timestamp(undone_at),
+            render::format_relative(undone_at, now)
+        );
+    }
+
+    for (index, action) in receipt.actions.iter().enumerate() {
+        let undo = if action.compensated {
+            "undone"
+        } else if !action.reversible {
+            "not_reversible"
+        } else {
+            render::undo_state_label(receipt.state)
+        };
+        println!(
+            "{indent}  #{}  {} — {}",
+            index + 1,
+            action.tool,
+            action.summary
+        );
+        let mut details = vec![
+            render::format_cost(action.cost_micros),
+            render::format_duration(action.duration_ms),
+            format!("reversible {}", render::yes_no(action.reversible)),
+            format!("undo {undo}"),
+        ];
+        if let Some(affected) = action.affected.as_deref() {
+            details.insert(0, affected.to_owned());
+        }
+        println!("{indent}      {}", details.join("  "));
+        if let Some(preview) = action.preview.as_deref() {
+            println!("{indent}      preview: {}", render::truncate(preview, 200));
+        }
+        if let Some(result) = action.result.as_deref() {
+            println!("{indent}      result: {}", render::truncate(result, 200));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// workspaces / memory / device / status / brief
+// ---------------------------------------------------------------------------
+
+async fn cmd_workspaces(ctx: &Ctx) -> anyhow::Result<()> {
+    let result = ctx.client.list_workspaces().await.ctx(&ctx.server)?;
+    if ctx.out.json {
+        return ctx.out.result(&result);
+    }
+    if result.workspaces.is_empty() {
+        println!("No workspaces.");
+        return Ok(());
+    }
+    println!("{:<28} NAME", "ID");
+    for workspace in result.workspaces {
+        println!("{:<28} {}", workspace.id, workspace.name);
+    }
+    Ok(())
+}
+
+async fn cmd_memory(ctx: &Ctx, command: MemoryCommand) -> anyhow::Result<()> {
+    match command {
+        MemoryCommand::List { state, limit } => {
+            let state = match state {
+                Some(raw) => Some(parse_memory_state(&raw)?),
+                None => None,
+            };
+            let result = ctx
+                .client
+                .list_memories(MemoryListParams {
+                    workspace_id: ctx.workspace,
+                    state,
+                    limit,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            print_memories(&result.memories, Utc::now());
+            Ok(())
+        }
+        MemoryCommand::Search { query } => {
+            let result = ctx
+                .client
+                .search_memories(MemorySearchParams {
+                    workspace_id: ctx.workspace,
+                    query,
+                    limit: 50,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            print_memories(&result.memories, Utc::now());
+            Ok(())
+        }
+        MemoryCommand::Create {
+            title,
+            content,
+            kind,
+            tier,
+            pinned,
+        } => {
+            let kind = parse_memory_kind(&kind)?;
+            let tier = parse_memory_tier(&tier)?;
+            let result = ctx
+                .client
+                .create_memory(MemoryCreateParams {
+                    workspace_id: ctx.workspace,
+                    title,
+                    content,
+                    tier: Some(tier),
+                    kind: Some(kind),
+                    scope: None,
+                    pinned,
+                    source_ref: None,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Created memory {} ({}/{}){}.",
+                result.memory.id,
+                result.memory.tier.as_str(),
+                result.memory.kind.as_str(),
+                if result.memory.pinned { ", pinned" } else { "" }
+            );
+            Ok(())
+        }
+        MemoryCommand::Pin { memory_id, off } => {
+            let memory_id = parse_memory_id(&memory_id)?;
+            let pinned = !off;
+            let result = ctx
+                .client
+                .update_memory(MemoryUpdateParams {
+                    memory_id,
+                    title: None,
+                    content: None,
+                    state: None,
+                    pinned: Some(pinned),
+                    confidence: None,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "{} memory {}.",
+                if pinned { "Pinned" } else { "Unpinned" },
+                result.memory.id
+            );
+            Ok(())
+        }
+        MemoryCommand::Delete { memory_id, archive } => {
+            let memory_id = parse_memory_id(&memory_id)?;
+            if archive {
+                let result = ctx
+                    .client
+                    .update_memory(MemoryUpdateParams {
+                        memory_id,
+                        title: None,
+                        content: None,
+                        state: Some(MemoryState::Archived),
+                        pinned: None,
+                        confidence: None,
+                    })
+                    .await
+                    .ctx(&ctx.server)?;
+                if ctx.out.json {
+                    return ctx.out.result(&result);
+                }
+                println!("Archived memory {}.", result.memory.id);
+                return Ok(());
+            }
+
+            let result = ctx
+                .client
+                .delete_memory(MemoryDeleteParams {
+                    memory_id,
+                    hard: true,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            if result.deleted {
+                println!("Deleted memory {memory_id}.");
+            } else {
+                println!("Memory {memory_id} was not deleted.");
+            }
+            Ok(())
+        }
+    }
+}
+
+fn print_memories(memories: &[Memory], now: DateTime<Utc>) {
+    if memories.is_empty() {
+        println!("No memories.");
+        return;
+    }
+    for memory in memories {
+        println!(
+            "{}  [{}]  {}/{}{}  {}",
+            memory.id,
+            memory.state.as_str(),
+            memory.tier.as_str(),
+            memory.kind.as_str(),
+            if memory.pinned { "  pinned" } else { "" },
+            memory.title
+        );
+        println!(
+            "  updated {} ({})",
+            render::format_timestamp(memory.updated_at),
+            render::format_relative(memory.updated_at, now)
+        );
+    }
+}
+
+async fn cmd_device(ctx: &Ctx, command: DeviceCommand) -> anyhow::Result<()> {
+    match command {
+        DeviceCommand::List => {
+            let result = ctx
+                .client
+                .list_devices(DeviceListParams {
+                    workspace_id: ctx.workspace,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+
+            let now = Utc::now();
+            println!("Devices ({})", result.devices.len());
+            for device in &result.devices {
+                let last_seen = device
+                    .last_seen_at
+                    .map(|ts| {
+                        format!(
+                            "{} ({})",
+                            render::format_timestamp(ts),
+                            render::format_relative(ts, now)
+                        )
+                    })
+                    .unwrap_or_else(|| "never".to_owned());
+                println!(
+                    "  {}  {}  {}  {}  last seen {}",
+                    device.id,
+                    device.name,
+                    device.platform,
+                    wire_label(&device.status),
+                    last_seen
+                );
+            }
+            println!("Paired clients ({})", result.paired_clients.len());
+            for client in &result.paired_clients {
+                let last_seen = client
+                    .last_seen_at
+                    .map(|ts| render::format_relative(ts, now))
+                    .unwrap_or_else(|| "never".to_owned());
+                println!(
+                    "  {}  {}  {}  created {}  last seen {}{}",
+                    client.sid,
+                    client.name,
+                    client.platform,
+                    render::format_timestamp(client.created_at),
+                    last_seen,
+                    if client.revoked { "  [revoked]" } else { "" }
+                );
+            }
+            Ok(())
+        }
+        DeviceCommand::Pair { mode, endpoint } => {
+            let result = ctx
+                .client
+                .pairing_create(PairingCreateParams {
+                    endpoint,
+                    connection_mode: Some(mode),
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!("Pairing session {}", result.sid);
+            println!("  code: {}", result.code);
+            println!("  endpoint: {}", result.endpoint);
+            println!("  protocol: {}", result.protocol_version);
+            println!(
+                "  expires: {} ({})",
+                render::format_timestamp(result.expires_at),
+                render::format_relative(result.expires_at, Utc::now())
+            );
+            println!(
+                "Open {} and enter the code {}.",
+                result.endpoint, result.code
+            );
+            Ok(())
+        }
+        DeviceCommand::Status { sid } => {
+            let result = ctx
+                .client
+                .pairing_status(PairingStatusParams { sid })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Pairing {}: {}  expires {} ({})",
+                result.sid,
+                if result.claimed {
+                    "claimed"
+                } else {
+                    "waiting for claim"
+                },
+                render::format_timestamp(result.expires_at),
+                render::format_relative(result.expires_at, Utc::now())
+            );
+            Ok(())
+        }
+        DeviceCommand::Revoke { sid } => {
+            let params = PairingRevokeParams { sid: sid.clone() };
+            let result = ctx
+                .client
+                .rpc(methods::PAIRING_REVOKE, serde_json::to_value(&params)?)
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!("Revoked pairing session {sid}.");
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_status(ctx: &Ctx) -> anyhow::Result<()> {
+    let health = ctx.client.health().await.ctx(&ctx.server)?;
+    let info = ctx.client.info().await.ctx(&ctx.server)?;
+    let sync = ctx.client.sync_status().await.ctx(&ctx.server)?;
+    let watchdog = ctx.client.watchdog_status().await.ctx(&ctx.server)?;
+    let inbox = ctx
+        .client
+        .inbox_summary(InboxSummaryParams {
+            workspace_id: ctx.workspace,
+        })
+        .await
+        .ctx(&ctx.server)?;
+
+    if ctx.out.json {
+        return ctx.out.result(&json!({
+            "health": &health,
+            "info": &info,
+            "sync": &sync,
+            "watchdog": &watchdog,
+            "inbox": &inbox,
+        }));
+    }
+
+    let now = Utc::now();
+    println!(
+        "SBOT {}  {}  protocol {}  up {}",
+        info.version,
+        if health.ok { "healthy" } else { "unhealthy" },
+        health.protocol_version,
+        render::format_duration(health.uptime_secs.saturating_mul(1_000))
+    );
+    println!("  server: {}", ctx.server);
+    println!(
+        "  model: {}  TLS: {}  tunnel: {}",
+        info.model.as_deref().unwrap_or("default"),
+        render::yes_no(info.tls),
+        info.tunnel.as_deref().unwrap_or("none")
+    );
+    let workspace = info
+        .workspace_id
+        .or(ctx.workspace)
+        .map(|workspace| workspace.to_string())
+        .unwrap_or_else(|| "all".to_owned());
+    println!("  workspace: {workspace}");
+    println!(
+        "Sync: {} events, latest seq {}",
+        sync.event_count, sync.latest_seq
+    );
+    let last_tick = watchdog
+        .last_tick_at
+        .map(|ts| render::format_relative(ts, now))
+        .unwrap_or_else(|| "never".to_owned());
+    println!(
+        "Watchdog: {}  last tick {}  alerts {}",
+        if watchdog.running {
+            "running"
+        } else {
+            "stopped"
+        },
+        last_tick,
+        watchdog.alerts.len()
+    );
+    println!(
+        "Inbox: {}/{} interruptions  DND: {}",
+        inbox.interruptions_today,
+        inbox.interruption_budget,
+        render::yes_no(inbox.do_not_disturb)
+    );
+    if !inbox.groups.is_empty() {
+        let groups = inbox
+            .groups
+            .iter()
+            .map(|group| format!("{} {}", render::category_label(group.category), group.count))
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("  groups: {groups}");
+    }
+    Ok(())
+}
+
+async fn cmd_brief(ctx: &Ctx) -> anyhow::Result<()> {
+    let result = ctx
+        .client
+        .brief(BriefParams {
+            workspace_id: ctx.workspace,
+        })
+        .await
+        .ctx(&ctx.server)?;
+    if ctx.out.json {
+        return ctx.out.result(&result);
+    }
+
+    println!(
+        "Brief {} ({})",
+        render::format_timestamp(result.generated_at),
+        render::format_relative(result.generated_at, Utc::now())
+    );
+    if result.summary.trim().is_empty() {
+        println!("(no summary)");
+    } else {
+        println!("{}", result.summary.trim());
+    }
+    println!(
+        "Completed: {}  Pending decisions: {}  Anomalies: {}  Cost: {}",
+        result.completed,
+        result.pending_decisions,
+        result.anomalies,
+        render::format_cost(result.cost_micros)
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// parsing / errors
+// ---------------------------------------------------------------------------
+
+fn parse_autonomy(raw: &str) -> anyhow::Result<AutonomyLevel> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "L0" => Ok(AutonomyLevel::L0),
+        "L1" => Ok(AutonomyLevel::L1),
+        "L2" => Ok(AutonomyLevel::L2),
+        "L3" => Ok(AutonomyLevel::L3),
+        "L4" => Ok(AutonomyLevel::L4),
+        _ => bail!("invalid --autonomy `{raw}`; expected L0, L1, L2, L3 or L4"),
+    }
+}
+
+fn parse_risk(raw: &str) -> anyhow::Result<RiskLevel> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "R0" => Ok(RiskLevel::R0),
+        "R1" => Ok(RiskLevel::R1),
+        "R2" => Ok(RiskLevel::R2),
+        "R3" => Ok(RiskLevel::R3),
+        _ => bail!("invalid --risk-ceiling `{raw}`; expected R0, R1, R2 or R3"),
+    }
+}
+
+fn parse_task_state(raw: &str) -> anyhow::Result<TaskState> {
+    let value = raw.trim().to_ascii_lowercase();
+    serde_json::from_value(Value::String(value)).map_err(|_| {
+        anyhow!(
+            "invalid --state `{raw}`; expected proposed, running, paused, waiting_approval, waiting_input, blocked, done, failed, cancelled or rejected"
+        )
+    })
+}
+
+fn parse_memory_state(raw: &str) -> anyhow::Result<MemoryState> {
+    MemoryState::from_wire(&raw.trim().to_ascii_lowercase()).ok_or_else(|| {
+        anyhow!(
+            "invalid --state `{raw}`; expected candidate, active, archived, superseded or deleted"
+        )
+    })
+}
+
+fn parse_memory_kind(raw: &str) -> anyhow::Result<MemoryKind> {
+    MemoryKind::from_wire(&raw.trim().to_ascii_lowercase()).ok_or_else(|| {
+        anyhow!("invalid --kind `{raw}`; expected fact, preference, decision, constraint, summary or skill")
+    })
+}
+
+fn parse_memory_tier(raw: &str) -> anyhow::Result<MemoryTier> {
+    MemoryTier::from_wire(&raw.trim().to_ascii_lowercase())
+        .ok_or_else(|| anyhow!("invalid --tier `{raw}`; expected episodic, semantic or core"))
+}
+
+fn parse_workspace(raw: &str) -> anyhow::Result<WorkspaceId> {
+    raw.parse()
+        .map_err(|error| anyhow!("invalid workspace id `{raw}`: {error}"))
+}
+
+fn parse_task_id(raw: &str) -> anyhow::Result<TaskId> {
+    raw.parse()
+        .map_err(|error| anyhow!("invalid task id `{raw}`: {error}"))
+}
+
+fn parse_approval_id(raw: &str) -> anyhow::Result<ApprovalId> {
+    raw.parse()
+        .map_err(|error| anyhow!("invalid approval id `{raw}`: {error}"))
+}
+
+fn parse_notification_id(raw: &str) -> anyhow::Result<NotificationId> {
+    raw.parse()
+        .map_err(|error| anyhow!("invalid notification id `{raw}`: {error}"))
+}
+
+fn parse_memory_id(raw: &str) -> anyhow::Result<MemoryId> {
+    raw.parse()
+        .map_err(|error| anyhow!("invalid memory id `{raw}`: {error}"))
+}
+
+fn wire_label<T: Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+fn sanitize_url(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(mut url) => {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            let mut text = url.to_string();
+            while text.ends_with('/') {
+                text.pop();
+            }
+            text
+        }
+        Err(_) => raw.to_owned(),
+    }
+}
+
+fn map_client_error(error: ClientError, server: &str) -> anyhow::Error {
+    use sbot_protocol::app_codes;
+
+    let server = sanitize_url(server);
+    match error {
+        ClientError::Http {
+            status: None,
+            message,
+        } => anyhow!(
+            "sbotd is not running; start it with `sbotd` (cannot reach {server})\n  detail: {message}"
+        ),
+        ClientError::Http {
+            status: Some(401), ..
+        } => anyhow!(
+            "authentication failed (HTTP 401) at {server}: check --token or SBOT_TOKEN, or pair this device with `sbot device pair`"
+        ),
+        ClientError::Http {
+            status: Some(403), ..
+        } => anyhow!(
+            "forbidden (HTTP 403) at {server}: this command may require the local admin token"
+        ),
+        ClientError::Http {
+            status: Some(status),
+            message,
+        } => anyhow!("server returned HTTP {status}: {message}"),
+        ClientError::Rpc { code, message, .. } if code == app_codes::UNAUTHENTICATED => anyhow!(
+            "not authenticated ({message}): check --token or SBOT_TOKEN, or pair this device with `sbot device pair`"
+        ),
+        ClientError::Rpc { code, message, .. } if code == app_codes::TOKEN_EXPIRED => {
+            anyhow!("token expired ({message}): pair this device again with `sbot device pair`")
+        }
+        ClientError::Rpc {
+            code,
+            message,
+            data,
+        } if code == app_codes::POLICY_DENIED => {
+            let mut text = format!("policy denied (code {code}): {message}");
+            if let Some(data) = data {
+                text.push_str("\n  data: ");
+                text.push_str(&pretty_value(&data));
+            }
+            anyhow!(text)
+        }
+        ClientError::Rpc {
+            code,
+            message,
+            data,
+        } => {
+            let mut text = format!("request failed (rpc {code}): {message}");
+            if let Some(data) = data {
+                text.push_str("\n  data: ");
+                text.push_str(&pretty_value(&data));
+            }
+            anyhow!(text)
+        }
+        ClientError::Protocol(message) => anyhow!("unexpected server response: {message}"),
+        ClientError::WebSocket(message) => anyhow!("websocket error: {message}"),
+        ClientError::Timeout => anyhow!("request to {server} timed out; the server may be busy"),
+        ClientError::Config(message) => anyhow!("configuration error: {message}"),
+    }
+}
+
+fn pretty_value(value: &Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autonomy_and_risk_parse_case_insensitively() {
+        assert_eq!(parse_autonomy("l4").unwrap(), AutonomyLevel::L4);
+        assert_eq!(parse_autonomy(" L2 ").unwrap(), AutonomyLevel::L2);
+        assert_eq!(parse_risk("r0").unwrap(), RiskLevel::R0);
+        assert_eq!(parse_risk("R3").unwrap(), RiskLevel::R3);
+    }
+
+    #[test]
+    fn invalid_autonomy_and_risk_report_usage() {
+        let autonomy = parse_autonomy("L9").unwrap_err().to_string();
+        assert!(autonomy.contains("expected L0, L1, L2, L3 or L4"));
+        let risk = parse_risk("R9").unwrap_err().to_string();
+        assert!(risk.contains("expected R0, R1, R2 or R3"));
+    }
+
+    #[test]
+    fn url_sanitization_strips_credentials_and_trailing_slash() {
+        assert_eq!(
+            sanitize_url("https://user:secret@example.com/"),
+            "https://example.com"
+        );
+        assert_eq!(
+            sanitize_url("http://127.0.0.1:8787"),
+            "http://127.0.0.1:8787"
+        );
+    }
 }

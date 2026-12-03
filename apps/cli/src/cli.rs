@@ -1,0 +1,277 @@
+//! CLI surface for `sbot`.
+//!
+//! Commands map one-to-one to JSON-RPC methods; `--json` prints raw results for
+//! scripts. Human output is rendered in `main.rs`.
+
+use clap::{Parser, Subcommand};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "sbot",
+    version,
+    about = "SBOT local agent control CLI",
+    long_about = "Control a running sbotd instance. Defaults to http://127.0.0.1:8787 and the local admin token."
+)]
+pub struct Cli {
+    /// Core server URL.
+    #[arg(
+        long,
+        env = "SBOT_URL",
+        global = true,
+        default_value = "http://127.0.0.1:8787"
+    )]
+    pub url: String,
+
+    /// Capability or local admin token. Defaults to SBOT_TOKEN or the local token file.
+    #[arg(long, env = "SBOT_TOKEN", global = true)]
+    pub token: Option<String>,
+
+    /// Print JSON instead of human-readable output.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Workspace id; defaults to the first workspace.
+    #[arg(long, global = true, env = "SBOT_WORKSPACE")]
+    pub workspace: Option<String>,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Create a task from a prompt and stream its progress.
+    Run {
+        /// Task input / prompt.
+        prompt: String,
+        /// Optional short title (defaults to the first line of the prompt).
+        #[arg(long)]
+        title: Option<String>,
+        /// Autonomy level L0-L4 (default L2).
+        #[arg(long, default_value = "L2")]
+        autonomy: String,
+        /// Risk ceiling R0-R3 (default R2).
+        #[arg(long, default_value = "R2")]
+        risk_ceiling: String,
+        /// Do not follow the run; print the task id and exit.
+        #[arg(long)]
+        detach: bool,
+    },
+
+    /// List or inspect tasks.
+    Task {
+        #[command(subcommand)]
+        command: TaskCommand,
+    },
+
+    /// List and respond to approvals.
+    Approve {
+        /// Approval id. Omit to list pending approvals.
+        approval_id: Option<String>,
+        /// Approve the action.
+        #[arg(long, conflicts_with_all = ["reject", "modify_args"])]
+        approve: bool,
+        /// Reject the action.
+        #[arg(long, conflicts_with_all = ["approve", "modify_args"])]
+        reject: bool,
+        /// Approve with modified JSON arguments.
+        #[arg(long)]
+        modify_args: Option<String>,
+        /// Decision author (default local user).
+        #[arg(long, default_value = "local")]
+        by: String,
+        /// R3 second-confirmation code.
+        #[arg(long, env = "SBOT_SECOND_CODE")]
+        second_code: Option<String>,
+    },
+
+    /// Inbox and notification commands.
+    Inbox {
+        #[command(subcommand)]
+        command: InboxCommand,
+    },
+
+    /// Receipts and undo.
+    Receipt {
+        #[command(subcommand)]
+        command: ReceiptCommand,
+    },
+
+    /// Workspace list.
+    Workspaces,
+
+    /// Memory commands.
+    Memory {
+        #[command(subcommand)]
+        command: MemoryCommand,
+    },
+
+    /// Device and pairing commands.
+    Device {
+        #[command(subcommand)]
+        command: DeviceCommand,
+    },
+
+    /// Show server, sync and watchdog health.
+    Status,
+
+    /// Daily/weekly brief.
+    Brief,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TaskCommand {
+    /// List tasks.
+    List {
+        #[arg(long)]
+        state: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Show a task's timeline, approvals, artifacts and receipt.
+    Get { task_id: String },
+    /// Follow a task's events until it reaches a terminal state.
+    Attach { task_id: String },
+    /// Stop a task.
+    Stop { task_id: String },
+    /// Pause a task.
+    Pause { task_id: String },
+    /// Resume a paused task.
+    Resume { task_id: String },
+    /// Send a follow-up message to a task.
+    Send { task_id: String, message: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum InboxCommand {
+    /// List notifications grouped by inbox category.
+    List {
+        #[arg(long)]
+        all: bool,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Mark a notification as read.
+    Ack { notification_id: String },
+    /// Snooze a notification for N hours.
+    Snooze {
+        notification_id: String,
+        #[arg(default_value_t = 1)]
+        hours: u64,
+    },
+    /// Show interruption budget and group counts.
+    Summary,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ReceiptCommand {
+    /// Show a task receipt.
+    Get { task_id: String },
+    /// Undo reversible actions for a task.
+    Undo {
+        task_id: String,
+        /// Undo only this action index (default: all reversible).
+        #[arg(long)]
+        action: Option<usize>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MemoryCommand {
+    /// List memories.
+    List {
+        #[arg(long)]
+        state: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Search memories.
+    Search { query: String },
+    /// Create a memory (user-confirmed, active).
+    Create {
+        title: String,
+        content: String,
+        #[arg(long, default_value = "fact")]
+        kind: String,
+        #[arg(long, default_value = "semantic")]
+        tier: String,
+        #[arg(long)]
+        pinned: bool,
+    },
+    /// Pin or unpin a memory.
+    Pin {
+        memory_id: String,
+        #[arg(long)]
+        off: bool,
+    },
+    /// Delete a memory (hard delete by default).
+    Delete {
+        memory_id: String,
+        /// Archive instead of hard delete.
+        #[arg(long)]
+        archive: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DeviceCommand {
+    /// List devices and paired clients.
+    List,
+    /// Create a pairing session (QR/link + 6-digit code).
+    Pair {
+        #[arg(long, default_value = "quick")]
+        mode: String,
+        #[arg(long)]
+        endpoint: Option<String>,
+    },
+    /// Poll a pairing session.
+    Status { sid: String },
+    /// Revoke a pairing session / paired client.
+    Revoke { sid: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn run_parses_defaults() {
+        let cli = Cli::try_parse_from(["sbot", "run", "do the thing"]).unwrap();
+        match cli.command {
+            Command::Run {
+                prompt,
+                autonomy,
+                risk_ceiling,
+                detach,
+                ..
+            } => {
+                assert_eq!(prompt, "do the thing");
+                assert_eq!(autonomy, "L2");
+                assert_eq!(risk_ceiling, "R2");
+                assert!(!detach);
+            }
+            _ => panic!("expected run command"),
+        }
+    }
+
+    #[test]
+    fn global_flags_can_precede_subcommand() {
+        let cli =
+            Cli::try_parse_from(["sbot", "--json", "--url", "http://x", "task", "list"]).unwrap();
+        assert!(cli.json);
+        assert_eq!(cli.url, "http://x");
+    }
+
+    #[test]
+    fn approve_requires_one_decision_shape() {
+        assert!(
+            Cli::try_parse_from(["sbot", "approve", "apr_1", "--approve", "--reject"]).is_err()
+        );
+    }
+}
