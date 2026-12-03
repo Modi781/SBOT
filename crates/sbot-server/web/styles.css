@@ -695,6 +695,7 @@ a:hover {
   margin-top: var(--space-1);
   color: var(--color-text-2);
   font-size: var(--font-size-2);
+  overflow-wrap: anywhere;
 }
 
 .card-body {
@@ -2493,6 +2494,26 @@ pre.code {
 
   .btn.inspector-toggle {
     display: inline-flex;
+  }
+
+  .brand {
+    min-height: 44px;
+  }
+
+  .checkbox {
+    min-height: 44px;
+    align-items: center;
+  }
+
+  .checkbox input {
+    margin-top: 0;
+  }
+
+  .create-summary,
+  .tool-card > summary {
+    min-height: 44px;
+    display: flex;
+    align-items: center;
   }
 
   .inspector-scrim {

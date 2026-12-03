@@ -457,6 +457,9 @@ export function applyPushToState(state, push, options = {}) {
       payload.task_id,
       payload.taskId,
       isObject(payload.task) ? payload.task.id : null,
+      isObject(payload.approval) ? payload.approval.task_id : null,
+      isObject(payload.receipt) ? payload.receipt.task_id : null,
+      isObject(payload.artifact) ? payload.artifact.task_id : null,
       aggregateId && aggregateId.startsWith("task_") ? aggregateId : null,
     ) || null;
 

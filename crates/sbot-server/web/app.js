@@ -6,7 +6,6 @@ import {
   backoffDelay,
   budgetStatus,
   canBatchApprove,
-  countdownText,
   countdownUrgency,
   eventKindToPushMethod,
   formatCost,
@@ -17,7 +16,6 @@ import {
   formatState,
   formatTimestamp,
   groupNotifications,
-  isTerminalTaskState,
   mergeTaskEvents,
   normalizeCategory,
   parseRpcError,
@@ -1370,16 +1368,14 @@ function renderNotificationCard(notification) {
   });
   const main = el("div", {});
   main.append(el("div", { class: "notif-title", text: notification.title || "Notification" }));
-  if (notification.why) {
-    main.append(
-      el(
-        "div",
-        { class: "notif-why" },
-        el("strong", { text: "Why you: " }),
-        document.createTextNode(notification.why),
-      ),
-    );
-  }
+  main.append(
+    el(
+      "div",
+      { class: "notif-why" },
+      el("strong", { text: "Why you: " }),
+      document.createTextNode(notification.why || "No rationale was recorded."),
+    ),
+  );
   if (notification.body) main.append(el("div", { class: "notif-body", text: notification.body }));
   main.append(
     el(
@@ -1686,30 +1682,32 @@ function taskDeviceChipValue(task) {
 function renderTaskCard(task) {
   const cost = taskCostMicros(task);
   return el(
-    "a",
-    { class: "task-card", href: taskHref(task.id), role: "listitem" },
+    "div",
+    { role: "listitem" },
     el(
-      "div",
-      { class: "task-card-top" },
-      task.state === "running"
-        ? el("span", { class: "running-dot", "aria-label": "Running" })
-        : null,
-      el("span", { class: "task-title", text: task.title || task.id }),
-      cost > 0 ? el("span", { class: "task-cost", text: formatCost(cost) }) : null,
-    ),
-    el(
-      "div",
-      { class: "task-meta" },
-      stateBadge(task.state),
-      riskBadge(task.mandate?.risk_ceiling),
-      badge(task.mandate?.autonomy || "L2", "mono"),
-      chip("source", task.mandate?.source || "web"),
-      chip("thread", task.thread_id || "standalone"),
-      chip("device", taskDeviceChipValue(task)),
-      el("span", {
-        class: "chip",
-        text: formatRelativeTime(task.created_at),
-      }),
+      "a",
+      { class: "task-card", href: taskHref(task.id) },
+      el(
+        "div",
+        { class: "task-card-top" },
+        task.state === "running" ? el("span", { class: "running-dot", "aria-hidden": "true" }) : null,
+        el("span", { class: "task-title", text: task.title || task.id }),
+        cost > 0 ? el("span", { class: "task-cost", text: formatCost(cost) }) : null,
+      ),
+      el(
+        "div",
+        { class: "task-meta" },
+        stateBadge(task.state),
+        riskBadge(task.mandate?.risk_ceiling),
+        badge(task.mandate?.autonomy || "L2", "mono"),
+        chip("source", task.mandate?.source || "web"),
+        chip("thread", task.thread_id || "standalone"),
+        chip("device", taskDeviceChipValue(task)),
+        el("span", {
+          class: "chip",
+          text: formatRelativeTime(task.created_at),
+        }),
+      ),
     ),
   );
 }
@@ -1876,7 +1874,7 @@ function renderMissingReceiptNote() {
   return el(
     "div",
     { class: "card card--flat" },
-    el("div", { class: "small-note", text: "Receipt available when the task completes its first action." }),
+    el("div", { class: "small-note", text: "No receipt recorded yet. Receipts appear after the task performs an action." }),
   );
 }
 
@@ -1991,8 +1989,8 @@ function renderTimelineEvent(event, detail) {
     const approvalId = payload.approval_id || (isObj(payload.approval) ? payload.approval.id : null);
     const approval =
       state.approvals.find((item) => item.id === approvalId) ||
-      (isObj(payload.approval) ? payload.approval : null) ||
       (Array.isArray(detail?.approvals) ? detail.approvals.find((item) => item.id === approvalId) : null) ||
+      (isObj(payload.approval) ? payload.approval : null) ||
       null;
     if (approval) {
       node.append(renderApprovalCard(approval, { compact: true }));
@@ -2445,7 +2443,12 @@ function renderApprovalCard(approval, options = {}) {
         showCardError(card, info.message);
       }
     },
-    { size: "sm", variant: "primary", dataset: { approvalAction: "approve" } },
+    {
+      size: "sm",
+      variant: "primary",
+      dataset: { approvalAction: "approve" },
+      ariaLabel: `Approve ${action.summary || approval.id}`,
+    },
   );
   if (risk.requiresSecondCode) approveButton.disabled = (codeInput?.value || "").length !== 6;
 
@@ -2457,7 +2460,12 @@ function renderApprovalCard(approval, options = {}) {
         state.approvalEdits.set(approval.id, { mode: "reject", reason: edit?.reason || "" });
         renderAll({ force: true });
       },
-      { size: "sm", variant: "danger", dataset: { approvalAction: "reject" } },
+      {
+        size: "sm",
+        variant: "danger",
+        dataset: { approvalAction: "reject" },
+        ariaLabel: `Reject ${action.summary || approval.id}`,
+      },
     ),
     button(
       "Modify & approve",
@@ -2469,7 +2477,12 @@ function renderApprovalCard(approval, options = {}) {
         });
         renderAll({ force: true });
       },
-      { size: "sm", variant: "ghost", dataset: { approvalAction: "modify" } },
+      {
+        size: "sm",
+        variant: "ghost",
+        dataset: { approvalAction: "modify" },
+        ariaLabel: `Modify and approve ${action.summary || approval.id}`,
+      },
     ),
   );
   card.append(buttons);
@@ -4410,18 +4423,10 @@ function updateConnectionUI(status, detail = {}) {
   }
 }
 
-function handleAuthLost(info) {
-  if (!dom.gate.hidden) return;
-  stopPairingPoll();
-  stopTicker();
-  client.close();
-  client.clearToken();
-  state.isLocal = false;
-  state.authSource = "none";
-  state.online = false;
-  state.connection = "offline";
+function resetSessionData() {
   state.workspaces = [];
   state.workspaceId = null;
+  state.lastSeq = 0;
   state.tasks = [];
   state.approvals = [];
   state.notifications = [];
@@ -4450,14 +4455,33 @@ function handleAuthLost(info) {
   state.actionError = null;
   state.actionNotice = null;
   state.localOnlyNotice = null;
+  state.timelineVisible = {};
+  state.messageDrafts = {};
+  state.openSnooze = null;
+  state.focusedApprovalId = null;
+  state.syncing = false;
   state.batchSelected.clear();
   state.seenNotifications.clear();
   state.seenApprovals.clear();
   state.batchErrors = [];
+  state.batchNotice = null;
   state.approvalErrors.clear();
   state.approvalEdits.clear();
   state.secondCodes.clear();
   state.pendingDeltas.clear();
+}
+
+function handleAuthLost(info) {
+  if (!dom.gate.hidden) return;
+  stopPairingPoll();
+  stopTicker();
+  client.close();
+  client.clearToken();
+  state.isLocal = false;
+  state.authSource = "none";
+  state.online = false;
+  state.connection = "offline";
+  resetSessionData();
   updateConnectionUI("offline", {});
   dom.screen.replaceChildren();
   dom.inspectorBody.replaceChildren();
@@ -5036,6 +5060,21 @@ function stopTicker() {
 
 function bindGlobalEvents() {
   window.addEventListener("hashchange", () => {
+    const incomingToken = consumeUrlToken();
+    if (incomingToken) {
+      stopPairingPoll();
+      stopTicker();
+      client.close();
+      resetSessionData();
+      client.setToken(incomingToken, false, "url");
+      state.isLocal = false;
+      state.authSource = "url";
+      dom.app.hidden = true;
+      dom.screen.replaceChildren();
+      dom.inspectorBody.replaceChildren();
+      startSession();
+      return;
+    }
     if (location.hash === "#main-content") {
       dom.main.focus();
       return;
@@ -5161,6 +5200,7 @@ function bindGlobalEvents() {
     if (state.pairing && !state.pairingClaimed) schedulePairingPoll(1000);
     if (state.connection !== "online") client.reconnectNow();
     else client.checkHeartbeat();
+    if (!dom.app.hidden) scheduleRender();
   });
 }
 
