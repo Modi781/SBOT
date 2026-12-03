@@ -240,7 +240,7 @@ cargo fmt --all -- --check
 向量默认使用确定性离线 hash（非 e5/Qwen 语义权重），ANN/真实模型下载待接入；shell 在 Linux
 使用 Landlock（文件系统 + ABI>=4 的 TCP 限制）、macOS 使用 Seatbelt，Windows 暂无可用的
 OS 沙箱（明确报告 unsupported），域名级网络白名单不可表达；PTY 仅支持 Unix 一次性执行
-（无交互 ConPTY）；桌面营业舱仍由浏览器控制台承担（GPUI/NSH 壳与原生移动端在 M2）；HTTP
+（无交互 ConPTY）；桌面驾驶舱仍由浏览器控制台承担（GPUI/NSH 壳与原生移动端在 M2）；HTTP
 私有地址防护只覆盖 IP 字面量与 localhost 名称；Named Tunnel 需要
 预先配置 cloudflared 与域名，Quick Tunnel 仅演示；mock Provider 不调用真实模型。桌面
 GPUI/NSH、原生移动端、E2EE 与云端常驻在 M2。安全与范围决策见 [`docs/adr/`](docs/adr/)。
