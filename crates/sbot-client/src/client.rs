@@ -703,6 +703,18 @@ impl SbotClient {
         self.call(methods::WATCHDOG_STATUS, &empty_params()).await
     }
 
+    /// `watchdog.diagnose`.
+    pub async fn watchdog_diagnose(
+        &self,
+        task_id: sbot_domain::TaskId,
+    ) -> Result<WatchdogDiagnoseResult, ClientError> {
+        self.call(
+            methods::WATCHDOG_DIAGNOSE,
+            &WatchdogDiagnoseParams { task_id },
+        )
+        .await
+    }
+
     /// `diagnostics.export` (local-only).
     ///
     /// Writes a redacted JSON bundle on the server host and returns its path,

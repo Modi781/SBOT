@@ -1047,6 +1047,24 @@ pub struct WatchdogStatusResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchdogDiagnoseParams {
+    pub task_id: sbot_domain::TaskId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchdogDiagnoseResult {
+    pub task_id: sbot_domain::TaskId,
+    pub state: TaskState,
+    /// `rules` for the deterministic summary, `model` for a model rewrite.
+    pub generated_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub summary: String,
+    pub facts: Vec<String>,
+    pub suggested_actions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerHealthResult {
     pub ok: bool,
     pub version: String,
@@ -1268,6 +1286,31 @@ mod tests {
         assert_eq!(decoded.task_id, task_id);
         assert_eq!(decoded.runs[0].steps[0].tool.as_deref(), Some("fs.list"));
         assert_eq!(decoded.totals.tool_calls, 1);
+    }
+
+    #[test]
+    fn watchdog_diagnose_params_and_result_round_trip() {
+        let task_id = sbot_domain::TaskId::new();
+        let params: WatchdogDiagnoseParams =
+            serde_json::from_str(&format!(r#"{{"task_id": "{task_id}"}}"#)).unwrap();
+        assert_eq!(params.task_id, task_id);
+
+        let result = WatchdogDiagnoseResult {
+            task_id,
+            state: TaskState::Failed,
+            generated_by: "model".to_owned(),
+            model: Some("mock/test".to_owned()),
+            summary: "The provider failed before any file was written.".to_owned(),
+            facts: vec!["trace: 0 tools, 0 approvals".to_owned()],
+            suggested_actions: vec!["Retry the task.".to_owned()],
+        };
+        let decoded: WatchdogDiagnoseResult =
+            serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap();
+        assert_eq!(decoded.task_id, task_id);
+        assert_eq!(decoded.state, TaskState::Failed);
+        assert_eq!(decoded.generated_by, "model");
+        assert_eq!(decoded.model.as_deref(), Some("mock/test"));
+        assert_eq!(decoded.suggested_actions, vec!["Retry the task."]);
     }
 
     #[test]

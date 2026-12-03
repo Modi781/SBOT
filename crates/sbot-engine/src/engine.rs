@@ -92,6 +92,9 @@ pub struct EngineConfig {
     /// Opt-in model (role or `provider/model`) for background semantic-memory
     /// extraction at task completion. `None` keeps the deterministic rules.
     pub memory_extraction_model: Option<String>,
+    /// Opt-in model (role or `provider/model`) that rewrites a watchdog
+    /// diagnosis in plain language. `None` keeps the deterministic rules.
+    pub diagnosis_model: Option<String>,
     pub autonomy: AutonomyLevel,
     pub risk_ceiling: RiskLevel,
     pub memory_budget_tokens: usize,
@@ -119,6 +122,7 @@ impl Default for EngineConfig {
             approval_ttl_r3: Duration::from_secs(10 * 60),
             worker_model: None,
             memory_extraction_model: None,
+            diagnosis_model: None,
             autonomy: AutonomyLevel::L2,
             risk_ceiling: RiskLevel::R2,
             memory_budget_tokens: 6_000,
@@ -4041,6 +4045,19 @@ impl EngineApi for Engine {
 
     async fn resume_device_tasks(&self, device_id: DeviceId) -> Result<Vec<TaskId>, EngineError> {
         Engine::resume_device_tasks(self, device_id).await
+    }
+
+    async fn diagnose_task(
+        &self,
+        task_id: TaskId,
+    ) -> Result<crate::diagnosis::Diagnosis, EngineError> {
+        let alerts = self.watchdog_state.lock().await.alerts.clone();
+        let model = self
+            .config
+            .diagnosis_model
+            .as_deref()
+            .map(|name| (self.deps.gateway.as_ref(), name.to_owned()));
+        crate::diagnosis::diagnose_task(Arc::clone(&self.deps.store), task_id, &alerts, model).await
     }
 
     async fn policy_overview(&self) -> crate::api::PolicyOverview {

@@ -329,6 +329,27 @@ impl EngineApi for FakeEngine {
         })
     }
 
+    async fn diagnose_task(&self, task_id: TaskId) -> Result<sbot_engine::Diagnosis, EngineError> {
+        self.record("diagnose_task");
+        let task = self
+            .store
+            .get_task(task_id)
+            .await
+            .map_err(Self::store_error)?
+            .ok_or_else(|| EngineError::NotFound(format!("task {task_id}")))?;
+        Ok(sbot_engine::Diagnosis {
+            task_id,
+            state: task.state,
+            generated_by: "rules".to_owned(),
+            model: None,
+            summary: format!("Task \"{}\" is running.", task.title),
+            facts: vec!["trace: 0 tools, 0 approvals".to_owned()],
+            suggested_actions: vec![
+                "Wait if the current tool is declared long-running.".to_owned(),
+            ],
+        })
+    }
+
     fn subscribe(&self) -> tokio::sync::broadcast::Receiver<sbot_domain::EventEnvelope> {
         self.events.subscribe()
     }
@@ -1620,6 +1641,58 @@ async fn task_trace_returns_why_and_runs() {
     assert!(trace["result"]["why"].as_str().is_some());
     assert_eq!(trace["result"]["runs"].as_array().unwrap().len(), 1);
     assert!(harness.engine.called("task_trace"));
+}
+
+#[tokio::test]
+async fn watchdog_diagnose_returns_a_rule_summary() {
+    let harness = harness().await;
+    let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 5011)));
+    let (_, _, created) = rpc_call(
+        &harness,
+        rpc_body("task.create", json!({"title": "Diagnose", "input": "why"})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    let task_id = created["result"]["task"]["id"].as_str().unwrap().to_owned();
+
+    let (status, _, diagnosis) = rpc_call(
+        &harness,
+        rpc_body("watchdog.diagnose", json!({"task_id": task_id})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(diagnosis["result"]["task_id"], task_id);
+    assert_eq!(diagnosis["result"]["generated_by"], "rules");
+    assert_eq!(diagnosis["result"]["state"], "running");
+    assert!(
+        diagnosis["result"]["summary"]
+            .as_str()
+            .is_some_and(|summary| summary.contains("is running"))
+    );
+    assert_eq!(
+        diagnosis["result"]["suggested_actions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(diagnosis["result"].get("model").is_none());
+    assert!(harness.engine.called("diagnose_task"));
+
+    let (_, _, missing) = rpc_call(
+        &harness,
+        rpc_body(
+            "watchdog.diagnose",
+            json!({"task_id": TaskId::new().to_string()}),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(missing["error"]["code"], app_codes::NOT_FOUND);
 }
 
 #[tokio::test]

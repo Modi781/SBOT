@@ -5,6 +5,7 @@ pub mod attention;
 pub mod budget;
 mod context;
 pub mod credentials;
+pub mod diagnosis;
 pub mod engine;
 pub mod latency;
 pub mod memory_extract;
@@ -25,6 +26,7 @@ pub use credentials::{
     REDACTED_CREDENTIAL, Secret, SecretString, collect_handles, redact_secrets, redact_value,
     substitute_handles,
 };
+pub use diagnosis::{Diagnosis, diagnose_task};
 pub use engine::{Engine, EngineConfig, EngineDeps, RecoveryReport};
 pub use latency::{LATENCY_BUCKETS_MS, LatencyBucket, LatencyRecorder, LatencySnapshot};
 pub use trace::{TaskTrace, TraceRun, TraceStep, TraceTotals, build_task_trace};

@@ -158,6 +158,12 @@ pub enum Command {
     /// Show server, sync and watchdog health.
     Status,
 
+    /// Watchdog health and natural-language task diagnosis.
+    Watchdog {
+        #[command(subcommand)]
+        command: WatchdogCommand,
+    },
+
     /// Daily/weekly brief.
     Brief,
 
@@ -208,6 +214,14 @@ pub enum TaskCommand {
     },
     /// Send a follow-up message to a task.
     Send { task_id: String, message: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WatchdogCommand {
+    /// Show watchdog health and recent alerts.
+    Status,
+    /// Explain why a task is stuck, failed, waiting or done.
+    Diagnose { task_id: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1149,6 +1163,27 @@ mod tests {
             }
             _ => panic!("expected memory episodes"),
         }
+    }
+
+    #[test]
+    fn watchdog_status_and_diagnose_parse() {
+        let cli = Cli::try_parse_from(["sbot", "watchdog", "status"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Watchdog {
+                command: WatchdogCommand::Status
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["sbot", "watchdog", "diagnose", "tsk_1"]).unwrap();
+        match cli.command {
+            Command::Watchdog {
+                command: WatchdogCommand::Diagnose { task_id },
+            } => assert_eq!(task_id, "tsk_1"),
+            _ => panic!("expected watchdog diagnose"),
+        }
+
+        assert!(Cli::try_parse_from(["sbot", "watchdog", "diagnose"]).is_err());
     }
 
     #[test]

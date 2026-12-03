@@ -229,7 +229,8 @@ fn required_capability(method: &str) -> Option<&'static str> {
         | methods::SYNC_SUBSCRIBE
         | methods::SYNC_SINCE
         | methods::SYNC_STATUS
-        | methods::WATCHDOG_STATUS => Some("task.read"),
+        | methods::WATCHDOG_STATUS
+        | methods::WATCHDOG_DIAGNOSE => Some("task.read"),
         methods::TASK_CREATE
         | methods::TASK_SEND
         | methods::TASK_PAUSE
@@ -2051,6 +2052,19 @@ async fn handle(
                 last_tick_at: snapshot.last_tick_at,
                 alerts: snapshot.alerts,
             })
+        }
+        methods::WATCHDOG_DIAGNOSE => {
+            let params: WatchdogDiagnoseParams = parse_params(request)?;
+            let diagnosis = state
+                .engine
+                .diagnose_task(params.task_id)
+                .await
+                .map_err(engine_error)?;
+            let value = serde_json::to_value(diagnosis)
+                .map_err(|_| RpcError::new(app_codes::INTERNAL, "internal_error"))?;
+            let result: WatchdogDiagnoseResult = serde_json::from_value(value)
+                .map_err(|_| RpcError::new(app_codes::INTERNAL, "internal_error"))?;
+            encode(result)
         }
         methods::SERVER_HEALTH => {
             let _: ServerInfoParams = parse_params(request)?;

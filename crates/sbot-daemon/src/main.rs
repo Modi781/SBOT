@@ -105,6 +105,10 @@ async fn main() -> Result<()> {
             .ok()
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty()),
+        diagnosis_model: std::env::var("SBOT_DIAGNOSIS_MODEL")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty()),
         autonomy: AutonomyLevel::L2,
         risk_ceiling: RiskLevel::R2,
         memory_budget_tokens: 6_000,

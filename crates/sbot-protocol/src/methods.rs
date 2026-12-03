@@ -110,6 +110,8 @@ pub const PAIRING_STATUS: &str = "pairing.status";
 pub const PAIRING_REVOKE: &str = "pairing.revoke";
 
 pub const WATCHDOG_STATUS: &str = "watchdog.status";
+/// Explain why a task is stuck, failed, waiting or done.
+pub const WATCHDOG_DIAGNOSE: &str = "watchdog.diagnose";
 pub const SERVER_HEALTH: &str = "server.health";
 pub const SERVER_INFO: &str = "server.info";
 /// Local-only: write a redacted diagnostics bundle JSON file.

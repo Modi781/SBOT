@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.19 |
-| 日期 | 2026-12-03 |
-| 状态 | 实施中（本轮新增 32+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图；剩余见快照） |
+| 版本 | v0.20 |
+| 日期 | 2026-12-04 |
+| 状态 | 实施中（本轮新增 33+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断；剩余见快照） |
 | 基线 | [PRD v0.7](../product/PRD.md) · [技术架构 v0.6](../tech/ARCHITECTURE.md) · [记忆 v0.7](../tech/MEMORY.md) · [UI 架构 v0.2](../tech/UI-ARCHITECTURE.md) · [路线图 v0.6](ROADMAP.md) · [模型 Provider 规划 v0.1](../product/MODEL-PROVIDERS.md) · `design/preview` 44 张原型板 |
 | 用法 | 按依赖顺序推进；`[ ]` 即工作项，完成后勾选；不含时间估算，以验收门槛而非日期驱动 |
 
@@ -35,7 +35,8 @@
 - 语义记忆：`07a9a04` 可选的模型化后台抽取（JSON 契约、10s 超时、确定性回退、密钥跳过）与 `memory.conflicts` RPC/CLI/Web 冲突展示（ADR-0028）。
 - 补偿器：`c085c22` 失败撤销可重试/已完成撤销幂等、邮件草稿与排队发送的取消补偿（outbox 死信、已发送/发送中冲突、审计），见 [ADR-0029](../adr/0029-compensation-idempotency.md)。
 - 注意力验收：`11ba2d9` `attention_acceptance`（5 次/日预算、DND、稍后提醒、简报可操作）、R3 审批禁止批量并保持 Pending、成员委托审批端到端测试。
-- 可观测：`45789f2` ingress/router/task/run/tool/model span 的 `workspace_id/task_id/run_id/trace_id` 字段、JSON 默认脱敏 writer（值级、JSON 安全）与审计/业务日志分离说明（ADR-0030）；本提交补齐 OTLP 可选导出与 run/tool/model 时延直方图（ADR-0031）。
+- 可观测：`45789f2` ingress/router/task/run/tool/model span 的 `workspace_id/task_id/run_id/trace_id` 字段、JSON 默认脱敏 writer（值级、JSON 安全）与审计/业务日志分离说明（ADR-0030）；`09baca3` OTLP 可选导出与 run/tool/model 时延直方图（ADR-0031）。
+- Watchdog：本提交补齐规则优先的自然语言诊断（任务状态/审批/设备/告警/重复工具/预算 + 可选模型摘要）、`watchdog.diagnose` RPC、`sbot watchdog status|diagnose`、Web 告警卡诊断弹窗（ADR-0032）。
 - 运维：`03b33a8` 安装/服务/签名模板 + 安全 CI。
 
 **已落地（已勾选）**
@@ -52,7 +53,7 @@
 - 引擎：Run 循环、任务时间/Token/成本/工具调用预算、审批生命周期、策略优先级/L0–L4/R0–R3、能力令牌、收据/撤销、Router Eval + 线程直通、注意力预算/DND/摘要。
 - 不可逆动作：审批 `action` 携带 `reversible`/`compensator` 与影响说明；`clipboard.write`/`git.add`/`timer.create`/`timer.cancel` 等无补偿 R1 工具升级 R2 审批；撤销失败写审计并创建 Anomaly 通知，Web 回执保留手工修复入口，见 [ADR-0027](../adr/0027-irreversible-actions.md)。
 - 补偿器：文件/文档/日程经 `fs.restore` 补偿；撤销窗口默认 24h 且审计；`Failed` 回执可重试（跳过已补偿动作），`Undone` 重复撤销为成功 no-op；邮件草稿/排队发送可在投递前取消（outbox 按幂等键死信，已发送/发送中返回冲突），见 [ADR-0029](../adr/0029-compensation-idempotency.md)。
-- Watchdog：真实运行观测（最后工具开始时间、模型错误、队列积压、磁盘/内存）、Notify→Prompt→Restart→Terminate 分级、重启冷却与长任务宽限、异常通知/审计，见 [ADR-0019](../adr/0019-watchdog-hardening.md)。
+- Watchdog：真实运行观测（最后工具开始时间、模型错误、队列积压、磁盘/内存）、Notify→Prompt→Restart→Terminate 分级、重启冷却与长任务宽限、异常通知/审计，见 [ADR-0019](../adr/0019-watchdog-hardening.md)；规则优先的自然语言诊断覆盖审批/设备/失败/运行中/完成/预算/重复工具/告警，可选模型只基于脱敏事实改写摘要，`watchdog.diagnose` + CLI + Web 告警卡可用，见 [ADR-0032](../adr/0032-watchdog-diagnosis.md)。
 - 注意力：收件箱/打断预算/DND/摘要之外，新增每日/每周简报调度（本地时间可配）、通知入库与飞书/邮件 Outbox 投递、按日期幂等；验收覆盖 5 次/日预算、DND、稍后提醒、简报可操作、R3 不参与批量审批与成员委托审批。
 - 安全：输入来源标签（trusted:user/untrusted:web/untrusted:im/tool:output）、非用户目标不进入 system prompt、回复脱敏、R2/R3/策略拒绝/诊断包一致的安全验收套件，见 [ADR-0020](../adr/0020-input-provenance-and-security-acceptance.md)。
 - 设备/本机协议：`sbotd` 默认 Unix Socket JSON-RPC（0600、本地令牌、复用同一 dispatch）、`sbot --unix-socket` 客户端；`device.register/heartbeat`、任务绑定设备（迁移 0007）、按 `required_capabilities` 路由、离线建任务/运行中离线阻断并通知、心跳恢复新 Run 续跑、watchdog 90s 心跳阈值、CLI `device register/heartbeat` 与 `run --device/--capability`。
@@ -326,7 +327,7 @@ S0 决策冻结
 - [ ] **M1-J2 判断逻辑**：无进展 N 分钟；死循环；计划偏离；连续失败；基础设施异常。已落地：无进展、死循环、连续失败、基础设施异常；待补：计划偏离判定。
 - [ ] **M1-J3 动作分级**：提示（安全）→ 重启（需确认或策略允许）→ 终止（高风险）；降级模型；通知用户；回滚。已落地：Notify→PromptRun→RestartRun→TerminateRun、重启冷却、通知与审计；待补：模型降级与回滚动作。
 - [ ] **M1-J4 防误杀**：长任务白名单、宽限期、动作审计与可回放。已落地：长任务宽限/白名单、动作审计；待补：干预回放。
-- [ ] **M1-J5 自然语言诊断**：用户可与 Watchdog 对话询问故障原因；在线调整规则需审批。
+- [x] **M1-J5 自然语言诊断**：用户可与 Watchdog 对话询问故障原因；在线调整规则需审批。实现：新增 `sbot-engine::diagnosis` 规则引擎，基于脱敏 trace、审批、设备状态、watchdog 告警与预算/重复工具事实，按 Proposed/Running/WaitingApproval/WaitingInput/Blocked/Failed/Done/Cancelled/Rejected/Paused 生成摘要与最多 5 条建议；可选 `SBOT_DIAGNOSIS_MODEL` 仅接收上述脱敏事实并在 10s 超时内改写摘要，失败回退规则；`watchdog.diagnose` RPC + `sbot watchdog status|diagnose` + Web 告警卡诊断弹窗；在线改规则仍仅限配置/本地重启，需操作者审批，见 [ADR-0032](../adr/0032-watchdog-diagnosis.md)。
 - [ ] **M1-J6 Watchdog UI**：原型 28；守护状态、告警、干预记录、规则与宽限期。
 - [x] **M1-J7 混沌测试**：注入卡死、死循环、模型 429、工具超时、队列积压；5 分钟内恢复或明确告警。实现：引擎集成测试覆盖卡死重启/终止、长任务不被误杀、模型 429 连续错误告警、队列积压告警去重；告警写入异常通知与审计。
 
@@ -722,3 +723,4 @@ S0 决策冻结
 | v0.17 | 2026-12-03 | 新增注意力验收（5 次/日预算、DND、稍后提醒、简报可操作）、R3 审批禁止批量、成员委托审批端到端；全量 workspace 58 个 test result 绿；勾选项 75、未勾选 249，剩余集中在 H4/H12、K3、M1 结构化日志/OTel Span、N/O 门禁、桌面/移动接线、全部 M2/M3 |
 | v0.18 | 2026-12-03 | 补齐结构化日志 span（ingress/router/task/run/tool/model 携带 workspace/task/run/trace id）、JSON 默认值级脱敏 writer、审计/业务日志分离（ADR-0030）；全量 workspace 58 个 test result 绿；勾选项 76、未勾选 248，剩余集中在 H4/H12、K3、M1-M2 OTel/时延直方图、N/O 门禁、桌面/移动接线、全部 M2/M3 |
 | v0.19 | 2026-12-03 | 补齐 OTLP 可选导出（OTEL_EXPORTER_OTLP_ENDPOINT、service.name、批量 span、离线不连接）与 run/tool/model 固定桶时延直方图及 Prometheus `_bucket/+Inf/_sum/_count`（ADR-0031）；全量 workspace 58 个 test result 绿；勾选项 77、未勾选 247，剩余集中在 H4/H12、K3、N/O 门禁、桌面/移动接线、全部 M2/M3 |
+| v0.20 | 2026-12-04 | 补齐 Watchdog 规则优先自然语言诊断（状态/审批/设备/告警/重复工具/预算 + 可选模型摘要）、`watchdog.diagnose` RPC、CLI 与 Web 告警卡（ADR-0032）；全量 workspace 58 个 test result 绿；勾选项 78、未勾选 246，剩余集中在 H4/H12、K3、J6 Watchdog UI、N/O 门禁、桌面/移动接线、全部 M2/M3 |

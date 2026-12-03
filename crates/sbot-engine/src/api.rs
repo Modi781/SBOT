@@ -339,6 +339,17 @@ pub trait EngineApi: Send + Sync {
             "task trace is not supported by this engine".to_owned(),
         ))
     }
+    /// Explain why a task is stuck, failed, waiting or done. Rule-based facts
+    /// are always returned; an optional model may rewrite the summary.
+    async fn diagnose_task(
+        &self,
+        task_id: TaskId,
+    ) -> Result<crate::diagnosis::Diagnosis, EngineError> {
+        let _ = task_id;
+        Err(EngineError::Invalid(
+            "diagnosis is not supported by this engine".to_owned(),
+        ))
+    }
     /// Resume blocked tasks bound to a device after a heartbeat.
     async fn resume_device_tasks(
         &self,
