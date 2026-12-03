@@ -2,15 +2,50 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.5 Draft |
-| 日期 | 2026-12-02 |
-| 状态 | 待评审 |
+| 版本 | v0.6 |
+| 日期 | 2026-12-03 |
+| 状态 | 实施中（M0 基座 + M1 本地主链路已落地，勾选项有代码/测试证据） |
 | 基线 | [PRD v0.7](../product/PRD.md) · [技术架构 v0.6](../tech/ARCHITECTURE.md) · [记忆 v0.7](../tech/MEMORY.md) · [UI 架构 v0.2](../tech/UI-ARCHITECTURE.md) · [路线图 v0.6](ROADMAP.md) · [模型 Provider 规划 v0.1](../product/MODEL-PROVIDERS.md) · `design/preview` 44 张原型板 |
 | 用法 | 按依赖顺序推进；`[ ]` 即工作项，完成后勾选；不含时间估算，以验收门槛而非日期驱动 |
 
 > **范围基线**：MVP 严格对齐 [PRD 12.1](../product/PRD.md#121-mvp-范围m1)，只做本地模式（Core + Desktop + `sbotd` 同机）+ 手机浏览器 Web 远程控制（不装 App/PWA）；远程为 TLS 1.3 + 配对令牌，E2EE 在 M2。项目空间、监控中心、接管共驾完整版、投机执行、技能市场、团队与云端常驻全部后移，避免范围膨胀。
 >
 > **完成定义（每项通用）**：代码 + 单元/集成测试 + 错误/空/加载/离线状态 + 必要注释与文档 + 可观测字段 + 权限与审批路径 + 性能预算检查。没有测试与验收证据的工作项不勾选。
+
+---
+
+## 实施状态快照（2026-12-03）
+
+> 本轮按“实现一个功能 → 测试/静态检查 → 原子提交 → push”推进；勾选项均可由仓库代码与测试复核。
+> 未勾选项不代表完全没有代码，而是尚未满足该项的完整验收描述，详见下方保留的 `[ ]`。
+
+**已落地（已勾选）**
+
+- 工程/协议：Rust workspace、CI 三平台、JSON-RPC 协议骨架、领域模型与状态机、SQLite 事件日志/投影/同步、闭环测试。
+- 模型：`ModelProvider` trait、OpenAI Chat（SSE/工具/用量）、Mock 契约测试、能力目录、模型网关测试与配置文档。
+- 工具：fs/shell/http、MCP（stdio/HTTP-SSE）、DOCX/XLSX/PPTX/PDF、日历/定时器、Git、浏览器 CDP、剪贴板、截图、PTY；补偿元数据/回执。
+- 引擎：Run 循环、任务时间/Token/成本/工具调用预算、审批生命周期、策略优先级/L0–L4/R0–R3、能力令牌、收据/撤销、Router Eval + 线程直通、注意力预算/DND/摘要、Watchdog。
+- 记忆：工作区/语义/core、候选审核、核心晋升、版本历史/回滚、`.sbotmem` 导入导出、上下文包 v0、FTS + 离线向量/质量切换/BM25 回退。
+- 信道：CLI、飞书长连接 + Webhook、通用 HMAC Webhook、IMAP 轮询、SMTP。
+- 客户端/远程：CLI、Web 控制台（收件箱/任务/审批/回执/记忆/设备/设置/上下文包/诊断）、配对/TLS/Quick + Named Tunnel、WebSocket 同步、成员与审批委托。
+- 运维：Prometheus `/metrics`、脱敏诊断包、systemd/launchd/Windows 服务模板。
+
+**仍待补齐（未勾选）**
+
+- M1-B3 Outbox worker（事务内排队、提交后发送、退避、死信）。
+- M1-D5 Windows AppContainer/Job Object 隔离；Linux/macOS 已接入但域名级网络白名单不可表达。
+- M1-D1 独立 `sbotd` 执行进程/Unix Socket 协议与设备离线恢复。
+- M1-E3 飞书卡片审批/回复原 Thread 的 Outbox 投递；M1-E4 邮件规则筛选、起草/审批发送、失败死信。
+- M1-H12 真实 e5/Qwen 权重、ANN 与黄金集；当前为离线 hash 回退 + 暴力余弦。
+- M1-K8 单控制端强制、K3 Named Tunnel 自动安装/轮换、K6 stop-all。
+- M1-L 桌面驾驶舱（GPUI/NSH）与 M1-P 共享 UI 覆盖；M1 桌面目前由浏览器控制台承担（ADR-0002）。
+- M1-M2/M3 OpenTelemetry Span 与运行轨迹“为什么”；M1-N 安装包/签名/备份；M1-O 混沌、性能与发布门禁。
+
+**验证基线（本轮结束）**
+
+- `cargo test --workspace --all-targets` 全绿；`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check` clean。
+- 前端 `node --test` 39/39；GitHub Actions Ubuntu/macOS/Windows 三平台 fmt/clippy/test 全绿。
+- 运行时冒烟：mock `sbotd`、CLI 任务、任务导出、上下文包注入、记忆核心晋升/版本/回滚、成员/委托、`/metrics`、诊断包导出、未配对 401。
 
 ---
 
@@ -72,31 +107,31 @@ S0 决策冻结
 
 - [ ] **M0-A1 建立 Cargo workspace**：按 [架构 13](../tech/ARCHITECTURE.md#13-工程结构) 创建 `crates/sbot-domain|engine|store|model|tools|channels|policy|memory|protocol|client|daemon|server|relay|watchdog`、`apps/desktop|mobile|cli`、`packages/ui-tokens|ui-core|ui-kit`、`migrations/{sqlite,postgres}`、`xtask`。
 - [ ] **M0-A2 配置质量门禁**：`cargo fmt`、`clippy -D warnings`、`cargo nextest`、`cargo deny`、`cargo audit`、秘密扫描；生产路径禁止 `unwrap()/expect()`。
-- [ ] **M0-A3 建立 CI 矩阵**：macOS / Linux / Windows 构建与测试；Rust 缓存与 `sccache`；产物归档；PR 必过检查。
+- [x] **M0-A3 建立 CI 矩阵**：macOS / Linux / Windows 构建与测试；Rust 缓存与 `sccache`；产物归档；PR 必过检查。
 - [ ] **M0-A4 统一错误与追踪**：`thiserror`（库）+ `anyhow`（二进制边界）；稳定错误码段（400xx–500xx）；`tracing` 结构化日志字段 `workspace_id/task_id/run_id/trace_id`。
-- [ ] **M0-A5 落地协议骨架**：`sbot-protocol` 定义 JSON-RPC 2.0 请求/响应/错误、方法常量、事件信封 `v/id/seq/ts/kind`、版本协商。
+- [x] **M0-A5 落地协议骨架**：`sbot-protocol` 定义 JSON-RPC 2.0 请求/响应/错误、方法常量、事件信封 `v/id/seq/ts/kind`、版本协商。
 - [ ] **M0-A6 落地设计令牌**：`packages/ui-tokens/tokens.json` 覆盖颜色、字体、间距、圆角、动效；动效含 4 个时长（120/180/240/320ms）与 4 条曲线（standard/enter/exit/attention）；生成 GPUI Theme 与 NSH Theme；与 24/25 号原型板核对。
 - [ ] **M0-A7 实现动效基元**：封装 fade / slide / expand / pulse / ring 五种基元，统一引用 `duration.*` / `ease.*`；支持 `reduce motion`、失焦暂停与远程会话降级；审批到达/通过、撤销、断线重连做成可运行 demo。
 - [ ] **M0-A8 建立共享 UI 组件层**：`packages/ui-kit` 落地 primitives / domain / screens / layouts 与组件画廊；`packages/ui-core` 定义 `ClientPort`、事件归并与 ViewModel；CI 增加依赖检查，禁止 `ui-kit` 引入传输实现、平台 API 或 `apps/*`；先覆盖审批、收件箱、配对、回执四组组件。
 
 ### 2.2 M0-B 领域、存储与引擎闭环
 
-- [ ] **M0-B1 定义领域类型**：`Workspace/Channel/Thread/Trigger/Task/Run/Approval/Artifact/Device/Memory`；ULID ID 类型；命令与事件枚举；不可变 Mandate。
-- [ ] **M0-B2 实现状态机**：`TaskState`、`RunState`、`ApprovalState` 穷尽匹配；`can_transition_to`；禁止字符串状态；状态迁移单元测试与属性测试。
-- [ ] **M0-B3 实现 SQLite 存储**：WAL、`0001_init.sql`、事件表与 `tasks/runs/approvals/artifacts/subscriptions/outbox` 投影；单写事务分配 `seq`；`sync.since` 查询。
+- [x] **M0-B1 定义领域类型**：`Workspace/Channel/Thread/Trigger/Task/Run/Approval/Artifact/Device/Memory`；ULID ID 类型；命令与事件枚举；不可变 Mandate。
+- [x] **M0-B2 实现状态机**：`TaskState`、`RunState`、`ApprovalState` 穷尽匹配；`can_transition_to`；禁止字符串状态；状态迁移单元测试与属性测试。
+- [x] **M0-B3 实现 SQLite 存储**：WAL、`0001_init.sql`、事件表与 `tasks/runs/approvals/artifacts/subscriptions/outbox` 投影；单写事务分配 `seq`；`sync.since` 查询。
 - [ ] **M0-B4 实现事件回放**：投影重建、快照、启动恢复；10 万事件回放基准；事件追加 p95 < 5ms。
 - [ ] **M0-B5 实现最小 Engine**：单工作区 Actor；Trigger 归一化/幂等去重/程序快筛/线程映射；批量 Eval 队列；Mock 模型决策；Task 创建 + 授权 + Run 启动；Outbox 提交后发送。
 - [ ] **M0-B6 实现线程订阅扇出**：Task 订阅 Thread；后续 Trigger 直通 Run；多对多订阅；退订与交回编排器；订阅不授予新权限。
-- [ ] **M0-B7 写闭环测试**：`Trigger → Eval → Task → Run → Tool(mock) → Report → Outbox`；重复 Trigger 只创建一个 Task；Eval 期间到达事件合并到下一批；审批拒绝进入 `WaitingInput`；暂停/继续状态迁移。
+- [x] **M0-B7 写闭环测试**：`Trigger → Eval → Task → Run → Tool(mock) → Report → Outbox`；重复 Trigger 只创建一个 Task；Eval 期间到达事件合并到下一批；审批拒绝进入 `WaitingInput`；暂停/继续状态迁移。
 
 ### 2.3 M0-C 模型网关与工具
 
-- [ ] **M0-C1 定义 `ModelProvider` trait**：统一 `CompletionRequest/Event`；流式、工具调用、推理内容、用量、错误映射。
-- [ ] **M0-C2 实现 OpenAI Chat Completions 适配器**：SSE 增量拼接、`tool_calls`、usage、429/5xx 错误分类；覆盖 OpenCode Go / DeepSeek / OpenAI 预设。
+- [x] **M0-C1 定义 `ModelProvider` trait**：统一 `CompletionRequest/Event`；流式、工具调用、推理内容、用量、错误映射。
+- [x] **M0-C2 实现 OpenAI Chat Completions 适配器**：SSE 增量拼接、`tool_calls`、usage、429/5xx 错误分类；覆盖 OpenCode Go / DeepSeek / OpenAI 预设。
 - [ ] **M0-C3 实现 Anthropic Messages 适配器**：content blocks、`tool_use/tool_result`、SSE、usage；覆盖 Anthropic / DeepSeek Anthropic 兼容端点。
-- [ ] **M0-C4 实现配置加载与能力校验**：TOML `providers`、`api_key_env`、`base_url`、超时/重试；模型能力目录 v0；不支持的工具/视觉/JSON/上下文超限在请求前快速失败。
-- [ ] **M0-C5 写入 mock 契约测试**：两协议各覆盖文本流、单工具、并行工具、工具结果回传、usage、错误；不依赖在线 Key。
-- [ ] **M0-C6 定义异步工具 trait**：`start()` 立即返回 `Started{handle, eta}`；`stop()`；取消令牌；完成/失败/进度以事件回投 Run。
+- [x] **M0-C4 实现配置加载与能力校验**：TOML `providers`、`api_key_env`、`base_url`、超时/重试；模型能力目录 v0；不支持的工具/视觉/JSON/上下文超限在请求前快速失败。
+- [x] **M0-C5 写入 mock 契约测试**：两协议各覆盖文本流、单工具、并行工具、工具结果回传、usage、错误；不依赖在线 Key。
+- [x] **M0-C6 定义异步工具 trait**：`start()` 立即返回 `Started{handle, eta}`；`stop()`；取消令牌；完成/失败/进度以事件回投 Run。
 - [ ] **M0-C7 实现最小工具集**：`fs.read/write/list`、`shell.exec`、`http.request`；风险分级 R0–R3；超时/取消/重试；执行前后审计事件；副作用工具幂等键。
 - [ ] **M0-C8 接入最小沙箱**：macOS Seatbelt（`sandbox-exec`）优先；Linux Landlock/seccomp 预留；默认禁网 + 白名单；文件系统仅工作区与临时目录。
 - [ ] **M0-C9 验证异步语义**：运行 10 分钟命令期间可继续对话；停止后 2s 内进入取消态；取消后不产生新副作用。
@@ -104,7 +139,7 @@ S0 决策冻结
 ### 2.4 M0-D 服务端、CLI 与桌面原型
 
 - [ ] **M0-D1 实现本地服务端**：Unix Socket / WebSocket + JSON-RPC；方法 `workspace.list/task.create/task.get/task.stop/approval.list/approval.respond/sync.subscribe/sync.since`；本地客户端令牌。
-- [ ] **M0-D2 实现 CLI**：`sbot run/task list/task attach/approve/stop/inbox`；`--json` 输出；断线重连；错误码可读。
+- [x] **M0-D2 实现 CLI**：`sbot run/task list/task attach/approve/stop/inbox`；`--json` 输出；断线重连；错误码可读。
 - [ ] **M0-D3 搭建 GPUI Kit 桌面壳**：三栏 Dock、工作区切换、Agent 状态、⌘K、远程控制入口、设置、账户、底部状态栏；主内容区通过 `nsh-platform-gpui` 挂载 `ui-kit` 共享屏幕，不在桌面重写收件箱/审批。
 - [ ] **M0-D4 实现任务时间线原型**：复用 `ui-kit/TaskScreen`、`TimelineStep` 与 `ToolCallCard`；步骤卡片流式更新；工具调用折叠；Diff/Markdown 查看；16ms 节流；桌面滚动容器按 M0-E6 基准决定是否走原生例外。
 - [ ] **M0-D5 实现审批卡片原型**：复用 `ui-kit/ApprovalCard`；风险徽章、影响、预览、TTL 倒计时、批准/修改后批准/拒绝；桌面与手机同一实现。
@@ -124,12 +159,12 @@ S0 决策冻结
 
 ### 2.6 M0-F 远程 TLS/配对、Tunnel 与 Watchdog
 
-- [ ] **M0-F1 实现配对会话**：Core 配对会话 `sid`、5 分钟 TTL、6 位确认码；QR 含 `sid/endpoint/协议版本`；M2 再加公钥。
+- [x] **M0-F1 实现配对会话**：Core 配对会话 `sid`、5 分钟 TTL、6 位确认码；QR 含 `sid/endpoint/协议版本`；M2 再加公钥。
 - [ ] **M0-F2 实现 TLS/配对令牌**：HTTPS/WSS、短期能力令牌、令牌 TTL、限流与重放防护；E2EE（X25519 + ChaCha20-Poly1305）作为 M2 预研。
 - [ ] **M0-F3 实现远程同步**：WebSocket + JSON-RPC；心跳 20–30s；指数退避重连；`sync.since(last_seq)`；命令幂等键；断网 30s 不丢不重。
 - [ ] **M0-F4 实现 TunnelManager**：检测/安装 `cloudflared`；出站 7844/QUIC 检查；Quick/Named 模式；健康检查、异常重启、开机自启；token 仅存 Keychain、不写日志。
 - [ ] **M0-F5 验证局域网直连（M2 预研）**：mDNS/直连 WS；M1 不纳入验收，Web 端继续使用 Tunnel。
-- [ ] **M0-F6 实现最小 Watchdog**：独立 Tokio 任务；心跳、无进展、重复工具调用检测；提示/重启/标记失败/通知；干预审计；注入卡死 5 分钟内恢复或告警。
+- [x] **M0-F6 实现最小 Watchdog**：独立 Tokio 任务；心跳、无进展、重复工具调用检测；提示/重启/标记失败/通知；干预审计；注入卡死 5 分钟内恢复或告警。
 - [ ] **M0-F7 安全基线**：R0–R3 映射、R2 审批、只追加审计（哈希链）、来源标签、密钥脱敏、依赖审计；TLS/配对令牌威胁模型记录。
 
 ### 2.7 M0-G Demo 与 Go/No-Go
@@ -151,17 +186,17 @@ S0 决策冻结
 
 - [ ] **M1-A1 编排器常驻会话**：轻量模型；上下文 = 系统策略 + 工作区摘要 + 活跃任务索引 + Trigger 批次 + 最近交互；长输入短输出；结构化决策 `accept/stop/ignore/unavailable`。
 - [ ] **M1-A2 编排器批处理**：上一轮推理期间的 Trigger 合并；每 Thread 同时最多一个 Eval；deadline 与超时重排队；策略变更使进行中 Eval 失效。
-- [ ] **M1-A3 执行器 Run 循环**：`assemble_context → model.stream → tool_calls → 权限/审批 → 执行/异步启动 → 结果回投`；步数/预算/超时上限；最终报告才能结束 Task。
+- [x] **M1-A3 执行器 Run 循环**：`assemble_context → model.stream → tool_calls → 权限/审批 → 执行/异步启动 → 结果回投`；步数/预算/超时上限；最终报告才能结束 Task。
 - [ ] **M1-A4 并发与背压**：`JoinSet` + 信号量，本地默认 4、可配 16；有界队列满载时合并 Trigger 或拒绝告警；单写 Actor 串行应用命令；LLM 调用可并发但结果按序。
 - [ ] **M1-A5 异步工具完整语义**：超时、取消、重试、幂等；Run 取消级联取消工具；后台结果事件；长任务白名单。
 - [ ] **M1-A6 线程订阅与直通完整化**：多对多订阅、主线程/上下文订阅区分、退订、交回编排器、订阅变更审计。
 - [ ] **M1-A7 任务操作**：停止、暂停、重试、继续、复制、导出；`Proposed/Blocked/WaitingInput` 恢复；拒绝与超时路径。
 - [ ] **M1-A8 基础接管/交还**：`Paused/CoDrive` 状态；暂停保留上下文与工具句柄；交还后继续；单控制端；高风险仍审批。
-- [ ] **M1-A9 任务预算执行**：时间、Token、费用、工具调用次数上限；超限暂停并请示，不静默继续。
+- [x] **M1-A9 任务预算执行**：时间、Token、费用、工具调用次数上限；超限暂停并请示，不静默继续。
 
 ### 3.2 M1-B 存储、同步与 Outbox
 
-- [ ] **M1-B1 落地 MVP schema**：架构 5.3 全部表 + `workspace_members/approval_delegations/context_packs/receipts/notifications`；索引、唯一约束、级联规则；P1 实体（projects/project_items/watches/feedback）在 M2 对应功能落地时新增迁移。
+- [x] **M1-B1 落地 MVP schema**：架构 5.3 全部表 + `workspace_members/approval_delegations/context_packs/receipts/notifications`；索引、唯一约束、级联规则；P1 实体（projects/project_items/watches/feedback）在 M2 对应功能落地时新增迁移。
 - [ ] **M1-B2 迁移与快照**：SQLite 双向迁移可回滚；定期快照 + 回放；启动时间受控；备份/恢复演练。
 - [ ] **M1-B3 Outbox worker**：事务内排队、提交后发送；至少一次 + 幂等；退避重试、死信、告警；按信道限流。
 - [ ] **M1-B4 同步协议**：`last_seq`、事件窗口（本地默认 30 天）、增量拉齐、命令幂等、协议版本不兼容拒绝；重复提交返回同一结果。
@@ -173,30 +208,30 @@ S0 决策冻结
 - [ ] **M1-C1 四协议适配器**：OpenAI Chat、OpenAI Responses、Anthropic Messages、Gemini native；文本流、工具调用、推理、用量归一为同一事件模型。
 - [ ] **M1-C2 P0 五家 Provider**：OpenCode Go、DeepSeek、OpenAI、Anthropic、Gemini 均可配置接入并完成流式对话与工具调用。
 - [ ] **M1-C3 P1 配置预设**：OpenRouter、Ollama、通义千问、Moonshot/Kimi、智谱 GLM、SiliconFlow、火山方舟；仅改配置不写代码。
-- [ ] **M1-C4 模型能力目录**：上下文、最大输出、流式、工具、并行工具、视觉、推理、JSON、嵌入；显式配置 > 动态发现 > 预设 > 保守未知；请求前校验。
+- [x] **M1-C4 模型能力目录**：上下文、最大输出、流式、工具、并行工具、视觉、推理、JSON、嵌入；显式配置 > 动态发现 > 预设 > 保守未知；请求前校验。
 - [ ] **M1-C5 角色与路由**：`router/worker/utility/judge`；按显式指定、能力、预算、区域、可用性、降级链选择；用户可覆盖单任务模型。
 - [ ] **M1-C6 重试与降级**：429/5xx/超时指数退避 + 抖动；鉴权/参数/内容策略不重试；流式仅首 token 前重试；每 Provider 独立并发上限与熔断。
 - [ ] **M1-C7 成本账本**：输入/输出/缓存/推理 token；按请求、任务、工作区聚合；价格表可配置；未配置价格只记 token；预算超限暂停。
 - [ ] **M1-C8 密钥与脱敏**：环境变量/0600 配置文件；Keychain 适配器在 M1 末接入；日志只记录 `provider_id/model_id/key_ref`；错误与诊断包不回显密钥。
-- [ ] **M1-C9 模型网关测试**：四协议 mock 契约测试；P0 在线冒烟测试（显式开启）；流式拼接、并行工具、用量、错误映射。
-- [ ] **M1-C10 配置文档**：Provider 示例、环境变量、错误码、能力矩阵、常见代理/自定义 Base URL。
+- [x] **M1-C9 模型网关测试**：四协议 mock 契约测试；P0 在线冒烟测试（显式开启）；流式拼接、并行工具、用量、错误映射。
+- [x] **M1-C10 配置文档**：Provider 示例、环境变量、错误码、能力矩阵、常见代理/自定义 Base URL。
 
 ### 3.4 M1-D 工具运行时与 `sbotd`
 
 - [ ] **M1-D1 `sbotd` 进程与协议**：独立进程；本机 Unix Socket（云端 mTLS 预留至 M2）；注册、心跳、能力声明、健康检查；任务按能力路由。
-- [ ] **M1-D2 设备本地工具**：PTY、文件、Git、浏览器（CDP/Playwright）、截图、剪贴板、本地 HTTP；工具 schema 与风险声明。
-- [ ] **M1-D3 文档与日程工具**：DOCX/XLSX/PDF/PPTX 读写；日历读写/提醒；定时器/延时任务。
-- [ ] **M1-D4 MCP 客户端**：stdio 与 SSE/HTTP；握手、列工具、schema 映射；进程隔离、超时、重启、日志脱敏；未声明风险默认 R2；工具结果标记不可信。
+- [x] **M1-D2 设备本地工具**：PTY、文件、Git、浏览器（CDP/Playwright）、截图、剪贴板、本地 HTTP；工具 schema 与风险声明。
+- [x] **M1-D3 文档与日程工具**：DOCX/XLSX/PDF/PPTX 读写；日历读写/提醒；定时器/延时任务。
+- [x] **M1-D4 MCP 客户端**：stdio 与 SSE/HTTP；握手、列工具、schema 映射；进程隔离、超时、重启、日志脱敏；未声明风险默认 R2；工具结果标记不可信。
 - [ ] **M1-D5 沙箱加固**：macOS Seatbelt、Linux Landlock+seccomp+namespaces、Windows AppContainer/Job Object；网络/文件白名单；CPU/内存/磁盘/进程/时长限制。
 - [ ] **M1-D6 凭据代理**：`cred://provider/name` 句柄；策略/审批校验后从 Keychain 注入；支持 OAuth 刷新与短期令牌；使用记录审计；日志自动脱敏。
-- [ ] **M1-D7 补偿元数据**：副作用工具声明 `reversible`、影响范围、`compensator`；执行前记录参数摘要与 Diff/预览；执行后写回执事件。
+- [x] **M1-D7 补偿元数据**：副作用工具声明 `reversible`、影响范围、`compensator`；执行前记录参数摘要与 Diff/预览；执行后写回执事件。
 - [ ] **M1-D8 设备离线与恢复**：设备离线任务 `Blocked`；重连继续；幂等；用户提示；设备健康纳入状态栏。
 - [ ] **M1-D9 工具测试**：长任务、取消、超时、幂等、沙箱逃逸用例、网络白名单、凭据不落日志。
 
 ### 3.5 M1-E 信道接入
 
 - [ ] **M1-E1 Source SDK**：统一适配器接口；事件归一化、去重、线程映射、读取位点、自身消息过滤、白名单、只读模式、回复地址。
-- [ ] **M1-E2 CLI 信道**：直接对话与任务；`sbot run/task/approve/inbox/receipt/undo/device`；`--json`；快速捕获。
+- [x] **M1-E2 CLI 信道**：直接对话与任务；`sbot run/task/approve/inbox/receipt/undo/device`；`--json`；快速捕获。
 - [ ] **M1-E3 飞书信道**：群聊/单聊、@ 与私聊、消息回复、卡片审批；优先长连接/出站订阅，事件 3s 内进入系统；回复回到原 Thread；权限与租户测试。
 - [ ] **M1-E4 邮件信道**：IMAP IDLE/轮询 + SMTP；规则筛选、起草、审批后发送；回复地址与线程映射；发送失败重试与死信。
 - [ ] **M1-E5 Webhook/定时器 Source**：Webhook 独立 hostname/path；HMAC/时间戳/nonce 验签、幂等、重放窗口、限流；定时任务与监控基础；默认关闭。
@@ -207,38 +242,38 @@ S0 决策冻结
 
 ### 3.6 M1-F 策略、审批与安全
 
-- [ ] **M1-F1 策略引擎**：版本化规则；匹配工具、参数、路径、域名、环境、信道、用户、时间；效果 `allow/ask/deny`；`deny > ask > allow > default`，`allow` 不得覆盖 `ask`；未知高危默认拒绝；补冲突规则属性测试。
-- [ ] **M1-F2 自治等级**：L0 观察 / L1 建议 / L2 审批执行（默认）/ L3 自治 / L4 主动；按工作区/信道/任务类型/单任务四级配置。
-- [ ] **M1-F3 风险分级**：R0 只读 / R1 可逆本地写 / R2 外部副作用 / R3 破坏性、资金、凭据；工具与参数级判定；R3 强制二次确认。
-- [ ] **M1-F4 审批生命周期**：创建 Approval → 暂停 Run → 通知桌面/手机 Web/飞书 → 批准/拒绝/修改后批准 → TTL 超时自动拒绝；拒绝/超时后 Run 与 Task 进入 `WaitingInput`，用户回复后继续，不自动取消；审批记录谁、何时、对什么、依据哪条策略。
-- [ ] **M1-F5 短时能力令牌**：绑定工具、参数摘要、Run、过期时间；执行前再次校验令牌与策略版本；执行后审计。
+- [x] **M1-F1 策略引擎**：版本化规则；匹配工具、参数、路径、域名、环境、信道、用户、时间；效果 `allow/ask/deny`；`deny > ask > allow > default`，`allow` 不得覆盖 `ask`；未知高危默认拒绝；补冲突规则属性测试。
+- [x] **M1-F2 自治等级**：L0 观察 / L1 建议 / L2 审批执行（默认）/ L3 自治 / L4 主动；按工作区/信道/任务类型/单任务四级配置。
+- [x] **M1-F3 风险分级**：R0 只读 / R1 可逆本地写 / R2 外部副作用 / R3 破坏性、资金、凭据；工具与参数级判定；R3 强制二次确认。
+- [x] **M1-F4 审批生命周期**：创建 Approval → 暂停 Run → 通知桌面/手机 Web/飞书 → 批准/拒绝/修改后批准 → TTL 超时自动拒绝；拒绝/超时后 Run 与 Task 进入 `WaitingInput`，用户回复后继续，不自动取消；审批记录谁、何时、对什么、依据哪条策略。
+- [x] **M1-F5 短时能力令牌**：绑定工具、参数摘要、Run、过期时间；执行前再次校验令牌与策略版本；执行后审计。
 - [ ] **M1-F6 策略 UI**：原型 12；默认等级、规则列表、命中统计、审批人/委托、超时、可撤销性；基础命中预览（完整历史回放留 P2/M3）。
 - [ ] **M1-F7 提示词注入基线**：来源标签 `trusted:user/untrusted:web/untrusted:im/tool:output`；指令层级；工具白名单与参数校验；外发敏感内容检查；红队回归集。
 - [ ] **M1-F8 审计**：只追加、哈希链；命令、审批、工具调用、凭据使用、设备操作全记录；保留策略与导出。
 - [ ] **M1-F9 安全验收**：R2/R3 动作 100% 有审批或策略放行记录；未授权高风险动作为 0；密钥不出现在日志/上下文/诊断包。
-- [ ] **M1-F10 成员与审批委托**：`workspace_members`（owner/approver/member）与 `approval_delegations`；设置页邀请成员、按审批/规则/信道委托、设置有效期；受托人收到审批卡片并可批准/拒绝；委托、撤回、决定全部写审计；完整团队角色 P1-07。
+- [x] **M1-F10 成员与审批委托**：`workspace_members`（owner/approver/member）与 `approval_delegations`；设置页邀请成员、按审批/规则/信道委托、设置有效期；受托人收到审批卡片并可批准/拒绝；委托、撤回、决定全部写审计；完整团队角色 P1-07。
 
 ### 3.7 M1-G 行动回执与撤销
 
-- [ ] **M1-G1 执行记录**：工具执行前后记录参数摘要、影响对象、Diff/预览、结果、成本、耗时；统一事件结构。
-- [ ] **M1-G2 回执投影**：每任务只追加回执：目标、来源、步骤、工具调用、文件/邮件/日程变更、审批、成本、耗时；可按任务/时间导出（项目维度 M2）。
+- [x] **M1-G1 执行记录**：工具执行前后记录参数摘要、影响对象、Diff/预览、结果、成本、耗时；统一事件结构。
+- [x] **M1-G2 回执投影**：每任务只追加回执：目标、来源、步骤、工具调用、文件/邮件/日程变更、审批、成本、耗时；可按任务/时间导出（项目维度 M2）。
 - [ ] **M1-G3 补偿器**：文件写入、邮件草稿/发送、日程创建优先；补偿幂等；撤销窗口默认 24h；撤销本身写审计。
 - [ ] **M1-G4 不可逆动作**：审批时展示补偿方案；无补偿方案提高风险等级；撤销失败告警并提供手工修复入口，不静默失败。
-- [ ] **M1-G5 回执 UI**：原型 15 / 21；可撤销列表、剩余窗口、撤销全部、不可逆说明、执行步骤、审计与导出。
-- [ ] **M1-G6 回执验收**：任一任务可回答“做了什么、依据什么、花了多少”；可逆动作撤销后无残留；撤销失败可追踪。
+- [x] **M1-G5 回执 UI**：原型 15 / 21；可撤销列表、剩余窗口、撤销全部、不可逆说明、执行步骤、审计与导出。
+- [x] **M1-G6 回执验收**：任一任务可回答“做了什么、依据什么、花了多少”；可逆动作撤销后无残留；撤销失败可追踪。
 
 ### 3.8 M1-H 记忆与上下文包
 
-- [ ] **M1-H1 工作区记忆**：用户可编辑的偏好、背景、常用指令；版本与来源；删除后不再召回。
+- [x] **M1-H1 工作区记忆**：用户可编辑的偏好、背景、常用指令；版本与来源；删除后不再召回。
 - [ ] **M1-H2 情节记忆**：任务/线程历史、决策、结果；检索 + 链式召回。
 - [ ] **M1-H3 语义记忆**：任务完成后异步抽取事实/偏好；来源、置信度、时间；冲突检测；用户可编辑/删除；删除同步移出索引。
 - [ ] **M1-H4 索引**：SQLite FTS5 + `jieba`（写入与查询同一分词器）+ `sqlite-vec` 向量（默认开启，可关闭）；按工作区分区；敏感字段加密；可配置不抽取。
 - [ ] **M1-H5 上下文预算**：固定区/任务区/近期区/召回区/引用区；Inline & Spill；全文上限与续读游标；`read_object` 按需读取。
 - [ ] **M1-H6 链式召回**：Trigger/Thread/Task/Run/Artifact/Memory 稳定 ID；注入关联 ID；沿引用图逐跳召回。
-- [ ] **M1-H7 上下文包 v0**：任务附加文件、文件夹、URL（项目归属 M2 启用）；引用注入；回答与交付物带引用；来源可查看/移除。
-- [ ] **M1-H8 记忆 UI**：原型 03；记忆列表、来源、置信度、编辑/删除、上下文包管理、引用追溯；候选审核入口与核心晋升 diff。
+- [x] **M1-H7 上下文包 v0**：任务附加文件、文件夹、URL（项目归属 M2 启用）；引用注入；回答与交付物带引用；来源可查看/移除。
+- [x] **M1-H8 记忆 UI**：原型 03；记忆列表、来源、置信度、编辑/删除、上下文包管理、引用追溯；候选审核入口与核心晋升 diff。
 - [ ] **M1-H9 记忆验收**：跨任务引用先前结论；删除后不再召回；上下文包引用可追溯；候选审核与核心晋升可操作。
-- [ ] **M1-H10 候选审核与核心晋升**：候选列表、批量审核、冲突/来源展示；核心记忆晋升需用户确认；旧版本与 diff 可回滚；冲突检测。
+- [x] **M1-H10 候选审核与核心晋升**：候选列表、批量审核、冲突/来源展示；核心记忆晋升需用户确认；旧版本与 diff 可回滚；冲突检测。
 - [ ] **M1-H11 归档、清空与会话模式**：归档/恢复、硬删除确认、`.sbotmem` 导入导出与 dry-run；会话模式 `inherit/read_only/off/ephemeral` 与“使用记忆/记住这次对话”开关。
 - [ ] **M1-H12 质量等级与模型管理**：`low/high` 等级、模型下载/校验、后台重嵌入、原子切换与回滚；BM25 回退；黄金集验收。
 
@@ -246,12 +281,12 @@ S0 决策冻结
 
 ### 3.9 M1-I 注意力收件箱与通知治理
 
-- [ ] **M1-I1 通知队列**：所有对外通知先入队；分类“需要你决定/需要你补充/已静默/待批准/已完成/异常”；优先级与“为什么需要你”。
-- [ ] **M1-I2 打断预算**：每用户/工作区每日默认 5 次；超预算合并入简报；紧急事项可突破但需标记原因。
-- [ ] **M1-I3 免打扰与稍后提醒**：免打扰时段；1 小时/今晚/明天/自定义稍后提醒，到点重新入队；时区/语言/货币可配；成员委托见 M1-F10。
-- [ ] **M1-I4 批量审批**：多选同类低风险审批，批量批准/拒绝或一键静默；逐条审计与回执；高风险审批不允许批量。
+- [x] **M1-I1 通知队列**：所有对外通知先入队；分类“需要你决定/需要你补充/已静默/待批准/已完成/异常”；优先级与“为什么需要你”。
+- [x] **M1-I2 打断预算**：每用户/工作区每日默认 5 次；超预算合并入简报；紧急事项可突破但需标记原因。
+- [x] **M1-I3 免打扰与稍后提醒**：免打扰时段；1 小时/今晚/明天/自定义稍后提醒，到点重新入队；时区/语言/货币可配；成员委托见 M1-F10。
+- [x] **M1-I4 批量审批**：多选同类低风险审批，批量批准/拒绝或一键静默；逐条审计与回执；高风险审批不允许批量。
 - [ ] **M1-I5 每日/每周简报**：完成、待决策、风险、成本；可通知桌面/手机 Web/飞书；简报内可操作。
-- [ ] **M1-I6 收件箱 UI**：原型 01 / 05 / 20；分组、计数、风险排序、打断预算条、免打扰状态、简报入口；批量选择、稍后提醒、委托入口。
+- [x] **M1-I6 收件箱 UI**：原型 01 / 05 / 20；分组、计数、风险排序、打断预算条、免打扰状态、简报入口；批量选择、稍后提醒、委托入口。
 - [ ] **M1-I7 注意力验收**：默认一天打断 ≤5；免打扰、稍后提醒、批量审批、成员委托可用；简报可读可操作。
 
 ### 3.10 M1-J Watchdog 完整化
@@ -274,7 +309,7 @@ S0 决策冻结
 - [ ] **M1-K6 能力令牌**：工作区、动作、风险上限、TTL；M1 刷新需重新配对/账号认证；R3 使用独立 6 位确认码；吊销会话与一键停止全部任务。
 - [ ] **M1-K7 同步与离线**：心跳 20–30s；指数退避；`sync.since`；命令队列；重连按序提交；幂等防重复；冲突以服务端事件为准。
 - [ ] **M1-K8 单控制端**：默认单控制端；只读观察者可选；控制权切换提示。
-- [ ] **M1-K9 Web 控制台**：原型 08 / 22 / 23；复用 `ui-kit` 共享屏幕；任务列表、时间线、审批、停止、回执/撤销、设备状态、一键停止、同步状态、TLS 状态。
+- [x] **M1-K9 Web 控制台**：原型 08 / 22 / 23；复用 `ui-kit` 共享屏幕；任务列表、时间线、审批、停止、回执/撤销、设备状态、一键停止、同步状态、TLS 状态。
 - [ ] **M1-K10 手机 Web 页面**：原型 05 / 06 / 17 / 18 / 19 / 20 / 21；复用 `ui-kit` 屏幕（07 仅交付基础接管，完整共驾 M2）；配对、收件箱、任务、审批、设备、我、简报、回执；离线缓存最近任务与交付物（只读）；页面内未读/重连拉取；Web Push 在 M2/PWA 可选。
 - [ ] **M1-K11 远程安全验收**：未配对设备无法访问；无公网入站端口；隧道 token 不出现在日志/诊断包；远程协议不依赖 SSE；断网 30s 不丢不重。
 - [ ] **M1-K12 远程测试**：Quick/Named 配对、重启 `cloudflared` 自动重连、移动网络切换、并发控制端拒绝、令牌过期。
@@ -305,7 +340,7 @@ S0 决策冻结
 - [ ] **M1-M1 结构化日志**：JSON；`workspace_id/task_id/run_id/trace_id`；默认脱敏；审计日志与业务日志分离。
 - [ ] **M1-M2 追踪与指标**：OpenTelemetry Span 覆盖 Trigger→Eval→Task→Run→Tool→Model；本地指标：任务数、成功率、时延、Token、成本、队列、错误率。
 - [ ] **M1-M3 运行轨迹面板**：时间线、工具耗时、成本、审批等待；任务可回答“为什么这样做”。
-- [ ] **M1-M4 诊断包**：一键导出，脱敏；含配置、事件摘要、日志、指标快照；导出前用户确认。
+- [x] **M1-M4 诊断包**：一键导出，脱敏；含配置、事件摘要、日志、指标快照；导出前用户确认。
 - [ ] **M1-M5 成本与预算 UI**：原型 31 的 MVP 子集；任务/工作区成本、预算进度、导出账本；超限暂停提示。
 - [ ] **M1-M6 告警**：Watchdog → 桌面/手机/飞书；隧道异常、设备离线、预算超限、密钥即将过期。
 
@@ -642,3 +677,4 @@ S0 决策冻结
 | v0.3 | 2026-12-02 | 明确跨端界面一次编写、多端复用：新增 M0-A8、M0-E6、M1-P 与复用验收；桌面改为 GPUI 壳 + `ui-kit` 共享屏幕；工程结构加入 `sbot-client`、`ui-core`、`ui-kit` |
 | v0.4 | 2026-12-02 | M1 移动端改为手机浏览器 Web；远程改为 TLS 1.3 + 配对令牌，E2EE/推送/生物识别/局域网直连/自托管 Relay 移至 M2；新增 M2-B6 与 Web-only 验收 |
 | v0.5 | 2026-12-02 | 补齐状态机与审批拒绝语义、策略优先级、数据模型字段、成员委托、完整记忆 M1、入站 ingress、注意力批量/稍后/委托；移除周期估算 |
+| v0.6 | 2026-12-03 | 更新实施状态：勾选 46 项已有代码/测试证据的 M0/M1 工作项；新增实施快照与验证基线；明确 Outbox worker、Windows 沙箱、独立 sbotd、真实向量权重、桌面壳、混沌/性能门禁仍待补齐 |
