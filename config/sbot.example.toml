@@ -9,6 +9,8 @@ workspace_root = "~/sbot-workspace"
 [log]
 level = "info"
 json = false
+# Redact credential-looking values before a line is written.
+redact = true
 
 [tls]
 # Cloudflare Quick/Named Tunnel terminates TLS at the edge. Enable this for

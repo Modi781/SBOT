@@ -4,6 +4,7 @@ pub mod briefs;
 pub mod cli;
 pub mod config;
 pub mod feishu;
+pub mod logging;
 pub mod maintenance;
 pub mod model_bootstrap;
 pub mod outbox;

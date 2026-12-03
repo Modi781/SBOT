@@ -144,6 +144,9 @@ impl DaemonConfig {
 pub struct LogConfig {
     pub level: String,
     pub json: bool,
+    /// Redact credential-looking values before writing a log line.
+    #[serde(default = "default_true")]
+    pub redact: bool,
 }
 
 impl Default for LogConfig {
@@ -151,8 +154,13 @@ impl Default for LogConfig {
         Self {
             level: "info".to_owned(),
             json: false,
+            redact: true,
         }
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -352,6 +360,16 @@ mod tests {
         assert_eq!(config.engine.concurrency, 4);
         assert_eq!(config.attention.interruption_budget_per_day, 5);
         assert!(config.model.default_model.contains('/'));
+        assert!(config.log.redact);
+    }
+
+    #[test]
+    fn log_redaction_defaults_on_and_can_be_disabled() {
+        assert!(LogConfig::default().redact);
+        let defaults = DaemonConfig::from_toml("[log]\nlevel = \"debug\"\n").unwrap();
+        assert!(defaults.log.redact);
+        let disabled = DaemonConfig::from_toml("[log]\nredact = false\n").unwrap();
+        assert!(!disabled.log.redact);
     }
 
     #[test]

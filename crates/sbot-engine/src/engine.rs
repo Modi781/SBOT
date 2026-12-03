@@ -17,6 +17,7 @@ use futures::StreamExt;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, RwLock, Semaphore, broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 use sbot_domain::{
     Approval, ApprovalDecision, ApprovalId, ApprovalState, Artifact, ArtifactId, AutonomyLevel,
@@ -945,6 +946,16 @@ impl Engine {
     // Router eval
     // -----------------------------------------------------------------
 
+    #[tracing::instrument(
+        skip(self, thread, trigger),
+        fields(
+            workspace_id = %workspace_id,
+            thread_id = %thread.id,
+            trigger_id = %trigger.id,
+            trace_id = %trigger.id,
+            channel = %channel.as_str()
+        )
+    )]
     async fn router_eval(
         &self,
         workspace_id: WorkspaceId,
@@ -1210,6 +1221,14 @@ impl Engine {
     // -----------------------------------------------------------------
 
     #[allow(clippy::too_many_lines)]
+    #[tracing::instrument(
+        skip(self, request),
+        fields(
+            workspace_id = tracing::field::Empty,
+            task_id = tracing::field::Empty,
+            trace_id = tracing::field::Empty
+        )
+    )]
     async fn create_task_inner(
         &self,
         request: CreateTaskRequest,
@@ -1220,6 +1239,7 @@ impl Engine {
             .map_err(|err| EngineError::Validation(err.to_string()))?;
         let run_model = self.resolve_run_model(request.model.as_deref())?;
         let workspace_id = self.resolve_workspace(request.workspace_id).await?;
+        tracing::Span::current().record("workspace_id", tracing::field::display(workspace_id));
         let context_pack_id = request.context_pack_id;
         if let Some(pack_id) = context_pack_id {
             let pack = self
@@ -1319,6 +1339,9 @@ impl Engine {
                     .into_iter()
                     .next_back()
                     .ok_or_else(|| EngineError::NotFound(format!("run for task {task_id}")))?;
+                let span = tracing::Span::current();
+                span.record("task_id", tracing::field::display(task.id));
+                span.record("trace_id", tracing::field::display(task.id));
                 return Ok(CreatedTask { task, run });
             }
         }
@@ -1362,6 +1385,11 @@ impl Engine {
             .create_task_with_run(task, run)
             .await
             .map_err(map_store_error)?;
+        // `trace_id` is the task id for intake-created work; runs record their
+        // own run id so tool/model spans share the worker's trace.
+        let span = tracing::Span::current();
+        span.record("task_id", tracing::field::display(task.id));
+        span.record("trace_id", tracing::field::display(task.id));
         if let Some(pack_id) = context_pack_id {
             self.deps
                 .store
@@ -1966,6 +1994,15 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_lines)]
+    #[tracing::instrument(
+        skip(self, control, followup),
+        fields(
+            workspace_id = tracing::field::Empty,
+            task_id = %task_id,
+            run_id = %run_id,
+            trace_id = %run_id
+        )
+    )]
     async fn run_worker(
         self: Arc<Self>,
         task_id: TaskId,
@@ -1975,6 +2012,7 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let task = self.get_task(task_id).await?;
         let run = self.get_run(run_id).await?;
+        tracing::Span::current().record("workspace_id", tracing::field::display(task.workspace_id));
         control.touch();
         control.finish_tool();
         control.clear_model_errors();
@@ -2160,8 +2198,18 @@ impl Engine {
                 return Ok(());
             }
             let batch = loop {
+                let span = tracing::info_span!(
+                    "model",
+                    workspace_id = %task.workspace_id,
+                    task_id = %task.id,
+                    run_id = %run.id,
+                    trace_id = %run.id,
+                    model = %model,
+                    attempt = attempt,
+                );
                 match self
                     .stream_batch(&model, &messages, &tools, &control, &task, &run, deadline)
+                    .instrument(span)
                     .await
                 {
                     Ok(Some(batch)) => break batch,
@@ -2674,8 +2722,22 @@ impl Engine {
             .allow_private_network(false)
             .build();
         let started = std::time::Instant::now();
+        let span = tracing::info_span!(
+            "tool",
+            workspace_id = %task.workspace_id,
+            task_id = %task.id,
+            run_id = %run.id,
+            trace_id = %run.id,
+            tool = %call.name,
+        );
         let result = match ctx {
-            Ok(ctx) => self.deps.tools.execute(&call.name, ctx, exec_args).await,
+            Ok(ctx) => {
+                self.deps
+                    .tools
+                    .execute(&call.name, ctx, exec_args)
+                    .instrument(span)
+                    .await
+            }
             Err(err) => Err(sbot_tools::ToolError::invalid(
                 call.name.clone(),
                 err.to_string(),
@@ -4173,8 +4235,19 @@ impl EngineApi for Engine {
     }
 
     #[allow(clippy::too_many_lines)]
+    #[tracing::instrument(
+        skip(self, event),
+        fields(
+            workspace_id = tracing::field::Empty,
+            channel = %event.channel.as_str(),
+            trigger_id = tracing::field::Empty,
+            thread_id = tracing::field::Empty,
+            trace_id = tracing::field::Empty
+        )
+    )]
     async fn submit_inbound(&self, event: InboundEvent) -> Result<InboundOutcome, EngineError> {
         let workspace_id = self.resolve_workspace(event.workspace_id).await?;
+        tracing::Span::current().record("workspace_id", tracing::field::display(workspace_id));
         let source = event
             .metadata
             .get("source")
@@ -4209,6 +4282,7 @@ impl EngineApi for Engine {
             )
             .await
             .map_err(map_store_error)?;
+        tracing::Span::current().record("thread_id", tracing::field::display(thread.id));
 
         let filtered = event.text.trim().is_empty()
             || event.actor.as_deref() == Some("sbot")
@@ -4237,6 +4311,11 @@ impl EngineApi for Engine {
             },
             received_at: now(),
         };
+        // The trigger id is the trace id for all work spawned by this inbound
+        // event, including the router eval and the created task.
+        let span = tracing::Span::current();
+        span.record("trigger_id", tracing::field::display(trigger.id));
+        span.record("trace_id", tracing::field::display(trigger.id));
 
         // Fast path: deterministic filters persist immediately, before any
         // model call.

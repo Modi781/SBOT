@@ -423,7 +423,18 @@ fn init_tracing(config: &sbot_daemon::DaemonConfig, verbose: bool) {
         .with_env_filter(filter)
         .with_target(true);
     if config.log.json {
-        subscriber.json().init();
+        if config.log.redact {
+            subscriber
+                .with_writer(sbot_daemon::logging::RedactingMakeWriter)
+                .json()
+                .init();
+        } else {
+            subscriber.json().init();
+        }
+    } else if config.log.redact {
+        subscriber
+            .with_writer(sbot_daemon::logging::RedactingMakeWriter)
+            .init();
     } else {
         subscriber.init();
     }

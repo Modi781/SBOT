@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.17 |
+| 版本 | v0.18 |
 | 日期 | 2026-12-03 |
-| 状态 | 实施中（本轮新增 30+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收；剩余见快照） |
+| 状态 | 实施中（本轮新增 31+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志；剩余见快照） |
 | 基线 | [PRD v0.7](../product/PRD.md) · [技术架构 v0.6](../tech/ARCHITECTURE.md) · [记忆 v0.7](../tech/MEMORY.md) · [UI 架构 v0.2](../tech/UI-ARCHITECTURE.md) · [路线图 v0.6](ROADMAP.md) · [模型 Provider 规划 v0.1](../product/MODEL-PROVIDERS.md) · `design/preview` 44 张原型板 |
 | 用法 | 按依赖顺序推进；`[ ]` 即工作项，完成后勾选；不含时间估算，以验收门槛而非日期驱动 |
 
@@ -34,7 +34,8 @@
 - 记忆验收：`d213843` `memory_acceptance` 端到端套件（跨任务召回、删除后不召回、上下文包引用可追溯、候选审核 + 核心晋升）。
 - 语义记忆：`07a9a04` 可选的模型化后台抽取（JSON 契约、10s 超时、确定性回退、密钥跳过）与 `memory.conflicts` RPC/CLI/Web 冲突展示（ADR-0028）。
 - 补偿器：`c085c22` 失败撤销可重试/已完成撤销幂等、邮件草稿与排队发送的取消补偿（outbox 死信、已发送/发送中冲突、审计），见 [ADR-0029](../adr/0029-compensation-idempotency.md)。
-- 注意力验收：本提交新增 `attention_acceptance`（5 次/日预算、DND、稍后提醒、简报可操作）、R3 审批禁止批量并保持 Pending、成员委托审批端到端测试。
+- 注意力验收：`11ba2d9` `attention_acceptance`（5 次/日预算、DND、稍后提醒、简报可操作）、R3 审批禁止批量并保持 Pending、成员委托审批端到端测试。
+- 可观测：本提交补齐 ingress/router/task/run/tool/model span 的 `workspace_id/task_id/run_id/trace_id` 字段、JSON 默认脱敏 writer（值级、JSON 安全）与审计/业务日志分离说明（ADR-0030）。
 - 运维：`03b33a8` 安装/服务/签名模板 + 安全 CI。
 
 **已落地（已勾选）**
@@ -45,7 +46,7 @@
 - 审计：哈希链 + 锚点保留策略、时间/动作过滤、JSONL 导出（脱敏）、`audit.list/verify/export/prune` RPC 与 `sbot audit` CLI，见 [ADR-0018](../adr/0018-audit-retention-and-export.md)。
 - 运维/打包：install/uninstall 脚本、systemd/launchd/Windows 服务（sbotd + cloudflared）、logrotate、macOS 签名/公证与 Windows 签名模板、`deny.toml` + cargo-audit/gitleaks/cargo-deny CI、Web `node --test` CI。
 - 共享 UI：`packages/ui-core` + `packages/ui-kit`（P0 组件/四屏/画廊、transport-free 导入守卫、100 个 node 测试、独立 UI CI）；控制台/GPUI/NSH 接线仍待做。
-- 可观测：`EngineMetrics` + `/metrics`（runs/工具/模型错误/审批/Token/成本/队列/成功率）、`task.trace` “为什么” API + `sbot task trace`，见 [ADR-0014](../adr/0014-observability.md)。
+- 可观测：`EngineMetrics` + `/metrics`（runs/工具/模型错误/审批/Token/成本/队列/成功率）、`task.trace` “为什么” API + `sbot task trace`，见 [ADR-0014](../adr/0014-observability.md)；结构化日志 span 覆盖 ingress/router/task/run/tool/model 并携带 `workspace_id/task_id/run_id/trace_id`，JSON 输出默认值级脱敏（JSON 安全），审计链与业务日志分离，见 [ADR-0030](../adr/0030-structured-logging.md)。
 - 模型：`ModelProvider` trait、四协议适配器（OpenAI Chat/Responses、Anthropic、Gemini）、P0 五家预设 + P1 七家配置预设（OpenRouter/Ollama/Qwen/Moonshot/GLM/SiliconFlow/Volcengine）、单任务模型覆盖（`task.create.model` / `sbot run --model`，precedence：任务 > worker 角色 > default）、重试 + 抖动、fallback 链、每 Provider 并发与熔断、Mock 契约测试、能力目录、模型网关测试与配置文档。
 - 工具：fs/shell/http、MCP（stdio/HTTP-SSE）、DOCX/XLSX/PPTX/PDF、日历/定时器、Git、浏览器 CDP、剪贴板、截图、PTY；补偿元数据/回执。
 - 引擎：Run 循环、任务时间/Token/成本/工具调用预算、审批生命周期、策略优先级/L0–L4/R0–R3、能力令牌、收据/撤销、Router Eval + 线程直通、注意力预算/DND/摘要。
@@ -367,7 +368,7 @@ S0 决策冻结
 
 ### 3.13 M1-M 可观测、成本与诊断
 
-- [ ] **M1-M1 结构化日志**：JSON；`workspace_id/task_id/run_id/trace_id`；默认脱敏；审计日志与业务日志分离。
+- [x] **M1-M1 结构化日志**：JSON；`workspace_id/task_id/run_id/trace_id`；默认脱敏；审计日志与业务日志分离。实现：daemon 支持 JSON/plain 日志并新增 `log.redact`（默认 true）的 `RedactingWriter`——按行值级替换 `token/password/secret/api_key/Bearer/sk-/ghp_/AKIA/PEM`，保留 JSON 引号分隔符；引擎为 `submit_inbound`/`router_eval`/`create_task`/`run_worker`/tool/model 增加 span，执行链 `trace_id` 统一为 run id（ingress/intake 为 trigger/task id），审计仍走独立哈希链，见 [ADR-0030](../adr/0030-structured-logging.md)。
 - [ ] **M1-M2 追踪与指标**：OpenTelemetry Span 覆盖 Trigger→Eval→Task→Run→Tool→Model；本地指标：任务数、成功率、时延、Token、成本、队列、错误率。已落地：`EngineMetrics` + `/metrics`（runs 状态、工具调用、模型错误、审批、Token、成本、队列、成功率）；待补：OTel Span 与时延直方图。
 - [x] **M1-M3 运行轨迹面板**：时间线、工具耗时、成本、审批等待；任务可回答“为什么这样做”。实现：`task.trace` 从事件/回执重建 Run 步骤（state/model/tool/approval/report/error）、工具耗时与成本、审批等待/策略规则/决策人、任务级 `why`；`sbot task trace` + `--json`；文本截断且不读取参数/输出正文。Web 面板展示留待接线。
 - [x] **M1-M4 诊断包**：一键导出，脱敏；含配置、事件摘要、日志、指标快照；导出前用户确认。
@@ -719,3 +720,4 @@ S0 决策冻结
 | v0.15 | 2026-12-03 | 补齐可选模型化后台记忆抽取（严格 JSON、10s 超时、密钥跳过、确定性回退）与 `memory.conflicts` RPC/CLI/Web 冲突展示（ADR-0028）；全量 workspace 57 个 test result 绿、Web logic 40/40；勾选项 73、未勾选 251，剩余集中在 H4/H12、G3、K3、桌面/移动接线、M1 Span 与 N/O 门禁、全部 M2/M3 |
 | v0.16 | 2026-12-03 | 补齐失败撤销可重试/已完成撤销幂等、邮件草稿/排队发送取消补偿（outbox 死信、已发送/发送中冲突、审计，ADR-0029）；全量 workspace 57 个 test result 绿；勾选项 74、未勾选 250，剩余集中在 H4/H12、K3、桌面/移动接线、M1 Span 与 N/O 门禁、全部 M2/M3 |
 | v0.17 | 2026-12-03 | 新增注意力验收（5 次/日预算、DND、稍后提醒、简报可操作）、R3 审批禁止批量、成员委托审批端到端；全量 workspace 58 个 test result 绿；勾选项 75、未勾选 249，剩余集中在 H4/H12、K3、M1 结构化日志/OTel Span、N/O 门禁、桌面/移动接线、全部 M2/M3 |
+| v0.18 | 2026-12-03 | 补齐结构化日志 span（ingress/router/task/run/tool/model 携带 workspace/task/run/trace id）、JSON 默认值级脱敏 writer、审计/业务日志分离（ADR-0030）；全量 workspace 58 个 test result 绿；勾选项 76、未勾选 248，剩余集中在 H4/H12、K3、M1-M2 OTel/时延直方图、N/O 门禁、桌面/移动接线、全部 M2/M3 |
