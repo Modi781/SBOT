@@ -15,6 +15,7 @@ pub fn context(tool: &str, risk: RiskLevel) -> PolicyContext {
         path: None,
         domain: None,
         command: None,
+        method: None,
         channel: None,
         user: None,
         autonomy: AutonomyLevel::L2,

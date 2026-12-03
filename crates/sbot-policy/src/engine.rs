@@ -33,6 +33,7 @@ struct CompiledRule {
     path: Option<GlobMatcher>,
     domain: Option<GlobMatcher>,
     command: Option<GlobMatcher>,
+    method: Option<GlobMatcher>,
 }
 
 impl PolicyEngine {
@@ -243,6 +244,7 @@ fn compile_rule(rule: &PolicyRule) -> Result<CompiledRule, PolicyError> {
         path: compile_glob(&rule.id, "path", rule.r#match.path.as_deref())?,
         domain: compile_glob(&rule.id, "domain", rule.r#match.domain.as_deref())?,
         command: compile_glob(&rule.id, "command", rule.r#match.command.as_deref())?,
+        method: compile_glob(&rule.id, "method", rule.r#match.method.as_deref())?,
     })
 }
 
@@ -277,6 +279,7 @@ impl CompiledRule {
         }) && path_matches(&self.path, context.path.as_deref())
             && optional_glob_matches(&self.domain, context.domain.as_deref())
             && optional_glob_matches(&self.command, context.command.as_deref())
+            && optional_glob_matches(&self.method, context.method.as_deref())
             && exact_matches(&self.rule.r#match.channel, context.channel.as_deref())
             && exact_matches(&self.rule.r#match.user, context.user.as_deref())
     }
@@ -580,11 +583,9 @@ mod tests {
             "allow-fs-list",
             false,
         );
-        assert_allow(
-            &engine.evaluate(&context("http.get", RiskLevel::R0)),
-            "allow-http-get",
-            false,
-        );
+        let mut get = context("http.request", RiskLevel::R0);
+        get.method = Some("GET".to_owned());
+        assert_allow(&engine.evaluate(&get), "allow-http-get", false);
         let mut write = context("fs.write", RiskLevel::R1);
         write.path = Some("notes/todo.md".to_owned());
         assert_allow(&engine.evaluate(&write), "allow-fs-write-workspace", false);
@@ -593,8 +594,9 @@ mod tests {
         shell.command = Some("ls -la".to_owned());
         assert_eq!(assert_ask(&engine.evaluate(&shell), "ask-shell-exec"), 1800);
 
-        let mut post = context("http.post", RiskLevel::R2);
+        let mut post = context("http.request", RiskLevel::R2);
         post.domain = Some("api.example.com".to_owned());
+        post.method = Some("POST".to_owned());
         assert_ask(&engine.evaluate(&post), "ask-http-mutation");
 
         let mut email = context("email.send", RiskLevel::R2);

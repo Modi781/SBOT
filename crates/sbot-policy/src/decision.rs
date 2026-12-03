@@ -8,7 +8,7 @@ use serde_json::Value;
 /// already resolved by the caller; the policy crate performs no I/O.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyContext {
-    /// Tool name, e.g. `fs.read`, `shell.exec`, `http.get`.
+    /// Tool name, e.g. `fs.read`, `shell.exec`, `http.request`.
     pub tool: String,
     /// Tool arguments, retained for audit and argument digests.
     #[serde(default)]
@@ -24,6 +24,9 @@ pub struct PolicyContext {
     /// Shell command, when the tool executes a command.
     #[serde(default)]
     pub command: Option<String>,
+    /// HTTP method (uppercase), when the tool targets a remote endpoint.
+    #[serde(default)]
+    pub method: Option<String>,
     /// Channel that originated the action, when known.
     #[serde(default)]
     pub channel: Option<String>,

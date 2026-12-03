@@ -43,7 +43,7 @@ id = "allow-http-get"
 effect = "allow"
 risk = "R0"
 reason = "HTTP GET is read-only."
-match = { tool = "http.get" }
+match = { tool = "http.request", method = "{GET,HEAD}" }
 
 [[rules]]
 id = "allow-fs-write-workspace"
@@ -66,7 +66,7 @@ effect = "ask"
 risk = "R2"
 reason = "HTTP mutations create external side effects."
 approvers = ["owner"]
-match = { tool = "http.{post,put,patch,delete}" }
+match = { tool = "http.request", method = "{POST,PUT,PATCH,DELETE}" }
 
 [[rules]]
 id = "ask-email-send"
