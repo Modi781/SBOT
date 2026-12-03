@@ -1106,6 +1106,116 @@ export function validateSubscriptionDraft(draft = {}) {
 }
 
 /**
+ * Channel kinds accepted by a watch condition. The order mirrors the backend
+ * `ChannelKind` wire values so the form and `watches.test` stay in sync.
+ */
+export const WATCH_CHANNEL_KINDS = Object.freeze([
+  Object.freeze({ value: "cli", label: "CLI" }),
+  Object.freeze({ value: "feishu", label: "Feishu" }),
+  Object.freeze({ value: "email", label: "Email" }),
+  Object.freeze({ value: "webhook", label: "Webhook" }),
+  Object.freeze({ value: "timer", label: "Timer" }),
+  Object.freeze({ value: "web", label: "Web" }),
+  Object.freeze({ value: "github", label: "GitHub" }),
+]);
+
+/** Watch actions; hints explain the side effect without implying NL support. */
+export const WATCH_ACTIONS = Object.freeze([
+  Object.freeze({
+    value: "notify",
+    label: "Notify",
+    hint: "Create an inbox notification while normal routing continues.",
+  }),
+  Object.freeze({
+    value: "auto_task",
+    label: "Auto task",
+    hint: "Create a task and skip thread-direct and router routing.",
+  }),
+  Object.freeze({
+    value: "ignore",
+    label: "Ignore",
+    hint: "Record the hit and drop the trigger without routing.",
+  }),
+]);
+
+const WATCH_CHANNEL_LABELS = Object.freeze(
+  Object.fromEntries(WATCH_CHANNEL_KINDS.map((kind) => [kind.value, kind.label])),
+);
+
+const WATCH_ACTION_LABELS = Object.freeze(
+  Object.fromEntries(WATCH_ACTIONS.map((action) => [action.value, action.label])),
+);
+
+const WATCH_HIT_LABELS = Object.freeze({
+  notified: "Notified",
+  task_created: "Task created",
+  ignored: "Ignored",
+  suppressed: "Suppressed",
+});
+
+function watchList(values) {
+  if (!Array.isArray(values)) return [];
+  const out = [];
+  for (const raw of values) {
+    if (typeof raw !== "string") continue;
+    const value = raw.trim();
+    if (!value || out.includes(value)) continue;
+    out.push(value);
+  }
+  return out;
+}
+
+function watchOwnLabel(table, key) {
+  return Object.prototype.hasOwnProperty.call(table, key) ? table[key] : null;
+}
+
+/**
+ * One-line explanation of a watch condition.
+ *
+ * Empty filter lists mean "any", keywords are shown quoted, and the case
+ * sensitivity is only mentioned when a keyword filter is present. Malformed
+ * responses degrade to the empty ("any") summary instead of throwing.
+ */
+export function watchConditionSummary(condition) {
+  const source =
+    condition && typeof condition === "object" && !Array.isArray(condition) ? condition : {};
+  const channelLabels = [];
+  for (const kind of watchList(source.channel_kinds)) {
+    const label = watchOwnLabel(WATCH_CHANNEL_LABELS, kind.toLowerCase()) || kind;
+    if (!channelLabels.includes(label)) channelLabels.push(label);
+  }
+  const actors = watchList(source.actors);
+  const keywordsAll = watchList(source.keywords_all);
+  const keywordsAny = watchList(source.keywords_any);
+  const quoted = (terms) => terms.map((term) => `"${term}"`).join(", ");
+  const parts = [
+    channelLabels.length ? `channels: ${channelLabels.join(", ")}` : "any channel",
+    actors.length ? `actors: ${actors.join(", ")}` : "any actor",
+  ];
+  if (keywordsAll.length) parts.push(`all: ${quoted(keywordsAll)}`);
+  if (keywordsAny.length) parts.push(`any: ${quoted(keywordsAny)}`);
+  if (!keywordsAll.length && !keywordsAny.length) parts.push("any text");
+  if (keywordsAll.length || keywordsAny.length) {
+    parts.push(source.case_insensitive === false ? "case-sensitive" : "case-insensitive");
+  }
+  return parts.join(" · ");
+}
+
+/** Human label for `watch.action`; unknown wire values pass through. */
+export function watchActionLabel(value) {
+  const raw = String(value ?? "").trim();
+  if (!raw) return "Unknown";
+  return watchOwnLabel(WATCH_ACTION_LABELS, raw.toLowerCase()) || raw;
+}
+
+/** Human label for `watch_hits.outcome`; unknown wire values pass through. */
+export function watchHitLabel(value) {
+  const raw = String(value ?? "").trim();
+  if (!raw) return "Unknown";
+  return watchOwnLabel(WATCH_HIT_LABELS, raw.toLowerCase()) || raw;
+}
+
+/**
  * Summarize a `task.stop_all` result for the inline status/toast.
  * @param {{stopped?: string[], failed?: {task_id?: string, error?: string}[]}} result
  */

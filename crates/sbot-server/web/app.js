@@ -5,6 +5,8 @@ import {
   OFFLINE_QUEUE_KEY,
   OFFLINE_QUEUE_MAX,
   SUBSCRIPTION_KINDS,
+  WATCH_ACTIONS,
+  WATCH_CHANNEL_KINDS,
   applyEventsToState,
   applyPushToState,
   backoffDelay,
@@ -57,6 +59,9 @@ import {
   taskActions,
   truncate,
   validateSubscriptionDraft,
+  watchActionLabel,
+  watchConditionSummary,
+  watchHitLabel,
   withoutOfflineCommand,
   workspaceExportSummary,
   workspacePurgeReady,
@@ -73,6 +78,11 @@ const DELTA_FLUSH_MS = 16;
 const CONTEXT_GRAPH_DEPTH = 2;
 const CONTEXT_GRAPH_LIMIT = 10;
 const CONTEXT_GRAPH_SOURCE_KINDS = new Set(["artifact", "memory", "approval"]);
+const WATCH_LIST_LIMIT = 500;
+const WATCH_HITS_LIMIT = 100;
+const WATCH_TERM_MAX = 32;
+const WATCH_TERM_LENGTH_MAX = 200;
+const WATCH_NAME_MAX = 200;
 
 const NAV_ITEMS = [
   { key: "inbox", label: "Inbox", glyph: "In", href: "#/inbox" },
@@ -82,6 +92,7 @@ const NAV_ITEMS = [
   { key: "context-packs", label: "Context", glyph: "Cp", href: "#/context-packs" },
   { key: "memory", label: "Memory", glyph: "Mm", href: "#/memory" },
   { key: "subscriptions", label: "Subscriptions", glyph: "Sb", href: "#/subscriptions" },
+  { key: "watches", label: "Watches", glyph: "Wt", href: "#/watches" },
   { key: "devices", label: "Devices", glyph: "Dv", href: "#/devices" },
   { key: "watchdog", label: "Watchdog", glyph: "Wd", href: "#/watchdog" },
   { key: "health", label: "Health", glyph: "Hl", href: "#/health" },
@@ -173,6 +184,8 @@ let state = {
 
   subscriptions: [],
   subscriptionFilter: "all",
+
+  watches: [],
 
   diagnosticsPath: "",
   diagnosticsExport: null,
@@ -942,6 +955,7 @@ function parseRoute() {
   }
   if (head === "memory") return { name: "memory", id: null, query };
   if (head === "subscriptions") return { name: "subscriptions", id: null, query };
+  if (head === "watches") return { name: "watches", id: null, query };
   if (head === "devices") return { name: "devices", id: null, query };
   if (head === "watchdog") return { name: "watchdog", id: null, query };
   if (head === "health") return { name: "health", id: null, query };
@@ -1592,6 +1606,9 @@ function renderCurrentScreen() {
       break;
     case "subscriptions":
       nodes = renderSubscriptionsScreen();
+      break;
+    case "watches":
+      nodes = renderWatchesScreen();
       break;
     case "devices":
       nodes = renderDevicesScreen();
@@ -5686,6 +5703,687 @@ function openSubscriptionCreateDialog() {
   });
 }
 
+/* --------------------------------------------------------------- watches */
+
+function watchSafeKey(value) {
+  const key = String(value ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-");
+  return key || "unknown";
+}
+
+function watchCooldownLabel(secs) {
+  const value = Number(secs);
+  if (!Number.isFinite(value) || value <= 0) return "None";
+  return formatDuration(value * 1000);
+}
+
+function watchHitReason(hit) {
+  const payload = hit?.payload;
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return "";
+  return String(payload.reason ?? "").trim();
+}
+
+function watchToggle(watch) {
+  const name = String(watch?.name || "").trim() || watch?.id || "watch";
+  const enabled = watch?.enabled === true;
+  return el(
+    "button",
+    {
+      type: "button",
+      class: ["watch-toggle", enabled ? "is-on" : ""].filter(Boolean).join(" "),
+      role: "switch",
+      "aria-checked": enabled ? "true" : "false",
+      "aria-label": `${enabled ? "Disable" : "Enable"} ${name}`,
+      disabled: !state.isLocal,
+      title: state.isLocal ? "Toggle this watch" : "Changing watches is local-only",
+      onClick: async (event) => {
+        const control = event.currentTarget;
+        setBusy(control, true);
+        try {
+          await client.rpc("watches.update", { watch_id: watch.id, enabled: !enabled });
+          setNotice(`“${name}” ${enabled ? "disabled" : "enabled"}.`);
+          await loadRoute({ quiet: true, forceRender: true });
+        } catch (error) {
+          setBusy(control, false);
+          reportError(error);
+        }
+      },
+    },
+    el(
+      "span",
+      { class: "watch-toggle-track", "aria-hidden": "true" },
+      el("span", { class: "watch-toggle-thumb" }),
+    ),
+    el("span", { class: "watch-toggle-label", text: enabled ? "On" : "Off" }),
+  );
+}
+
+function renderWatchRow(watch) {
+  const id = String(watch?.id || "");
+  const name = String(watch?.name || "").trim() || id || "Untitled watch";
+  const actionKey = watchSafeKey(watch?.action);
+  const summary = watchConditionSummary(watch?.condition);
+  const updatedAt = watch?.updated_at || watch?.created_at;
+  const actions = el(
+    "div",
+    { class: "card-actions watch-row-actions" },
+    button("Edit", () => openWatchEditor(watch), {
+      size: "sm",
+      variant: "quiet",
+      disabled: !state.isLocal,
+      title: state.isLocal ? "Edit this watch" : "Editing watches is local-only",
+    }),
+    button("Test", () => openWatchTest(watch), {
+      size: "sm",
+      variant: "quiet",
+      title: "Evaluate synthetic text without side effects",
+    }),
+    button("Hits", () => openWatchHits(watch), {
+      size: "sm",
+      variant: "quiet",
+      title: "Open the hit history",
+    }),
+    button("Delete", () => deleteWatch(watch), {
+      size: "sm",
+      variant: "danger",
+      disabled: !state.isLocal,
+      title: state.isLocal ? "Delete this watch and its hit log" : "Deleting watches is local-only",
+    }),
+  );
+  return el(
+    "tr",
+    { class: watch?.enabled === true ? undefined : "is-disabled" },
+    el(
+      "td",
+      { dataset: { label: "Watch" } },
+      el("div", { class: "watch-name", text: name, title: name }),
+      el("div", { class: "small-note mono", text: id }),
+    ),
+    el("td", { dataset: { label: "Enabled" } }, watchToggle(watch)),
+    el(
+      "td",
+      { dataset: { label: "Action" } },
+      badge(watchActionLabel(watch?.action), `watch-action watch-action-${actionKey}`),
+    ),
+    el(
+      "td",
+      { dataset: { label: "Condition" } },
+      el("div", { class: "watch-condition", text: summary, title: summary }),
+    ),
+    el(
+      "td",
+      { dataset: { label: "Cooldown" } },
+      el("span", { class: "small-note mono", text: watchCooldownLabel(watch?.cooldown_secs) }),
+    ),
+    el(
+      "td",
+      { dataset: { label: "Updated" } },
+      el("span", {
+        class: "small-note",
+        text: formatRelativeTime(updatedAt),
+        title: formatTimestamp(updatedAt),
+      }),
+    ),
+    el("td", { dataset: { label: "Actions" } }, actions),
+  );
+}
+
+function renderWatchesScreen() {
+  const enabledCount = state.watches.filter((watch) => watch?.enabled === true).length;
+  const create = button("Create watch", () => openWatchEditor(null), {
+    variant: "primary",
+    size: "sm",
+    disabled: !state.isLocal,
+    title: state.isLocal ? "Create a deterministic watch rule" : "Creating watches is local-only",
+  });
+  const nodes = [
+    screenHead(
+      "Monitoring",
+      "Watches",
+      "Deterministic rules over inbound triggers: notify, auto-task or ignore. Conditions are testable and every hit is logged for replay.",
+      [
+        button(
+          "Refresh",
+          async (event) => {
+            const btn = event.currentTarget;
+            setBusy(btn, true);
+            await loadRoute({ quiet: true, forceRender: true });
+            setBusy(btn, false);
+            setNotice("Watches refreshed.");
+            renderAll({ force: true });
+          },
+          { size: "sm", variant: "quiet" },
+        ),
+        create,
+      ],
+    ),
+  ];
+  nodes.push(...screenAlerts());
+  if (loadingOrError(nodes, state.watches.length > 0)) return nodes;
+
+  nodes.push(
+    el(
+      "div",
+      { class: "card card--flat row watch-toolbar" },
+      el("span", {
+        class: "small-note",
+        text: `${state.watches.length} watch${state.watches.length === 1 ? "" : "es"} · ${enabledCount} enabled · ${state.watches.length - enabledCount} disabled`,
+      }),
+      el("span", { class: "spacer" }),
+      state.isLocal
+        ? el("span", {
+            class: "small-note",
+            text: "Notify keeps routing; auto task bypasses it; ignore drops the trigger.",
+          })
+        : localOnlyTag(),
+    ),
+  );
+
+  if (!state.watches.length) {
+    nodes.push(
+      emptyBlock(
+        "No watches yet",
+        "Create a deterministic rule that watches channel kinds, actors and keywords, then notifies, creates a task or ignores the trigger. Test it before enabling.",
+        [create],
+      ),
+    );
+    return nodes;
+  }
+
+  const sorted = state.watches.slice().sort((a, b) => {
+    const at = Date.parse(a?.updated_at || a?.created_at || "") || 0;
+    const bt = Date.parse(b?.updated_at || b?.created_at || "") || 0;
+    if (bt !== at) return bt - at;
+    return String(a?.id || "").localeCompare(String(b?.id || ""));
+  });
+  const headings = ["Watch", "Enabled", "Action", "Condition", "Cooldown", "Updated", "Actions"];
+  nodes.push(
+    el(
+      "div",
+      { class: "table-wrap watch-table-wrap" },
+      el(
+        "table",
+        { class: "data-table watch-table" },
+        el(
+          "thead",
+          {},
+          el(
+            "tr",
+            {},
+            headings.map((heading) => el("th", { scope: "col", text: heading })),
+          ),
+        ),
+        el("tbody", {}, sorted.map((watch) => renderWatchRow(watch))),
+      ),
+    ),
+  );
+  return nodes;
+}
+
+async function deleteWatch(watch) {
+  const name = String(watch?.name || "").trim() || watch?.id || "this watch";
+  const confirmed = await confirmDialog({
+    title: "Delete watch?",
+    body: `“${name}” and its hit log will be removed. Existing notifications and tasks are kept.`,
+    confirmLabel: "Delete",
+    danger: true,
+  });
+  if (!confirmed) return;
+  try {
+    await client.rpc("watches.delete", { watch_id: watch.id });
+    setNotice("Watch deleted.");
+    await loadRoute({ quiet: true, forceRender: true });
+  } catch (error) {
+    reportError(error);
+  }
+}
+
+function watchParseTerms(value) {
+  const terms = [];
+  for (const raw of String(value ?? "").split(",")) {
+    const term = raw.trim();
+    if (!term) continue;
+    if (term.length > WATCH_TERM_LENGTH_MAX) {
+      return { error: `Each entry must be ${WATCH_TERM_LENGTH_MAX} characters or fewer.`, terms: [] };
+    }
+    if (!terms.includes(term)) terms.push(term);
+  }
+  if (terms.length > WATCH_TERM_MAX) {
+    return { error: `Use at most ${WATCH_TERM_MAX} entries.`, terms: [] };
+  }
+  return { error: null, terms };
+}
+
+function openWatchEditor(watch) {
+  const editing = Boolean(watch?.id);
+  const condition =
+    watch?.condition && typeof watch.condition === "object" && !Array.isArray(watch.condition)
+      ? watch.condition
+      : {};
+  const selectedChannels = new Set(
+    (Array.isArray(condition.channel_kinds) ? condition.channel_kinds : [])
+      .filter((kind) => typeof kind === "string")
+      .map((kind) => kind.trim().toLowerCase()),
+  );
+  const termsValue = (values) =>
+    (Array.isArray(values) ? values : [])
+      .filter((value) => typeof value === "string")
+      .map((value) => value.trim())
+      .filter(Boolean)
+      .join(", ");
+
+  const name = inputField({
+    value: editing ? watch.name || "" : "",
+    placeholder: "VIP production alerts",
+    name: "watch_name",
+    maxlength: WATCH_NAME_MAX,
+    required: true,
+    ariaLabel: "Watch name",
+  });
+  const enabled = el("input", {
+    type: "checkbox",
+    checked: editing ? watch.enabled !== false : true,
+  });
+  const action = el(
+    "select",
+    { class: "select", name: "watch_action", "aria-label": "Watch action" },
+    WATCH_ACTIONS.map((option) =>
+      el("option", {
+        value: option.value,
+        text: option.label,
+        title: option.hint,
+        selected: option.value === (editing ? watch.action : "notify"),
+      }),
+    ),
+  );
+  const cooldown = inputField({
+    type: "number",
+    value: String(editing ? Number(watch.cooldown_secs) || 0 : 0),
+    min: "0",
+    step: "1",
+    inputmode: "numeric",
+    name: "watch_cooldown",
+    ariaLabel: "Cooldown seconds",
+  });
+  const actors = inputField({
+    value: termsValue(condition.actors),
+    placeholder: "alice, bob",
+    name: "watch_actors",
+    ariaLabel: "Watch actors",
+  });
+  const keywordsAll = inputField({
+    value: termsValue(condition.keywords_all),
+    placeholder: "deploy, release",
+    name: "watch_keywords_all",
+    ariaLabel: "Required keywords",
+  });
+  const keywordsAny = inputField({
+    value: termsValue(condition.keywords_any),
+    placeholder: "failed, error",
+    name: "watch_keywords_any",
+    ariaLabel: "Any keywords",
+  });
+  const caseInsensitive = el("input", {
+    type: "checkbox",
+    checked: condition.case_insensitive !== false,
+  });
+  const channels = el(
+    "div",
+    { class: "field" },
+    el("span", { class: "field-label", text: "Channel kinds" }),
+    el(
+      "div",
+      { class: "watch-channel-grid", role: "group", "aria-label": "Watch channel kinds" },
+      WATCH_CHANNEL_KINDS.map((kind) =>
+        el(
+          "label",
+          { class: "checkbox watch-channel-option" },
+          el("input", {
+            type: "checkbox",
+            value: kind.value,
+            checked: selectedChannels.has(kind.value),
+          }),
+          el("span", { text: kind.label }),
+        ),
+      ),
+    ),
+    el("span", { class: "field-hint", text: "Leave all unchecked to match any channel." }),
+  );
+  const error = el("div", { class: "field-error", role: "alert" });
+  const save = button(
+    editing ? "Save watch" : "Create watch",
+    async () => {
+      error.textContent = "";
+      for (const node of [name, cooldown, actors, keywordsAll, keywordsAny]) {
+        node.removeAttribute("aria-invalid");
+      }
+      const fail = (message, node) => {
+        error.textContent = message;
+        if (node) {
+          node.setAttribute("aria-invalid", "true");
+          node.focus();
+        }
+      };
+      const nameValue = name.value.trim();
+      if (!nameValue) {
+        fail("Name is required.", name);
+        return;
+      }
+      if (nameValue.length > WATCH_NAME_MAX) {
+        fail(`Name must be ${WATCH_NAME_MAX} characters or fewer.`, name);
+        return;
+      }
+      const cooldownRaw = String(cooldown.value ?? "").trim();
+      const cooldownValue = cooldownRaw ? Number(cooldownRaw) : 0;
+      if (!Number.isSafeInteger(cooldownValue) || cooldownValue < 0) {
+        fail("Cooldown must be a whole number of seconds (0 = none).", cooldown);
+        return;
+      }
+      const parsedActors = watchParseTerms(actors.value);
+      if (parsedActors.error) {
+        fail(`Actors: ${parsedActors.error}`, actors);
+        return;
+      }
+      const parsedAll = watchParseTerms(keywordsAll.value);
+      if (parsedAll.error) {
+        fail(`Required keywords: ${parsedAll.error}`, keywordsAll);
+        return;
+      }
+      const parsedAny = watchParseTerms(keywordsAny.value);
+      if (parsedAny.error) {
+        fail(`Any keywords: ${parsedAny.error}`, keywordsAny);
+        return;
+      }
+      const channelKinds = [...channels.querySelectorAll("input[type=checkbox]:checked")].map(
+        (input) => input.value,
+      );
+      const payload = {
+        name: nameValue,
+        condition: {
+          channel_kinds: channelKinds,
+          actors: parsedActors.terms,
+          keywords_all: parsedAll.terms,
+          keywords_any: parsedAny.terms,
+          case_insensitive: caseInsensitive.checked,
+        },
+        action: action.value,
+        cooldown_secs: cooldownValue,
+        enabled: enabled.checked,
+      };
+      setBusy(save, true);
+      try {
+        if (editing) {
+          await client.rpc("watches.update", { watch_id: watch.id, ...payload });
+        } else {
+          await client.rpc("watches.create", {
+            workspace_id: state.workspaceId || undefined,
+            ...payload,
+          });
+        }
+        closeModal();
+        setNotice(editing ? "Watch updated." : "Watch created.");
+        await loadRoute({ quiet: true, forceRender: true });
+      } catch (err) {
+        setBusy(save, false);
+        const info = extractInfo(err);
+        if (info.authRequired) {
+          closeModal();
+          handleAuthLost(info);
+          return;
+        }
+        error.textContent = info.message;
+        if (info.localOnly) {
+          error.append(
+            el("div", {
+              class: "local-only-note",
+              text: "Creating and editing watches is available only from the local desktop console.",
+            }),
+          );
+        }
+      }
+    },
+    { variant: "primary" },
+  );
+
+  const body = el(
+    "div",
+    { class: "form-grid watch-form" },
+    el("div", { class: "span-all" }, field("Name", name, "Shown in notifications and auto-created task titles.")),
+    field("Action", action, "Notify keeps routing; auto task bypasses the router; ignore drops the trigger."),
+    field("Cooldown seconds", cooldown, "0 = no cooldown. Cooldown counts from the latest hit, including suppressed hits."),
+    el(
+      "div",
+      { class: "span-all row watch-form-switches" },
+      el("label", { class: "checkbox" }, enabled, el("span", { text: "Enabled" })),
+      el("label", { class: "checkbox" }, caseInsensitive, el("span", { text: "Case-insensitive keywords" })),
+    ),
+    el("div", { class: "span-all" }, channels),
+    field("Actors (comma-separated)", actors, "Empty = any actor. Comparison is exact and always case-insensitive."),
+    field("Required keywords", keywordsAll, "Every term must appear. Empty = no requirement."),
+    field("Any keywords", keywordsAny, "At least one term must appear. Empty = no requirement."),
+    el("div", { class: "span-all" }, error),
+  );
+
+  openModal({
+    title: editing ? "Edit watch" : "New watch",
+    subtitle:
+      "Conditions are AND across fields and OR inside each list. Keywords are substrings, not tokens.",
+    body,
+    foot: [button("Cancel", () => closeModal(), { variant: "quiet" }), save],
+  });
+}
+
+function openWatchTest(watch) {
+  const text = textareaField({
+    placeholder: "Deploy failed on production; rolling back.",
+    rows: 3,
+    required: true,
+    ariaLabel: "Sample text",
+  });
+  const channel = el(
+    "select",
+    { class: "select", "aria-label": "Sample channel kind" },
+    [
+      el("option", { value: "", text: "Any channel (skip channel filter)" }),
+      ...WATCH_CHANNEL_KINDS.map((kind) =>
+        el("option", { value: kind.value, text: kind.label }),
+      ),
+    ],
+  );
+  const actor = inputField({
+    placeholder: "alice (optional)",
+    name: "watch_test_actor",
+    ariaLabel: "Sample actor",
+  });
+  const error = el("div", { class: "field-error", role: "alert" });
+  const result = el("div", { class: "watch-test-result", role: "status", "aria-live": "polite" });
+  const run = button(
+    "Run test",
+    async () => {
+      error.textContent = "";
+      result.replaceChildren();
+      const textValue = text.value.trim();
+      if (!textValue) {
+        error.textContent = "Sample text is required.";
+        text.setAttribute("aria-invalid", "true");
+        text.focus();
+        return;
+      }
+      text.removeAttribute("aria-invalid");
+      const params = { watch_id: watch.id, text: textValue };
+      if (channel.value) params.channel_kind = channel.value;
+      const actorValue = actor.value.trim();
+      if (actorValue) params.actor = actorValue;
+      setBusy(run, true);
+      try {
+        const outcome = await client.rpc("watches.test", params);
+        const matched = outcome?.matched === true;
+        result.replaceChildren(
+          el(
+            "div",
+            { class: "watch-test-result-card", dataset: { matched: matched ? "true" : "false" } },
+            el(
+              "div",
+              { class: "row" },
+              badge(matched ? "Matched" : "Not matched", matched ? "badge-ok" : "badge-danger"),
+              el("span", { class: "spacer" }),
+              el("span", { class: "small-note mono", text: watch.id }),
+            ),
+            el("div", {
+              class: "small-note mt-2",
+              text: `Reason: ${String(outcome?.reason ?? "").trim() || "—"}`,
+            }),
+          ),
+        );
+      } catch (err) {
+        const info = extractInfo(err);
+        if (info.authRequired) {
+          closeModal();
+          handleAuthLost(info);
+          return;
+        }
+        error.textContent = info.message;
+      } finally {
+        setBusy(run, false);
+      }
+    },
+    { variant: "primary" },
+  );
+
+  openModal({
+    title: "Test watch",
+    subtitle: `Evaluate “${watch.name || watch.id}” against synthetic text. No hit, notification or task is created.`,
+    body: [
+      field("Sample text", text, "A representative inbound message. Required."),
+      field("Channel kind", channel, "Blank skips the channel filter."),
+      field("Actor (optional)", actor, "Blank leaves the actor filter to fail if the watch requires one."),
+      error,
+      result,
+    ],
+    foot: [button("Close", () => closeModal(), { variant: "quiet" }), run],
+  });
+}
+
+function openWatchHits(watch) {
+  const dialog = openModal({
+    title: "Watch hits",
+    subtitle: `${watch.name || watch.id} · newest evaluations first`,
+    wide: true,
+    body: loadingBlock("Loading hits"),
+    foot: [
+      button("Refresh", () => load(), { size: "sm", variant: "quiet" }),
+      button("Close", () => closeModal(), { variant: "quiet" }),
+    ],
+  });
+  const token = dialog.token;
+
+  async function load() {
+    replaceModalBody(loadingBlock("Loading hits"));
+    try {
+      const result = await client.rpc("watches.hits", {
+        workspace_id: state.workspaceId || undefined,
+        watch_id: watch.id,
+        limit: WATCH_HITS_LIMIT,
+      });
+      if (token !== modalToken) return;
+      const hits = Array.isArray(result?.hits) ? result.hits : [];
+      if (!hits.length) {
+        replaceModalBody(
+          emptyBlock(
+            "No hits yet",
+            "This watch has not matched an inbound trigger yet. Use Test to try a rule without writing a hit.",
+          ),
+        );
+        return;
+      }
+      const headings = ["Time", "Outcome", "Action", "Trigger", "Task", "Reason"];
+      replaceModalBody(
+        el(
+          "div",
+          { class: "stack" },
+          el("div", {
+            class: "small-note",
+            text: `Up to ${WATCH_HITS_LIMIT} evaluations, newest first. Suppressed rows explain cooldown, priority and notification-cap decisions.`,
+          }),
+          el(
+            "div",
+            { class: "table-wrap" },
+            el(
+              "table",
+              { class: "data-table watch-hits-table" },
+              el(
+                "thead",
+                {},
+                el(
+                  "tr",
+                  {},
+                  headings.map((heading) => el("th", { scope: "col", text: heading })),
+                ),
+              ),
+              el(
+                "tbody",
+                {},
+                hits.map((hit) => {
+                  const reason = watchHitReason(hit);
+                  const taskId = typeof hit?.task_id === "string" ? hit.task_id : null;
+                  return el(
+                    "tr",
+                    {},
+                    el("td", {
+                      class: "small-note",
+                      text: formatTimestamp(hit?.matched_at),
+                      title: formatTimestamp(hit?.matched_at),
+                    }),
+                    el(
+                      "td",
+                      {},
+                      badge(
+                        watchHitLabel(hit?.outcome),
+                        `watch-outcome watch-outcome-${watchSafeKey(hit?.outcome)}`,
+                      ),
+                    ),
+                    el("td", { text: watchActionLabel(hit?.action) }),
+                    el("td", {
+                      class: "mono small-note",
+                      text: String(hit?.trigger_id || "—"),
+                    }),
+                    el(
+                      "td",
+                      {},
+                      taskId
+                        ? el("a", {
+                            class: "mono small-note",
+                            href: taskHref(taskId),
+                            text: truncate(taskId, 22),
+                            title: taskId,
+                          })
+                        : "—",
+                    ),
+                    el("td", { class: "small-note", text: reason || "—" }),
+                  );
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+    } catch (error) {
+      if (token !== modalToken) return;
+      const info = extractInfo(error);
+      if (info.authRequired) {
+        closeModal();
+        handleAuthLost(info);
+        return;
+      }
+      replaceModalBody(errorBlock(info, load));
+    }
+  }
+
+  load();
+}
+
 /* -------------------------------------------------------------- devices */
 
 function renderDevicesScreen() {
@@ -8825,6 +9523,16 @@ function renderInspector() {
         el("div", { class: "small-note", text: "Pin core facts. Archive unused memories. Hard delete is permanent and removes recall." }),
       ]),
     );
+  } else if (route.name === "watches") {
+    const enabled = state.watches.filter((watch) => watch?.enabled === true).length;
+    nodes.push(
+      inspectorSection("Watch evaluation", [
+        el("div", { class: "small-note", text: `${state.watches.length} rule${state.watches.length === 1 ? "" : "s"} · ${enabled} enabled.` }),
+        el("div", { class: "small-note", text: "Conditions are deterministic: channel, actor and keyword filters must all match. Empty filters mean any." }),
+        el("div", { class: "small-note", text: "Cooldown counts from the latest hit, including suppressed hits. 0 means no cooldown." }),
+        el("div", { class: "small-note", text: "Notify keeps routing; auto task bypasses it; ignore drops the trigger. Create, edit and delete are local-only." }),
+      ]),
+    );
   } else if (route.name === "devices") {
     nodes.push(
       inspectorSection("Pairing", [
@@ -9125,6 +9833,7 @@ function resetSessionData() {
   state.contextPacks = [];
   state.contextPacksError = null;
   state.contextPackDetail = null;
+  state.watches = [];
   state.diagnosticsPath = "";
   state.diagnosticsExport = null;
   state.diagnosticsError = null;
@@ -9443,6 +10152,9 @@ async function loadForRoute(route) {
     case "subscriptions":
       await loadSubscriptions();
       break;
+    case "watches":
+      await loadWatches();
+      break;
     case "devices":
       await loadDevices();
       break;
@@ -9660,6 +10372,16 @@ async function loadSubscriptions() {
     limit: 200,
   });
   state.subscriptions = Array.isArray(result?.subscriptions) ? result.subscriptions : [];
+}
+
+async function loadWatches() {
+  requireWorkspace();
+  const result = await client.rpc("watches.list", {
+    workspace_id: state.workspaceId,
+    enabled_only: false,
+    limit: WATCH_LIST_LIMIT,
+  });
+  state.watches = Array.isArray(result?.watches) ? result.watches : [];
 }
 
 async function loadDevices() {

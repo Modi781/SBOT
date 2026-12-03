@@ -8,6 +8,8 @@ import {
   MAX_TIMELINE,
   OFFLINE_QUEUE_MAX,
   SUBSCRIPTION_KINDS,
+  WATCH_ACTIONS,
+  WATCH_CHANNEL_KINDS,
   applyEventsToState,
   applyPushToState,
   backoffDelay,
@@ -65,6 +67,9 @@ import {
   truncate,
   validateContextSourceDraft,
   validateSubscriptionDraft,
+  watchActionLabel,
+  watchConditionSummary,
+  watchHitLabel,
   withoutOfflineCommand,
   workspaceExportSummary,
   workspacePurgeReady,
@@ -1455,4 +1460,72 @@ test("validateSubscriptionDraft accepts valid input and rejects bad drafts", () 
   assert.equal(validateSubscriptionDraft(), "Choose a subscription kind.");
   assert.equal(validateSubscriptionDraft(null), "Choose a subscription kind.");
   assert.equal(validateSubscriptionDraft("pr"), "Choose a subscription kind.");
+});
+
+test("watch channel and action constants mirror the backend wire values", () => {
+  assert.deepEqual(
+    WATCH_CHANNEL_KINDS.map((kind) => kind.value),
+    ["cli", "feishu", "email", "webhook", "timer", "web", "github"],
+  );
+  assert.deepEqual(
+    WATCH_ACTIONS.map((action) => action.value),
+    ["notify", "auto_task", "ignore"],
+  );
+  assert.equal(WATCH_ACTIONS[1].label, "Auto task");
+});
+
+test("watchConditionSummary describes empty, full and malformed conditions", () => {
+  assert.equal(watchConditionSummary(), "any channel · any actor · any text");
+  assert.equal(watchConditionSummary(null), "any channel · any actor · any text");
+  assert.equal(watchConditionSummary([]), "any channel · any actor · any text");
+  assert.equal(
+    watchConditionSummary({
+      channel_kinds: ["cli", "feishu", "cli"],
+      actors: [" Alice ", "", "Alice", 42],
+      keywords_all: ["deploy", " release "],
+      keywords_any: ["failed", "error"],
+      case_insensitive: false,
+    }),
+    'channels: CLI, Feishu · actors: Alice · all: "deploy", "release" · any: "failed", "error" · case-sensitive',
+  );
+  assert.equal(
+    watchConditionSummary({
+      channel_kinds: ["custom"],
+      keywords_any: ["x"],
+      case_insensitive: true,
+    }),
+    'channels: custom · any actor · any: "x" · case-insensitive',
+  );
+  // A non-array field is ignored rather than iterated as a string.
+  assert.equal(
+    watchConditionSummary({ channel_kinds: "cli", keywords_all: "deploy" }),
+    "any channel · any actor · any text",
+  );
+  assert.equal(
+    watchConditionSummary({ actors: ["alice"], case_insensitive: false }),
+    "any channel · actors: alice · any text",
+  );
+  // Prototype-like channel names are labels, not inherited object members.
+  assert.equal(
+    watchConditionSummary({ channel_kinds: ["toString"] }),
+    "channels: toString · any actor · any text",
+  );
+});
+
+test("watchActionLabel and watchHitLabel label known values and pass through unknowns", () => {
+  assert.equal(watchActionLabel("notify"), "Notify");
+  assert.equal(watchActionLabel(" AUTO_TASK "), "Auto task");
+  assert.equal(watchActionLabel("ignore"), "Ignore");
+  assert.equal(watchActionLabel("escalate"), "escalate");
+  assert.equal(watchActionLabel("constructor"), "constructor");
+  assert.equal(watchActionLabel(""), "Unknown");
+  assert.equal(watchActionLabel(null), "Unknown");
+
+  assert.equal(watchHitLabel("notified"), "Notified");
+  assert.equal(watchHitLabel("task_created"), "Task created");
+  assert.equal(watchHitLabel("ignored"), "Ignored");
+  assert.equal(watchHitLabel("suppressed"), "Suppressed");
+  assert.equal(watchHitLabel("cooldown"), "cooldown");
+  assert.equal(watchHitLabel("__proto__"), "__proto__");
+  assert.equal(watchHitLabel(undefined), "Unknown");
 });
