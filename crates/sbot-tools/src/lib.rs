@@ -14,6 +14,7 @@
 pub mod builtin;
 pub mod context;
 pub mod error;
+pub mod mcp;
 pub mod path;
 pub mod registry;
 pub mod tool;
@@ -25,6 +26,10 @@ pub use builtin::{
 };
 pub use context::{DEFAULT_TOOL_TIMEOUT, ToolContext, ToolContextBuilder};
 pub use error::ToolError;
+pub use mcp::{
+    McpCallResult, McpClient, McpError, McpServerConfig, McpServerInfo, McpToolAdapter,
+    McpToolSpec, McpTransport, McpTransportConfig, McpTransportFactory, PROTOCOL_VERSION,
+};
 pub use path::{WorkspacePath, resolve_workspace_path};
 pub use registry::ToolRegistry;
 pub use tool::Tool;
