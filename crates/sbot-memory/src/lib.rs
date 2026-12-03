@@ -5,6 +5,8 @@
 //! bounded by a token budget; if the repository fails the service degrades to
 //! core memory only rather than failing the task.
 
+pub mod archive;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
