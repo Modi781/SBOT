@@ -22,6 +22,10 @@ pub struct Cli {
     #[arg(long, env = "SBOT_TOKEN", global = true)]
     pub token: Option<String>,
 
+    /// Local Unix socket for JSON-RPC (request/response only).
+    #[arg(long, env = "SBOT_UNIX_SOCKET", global = true)]
+    pub unix_socket: Option<String>,
+
     /// Print JSON instead of human-readable output.
     #[arg(long, global = true)]
     pub json: bool,
@@ -56,6 +60,9 @@ pub enum Command {
         /// Execute on a registered device (blocks while it is offline).
         #[arg(long)]
         device: Option<String>,
+        /// Required device capability for routing (repeatable).
+        #[arg(long = "capability")]
+        capabilities: Vec<String>,
         /// Do not follow the run; print the task id and exit.
         #[arg(long)]
         detach: bool,

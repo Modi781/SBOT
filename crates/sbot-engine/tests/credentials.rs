@@ -319,6 +319,7 @@ fn request(title: &str, input: &str) -> CreateTaskRequest {
         context_pack_id: None,
         model: None,
         device: None,
+        required_capabilities: Vec::new(),
     }
 }
 

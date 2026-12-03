@@ -1230,6 +1230,12 @@ impl Engine {
             }
         }
 
+        let required_capabilities = request.required_capabilities.clone();
+        let declares_required = |device: &sbot_domain::Device| {
+            required_capabilities
+                .iter()
+                .all(|capability| device.capabilities.contains(capability))
+        };
         let (device_id, device_online) = match request.device {
             Some(device_id) => {
                 let device = self
@@ -1249,7 +1255,32 @@ impl Engine {
                         "device {device_id} is revoked"
                     )));
                 }
+                if !declares_required(&device) {
+                    return Err(EngineError::Invalid(format!(
+                        "device {device_id} does not declare the required capabilities"
+                    )));
+                }
                 (Some(device_id), device.status == DeviceStatus::Online)
+            }
+            None if !required_capabilities.is_empty() => {
+                let devices = self
+                    .deps
+                    .store
+                    .list_devices(workspace_id)
+                    .await
+                    .map_err(map_store_error)?;
+                let selected = devices.into_iter().find(|device| {
+                    device.status == DeviceStatus::Online && declares_required(device)
+                });
+                match selected {
+                    Some(device) => (Some(device.id), true),
+                    None => {
+                        return Err(EngineError::Invalid(format!(
+                            "no online device declares the required capabilities: {}",
+                            required_capabilities.join(", ")
+                        )));
+                    }
+                }
             }
             None => (None, true),
         };
@@ -4084,6 +4115,7 @@ impl EngineApi for Engine {
                 context_pack_id: None,
                 model: None,
                 device: None,
+                required_capabilities: Vec::new(),
             })
             .await?;
         Ok(InboundOutcome {

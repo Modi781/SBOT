@@ -239,6 +239,7 @@ async fn handle(
                     context_pack_id: params.context_pack_id,
                     model: params.model,
                     device,
+                    required_capabilities: params.required_capabilities,
                 })
                 .await
                 .map_err(engine_error)?;

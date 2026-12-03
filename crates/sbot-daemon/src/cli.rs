@@ -43,6 +43,12 @@ pub struct Args {
     /// Allow --restore-from to replace the current database.
     #[arg(long)]
     pub force: bool,
+    /// Unix socket for local JSON-RPC (default: <data_dir>/sbotd.sock).
+    #[arg(long, value_name = "PATH")]
+    pub unix_socket: Option<PathBuf>,
+    /// Disable the local Unix-socket listener.
+    #[arg(long)]
+    pub no_unix_socket: bool,
     /// Enable debug logging.
     #[arg(long)]
     pub verbose: bool,
@@ -62,6 +68,21 @@ mod tests {
         );
         assert!(args.restore_from.is_none());
         assert!(!args.force);
+    }
+
+    #[test]
+    fn unix_socket_flags_parse() {
+        let args = Args::try_parse_from(["sbotd", "--unix-socket", "/tmp/sbotd.sock"])
+            .expect("parse unix socket");
+        assert_eq!(
+            args.unix_socket.as_deref(),
+            Some(std::path::Path::new("/tmp/sbotd.sock"))
+        );
+        assert!(!args.no_unix_socket);
+
+        let args = Args::try_parse_from(["sbotd", "--no-unix-socket"]).expect("parse disable");
+        assert!(args.no_unix_socket);
+        assert!(args.unix_socket.is_none());
     }
 
     #[test]

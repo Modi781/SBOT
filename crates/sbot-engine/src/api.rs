@@ -43,6 +43,10 @@ pub struct CreateTaskRequest {
     /// until a heartbeat resumes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<sbot_domain::DeviceId>,
+    /// Required device capabilities. When `device` is absent, the engine routes
+    /// to the first online device that declares every capability.
+    #[serde(default)]
+    pub required_capabilities: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

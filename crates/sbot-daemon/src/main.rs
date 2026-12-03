@@ -286,10 +286,25 @@ async fn main() -> Result<()> {
     // poller's run loop.
     let _email_shutdown = email_cancel.drop_guard();
 
-    Server::from_config(store, engine, server_config)
-        .run()
-        .await
-        .context("server stopped")
+    let server = Server::from_config(store, engine, server_config);
+    if !args.no_unix_socket {
+        let socket_path = args
+            .unix_socket
+            .clone()
+            .unwrap_or_else(|| config.data_dir.join("sbotd.sock"));
+        let unix_cancel = CancellationToken::new();
+        let serve_cancel = unix_cancel.clone();
+        let state = server.state().clone();
+        tokio::spawn(async move {
+            if let Err(error) = sbot_server::unix::serve(socket_path, state, serve_cancel).await {
+                tracing::warn!(error = %error, "unix rpc listener stopped");
+            }
+        });
+        // The listener task ends with the process; a stale socket file is
+        // removed by the next `serve` call.
+        drop(unix_cancel);
+    }
+    server.run().await.context("server stopped")
 }
 
 /// Start IMAP polling when `SBOT_IMAP_HOST` is configured.

@@ -2,6 +2,7 @@
 
 use std::env;
 use std::fmt;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use sbot_domain::WorkspaceId;
@@ -21,6 +22,9 @@ pub const ENV_BASE_URL: &str = "SBOT_URL";
 /// Environment variable supplying the bearer token.
 pub const ENV_TOKEN: &str = "SBOT_TOKEN";
 
+/// Environment variable selecting a local Unix-socket transport.
+pub const ENV_UNIX_SOCKET: &str = "SBOT_UNIX_SOCKET";
+
 /// Connection settings for [`crate::SbotClient`] and [`crate::EventStream`].
 ///
 /// `base_url` is normalized (trailing slashes removed) when built. The
@@ -36,6 +40,9 @@ pub struct ClientConfig {
     pub workspace_id: Option<WorkspaceId>,
     /// HTTP and WebSocket read timeout.
     pub timeout: Duration,
+    /// When set, request/response RPC uses this Unix socket instead of HTTP.
+    /// Streaming WebSocket subscriptions still use `base_url`.
+    pub unix_socket: Option<PathBuf>,
 }
 
 impl ClientConfig {
@@ -62,9 +69,11 @@ impl ClientConfig {
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned());
         let token = lookup(ENV_TOKEN).filter(|value| !value.is_empty());
+        let unix_socket = lookup(ENV_UNIX_SOCKET).filter(|value| !value.trim().is_empty());
 
         let mut builder = ClientConfigBuilder::default().base_url(base_url);
         builder.token = token;
+        builder.unix_socket = unix_socket.map(PathBuf::from);
         builder.build()
     }
 
@@ -113,6 +122,7 @@ impl Default for ClientConfig {
             token: None,
             workspace_id: None,
             timeout: DEFAULT_TIMEOUT,
+            unix_socket: None,
         }
     }
 }
@@ -124,6 +134,7 @@ impl fmt::Debug for ClientConfig {
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .field("workspace_id", &self.workspace_id)
             .field("timeout", &self.timeout)
+            .field("unix_socket", &self.unix_socket)
             .finish()
     }
 }
@@ -135,6 +146,7 @@ pub struct ClientConfigBuilder {
     token: Option<String>,
     workspace_id: Option<WorkspaceId>,
     timeout: Duration,
+    unix_socket: Option<PathBuf>,
 }
 
 impl Default for ClientConfigBuilder {
@@ -144,6 +156,7 @@ impl Default for ClientConfigBuilder {
             token: None,
             workspace_id: None,
             timeout: DEFAULT_TIMEOUT,
+            unix_socket: None,
         }
     }
 }
@@ -174,6 +187,12 @@ impl ClientConfigBuilder {
         self
     }
 
+    /// Route request/response RPC through a local Unix socket.
+    pub fn unix_socket(mut self, path: impl Into<PathBuf>) -> Self {
+        self.unix_socket = Some(path.into());
+        self
+    }
+
     /// Validate and normalize the configuration.
     pub fn build(self) -> Result<ClientConfig, ClientError> {
         Ok(ClientConfig {
@@ -181,6 +200,7 @@ impl ClientConfigBuilder {
             token: self.token,
             workspace_id: self.workspace_id,
             timeout: self.timeout,
+            unix_socket: self.unix_socket,
         })
     }
 }
@@ -192,6 +212,7 @@ impl fmt::Debug for ClientConfigBuilder {
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .field("workspace_id", &self.workspace_id)
             .field("timeout", &self.timeout)
+            .field("unix_socket", &self.unix_socket)
             .finish()
     }
 }

@@ -43,7 +43,7 @@
 - Watchdog：真实运行观测（最后工具开始时间、模型错误、队列积压、磁盘/内存）、Notify→Prompt→Restart→Terminate 分级、重启冷却与长任务宽限、异常通知/审计，见 [ADR-0019](../adr/0019-watchdog-hardening.md)。
 - 注意力：收件箱/打断预算/DND/摘要之外，新增每日/每周简报调度（本地时间可配）、通知入库与飞书/邮件 Outbox 投递、按日期幂等。
 - 安全：输入来源标签（trusted:user/untrusted:web/untrusted:im/tool:output）、非用户目标不进入 system prompt、回复脱敏、R2/R3/策略拒绝/诊断包一致的安全验收套件，见 [ADR-0020](../adr/0020-input-provenance-and-security-acceptance.md)。
-- 设备：`device.register/heartbeat`、任务绑定设备（迁移 0007）、离线建任务/运行中离线阻断并通知、心跳恢复新 Run 续跑、watchdog 90s 心跳阈值、CLI `device register/heartbeat` 与 `run --device`。
+- 设备/本机协议：`sbotd` 默认 Unix Socket JSON-RPC（0600、本地令牌、复用同一 dispatch）、`sbot --unix-socket` 客户端；`device.register/heartbeat`、任务绑定设备（迁移 0007）、按 `required_capabilities` 路由、离线建任务/运行中离线阻断并通知、心跳恢复新 Run 续跑、watchdog 90s 心跳阈值、CLI `device register/heartbeat` 与 `run --device/--capability`。
 - 记忆：工作区/语义/core、候选审核、核心晋升、冲突评分与 supersede/validity、版本历史/回滚、`.sbotmem` 导入导出、上下文包 v0、FTS + 离线向量/质量切换/BM25 回退。
 - 信道：CLI、飞书长连接 + Webhook + 卡片审批 + 线程回复、通用 HMAC Webhook、IMAP 轮询（规则/只读/回复头/草稿）、SMTP。
 - 客户端/远程：CLI、Web 控制台（收件箱/任务/审批/回执/记忆/设备/设置/策略规则与模拟/上下文包/诊断/一键停止全部）、配对/TLS/Quick + Named Tunnel、WebSocket 同步、成员与审批委托、单控制端角色/只读观察者/控制权接管。
@@ -237,7 +237,7 @@ S0 决策冻结
 
 ### 3.4 M1-D 工具运行时与 `sbotd`
 
-- [ ] **M1-D1 `sbotd` 进程与协议**：独立进程；本机 Unix Socket（云端 mTLS 预留至 M2）；注册、心跳、能力声明、健康检查；任务按能力路由。
+- [x] **M1-D1 `sbotd` 进程与协议**：独立进程；本机 Unix Socket（云端 mTLS 预留至 M2）；注册、心跳、能力声明、健康检查；任务按能力路由。实现：`sbotd` 默认在 `<data_dir>/sbotd.sock` 提供 0600 Unix Socket JSON-RPC（每行一请求，复用 HTTP 同一 `dispatch` 与本地令牌校验，`--no-unix-socket` 可关）；`sbot --unix-socket`/`SBOT_UNIX_SOCKET` 客户端传输；`device.register/heartbeat` 声明能力与健康，`task.create.required_capabilities` 选择首个在线且满足能力的设备；端到端冒烟验证 socket 权限、正常调用与坏令牌拒绝。
 - [x] **M1-D2 设备本地工具**：PTY、文件、Git、浏览器（CDP/Playwright）、截图、剪贴板、本地 HTTP；工具 schema 与风险声明。
 - [x] **M1-D3 文档与日程工具**：DOCX/XLSX/PDF/PPTX 读写；日历读写/提醒；定时器/延时任务。
 - [x] **M1-D4 MCP 客户端**：stdio 与 SSE/HTTP；握手、列工具、schema 映射；进程隔离、超时、重启、日志脱敏；未声明风险默认 R2；工具结果标记不可信。

@@ -110,6 +110,10 @@ impl SbotClient {
             params,
         );
 
+        if let Some(path) = self.config.unix_socket.clone() {
+            return self.rpc_unix(&path, &request).await;
+        }
+
         let response = self
             .http
             .post(self.config.rpc_url())
@@ -134,24 +138,53 @@ impl SbotClient {
                 request.method
             ))
         })?;
+        decode_response(&request.method, response)
+    }
 
-        if response.jsonrpc != JSONRPC_VERSION {
-            return Err(ClientError::Protocol(format!(
-                "unsupported JSON-RPC version `{}`",
-                response.jsonrpc
-            )));
-        }
+    /// Request/response RPC over the daemon's Unix socket.
+    async fn rpc_unix(
+        &self,
+        path: &std::path::Path,
+        request: &Request,
+    ) -> Result<Value, ClientError> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-        if let Some(error) = response.error {
-            return Err(error.into());
-        }
+        let timeout = self.config.timeout;
+        let envelope = serde_json::json!({
+            "token": self.config.token.as_deref().unwrap_or(""),
+            "request": request,
+        });
+        let mut encoded = serde_json::to_vec(&envelope).map_err(|error| {
+            ClientError::Protocol(format!("failed to encode unix request: {error}"))
+        })?;
+        encoded.push(b'\n');
 
-        response.result.ok_or_else(|| {
+        let exchange = async {
+            let mut stream = tokio::net::UnixStream::connect(path)
+                .await
+                .map_err(unix_error)?;
+            stream.write_all(&encoded).await.map_err(unix_error)?;
+            stream.flush().await.map_err(unix_error)?;
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            let read = reader.read_line(&mut line).await.map_err(unix_error)?;
+            if read == 0 {
+                return Err(ClientError::Protocol(
+                    "unix socket closed before a response".to_owned(),
+                ));
+            }
+            Ok::<String, ClientError>(line)
+        };
+        let line = tokio::time::timeout(timeout, exchange)
+            .await
+            .map_err(|_| ClientError::Protocol("unix rpc timed out".to_owned()))??;
+        let response: Response = serde_json::from_str(line.trim()).map_err(|error| {
             ClientError::Protocol(format!(
-                "JSON-RPC response for `{}` contained no result",
+                "invalid unix JSON-RPC response for `{}`: {error}",
                 request.method
             ))
-        })
+        })?;
+        decode_response(&request.method, response)
     }
 
     async fn call<P, R>(&self, method: &str, params: &P) -> Result<R, ClientError>
@@ -692,6 +725,30 @@ impl SbotClient {
             tokio::time::sleep(reconnect_delay(attempt)).await;
         }
     }
+}
+
+fn unix_error(error: std::io::Error) -> ClientError {
+    ClientError::Http {
+        status: None,
+        message: format!("unix socket: {error}"),
+    }
+}
+
+fn decode_response(method: &str, response: Response) -> Result<Value, ClientError> {
+    if response.jsonrpc != JSONRPC_VERSION {
+        return Err(ClientError::Protocol(format!(
+            "unsupported JSON-RPC version `{}`",
+            response.jsonrpc
+        )));
+    }
+    if let Some(error) = response.error {
+        return Err(error.into());
+    }
+    response.result.ok_or_else(|| {
+        ClientError::Protocol(format!(
+            "JSON-RPC response for `{method}` contained no result"
+        ))
+    })
 }
 
 fn reconnect_delay(attempt: u32) -> Duration {

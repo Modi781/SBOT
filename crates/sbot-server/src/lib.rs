@@ -8,6 +8,7 @@ pub mod pairing;
 pub mod rpc;
 pub mod server;
 pub mod tunnel;
+pub mod unix;
 mod webhooks;
 
 pub use auth::{AuthContext, AuthError, Authorizer};

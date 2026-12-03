@@ -141,6 +141,7 @@ fn request(title: &str, input: &str) -> CreateTaskRequest {
         context_pack_id: None,
         model: None,
         device: None,
+        required_capabilities: Vec::new(),
     }
 }
 
@@ -721,6 +722,43 @@ async fn offline_device_blocks_then_heartbeat_resumes_the_task() {
             .expect("idempotent resume")
             .is_empty()
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capability_routing_selects_an_online_device_and_rejects_missing_capabilities() {
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::TextDelta("routed".to_owned()),
+        CompletionEvent::Done,
+    ]]));
+    let harness = build_harness(provider, "mock").await;
+    let device = Device {
+        id: DeviceId::new(),
+        workspace_id: harness.workspace,
+        name: "browser-node".to_owned(),
+        platform: "linux".to_owned(),
+        public_key: String::new(),
+        capabilities: vec!["shell".to_owned(), "browser".to_owned()],
+        status: DeviceStatus::Online,
+        last_seen_at: Some(Utc::now()),
+    };
+    harness
+        .store
+        .register_device(device.clone())
+        .await
+        .expect("register device");
+
+    let mut create = request("Routed", "Routed");
+    create.required_capabilities = vec!["browser".to_owned()];
+    let created = harness.engine.create_task(create).await.expect("create");
+    assert_eq!(created.task.device_id, Some(device.id));
+    wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+
+    let mut unsupported = request("No GPU", "No GPU");
+    unsupported.required_capabilities = vec!["gpu".to_owned()];
+    assert!(matches!(
+        harness.engine.create_task(unsupported).await,
+        Err(sbot_engine::EngineError::Invalid(_))
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

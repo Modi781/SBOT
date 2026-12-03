@@ -42,6 +42,9 @@ pub struct TaskCreateParams {
     /// Per-task model override: a role name or a `provider/model` reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Required device capabilities for capability-based routing.
+    #[serde(default)]
+    pub required_capabilities: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

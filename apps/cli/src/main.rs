@@ -74,6 +74,9 @@ async fn run() -> anyhow::Result<()> {
     if let Some(workspace_id) = explicit_workspace {
         builder = builder.workspace_id(workspace_id);
     }
+    if let Some(path) = cli.unix_socket.as_deref() {
+        builder = builder.unix_socket(path);
+    }
     let config = builder
         .build()
         .map_err(|error| map_client_error(error, &cli.url))?;
@@ -190,6 +193,7 @@ async fn dispatch(ctx: Ctx, command: Command) -> anyhow::Result<()> {
             risk_ceiling,
             model,
             device,
+            capabilities,
             detach,
         } => {
             cmd_run(
@@ -198,8 +202,11 @@ async fn dispatch(ctx: Ctx, command: Command) -> anyhow::Result<()> {
                 title,
                 autonomy,
                 risk_ceiling,
-                model,
-                device,
+                RunOverrides {
+                    model,
+                    device,
+                    capabilities,
+                },
                 detach,
             )
             .await
@@ -246,16 +253,26 @@ async fn dispatch(ctx: Ctx, command: Command) -> anyhow::Result<()> {
 // run / task
 // ---------------------------------------------------------------------------
 
+struct RunOverrides {
+    model: Option<String>,
+    device: Option<String>,
+    capabilities: Vec<String>,
+}
+
 async fn cmd_run(
     ctx: &Ctx,
     prompt: String,
     title: Option<String>,
     autonomy: String,
     risk_ceiling: String,
-    model: Option<String>,
-    device: Option<String>,
+    overrides: RunOverrides,
     detach: bool,
 ) -> anyhow::Result<()> {
+    let RunOverrides {
+        model,
+        device,
+        capabilities,
+    } = overrides;
     let autonomy = parse_autonomy(&autonomy)?;
     let risk = parse_risk(&risk_ceiling)?;
     let device = match device {
@@ -281,6 +298,7 @@ async fn cmd_run(
         context_pack_id: None,
         model,
         device,
+        required_capabilities: capabilities,
     };
     let created = ctx.client.create_task(params).await.ctx(&ctx.server)?;
 
