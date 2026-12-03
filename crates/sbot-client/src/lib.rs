@@ -24,6 +24,9 @@ pub use config::{
     ClientConfig, ClientConfigBuilder, DEFAULT_BASE_URL, DEFAULT_TIMEOUT, ENV_BASE_URL, ENV_TOKEN,
 };
 pub use error::ClientError;
+pub use sbot_protocol::params::{
+    MemoryExportParams, MemoryExportResult, MemoryImportParams, MemoryImportResult,
+};
 pub use stream::{EventStream, SyncSubscribeParams};
 
 #[cfg(test)]

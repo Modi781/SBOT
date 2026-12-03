@@ -333,6 +333,59 @@ pub struct MemoryDeleteResult {
     pub deleted: bool,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryExportParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    /// Destination path for the `.sbotmem` archive.
+    pub path: String,
+    #[serde(default = "default_true")]
+    pub include_archived: bool,
+    #[serde(default)]
+    pub include_secret: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryExportResult {
+    pub path: String,
+    pub memories: usize,
+    pub skipped_secret: usize,
+    pub manifest: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryImportParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    /// Source path of the `.sbotmem` archive.
+    pub path: String,
+    /// `dry_run` (default), `merge`, or `replace_scope`.
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub include_secret: bool,
+    #[serde(default)]
+    pub promote_imported: bool,
+    /// Must equal the target workspace id for `replace_scope`.
+    #[serde(default)]
+    pub confirm: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryImportResult {
+    pub mode: String,
+    pub read: usize,
+    pub inserted: usize,
+    pub duplicates: usize,
+    pub quarantined: usize,
+    pub replaced: usize,
+    pub errors: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PolicyGetParams {}
 
@@ -504,5 +557,42 @@ mod tests {
         let encoded = serde_json::to_string(&result).unwrap();
         let decoded: SyncSinceResult = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded.latest_seq, 42);
+    }
+
+    #[test]
+    fn memory_export_params_default_to_archived_included_secret_excluded() {
+        let params: MemoryExportParams =
+            serde_json::from_str(r#"{"path": "/tmp/out.sbotmem"}"#).unwrap();
+        assert!(params.include_archived);
+        assert!(!params.include_secret);
+        assert!(params.workspace_id.is_none());
+    }
+
+    #[test]
+    fn memory_import_params_default_to_empty_mode() {
+        let params: MemoryImportParams =
+            serde_json::from_str(r#"{"path": "/tmp/in.sbotmem"}"#).unwrap();
+        assert_eq!(params.mode, "");
+        assert!(!params.include_secret);
+        assert!(!params.promote_imported);
+        assert!(params.confirm.is_none());
+    }
+
+    #[test]
+    fn memory_import_result_round_trips() {
+        let result = MemoryImportResult {
+            mode: "merge".to_owned(),
+            read: 2,
+            inserted: 1,
+            duplicates: 1,
+            quarantined: 0,
+            replaced: 0,
+            errors: vec!["memories.jsonl line 3: invalid".to_owned()],
+        };
+        let encoded = serde_json::to_string(&result).unwrap();
+        let decoded: MemoryImportResult = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.mode, "merge");
+        assert_eq!(decoded.read, 2);
+        assert_eq!(decoded.errors.len(), 1);
     }
 }

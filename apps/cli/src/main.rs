@@ -1402,6 +1402,76 @@ async fn cmd_memory(ctx: &Ctx, command: MemoryCommand) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        MemoryCommand::Export {
+            path,
+            include_secret,
+            exclude_archived,
+        } => {
+            let result = ctx
+                .client
+                .memory_export(MemoryExportParams {
+                    workspace_id: ctx.workspace,
+                    path,
+                    include_archived: !exclude_archived,
+                    include_secret,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Exported {} memories to {} ({} secret memories skipped).",
+                result.memories, result.path, result.skipped_secret
+            );
+            Ok(())
+        }
+        MemoryCommand::Import {
+            path,
+            dry_run: _,
+            merge,
+            replace,
+            promote,
+            include_secret,
+            confirm,
+        } => {
+            // Dry run is the default; `--dry-run` is accepted explicitly.
+            let mode = if replace {
+                "replace_scope"
+            } else if merge {
+                "merge"
+            } else {
+                "dry_run"
+            };
+            let result = ctx
+                .client
+                .memory_import(MemoryImportParams {
+                    workspace_id: ctx.workspace,
+                    path,
+                    mode: mode.to_owned(),
+                    include_secret,
+                    promote_imported: promote,
+                    confirm,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            for error in &result.errors {
+                eprintln!("error: {error}");
+            }
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!("Import mode: {}", result.mode);
+            println!(
+                "Read {} · inserted {} · duplicates {} · quarantined {} · replaced {}",
+                result.read,
+                result.inserted,
+                result.duplicates,
+                result.quarantined,
+                result.replaced
+            );
+            Ok(())
+        }
     }
 }
 

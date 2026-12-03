@@ -16,6 +16,9 @@ use sbot_domain::{
     MemorySource, MemoryState, MemoryTier, Sensitivity, WorkspaceId,
 };
 use sbot_engine::{AttentionGate, CreateTaskRequest, EngineError, build_brief, group_inbox};
+use sbot_memory::archive::{
+    ArchiveError, ExportOptions, ImportMode, ImportOptions, MemoryArchiveService,
+};
 use sbot_protocol::params::*;
 use sbot_protocol::{
     INVALID_PARAMS, INVALID_REQUEST, JSONRPC_VERSION, METHOD_NOT_FOUND, Request, Response,
@@ -73,6 +76,7 @@ fn authorize_method(context: &AuthContext, method: &str) -> Result<(), RpcError>
         methods::MEMORY_CREATE | methods::MEMORY_UPDATE | methods::MEMORY_DELETE => {
             local_only(context)
         }
+        methods::MEMORY_EXPORT | methods::MEMORY_IMPORT => local_only(context),
         methods::POLICY_GET => local_only(context),
         methods::COST_SUMMARY => require(context, "receipt.read"),
         methods::SETTINGS_GET => require(context, "settings.read"),
@@ -532,6 +536,58 @@ async fn handle(
             }
             encode(MemoryDeleteResult { deleted: true })
         }
+        methods::MEMORY_EXPORT => {
+            let params: MemoryExportParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let service = MemoryArchiveService::new(state.store.clone());
+            let summary = service
+                .export(
+                    workspace_id,
+                    params.path.as_str(),
+                    ExportOptions {
+                        include_archived: params.include_archived,
+                        include_secret: params.include_secret,
+                    },
+                )
+                .await
+                .map_err(archive_error)?;
+            let manifest = serde_json::to_value(&summary.manifest)
+                .map_err(|_| RpcError::new(app_codes::INTERNAL, "internal_error"))?;
+            encode(MemoryExportResult {
+                path: summary.path.to_string_lossy().into_owned(),
+                memories: summary.memories,
+                skipped_secret: summary.skipped_secret,
+                manifest,
+            })
+        }
+        methods::MEMORY_IMPORT => {
+            let params: MemoryImportParams = parse_params(request)?;
+            let mode = parse_import_mode(&params.mode)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let service = MemoryArchiveService::new(state.store.clone());
+            let summary = service
+                .import(
+                    workspace_id,
+                    params.path.as_str(),
+                    ImportOptions {
+                        mode,
+                        include_secret: params.include_secret,
+                        promote_imported: params.promote_imported,
+                        confirm: params.confirm,
+                    },
+                )
+                .await
+                .map_err(archive_error)?;
+            encode(MemoryImportResult {
+                mode: import_mode_name(summary.mode).to_owned(),
+                read: summary.read,
+                inserted: summary.inserted,
+                duplicates: summary.duplicates,
+                quarantined: summary.quarantined,
+                replaced: summary.replaced,
+                errors: summary.errors,
+            })
+        }
         methods::POLICY_GET => {
             let _: PolicyGetParams = parse_params(request)?;
             let workspace_id = resolve_workspace(state, None).await?;
@@ -885,6 +941,53 @@ fn store_error(error: StoreError) -> RpcError {
         StoreError::Domain(error) => domain_error(error),
         other => {
             tracing::error!(error = %other, "store operation failed");
+            RpcError::new(app_codes::INTERNAL, "internal_error")
+        }
+    }
+}
+
+fn parse_import_mode(raw: &str) -> Result<ImportMode, RpcError> {
+    match raw {
+        "" | "dry_run" => Ok(ImportMode::DryRun),
+        "merge" => Ok(ImportMode::Merge),
+        "replace_scope" => Ok(ImportMode::ReplaceScope),
+        _ => Err(RpcError::new(app_codes::BAD_PARAMS, "invalid_import_mode")),
+    }
+}
+
+fn import_mode_name(mode: ImportMode) -> &'static str {
+    match mode {
+        ImportMode::DryRun => "dry_run",
+        ImportMode::Merge => "merge",
+        ImportMode::ReplaceScope => "replace_scope",
+    }
+}
+
+/// Archive failures never contain memory bodies. Validation, checksum and
+/// schema problems map to `40001`; IO and store failures map to `50001`.
+fn archive_error(error: ArchiveError) -> RpcError {
+    match error {
+        ArchiveError::Io(error) => {
+            tracing::warn!(error = %error, "memory archive io error");
+            RpcError::new(app_codes::INTERNAL, "archive_io_error")
+        }
+        ArchiveError::Json(_) | ArchiveError::Invalid(_) | ArchiveError::MissingFile(_) => {
+            RpcError::new(app_codes::BAD_PARAMS, "invalid_archive")
+        }
+        ArchiveError::UnsupportedVersion { .. } => {
+            RpcError::new(app_codes::BAD_PARAMS, "unsupported_archive_version")
+        }
+        ArchiveError::ChecksumMismatch { .. } => {
+            RpcError::new(app_codes::BAD_PARAMS, "archive_checksum_mismatch")
+        }
+        ArchiveError::ConfirmationRequired => {
+            RpcError::new(app_codes::BAD_PARAMS, "confirmation_required")
+        }
+        ArchiveError::ConfirmationMismatch => {
+            RpcError::new(app_codes::BAD_PARAMS, "confirmation_mismatch")
+        }
+        ArchiveError::Store(error) => {
+            tracing::error!(error = %error, "memory archive store error");
             RpcError::new(app_codes::INTERNAL, "internal_error")
         }
     }

@@ -359,6 +359,22 @@ impl SbotClient {
         self.call(methods::MEMORY_DELETE, &params).await
     }
 
+    /// `memory.export` (local-only).
+    pub async fn memory_export(
+        &self,
+        params: MemoryExportParams,
+    ) -> Result<MemoryExportResult, ClientError> {
+        self.call(methods::MEMORY_EXPORT, &params).await
+    }
+
+    /// `memory.import` (local-only).
+    pub async fn memory_import(
+        &self,
+        params: MemoryImportParams,
+    ) -> Result<MemoryImportResult, ClientError> {
+        self.call(methods::MEMORY_IMPORT, &params).await
+    }
+
     /// `policy.get`.
     pub async fn policy_get(&self) -> Result<PolicyGetResult, ClientError> {
         self.call(methods::POLICY_GET, &empty_params()).await

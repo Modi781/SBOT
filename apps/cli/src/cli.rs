@@ -211,6 +211,40 @@ pub enum MemoryCommand {
         #[arg(long)]
         archive: bool,
     },
+    /// Export memories to a `.sbotmem` archive.
+    Export {
+        /// Destination archive path.
+        path: String,
+        /// Include secret memories (excluded by default).
+        #[arg(long)]
+        include_secret: bool,
+        /// Exclude archived memories (included by default).
+        #[arg(long)]
+        exclude_archived: bool,
+    },
+    /// Import memories from a `.sbotmem` archive (dry run by default).
+    Import {
+        /// Source archive path.
+        path: String,
+        /// Validate and preview only; never write.
+        #[arg(long, conflicts_with_all = ["merge", "replace"])]
+        dry_run: bool,
+        /// De-duplicate by content hash and insert new memories.
+        #[arg(long, conflicts_with = "replace")]
+        merge: bool,
+        /// Hard-delete non-secret memories in the workspace, then import.
+        #[arg(long, conflicts_with = "merge")]
+        replace: bool,
+        /// Preserve archived active/archived state instead of quarantining.
+        #[arg(long)]
+        promote: bool,
+        /// Include secret memories (excluded by default).
+        #[arg(long)]
+        include_secret: bool,
+        /// Workspace id required to confirm `--replace`.
+        #[arg(long)]
+        confirm: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -272,6 +306,152 @@ mod tests {
     fn approve_requires_one_decision_shape() {
         assert!(
             Cli::try_parse_from(["sbot", "approve", "apr_1", "--approve", "--reject"]).is_err()
+        );
+    }
+
+    fn memory_command(args: &[&str]) -> MemoryCommand {
+        let cli = Cli::try_parse_from(args).unwrap();
+        match cli.command {
+            Command::Memory { command } => command,
+            _ => panic!("expected memory command"),
+        }
+    }
+
+    #[test]
+    fn memory_export_defaults_include_archived_and_exclude_secret() {
+        match memory_command(&["sbot", "memory", "export", "/tmp/memories.sbotmem"]) {
+            MemoryCommand::Export {
+                path,
+                include_secret,
+                exclude_archived,
+            } => {
+                assert_eq!(path, "/tmp/memories.sbotmem");
+                assert!(!include_secret);
+                assert!(!exclude_archived);
+            }
+            _ => panic!("expected export"),
+        }
+
+        match memory_command(&[
+            "sbot",
+            "memory",
+            "export",
+            "/tmp/memories.sbotmem",
+            "--include-secret",
+            "--exclude-archived",
+        ]) {
+            MemoryCommand::Export {
+                include_secret,
+                exclude_archived,
+                ..
+            } => {
+                assert!(include_secret);
+                assert!(exclude_archived);
+            }
+            _ => panic!("expected export"),
+        }
+    }
+
+    #[test]
+    fn memory_import_defaults_to_dry_run() {
+        match memory_command(&["sbot", "memory", "import", "/tmp/memories.sbotmem"]) {
+            MemoryCommand::Import {
+                dry_run,
+                merge,
+                replace,
+                promote,
+                include_secret,
+                confirm,
+                ..
+            } => {
+                assert!(!dry_run);
+                assert!(!merge);
+                assert!(!replace);
+                assert!(!promote);
+                assert!(!include_secret);
+                assert!(confirm.is_none());
+            }
+            _ => panic!("expected import"),
+        }
+    }
+
+    #[test]
+    fn memory_import_parses_merge_and_replace_flags() {
+        match memory_command(&[
+            "sbot",
+            "memory",
+            "import",
+            "/tmp/memories.sbotmem",
+            "--merge",
+            "--promote",
+            "--include-secret",
+        ]) {
+            MemoryCommand::Import {
+                merge,
+                promote,
+                include_secret,
+                ..
+            } => {
+                assert!(merge);
+                assert!(promote);
+                assert!(include_secret);
+            }
+            _ => panic!("expected import"),
+        }
+
+        match memory_command(&[
+            "sbot",
+            "memory",
+            "import",
+            "/tmp/memories.sbotmem",
+            "--replace",
+            "--confirm",
+            "ws_01J8Z9V6R6A0M2N4P6Q8S0T2V0",
+        ]) {
+            MemoryCommand::Import {
+                replace, confirm, ..
+            } => {
+                assert!(replace);
+                assert_eq!(confirm.as_deref(), Some("ws_01J8Z9V6R6A0M2N4P6Q8S0T2V0"));
+            }
+            _ => panic!("expected import"),
+        }
+    }
+
+    #[test]
+    fn memory_import_rejects_conflicting_modes() {
+        assert!(
+            Cli::try_parse_from([
+                "sbot",
+                "memory",
+                "import",
+                "/tmp/memories.sbotmem",
+                "--dry-run",
+                "--merge",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "sbot",
+                "memory",
+                "import",
+                "/tmp/memories.sbotmem",
+                "--dry-run",
+                "--replace",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "sbot",
+                "memory",
+                "import",
+                "/tmp/memories.sbotmem",
+                "--merge",
+                "--replace",
+            ])
+            .is_err()
         );
     }
 }

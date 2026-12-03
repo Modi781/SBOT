@@ -35,6 +35,10 @@ pub const MEMORY_SEARCH: &str = "memory.search";
 pub const MEMORY_UPDATE: &str = "memory.update";
 pub const MEMORY_DELETE: &str = "memory.delete";
 pub const MEMORY_CREATE: &str = "memory.create";
+/// Local-only: export workspace memories to a `.sbotmem` archive.
+pub const MEMORY_EXPORT: &str = "memory.export";
+/// Local-only: import a `.sbotmem` archive into a workspace.
+pub const MEMORY_IMPORT: &str = "memory.import";
 
 pub const POLICY_GET: &str = "policy.get";
 pub const COST_SUMMARY: &str = "cost.summary";
