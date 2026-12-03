@@ -1,0 +1,28 @@
+[Unit]
+Description=SBOT resident agent daemon
+Documentation=https://github.com/Modi781/SBOT
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Adjust paths for the installing user. Keep the local token file at 0600.
+ExecStart=/usr/local/bin/sbotd --data-dir %h/.sbot --workspace-root %h/sbot-workspace --bind 127.0.0.1:8787
+WorkingDirectory=%h
+Environment=RUST_LOG=info
+Environment=NO_COLOR=1
+Restart=on-failure
+RestartSec=2
+# graceful stop: the daemon exits when the service is stopped
+KillSignal=SIGTERM
+TimeoutStopSec=20
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.sbot %h/sbot-workspace
+# Add provider keys via an EnvironmentFile with mode 0600, never here:
+# EnvironmentFile=%h/.sbot/sbotd.env
+
+[Install]
+WantedBy=default.target

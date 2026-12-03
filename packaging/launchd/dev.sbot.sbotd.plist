@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.sbot.sbotd</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/sbotd</string>
+    <string>--data-dir</string>
+    <string>~/.sbot</string>
+    <string>--workspace-root</string>
+    <string>~/sbot-workspace</string>
+    <string>--bind</string>
+    <string>127.0.0.1:8787</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>StandardOutPath</key>
+  <string>~/.sbot/logs/sbotd.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>~/.sbot/logs/sbotd.err.log</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>RUST_LOG</key>
+    <string>info</string>
+    <key>NO_COLOR</key>
+    <string>1</string>
+  </dict>
+</dict>
+</plist>
