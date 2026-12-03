@@ -1,0 +1,511 @@
+//! HTTP JSON-RPC client and typed M1 method surface.
+
+use std::future::Future;
+use std::time::Duration;
+
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use sbot_protocol::params::*;
+use sbot_protocol::rpc::{JSONRPC_VERSION, Request, RequestId, Response};
+use sbot_protocol::{Push, methods};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use ulid::Ulid;
+
+use crate::config::ClientConfig;
+use crate::error::ClientError;
+use crate::stream::EventStream;
+
+/// Generate a fresh ULID suitable for `idempotency_key` fields.
+pub fn new_idempotency_key() -> String {
+    Ulid::new().to_string()
+}
+
+fn ensure_idempotency_key(key: &mut Option<String>) {
+    if key.is_none() {
+        *key = Some(new_idempotency_key());
+    }
+}
+
+fn empty_params() -> Value {
+    Value::Object(serde_json::Map::new())
+}
+
+fn request_error(error: reqwest::Error) -> ClientError {
+    if error.is_timeout() {
+        return ClientError::Timeout;
+    }
+    ClientError::Http {
+        status: error.status().map(|status| status.as_u16()),
+        message: error.to_string(),
+    }
+}
+
+fn truncate_body(body: &str) -> String {
+    const MAX_CHARS: usize = 512;
+    if body.chars().count() <= MAX_CHARS {
+        return body.to_owned();
+    }
+    let mut truncated: String = body.chars().take(MAX_CHARS).collect();
+    truncated.push_str("...");
+    truncated
+}
+
+/// Cloneable JSON-RPC client for the SBOT daemon and remote API.
+///
+/// All requests are sent as `POST {base_url}/rpc`. A bearer token from
+/// [`ClientConfig::token`] is attached to every request and never appears in
+/// error messages or `Debug` output.
+#[derive(Debug, Clone)]
+pub struct SbotClient {
+    http: reqwest::Client,
+    config: ClientConfig,
+}
+
+impl SbotClient {
+    /// Build a client from a validated configuration.
+    pub fn new(config: ClientConfig) -> Result<Self, ClientError> {
+        let mut headers = HeaderMap::new();
+        if let Some(token) = config.token.as_deref() {
+            let mut value = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
+                ClientError::Config("token is not a valid HTTP header value".into())
+            })?;
+            value.set_sensitive(true);
+            headers.insert(AUTHORIZATION, value);
+        }
+
+        let http = reqwest::Client::builder()
+            .timeout(config.timeout)
+            .default_headers(headers)
+            .build()
+            .map_err(|error| {
+                ClientError::Config(format!("failed to build HTTP client: {error}"))
+            })?;
+
+        Ok(Self { http, config })
+    }
+
+    /// Build a client from `SBOT_URL` / `SBOT_TOKEN`.
+    pub fn from_env() -> Result<Self, ClientError> {
+        Self::new(ClientConfig::from_env()?)
+    }
+
+    /// Access the configuration used by this client.
+    pub fn config(&self) -> &ClientConfig {
+        &self.config
+    }
+
+    /// Send one raw JSON-RPC request and return its `result`.
+    ///
+    /// The request id is a fresh ULID. Server-side JSON-RPC errors are
+    /// converted to [`ClientError::Rpc`] with code, message and optional data.
+    pub async fn rpc(
+        &self,
+        method: impl Into<String>,
+        params: Value,
+    ) -> Result<Value, ClientError> {
+        let request = Request::new(
+            RequestId::String(Ulid::new().to_string()),
+            method.into(),
+            params,
+        );
+
+        let response = self
+            .http
+            .post(self.config.rpc_url())
+            .json(&request)
+            .send()
+            .await
+            .map_err(request_error)?;
+
+        let status = response.status();
+        let body = response.text().await.map_err(request_error)?;
+
+        if !status.is_success() {
+            return Err(ClientError::Http {
+                status: Some(status.as_u16()),
+                message: truncate_body(&body),
+            });
+        }
+
+        let response: Response = serde_json::from_str(&body).map_err(|error| {
+            ClientError::Protocol(format!(
+                "invalid JSON-RPC response for `{}`: {error}",
+                request.method
+            ))
+        })?;
+
+        if response.jsonrpc != JSONRPC_VERSION {
+            return Err(ClientError::Protocol(format!(
+                "unsupported JSON-RPC version `{}`",
+                response.jsonrpc
+            )));
+        }
+
+        if let Some(error) = response.error {
+            return Err(error.into());
+        }
+
+        response.result.ok_or_else(|| {
+            ClientError::Protocol(format!(
+                "JSON-RPC response for `{}` contained no result",
+                request.method
+            ))
+        })
+    }
+
+    async fn call<P, R>(&self, method: &str, params: &P) -> Result<R, ClientError>
+    where
+        P: Serialize + ?Sized,
+        R: DeserializeOwned,
+    {
+        let params = serde_json::to_value(params).map_err(|error| {
+            ClientError::Protocol(format!("failed to serialize `{method}` params: {error}"))
+        })?;
+        let result = self.rpc(method, params).await?;
+        serde_json::from_value(result)
+            .map_err(|error| ClientError::Protocol(format!("invalid `{method}` result: {error}")))
+    }
+
+    async fn call_unit<P>(&self, method: &str, params: &P) -> Result<(), ClientError>
+    where
+        P: Serialize + ?Sized,
+    {
+        let params = serde_json::to_value(params).map_err(|error| {
+            ClientError::Protocol(format!("failed to serialize `{method}` params: {error}"))
+        })?;
+        self.rpc(method, params).await.map(|_| ())
+    }
+
+    /// `server.health`.
+    pub async fn health(&self) -> Result<ServerHealthResult, ClientError> {
+        self.call(methods::SERVER_HEALTH, &empty_params()).await
+    }
+
+    /// `server.info`.
+    pub async fn info(&self) -> Result<ServerInfoResult, ClientError> {
+        self.call(methods::SERVER_INFO, &empty_params()).await
+    }
+
+    /// `workspace.list`.
+    pub async fn list_workspaces(&self) -> Result<WorkspaceListResult, ClientError> {
+        self.call(methods::WORKSPACE_LIST, &empty_params()).await
+    }
+
+    /// `task.create`. Adds a ULID idempotency key when the params omit one.
+    pub async fn create_task(
+        &self,
+        mut params: TaskCreateParams,
+    ) -> Result<TaskCreateResult, ClientError> {
+        ensure_idempotency_key(&mut params.idempotency_key);
+        self.call(methods::TASK_CREATE, &params).await
+    }
+
+    /// `task.send`. Adds a ULID idempotency key when the params omit one.
+    pub async fn send_task(&self, mut params: TaskSendParams) -> Result<(), ClientError> {
+        ensure_idempotency_key(&mut params.idempotency_key);
+        self.call_unit(methods::TASK_SEND, &params).await
+    }
+
+    /// `task.list`.
+    pub async fn list_tasks(&self, params: TaskListParams) -> Result<TaskListResult, ClientError> {
+        self.call(methods::TASK_LIST, &params).await
+    }
+
+    /// `task.get`.
+    pub async fn get_task(&self, params: TaskIdParams) -> Result<TaskGetResult, ClientError> {
+        self.call(methods::TASK_GET, &params).await
+    }
+
+    /// `task.stop`.
+    pub async fn stop_task(&self, params: TaskIdParams) -> Result<(), ClientError> {
+        self.call_unit(methods::TASK_STOP, &params).await
+    }
+
+    /// `task.pause`.
+    pub async fn pause_task(&self, params: TaskIdParams) -> Result<(), ClientError> {
+        self.call_unit(methods::TASK_PAUSE, &params).await
+    }
+
+    /// `task.resume`.
+    pub async fn resume_task(&self, params: TaskIdParams) -> Result<(), ClientError> {
+        self.call_unit(methods::TASK_RESUME, &params).await
+    }
+
+    /// `approval.list`.
+    pub async fn list_approvals(
+        &self,
+        params: ApprovalListParams,
+    ) -> Result<ApprovalListResult, ClientError> {
+        self.call(methods::APPROVAL_LIST, &params).await
+    }
+
+    /// `approval.respond`.
+    pub async fn respond_approval(
+        &self,
+        params: ApprovalRespondParams,
+    ) -> Result<ApprovalRespondResult, ClientError> {
+        self.call(methods::APPROVAL_RESPOND, &params).await
+    }
+
+    /// `approval.batch_respond`.
+    pub async fn batch_respond_approvals(
+        &self,
+        params: ApprovalBatchRespondParams,
+    ) -> Result<ApprovalBatchRespondResult, ClientError> {
+        self.call(methods::APPROVAL_BATCH_RESPOND, &params).await
+    }
+
+    /// `receipt.get`.
+    pub async fn get_receipt(
+        &self,
+        params: ReceiptGetParams,
+    ) -> Result<ReceiptGetResult, ClientError> {
+        self.call(methods::RECEIPT_GET, &params).await
+    }
+
+    /// `receipt.undo`.
+    pub async fn undo_receipt(
+        &self,
+        params: ReceiptUndoParams,
+    ) -> Result<ReceiptUndoResult, ClientError> {
+        self.call(methods::RECEIPT_UNDO, &params).await
+    }
+
+    /// `notification.list`.
+    pub async fn list_notifications(
+        &self,
+        params: NotificationListParams,
+    ) -> Result<NotificationListResult, ClientError> {
+        self.call(methods::NOTIFICATION_LIST, &params).await
+    }
+
+    /// `notification.ack`.
+    pub async fn ack_notification(&self, params: NotificationAckParams) -> Result<(), ClientError> {
+        self.call_unit(methods::NOTIFICATION_ACK, &params).await
+    }
+
+    /// `notification.snooze`.
+    pub async fn snooze_notification(
+        &self,
+        params: NotificationSnoozeParams,
+    ) -> Result<(), ClientError> {
+        self.call_unit(methods::NOTIFICATION_SNOOZE, &params).await
+    }
+
+    /// `inbox.summary`.
+    pub async fn inbox_summary(
+        &self,
+        params: InboxSummaryParams,
+    ) -> Result<InboxSummaryResult, ClientError> {
+        self.call(methods::INBOX_SUMMARY, &params).await
+    }
+
+    /// `brief.get`.
+    pub async fn brief(&self, params: BriefParams) -> Result<BriefResult, ClientError> {
+        self.call(methods::BRIEF_GET, &params).await
+    }
+
+    /// `device.list`.
+    pub async fn list_devices(
+        &self,
+        params: DeviceListParams,
+    ) -> Result<DeviceListResult, ClientError> {
+        self.call(methods::DEVICE_LIST, &params).await
+    }
+
+    /// `device.revoke`.
+    pub async fn revoke_device(&self, params: DeviceRevokeParams) -> Result<(), ClientError> {
+        self.call_unit(methods::DEVICE_REVOKE, &params).await
+    }
+
+    /// `memory.list`.
+    pub async fn list_memories(
+        &self,
+        params: MemoryListParams,
+    ) -> Result<MemoryListResult, ClientError> {
+        self.call(methods::MEMORY_LIST, &params).await
+    }
+
+    /// `memory.search`.
+    pub async fn search_memories(
+        &self,
+        params: MemorySearchParams,
+    ) -> Result<MemorySearchResult, ClientError> {
+        self.call(methods::MEMORY_SEARCH, &params).await
+    }
+
+    /// `memory.create`.
+    pub async fn create_memory(
+        &self,
+        params: MemoryCreateParams,
+    ) -> Result<MemoryCreateResult, ClientError> {
+        self.call(methods::MEMORY_CREATE, &params).await
+    }
+
+    /// `memory.update`.
+    pub async fn update_memory(
+        &self,
+        params: MemoryUpdateParams,
+    ) -> Result<MemoryUpdateResult, ClientError> {
+        self.call(methods::MEMORY_UPDATE, &params).await
+    }
+
+    /// `memory.delete`.
+    pub async fn delete_memory(
+        &self,
+        params: MemoryDeleteParams,
+    ) -> Result<MemoryDeleteResult, ClientError> {
+        self.call(methods::MEMORY_DELETE, &params).await
+    }
+
+    /// `policy.get`.
+    pub async fn policy_get(&self) -> Result<PolicyGetResult, ClientError> {
+        self.call(methods::POLICY_GET, &empty_params()).await
+    }
+
+    /// `cost.summary`.
+    pub async fn cost_summary(
+        &self,
+        params: CostSummaryParams,
+    ) -> Result<CostSummaryResult, ClientError> {
+        self.call(methods::COST_SUMMARY, &params).await
+    }
+
+    /// `settings.get`.
+    pub async fn settings_get(&self) -> Result<SettingsGetResult, ClientError> {
+        self.call(methods::SETTINGS_GET, &empty_params()).await
+    }
+
+    /// `settings.update`.
+    pub async fn settings_update(&self, params: SettingsUpdateParams) -> Result<(), ClientError> {
+        self.call_unit(methods::SETTINGS_UPDATE, &params).await
+    }
+
+    /// `sync.since`.
+    pub async fn sync_since(
+        &self,
+        params: SyncSinceParams,
+    ) -> Result<SyncSinceResult, ClientError> {
+        self.call(methods::SYNC_SINCE, &params).await
+    }
+
+    /// `sync.status`.
+    pub async fn sync_status(&self) -> Result<SyncStatusResult, ClientError> {
+        self.call(methods::SYNC_STATUS, &empty_params()).await
+    }
+
+    /// `pairing.create`.
+    pub async fn pairing_create(
+        &self,
+        params: PairingCreateParams,
+    ) -> Result<PairingCreateResult, ClientError> {
+        self.call(methods::PAIRING_CREATE, &params).await
+    }
+
+    /// `pairing.claim`.
+    pub async fn pairing_claim(
+        &self,
+        params: PairingClaimParams,
+    ) -> Result<PairingClaimResult, ClientError> {
+        self.call(methods::PAIRING_CLAIM, &params).await
+    }
+
+    /// `pairing.status`.
+    pub async fn pairing_status(
+        &self,
+        params: PairingStatusParams,
+    ) -> Result<PairingStatusResult, ClientError> {
+        self.call(methods::PAIRING_STATUS, &params).await
+    }
+
+    /// `watchdog.status`.
+    pub async fn watchdog_status(&self) -> Result<WatchdogStatusResult, ClientError> {
+        self.call(methods::WATCHDOG_STATUS, &empty_params()).await
+    }
+
+    /// Subscribe with automatic exponential-backoff reconnection.
+    ///
+    /// Each reconnection sends `sync.subscribe` with the last observed
+    /// sequence, so missed events can be replayed using `sync.since` on the
+    /// server. The callback receives every non-heartbeat push and the current
+    /// `last_seq`. This future only returns on a fatal, non-retryable error.
+    pub async fn subscribe_with_reconnect<F, Fut>(
+        &self,
+        last_seq: u64,
+        mut on_event: F,
+    ) -> Result<(), ClientError>
+    where
+        F: FnMut(Push, u64) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        let mut seq = last_seq;
+        let mut attempt = 0u32;
+
+        loop {
+            match EventStream::connect(self, seq).await {
+                Ok(mut stream) => {
+                    attempt = 0;
+                    loop {
+                        match stream.next_event(Duration::from_secs(60)).await {
+                            Ok(push) => {
+                                seq = stream.last_seq();
+                                on_event(push, seq).await;
+                            }
+                            Err(error) if error.is_retryable() => {
+                                seq = stream.last_seq();
+                                break;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
+                Err(error) if error.is_retryable() => {}
+                Err(error) => return Err(error),
+            }
+
+            attempt = attempt.saturating_add(1);
+            tokio::time::sleep(reconnect_delay(attempt)).await;
+        }
+    }
+}
+
+fn reconnect_delay(attempt: u32) -> Duration {
+    const BASE_MILLIS: u64 = 250;
+    const MAX_MILLIS: u64 = 30_000;
+    let factor = 1u64 << attempt.min(7);
+    Duration::from_millis(BASE_MILLIS.saturating_mul(factor).min(MAX_MILLIS))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generates_valid_idempotency_keys() {
+        let first = new_idempotency_key();
+        let second = new_idempotency_key();
+        assert!(first.parse::<Ulid>().is_ok());
+        assert!(second.parse::<Ulid>().is_ok());
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn fills_only_missing_idempotency_keys() {
+        let mut key = None;
+        ensure_idempotency_key(&mut key);
+        assert!(key.as_deref().unwrap().parse::<Ulid>().is_ok());
+
+        let existing = Some("caller-supplied-key".to_owned());
+        let mut key = existing.clone();
+        ensure_idempotency_key(&mut key);
+        assert_eq!(key, existing);
+    }
+
+    #[test]
+    fn reconnect_backoff_grows_and_caps() {
+        assert_eq!(reconnect_delay(1), Duration::from_millis(500));
+        assert_eq!(reconnect_delay(2), Duration::from_millis(1000));
+        assert_eq!(reconnect_delay(100), Duration::from_millis(30_000));
+    }
+}
