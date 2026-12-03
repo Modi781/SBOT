@@ -19,6 +19,9 @@ pub enum ToolError {
     #[error("permission denied: {0}")]
     PermissionDenied(String),
 
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+
     #[error("tool {tool} timed out after {timeout_ms} ms")]
     Timeout { tool: String, timeout_ms: u64 },
 
@@ -65,6 +68,7 @@ impl ToolError {
             Self::InvalidArguments { .. } => 40001,
             Self::PathOutsideWorkspace { .. } => 40302,
             Self::PermissionDenied(_) => 40303,
+            Self::Unsupported(_) => 50101,
             Self::UnknownTool(_) => 40402,
             Self::NotFound(_) => 40401,
             Self::Timeout { .. } => 40801,

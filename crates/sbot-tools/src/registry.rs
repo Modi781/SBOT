@@ -10,11 +10,11 @@ use sbot_domain::RiskLevel;
 
 use crate::builtin::{
     BrowserClickTool, BrowserExtractTool, BrowserNavigateTool, BrowserScreenshotTool,
-    CalendarDeleteTool, CalendarReadTool, CalendarUpcomingTool, CalendarWriteTool, DocxReadTool,
-    DocxWriteTool, FsListTool, FsReadTool, FsRestoreTool, FsWriteTool, GitAddTool, GitCommitTool,
-    GitDiffTool, GitLogTool, GitShowTool, GitStatusTool, HttpRequestTool, PdfReadTool,
-    PdfWriteTool, PptxReadTool, PptxWriteTool, ShellExecTool, TimerCancelTool, TimerCreateTool,
-    TimerListTool, XlsxReadTool, XlsxWriteTool,
+    CalendarDeleteTool, CalendarReadTool, CalendarUpcomingTool, CalendarWriteTool, DeviceTools,
+    DocxReadTool, DocxWriteTool, FsListTool, FsReadTool, FsRestoreTool, FsWriteTool, GitAddTool,
+    GitCommitTool, GitDiffTool, GitLogTool, GitShowTool, GitStatusTool, HttpRequestTool,
+    PdfReadTool, PdfWriteTool, PptxReadTool, PptxWriteTool, ShellExecTool, TimerCancelTool,
+    TimerCreateTool, TimerListTool, XlsxReadTool, XlsxWriteTool,
 };
 use crate::context::ToolContext;
 use crate::error::ToolError;
@@ -67,6 +67,11 @@ impl ToolRegistry {
             .register(BrowserExtractTool::new())
             .register(BrowserScreenshotTool::new())
             .register(BrowserClickTool::new());
+        let device = DeviceTools::new();
+        registry
+            .register(device.clipboard_read())
+            .register(device.clipboard_write())
+            .register(device.screenshot_capture());
         registry
     }
 

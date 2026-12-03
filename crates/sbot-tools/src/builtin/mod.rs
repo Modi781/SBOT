@@ -2,6 +2,7 @@
 
 mod browser;
 mod calendar;
+mod device;
 mod documents;
 mod fs;
 mod git;
@@ -24,6 +25,11 @@ pub use calendar::{
     CalendarDeleteTool, CalendarEvent, CalendarReadTool, CalendarReminder, CalendarUpcomingTool,
     CalendarWriteTool, DEFAULT_CALENDAR_PATH, due_calendar_reminders, parse_ics,
     read_calendar_file, upcoming_events,
+};
+pub use device::{
+    CaptureRegion, ClipboardBackend, ClipboardReadResult, ClipboardReadTool, ClipboardWriteTool,
+    CommandClipboardBackend, CommandScreenshotBackend, CommandSpec, DeviceTools,
+    MAX_CLIPBOARD_BYTES, MAX_SCREENSHOT_BYTES, ScreenshotBackend, ScreenshotCaptureTool,
 };
 pub use documents::{
     DocxReadTool, DocxWriteTool, PdfReadTool, PdfWriteTool, PptxReadTool, PptxWriteTool,
