@@ -363,17 +363,13 @@ impl ResponsesStreamState {
             "response.failed" => {
                 let error = value
                     .pointer("/response/error")
-                    .or_else(|| value.get("error"));
-                match error {
-                    Some(error) => {
-                        let mapped = responses_error(error, self.secret.as_deref());
-                        self.fail(mapped);
-                    }
-                    None => self.fail(ModelError::Server {
-                        status: 500,
-                        message: "provider reported a failed response".to_owned(),
-                    }),
-                }
+                    .or_else(|| value.get("error"))
+                    .filter(|error| !error.is_null());
+                let mapped = match error {
+                    Some(error) => responses_error(error, self.secret.as_deref()),
+                    None => responses_error(value, self.secret.as_deref()),
+                };
+                self.fail(mapped);
             }
             "error" => {
                 let error = value.get("error").filter(|error| !error.is_null());
