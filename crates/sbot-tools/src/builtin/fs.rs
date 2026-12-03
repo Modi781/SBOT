@@ -264,7 +264,7 @@ impl Tool for FsWriteTool {
     }
 }
 
-async fn write_backup(
+pub(crate) async fn write_backup(
     ctx: &ToolContext,
     target: &WorkspacePath,
     previous: Option<&[u8]>,

@@ -1,5 +1,6 @@
 //! Tool runtime: async tool trait, registry, workspace path sandbox and the
-//! built-in tool set (`fs.read/write/list/restore`, `shell.exec`, `http.request`).
+//! built-in tool set (`fs.*`, `shell.exec`, `http.request`, and the
+//! `docx/xlsx/pptx/pdf` document tools).
 //!
 //! Risk classification is intentionally deterministic and colocated with each
 //! tool's [`Tool::risk`] implementation. The policy layer consumes the returned
@@ -21,8 +22,9 @@ pub mod tool;
 pub mod types;
 
 pub use builtin::{
-    FsListTool, FsReadTool, FsRestoreTool, FsWriteTool, HttpRequestTool, ShellExecTool,
-    classify_shell_command,
+    DocxReadTool, DocxWriteTool, FsListTool, FsReadTool, FsRestoreTool, FsWriteTool,
+    HttpRequestTool, PdfReadTool, PdfWriteTool, PptxReadTool, PptxWriteTool, ShellExecTool,
+    XlsxReadTool, XlsxWriteTool, classify_shell_command,
 };
 pub use context::{DEFAULT_TOOL_TIMEOUT, ToolContext, ToolContextBuilder};
 pub use error::ToolError;

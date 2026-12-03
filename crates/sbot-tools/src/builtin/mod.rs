@@ -1,5 +1,6 @@
 //! Built-in tools and shared helpers.
 
+mod documents;
 mod fs;
 mod http;
 mod shell;
@@ -11,6 +12,10 @@ use serde_json::Value;
 
 use crate::error::ToolError;
 
+pub use documents::{
+    DocxReadTool, DocxWriteTool, PdfReadTool, PdfWriteTool, PptxReadTool, PptxWriteTool,
+    XlsxReadTool, XlsxWriteTool,
+};
 pub use fs::{FsListTool, FsReadTool, FsRestoreTool, FsWriteTool};
 pub use http::HttpRequestTool;
 pub use shell::{ShellExecTool, classify_shell_command};
