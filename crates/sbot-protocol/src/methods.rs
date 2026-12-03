@@ -40,6 +40,12 @@ pub const MEMORY_EXPORT: &str = "memory.export";
 /// Local-only: import a `.sbotmem` archive into a workspace.
 pub const MEMORY_IMPORT: &str = "memory.import";
 
+pub const CONTEXT_PACK_CREATE: &str = "context_pack.create";
+pub const CONTEXT_PACK_LIST: &str = "context_pack.list";
+pub const CONTEXT_PACK_GET: &str = "context_pack.get";
+pub const CONTEXT_PACK_UPDATE: &str = "context_pack.update";
+pub const CONTEXT_PACK_DELETE: &str = "context_pack.delete";
+
 pub const POLICY_GET: &str = "policy.get";
 pub const COST_SUMMARY: &str = "cost.summary";
 pub const SETTINGS_GET: &str = "settings.get";

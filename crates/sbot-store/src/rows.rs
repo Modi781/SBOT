@@ -2,8 +2,8 @@
 
 use rusqlite::Row;
 use sbot_domain::{
-    Approval, Artifact, Channel, Device, EventEnvelope, EventKind, Memory, Notification,
-    OutboxEntry, Receipt, Run, Task, Thread, Trigger, Workspace,
+    Approval, Artifact, Channel, ContextPack, Device, EventEnvelope, EventKind, Memory,
+    Notification, OutboxEntry, Receipt, Run, Task, Thread, Trigger, Workspace,
 };
 
 use crate::codec;
@@ -264,6 +264,23 @@ pub(crate) fn memory(row: &Row<'_>) -> Result<Memory, StoreError> {
         pinned: row.get::<_, i64>("pinned")? != 0,
         created_at: codec::time(row.get("created_at")?),
         updated_at: codec::time(row.get("updated_at")?),
+    })
+}
+
+pub(crate) fn context_pack(row: &Row<'_>) -> Result<ContextPack, StoreError> {
+    let id: String = row.get("id")?;
+    let workspace_id: String = row.get("workspace_id")?;
+    let task_id: Option<String> = row.get("task_id")?;
+    let sources_json: String = row.get("sources_json")?;
+    let state: String = row.get("state")?;
+    Ok(ContextPack {
+        id: codec::parse_id(&id, "context_pack")?,
+        workspace_id: codec::parse_id(&workspace_id, "workspace")?,
+        task_id: codec::parse_opt_id(task_id, "task")?,
+        name: row.get("name")?,
+        sources: codec::from_json(&sources_json, "context_pack.sources")?,
+        state: codec::decode_wire(&state, "context_pack.state")?,
+        created_at: codec::time(row.get("created_at")?),
     })
 }
 

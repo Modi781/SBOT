@@ -4,10 +4,11 @@ use chrono::Duration;
 use rusqlite::Connection;
 use sbot_domain::{
     ActionRequest, Approval, ApprovalDecision, ApprovalState, Artifact, Channel, ChannelKind,
-    Device, DeviceStatus, EventKind, Mandate, Memory, MemoryKind, MemoryScope, MemorySource,
-    MemoryState, MemoryTier, Notification, NotificationCategory, NotificationState, OutboxEntry,
-    OutboxState, Receipt, RiskLevel, Run, RunState, Sensitivity, Task, TaskReport, TaskState,
-    Thread, Trigger, TriggerContent, TriggerDisposition, UndoState, Workspace, WorkspaceId,
+    ContextPack, ContextPackId, ContextPackState, ContextSource, ContextSourceKind, Device,
+    DeviceStatus, EventKind, Mandate, Memory, MemoryKind, MemoryScope, MemorySource, MemoryState,
+    MemoryTier, Notification, NotificationCategory, NotificationState, OutboxEntry, OutboxState,
+    Receipt, RiskLevel, Run, RunState, Sensitivity, Task, TaskReport, TaskState, Thread, Trigger,
+    TriggerContent, TriggerDisposition, UndoState, Workspace, WorkspaceId,
 };
 use serde_json::json;
 
@@ -203,6 +204,7 @@ async fn open_applies_migration_and_persists() {
             "outbox",
             "notifications",
             "receipts",
+            "context_packs",
             "events",
             "audit_log",
             "memories_fts",
@@ -324,6 +326,7 @@ async fn task_and_run_transitions_are_validated() {
         artifacts: Vec::new(),
         cost_micros: 10,
         duration_ms: 20,
+        citations: Vec::new(),
     };
     let reported = store.set_run_report(run.id, report.clone()).await.unwrap();
     assert_eq!(reported.report, Some(report));
@@ -978,4 +981,178 @@ async fn default_workspace_is_created_once() {
     let second = store.get_or_create_default_workspace().await.unwrap();
     assert_eq!(first.id, second.id);
     assert_eq!(store.list_workspaces().await.unwrap().len(), 1);
+}
+
+fn context_pack(workspace_id: WorkspaceId, name: &str) -> ContextPack {
+    ContextPack {
+        id: ContextPackId::new(),
+        workspace_id,
+        task_id: None,
+        name: Some(name.to_owned()),
+        sources: vec![
+            ContextSource {
+                kind: ContextSourceKind::File,
+                uri: "notes.md".to_owned(),
+                label: Some("notes".to_owned()),
+            },
+            ContextSource {
+                kind: ContextSourceKind::Url,
+                uri: "https://example.com/article".to_owned(),
+                label: None,
+            },
+        ],
+        state: ContextPackState::Active,
+        created_at: now_ms(),
+    }
+}
+
+#[tokio::test]
+async fn context_pack_crud_attach_and_workspace_isolation() {
+    let store = Store::open_in_memory().unwrap();
+    let (ws, _channel, thread) = seed(&store).await;
+    let other = store.create_workspace(workspace()).await.unwrap();
+
+    let pack = store
+        .create_context_pack(context_pack(ws.id, "Research"))
+        .await
+        .unwrap();
+    assert_eq!(pack.sources.len(), 2);
+    assert_eq!(
+        store.get_context_pack(pack.id).await.unwrap(),
+        Some(pack.clone())
+    );
+
+    let other_pack = store
+        .create_context_pack(context_pack(other.id, "Other"))
+        .await
+        .unwrap();
+    let listed = store.list_context_packs(ws.id, None).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, pack.id);
+    assert_eq!(
+        store
+            .list_context_packs(other.id, None)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .list_context_packs(ws.id, Some(ContextPackState::Archived))
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let updated_sources = vec![ContextSource {
+        kind: ContextSourceKind::Folder,
+        uri: "docs".to_owned(),
+        label: None,
+    }];
+    let updated = store
+        .update_context_pack_sources(pack.id, updated_sources.clone())
+        .await
+        .unwrap();
+    assert_eq!(updated.sources, updated_sources);
+
+    let task = task(ws.id, Some(thread.id));
+    let run = run(task.id);
+    let (task, _run) = store.create_task_with_run(task, run).await.unwrap();
+    let attached = store
+        .attach_context_pack_to_task(pack.id, task.id)
+        .await
+        .unwrap();
+    assert_eq!(attached.task_id, Some(task.id));
+    let active = store
+        .active_context_pack_for_task(task.id)
+        .await
+        .unwrap()
+        .expect("attached pack");
+    assert_eq!(active.id, pack.id);
+
+    // Idempotent re-attach.
+    let again = store
+        .attach_context_pack_to_task(pack.id, task.id)
+        .await
+        .unwrap();
+    assert_eq!(again.task_id, Some(task.id));
+
+    // Attaching across workspaces is rejected.
+    let err = store
+        .attach_context_pack_to_task(other_pack.id, task.id)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Validation(_)));
+
+    let archived = store.archive_context_pack(pack.id).await.unwrap();
+    assert_eq!(archived.state, ContextPackState::Archived);
+    assert!(
+        store
+            .active_context_pack_for_task(task.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Re-archiving is idempotent.
+    assert_eq!(
+        store.archive_context_pack(pack.id).await.unwrap().state,
+        ContextPackState::Archived
+    );
+
+    // Deleting a pack never deletes or blocks the attached task.
+    store.delete_context_pack(pack.id).await.unwrap();
+    assert!(store.get_context_pack(pack.id).await.unwrap().is_none());
+    assert_eq!(store.get_task(task.id).await.unwrap().unwrap().id, task.id);
+    assert!(store.delete_context_pack(pack.id).await.is_err());
+
+    // Audit events carry change markers but never source bodies.
+    let events = store.events_since(ws.id, 0, 100).await.unwrap();
+    let changes: Vec<String> = events
+        .iter()
+        .filter(|event| event.kind == EventKind::AuditRecorded)
+        .filter_map(|event| event.payload.get("change"))
+        .filter_map(serde_json::Value::as_str)
+        .filter(|change| change.starts_with("context_pack_"))
+        .map(str::to_owned)
+        .collect();
+    for expected in [
+        "context_pack_created",
+        "context_pack_updated",
+        "context_pack_attached",
+        "context_pack_archived",
+        "context_pack_deleted",
+    ] {
+        assert!(
+            changes.iter().any(|change| change == expected),
+            "missing audit change {expected}: {changes:?}"
+        );
+    }
+    assert!(
+        events
+            .iter()
+            .all(|event| !event.payload.to_string().contains("source body")),
+        "audit events must not contain source content"
+    );
+
+    // Creation can attach directly, but only to a task in the pack workspace.
+    let preattached = store
+        .create_context_pack(ContextPack {
+            id: ContextPackId::new(),
+            task_id: Some(task.id),
+            ..context_pack(ws.id, "Preattached")
+        })
+        .await
+        .unwrap();
+    assert_eq!(preattached.task_id, Some(task.id));
+    let wrong_task = store
+        .create_context_pack(ContextPack {
+            id: ContextPackId::new(),
+            task_id: Some(task.id),
+            ..context_pack(other.id, "Wrong task workspace")
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(wrong_task, StoreError::Validation(_)));
 }

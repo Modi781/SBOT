@@ -13,13 +13,9 @@ use clap::{Parser, Subcommand};
     long_about = "Control a running sbotd instance. Defaults to http://127.0.0.1:8787 and the local admin token."
 )]
 pub struct Cli {
-    /// Core server URL.
-    #[arg(
-        long,
-        env = "SBOT_URL",
-        global = true,
-        default_value = "http://127.0.0.1:8787"
-    )]
+    /// Core server URL. Must precede the subcommand so `context create --url`
+    /// can keep its source-URL flag.
+    #[arg(long, env = "SBOT_URL", default_value = "http://127.0.0.1:8787")]
     pub url: String,
 
     /// Capability or local admin token. Defaults to SBOT_TOKEN or the local token file.
@@ -95,6 +91,12 @@ pub enum Command {
     Receipt {
         #[command(subcommand)]
         command: ReceiptCommand,
+    },
+
+    /// Context pack commands.
+    Context {
+        #[command(subcommand)]
+        command: ContextCommand,
     },
 
     /// Workspace list.
@@ -248,6 +250,31 @@ pub enum MemoryCommand {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum ContextCommand {
+    /// Create a context pack with file, folder and/or URL sources.
+    Create {
+        /// Human-readable pack name.
+        #[arg(long)]
+        name: String,
+        /// Workspace-relative file source (repeatable).
+        #[arg(long = "file")]
+        files: Vec<String>,
+        /// Workspace-relative folder source (repeatable).
+        #[arg(long = "folder")]
+        folders: Vec<String>,
+        /// HTTP(S) URL source (repeatable).
+        #[arg(long = "url")]
+        urls: Vec<String>,
+    },
+    /// List context packs in the workspace.
+    List,
+    /// Show one context pack.
+    Get { context_pack_id: String },
+    /// Delete a context pack.
+    Delete { context_pack_id: String },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum DeviceCommand {
     /// List devices and paired clients.
     List,
@@ -307,6 +334,70 @@ mod tests {
         assert!(
             Cli::try_parse_from(["sbot", "approve", "apr_1", "--approve", "--reject"]).is_err()
         );
+    }
+
+    #[test]
+    fn context_create_parses_repeated_sources() {
+        let cli = Cli::try_parse_from([
+            "sbot",
+            "context",
+            "create",
+            "--name",
+            "Research",
+            "--file",
+            "notes.md",
+            "--file",
+            "a.txt",
+            "--folder",
+            "docs",
+            "--url",
+            "https://example.com/a",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Context {
+                command:
+                    ContextCommand::Create {
+                        name,
+                        files,
+                        folders,
+                        urls,
+                    },
+            } => {
+                assert_eq!(name, "Research");
+                assert_eq!(files, vec!["notes.md", "a.txt"]);
+                assert_eq!(folders, vec!["docs"]);
+                assert_eq!(urls, vec!["https://example.com/a"]);
+            }
+            _ => panic!("expected context create"),
+        }
+    }
+
+    #[test]
+    fn context_list_get_delete_parse() {
+        let cli = Cli::try_parse_from(["sbot", "context", "list"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Context {
+                command: ContextCommand::List
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["sbot", "context", "get", "ctx_1"]).unwrap();
+        match cli.command {
+            Command::Context {
+                command: ContextCommand::Get { context_pack_id },
+            } => assert_eq!(context_pack_id, "ctx_1"),
+            _ => panic!("expected context get"),
+        }
+
+        let cli = Cli::try_parse_from(["sbot", "context", "delete", "ctx_1"]).unwrap();
+        match cli.command {
+            Command::Context {
+                command: ContextCommand::Delete { context_pack_id },
+            } => assert_eq!(context_pack_id, "ctx_1"),
+            _ => panic!("expected context delete"),
+        }
     }
 
     fn memory_command(args: &[&str]) -> MemoryCommand {

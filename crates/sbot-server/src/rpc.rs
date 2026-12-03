@@ -6,14 +6,17 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Component, Path};
 
 use chrono::Utc;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use url::Url;
 
 use sbot_domain::{
-    ApprovalDecision, DeviceStatus, DomainError, Memory, MemoryId, MemoryKind, MemoryScope,
-    MemorySource, MemoryState, MemoryTier, Sensitivity, WorkspaceId,
+    ApprovalDecision, ContextPack, ContextPackId, ContextPackState, ContextSource,
+    ContextSourceKind, DeviceStatus, DomainError, Memory, MemoryId, MemoryKind, MemoryScope,
+    MemorySource, MemoryState, MemoryTier, Sensitivity, TaskId, WorkspaceId,
 };
 use sbot_engine::{AttentionGate, CreateTaskRequest, EngineError, build_brief, group_inbox};
 use sbot_memory::archive::{
@@ -77,6 +80,10 @@ fn authorize_method(context: &AuthContext, method: &str) -> Result<(), RpcError>
             local_only(context)
         }
         methods::MEMORY_EXPORT | methods::MEMORY_IMPORT => local_only(context),
+        methods::CONTEXT_PACK_LIST | methods::CONTEXT_PACK_GET => require(context, "task.read"),
+        methods::CONTEXT_PACK_CREATE
+        | methods::CONTEXT_PACK_UPDATE
+        | methods::CONTEXT_PACK_DELETE => local_only(context),
         methods::POLICY_GET => local_only(context),
         methods::COST_SUMMARY => require(context, "receipt.read"),
         methods::SETTINGS_GET => require(context, "settings.read"),
@@ -129,6 +136,7 @@ async fn handle(
                             .unwrap_or_else(|| ulid::Ulid::new().to_string()),
                     ),
                     thread_id: None,
+                    context_pack_id: params.context_pack_id,
                 })
                 .await
                 .map_err(engine_error)?;
@@ -588,6 +596,75 @@ async fn handle(
                 errors: summary.errors,
             })
         }
+        methods::CONTEXT_PACK_CREATE => {
+            let params: ContextPackCreateParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            validate_context_sources(&params.sources)?;
+            if let Some(task_id) = params.task_id {
+                verify_task_workspace(state, workspace_id, task_id).await?;
+            }
+            let pack = ContextPack {
+                id: ContextPackId::new(),
+                workspace_id,
+                task_id: None,
+                name: params.name,
+                sources: params.sources,
+                state: ContextPackState::Active,
+                created_at: Utc::now(),
+            };
+            let mut pack = state
+                .store
+                .create_context_pack(pack)
+                .await
+                .map_err(store_error)?;
+            if let Some(task_id) = params.task_id {
+                pack = state
+                    .store
+                    .attach_context_pack_to_task(pack.id, task_id)
+                    .await
+                    .map_err(store_error)?;
+            }
+            encode(ContextPackCreateResult { context_pack: pack })
+        }
+        methods::CONTEXT_PACK_LIST => {
+            let params: ContextPackListParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let context_packs = state
+                .store
+                .list_context_packs(workspace_id, None)
+                .await
+                .map_err(store_error)?;
+            encode(ContextPackListResult { context_packs })
+        }
+        methods::CONTEXT_PACK_GET => {
+            let params: ContextPackGetParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, None).await?;
+            let pack = fetch_context_pack(state, workspace_id, params.context_pack_id).await?;
+            encode(ContextPackGetResult { context_pack: pack })
+        }
+        methods::CONTEXT_PACK_UPDATE => {
+            let params: ContextPackUpdateParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, None).await?;
+            fetch_context_pack(state, workspace_id, params.context_pack_id).await?;
+            validate_context_sources(&params.sources)?;
+            let pack = state
+                .store
+                .update_context_pack_sources(params.context_pack_id, params.sources)
+                .await
+                .map_err(store_error)?;
+            encode(ContextPackUpdateResult { context_pack: pack })
+        }
+        methods::CONTEXT_PACK_DELETE => {
+            let params: ContextPackDeleteParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, None).await?;
+            fetch_context_pack(state, workspace_id, params.context_pack_id).await?;
+            state
+                .store
+                .delete_context_pack(params.context_pack_id)
+                .await
+                .map_err(store_error)?;
+            encode(ContextPackDeleteResult { deleted: true })
+        }
         methods::POLICY_GET => {
             let _: PolicyGetParams = parse_params(request)?;
             let workspace_id = resolve_workspace(state, None).await?;
@@ -861,6 +938,79 @@ struct SyncSubscribeParams {
     workspace_id: Option<WorkspaceId>,
     #[serde(default)]
     last_seq: u64,
+}
+
+async fn verify_task_workspace(
+    state: &ServerState,
+    workspace_id: WorkspaceId,
+    task_id: TaskId,
+) -> Result<(), RpcError> {
+    let task = state
+        .store
+        .get_task(task_id)
+        .await
+        .map_err(store_error)?
+        .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "not_found"))?;
+    if task.workspace_id != workspace_id {
+        return Err(RpcError::new(app_codes::BAD_PARAMS, "invalid_params"));
+    }
+    Ok(())
+}
+
+async fn fetch_context_pack(
+    state: &ServerState,
+    workspace_id: WorkspaceId,
+    pack_id: ContextPackId,
+) -> Result<ContextPack, RpcError> {
+    let pack = state
+        .store
+        .get_context_pack(pack_id)
+        .await
+        .map_err(store_error)?
+        .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "not_found"))?;
+    if pack.workspace_id != workspace_id {
+        return Err(RpcError::new(app_codes::NOT_FOUND, "not_found"));
+    }
+    Ok(pack)
+}
+
+/// Reject absolute/traversal paths and non-HTTP(S) or credential-bearing URLs.
+fn validate_context_sources(sources: &[ContextSource]) -> Result<(), RpcError> {
+    for source in sources {
+        match source.kind {
+            ContextSourceKind::File | ContextSourceKind::Folder => {
+                let uri = source.uri.trim();
+                let path = Path::new(uri);
+                let escapes = path.is_absolute()
+                    || uri.contains('\\')
+                    || path.components().any(|component| {
+                        matches!(
+                            component,
+                            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                        )
+                    });
+                if uri.is_empty() || escapes {
+                    return Err(RpcError::new(app_codes::BAD_PARAMS, "invalid_source_uri")
+                        .with_data(json!({
+                            "reason": "file and folder sources must be workspace-relative",
+                        })));
+                }
+            }
+            ContextSourceKind::Url => {
+                let url = Url::parse(source.uri.trim())
+                    .map_err(|_| RpcError::new(app_codes::BAD_PARAMS, "invalid_source_uri"))?;
+                if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+                    return Err(RpcError::new(app_codes::BAD_PARAMS, "invalid_source_uri")
+                        .with_data(json!({"reason": "only http(s) URLs are allowed"})));
+                }
+                if !url.username().is_empty() || url.password().is_some() {
+                    return Err(RpcError::new(app_codes::BAD_PARAMS, "invalid_source_uri")
+                        .with_data(json!({"reason": "URL credentials are not allowed"})));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parse_params<T: DeserializeOwned>(request: &Request) -> Result<T, RpcError> {

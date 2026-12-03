@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ids::{
-    ApprovalId, ArtifactId, ChannelId, DeviceId, MemoryId, NotificationId, OutboxId, ProjectId,
-    ReceiptId, RunId, TaskId, ThreadId, TriggerId, WorkspaceId,
+    ApprovalId, ArtifactId, ChannelId, ContextPackId, DeviceId, MemoryId, NotificationId, OutboxId,
+    ProjectId, ReceiptId, RunId, TaskId, ThreadId, TriggerId, WorkspaceId,
 };
 use crate::risk::{AutonomyLevel, NotificationCategory, Priority, RiskLevel};
 use crate::state::{ApprovalState, ChannelState, RunState, TaskState, ThreadState};
@@ -223,6 +223,9 @@ pub struct TaskReport {
     pub cost_micros: u64,
     #[serde(default)]
     pub duration_ms: u64,
+    /// Labels of context-pack sources the model was instructed to cite.
+    #[serde(default)]
+    pub citations: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -582,6 +585,89 @@ pub struct Memory {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Where a context-pack source comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextSourceKind {
+    File,
+    Folder,
+    Url,
+}
+
+impl ContextSourceKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Folder => "folder",
+            Self::Url => "url",
+        }
+    }
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Some(match value {
+            "file" => Self::File,
+            "folder" => Self::Folder,
+            "url" => Self::Url,
+            _ => return None,
+        })
+    }
+}
+
+/// One workspace-relative file/folder or public HTTP(S) URL attached to a pack.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextSource {
+    pub kind: ContextSourceKind,
+    pub uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+impl ContextSource {
+    /// Label used in prompts and citations: the user label or the URI.
+    pub fn label(&self) -> &str {
+        self.label.as_deref().unwrap_or(&self.uri)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextPackState {
+    Active,
+    Archived,
+}
+
+impl ContextPackState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Archived => "archived",
+        }
+    }
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Some(match value {
+            "active" => Self::Active,
+            "archived" => Self::Archived,
+            _ => return None,
+        })
+    }
+}
+
+/// A named set of sources injected into task runs and cited in reports.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextPack {
+    pub id: ContextPackId,
+    pub workspace_id: WorkspaceId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<TaskId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub sources: Vec<ContextSource>,
+    pub state: ContextPackState,
+    pub created_at: DateTime<Utc>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -612,5 +698,37 @@ mod tests {
         let encoded = serde_json::to_string(&decision).unwrap();
         let decoded: ApprovalDecision = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, decision);
+    }
+
+    #[test]
+    fn context_pack_round_trips_and_uses_snake_case() {
+        let pack = ContextPack {
+            id: ContextPackId::new(),
+            workspace_id: WorkspaceId::new(),
+            task_id: None,
+            name: Some("Research".to_owned()),
+            sources: vec![
+                ContextSource {
+                    kind: ContextSourceKind::File,
+                    uri: "notes.md".to_owned(),
+                    label: Some("notes".to_owned()),
+                },
+                ContextSource {
+                    kind: ContextSourceKind::Url,
+                    uri: "https://example.com/article".to_owned(),
+                    label: None,
+                },
+            ],
+            state: ContextPackState::Active,
+            created_at: crate::now(),
+        };
+        let encoded = serde_json::to_value(&pack).unwrap();
+        assert_eq!(encoded["state"], "active");
+        assert_eq!(encoded["sources"][0]["kind"], "file");
+        assert_eq!(encoded["sources"][1]["kind"], "url");
+        assert!(encoded["sources"][1].get("label").is_none());
+        let decoded: ContextPack = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, pack);
+        assert_eq!(pack.sources[1].label(), "https://example.com/article");
     }
 }

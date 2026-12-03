@@ -12,9 +12,10 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use sbot_domain::{
-    Approval, ApprovalDecision, ApprovalState, EventKind, Memory, MemoryId, MemoryKind,
-    MemoryScope, MemorySource, MemoryState, MemoryTier, Notification, NotificationCategory,
-    RiskLevel, RunState, Sensitivity, Task, TaskId, TaskState, UndoState, WorkspaceId,
+    Approval, ApprovalDecision, ApprovalState, ContextPack, ContextPackId, ContextPackState,
+    ContextSource, ContextSourceKind, EventKind, Memory, MemoryId, MemoryKind, MemoryScope,
+    MemorySource, MemoryState, MemoryTier, Notification, NotificationCategory, RiskLevel, RunState,
+    Sensitivity, Task, TaskId, TaskState, UndoState, Workspace, WorkspaceId,
 };
 use sbot_engine::{CreateTaskRequest, Engine, EngineApi, EngineConfig, EngineDeps};
 use sbot_memory::{MemoryPort, MemoryService, MemorySettings, StoreMemoryRepository};
@@ -105,6 +106,7 @@ fn request(title: &str, input: &str) -> CreateTaskRequest {
         risk_ceiling: None,
         idempotency_key: None,
         thread_id: None,
+        context_pack_id: None,
     }
 }
 
@@ -599,6 +601,230 @@ async fn memory_injection_reaches_the_system_prompt() {
             .any(|message| message.role == ChatRole::System
                 && message.content_text().contains("PREFER-DARK-MODE"))),
         "recalled core memory must be injected into the system prompt"
+    );
+}
+
+fn context_pack(workspace: WorkspaceId, sources: Vec<ContextSource>) -> ContextPack {
+    ContextPack {
+        id: ContextPackId::new(),
+        workspace_id: workspace,
+        task_id: None,
+        name: Some("Test pack".to_owned()),
+        sources,
+        state: ContextPackState::Active,
+        created_at: Utc::now(),
+    }
+}
+
+fn file_source(uri: &str, label: &str) -> ContextSource {
+    ContextSource {
+        kind: ContextSourceKind::File,
+        uri: uri.to_owned(),
+        label: Some(label.to_owned()),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn context_pack_file_source_is_injected_and_cited() {
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::TextDelta("done".to_owned()),
+        CompletionEvent::Done,
+    ]]));
+    let harness = build_harness(provider.clone(), "mock").await;
+    std::fs::write(
+        harness._dir.path().join("notes.md"),
+        "PROJECT-PHOENIX launch date is Friday\n",
+    )
+    .expect("write source file");
+    let pack = harness
+        .store
+        .create_context_pack(context_pack(
+            harness.workspace,
+            vec![file_source("notes.md", "notes")],
+        ))
+        .await
+        .expect("context pack");
+
+    let mut create = request("Use pack", "Use pack");
+    create.context_pack_id = Some(pack.id);
+    let created = harness.engine.create_task(create).await.expect("create");
+    wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+
+    let requests = provider.requests();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.messages.iter().any(|message| {
+                message.role == ChatRole::System
+                    && message.content_text().contains("PROJECT-PHOENIX")
+                    && message.content_text().contains("[source: notes]")
+                    && message.content_text().contains("<context_pack")
+            })),
+        "context pack content and source label must be injected"
+    );
+
+    let detail = harness
+        .engine
+        .task_detail(created.task.id)
+        .await
+        .expect("detail");
+    let loaded = detail
+        .events
+        .iter()
+        .find(|event| event.kind == EventKind::ContextPackLoaded)
+        .expect("context_pack_loaded event");
+    assert_eq!(
+        loaded.payload["context_pack_id"].as_str(),
+        Some(pack.id.to_string().as_str())
+    );
+    assert_eq!(loaded.payload["source_count"].as_u64(), Some(1));
+    assert_eq!(loaded.payload["failures"].as_array().unwrap().len(), 0);
+    let report = detail.runs.last().unwrap().report.as_ref().unwrap();
+    assert_eq!(report.citations, vec!["notes".to_owned()]);
+    let stored = harness
+        .store
+        .get_context_pack(pack.id)
+        .await
+        .expect("get pack")
+        .expect("pack exists");
+    assert_eq!(stored.task_id, Some(created.task.id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn context_pack_missing_file_still_runs_with_unavailable_note() {
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::TextDelta("done".to_owned()),
+        CompletionEvent::Done,
+    ]]));
+    let harness = build_harness(provider.clone(), "mock").await;
+    let pack = harness
+        .store
+        .create_context_pack(context_pack(
+            harness.workspace,
+            vec![file_source("missing.md", "missing")],
+        ))
+        .await
+        .expect("context pack");
+
+    let mut create = request("Missing source", "Missing source");
+    create.context_pack_id = Some(pack.id);
+    let created = harness.engine.create_task(create).await.expect("create");
+    wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+
+    let requests = provider.requests();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.messages.iter().any(|message| {
+                message.role == ChatRole::System
+                    && message
+                        .content_text()
+                        .contains("[source unavailable: missing.md: unreadable]")
+            })),
+        "missing sources must degrade to an unavailable note"
+    );
+    let detail = harness
+        .engine
+        .task_detail(created.task.id)
+        .await
+        .expect("detail");
+    let loaded = detail
+        .events
+        .iter()
+        .find(|event| event.kind == EventKind::ContextPackLoaded)
+        .expect("context_pack_loaded event");
+    assert_eq!(loaded.payload["loaded"].as_u64(), Some(0));
+    assert_eq!(
+        loaded.payload["failures"][0]["category"].as_str(),
+        Some("unreadable")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn context_pack_private_url_is_blocked_without_network() {
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::TextDelta("done".to_owned()),
+        CompletionEvent::Done,
+    ]]));
+    let harness = build_harness(provider.clone(), "mock").await;
+    let url = "http://127.0.0.1:9/private";
+    let pack = harness
+        .store
+        .create_context_pack(context_pack(
+            harness.workspace,
+            vec![ContextSource {
+                kind: ContextSourceKind::Url,
+                uri: url.to_owned(),
+                label: Some("private".to_owned()),
+            }],
+        ))
+        .await
+        .expect("context pack");
+
+    let mut create = request("Private URL", "Private URL");
+    create.context_pack_id = Some(pack.id);
+    let created = harness.engine.create_task(create).await.expect("create");
+    wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+
+    let requests = provider.requests();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.messages.iter().any(|message| {
+                message.role == ChatRole::System
+                    && message.content_text().contains(
+                        "[source unavailable: http://127.0.0.1:9/private: blocked_private_host]",
+                    )
+            }))
+    );
+    let detail = harness
+        .engine
+        .task_detail(created.task.id)
+        .await
+        .expect("detail");
+    let loaded = detail
+        .events
+        .iter()
+        .find(|event| event.kind == EventKind::ContextPackLoaded)
+        .expect("context_pack_loaded event");
+    assert_eq!(
+        loaded.payload["failures"][0]["category"].as_str(),
+        Some("blocked_private_host")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn context_pack_from_another_workspace_is_rejected() {
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::TextDelta("done".to_owned()),
+        CompletionEvent::Done,
+    ]]));
+    let harness = build_harness(provider, "mock").await;
+    let other = harness
+        .store
+        .create_workspace(Workspace {
+            id: WorkspaceId::new(),
+            name: "Other".to_owned(),
+            settings: json!({}),
+            created_at: Utc::now(),
+        })
+        .await
+        .expect("other workspace");
+    let pack = harness
+        .store
+        .create_context_pack(context_pack(
+            other.id,
+            vec![file_source("notes.md", "notes")],
+        ))
+        .await
+        .expect("context pack");
+
+    let mut create = request("Wrong workspace", "Wrong workspace");
+    create.context_pack_id = Some(pack.id);
+    let error = harness.engine.create_task(create).await.unwrap_err();
+    assert!(
+        matches!(error, sbot_engine::EngineError::Validation(_)),
+        "cross-workspace pack must be rejected: {error:?}"
     );
 }
 

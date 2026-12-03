@@ -316,6 +316,7 @@ fn request(title: &str, input: &str) -> CreateTaskRequest {
         risk_ceiling: Some(RiskLevel::R3),
         idempotency_key: None,
         thread_id: None,
+        context_pack_id: None,
     }
 }
 

@@ -375,6 +375,46 @@ impl SbotClient {
         self.call(methods::MEMORY_IMPORT, &params).await
     }
 
+    /// `context_pack.create` (local-only).
+    pub async fn create_context_pack(
+        &self,
+        params: ContextPackCreateParams,
+    ) -> Result<ContextPackCreateResult, ClientError> {
+        self.call(methods::CONTEXT_PACK_CREATE, &params).await
+    }
+
+    /// `context_pack.list`.
+    pub async fn list_context_packs(
+        &self,
+        params: ContextPackListParams,
+    ) -> Result<ContextPackListResult, ClientError> {
+        self.call(methods::CONTEXT_PACK_LIST, &params).await
+    }
+
+    /// `context_pack.get`.
+    pub async fn get_context_pack(
+        &self,
+        params: ContextPackGetParams,
+    ) -> Result<ContextPackGetResult, ClientError> {
+        self.call(methods::CONTEXT_PACK_GET, &params).await
+    }
+
+    /// `context_pack.update` (local-only).
+    pub async fn update_context_pack(
+        &self,
+        params: ContextPackUpdateParams,
+    ) -> Result<ContextPackUpdateResult, ClientError> {
+        self.call(methods::CONTEXT_PACK_UPDATE, &params).await
+    }
+
+    /// `context_pack.delete` (local-only).
+    pub async fn delete_context_pack(
+        &self,
+        params: ContextPackDeleteParams,
+    ) -> Result<ContextPackDeleteResult, ClientError> {
+        self.call(methods::CONTEXT_PACK_DELETE, &params).await
+    }
+
     /// `policy.get`.
     pub async fn policy_get(&self) -> Result<PolicyGetResult, ClientError> {
         self.call(methods::POLICY_GET, &empty_params()).await

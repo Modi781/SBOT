@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod attention;
+mod context;
 pub mod credentials;
 pub mod engine;
 

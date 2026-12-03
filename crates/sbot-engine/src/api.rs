@@ -12,8 +12,8 @@ use thiserror::Error;
 use tokio::sync::broadcast;
 
 use sbot_domain::{
-    Approval, ApprovalDecision, ApprovalId, Artifact, AutonomyLevel, ChannelKind, EventEnvelope,
-    Receipt, RiskLevel, Run, Task, TaskId, ThreadId, WorkspaceId,
+    Approval, ApprovalDecision, ApprovalId, Artifact, AutonomyLevel, ChannelKind, ContextPackId,
+    EventEnvelope, Receipt, RiskLevel, Run, Task, TaskId, ThreadId, WorkspaceId,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,6 +31,9 @@ pub struct CreateTaskRequest {
     pub idempotency_key: Option<String>,
     #[serde(default)]
     pub thread_id: Option<ThreadId>,
+    /// Optional context pack attached to the new task and injected into the run.
+    #[serde(default)]
+    pub context_pack_id: Option<ContextPackId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

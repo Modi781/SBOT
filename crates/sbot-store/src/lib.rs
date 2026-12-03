@@ -22,6 +22,7 @@ use thiserror::Error;
 use tokio::sync::Mutex;
 
 mod codec;
+mod context_packs;
 mod memories;
 mod ops;
 mod rows;
@@ -35,6 +36,7 @@ mod tests;
 
 const MIGRATION_0001: &str = include_str!("../../../migrations/sqlite/0001_init.sql");
 const MIGRATION_0002: &str = include_str!("../../../migrations/sqlite/0002_memory_vectors.sql");
+const MIGRATION_0003: &str = include_str!("../../../migrations/sqlite/0003_context_packs.sql");
 
 /// Upper bound for embedding dimensions accepted by the store.
 ///
@@ -221,7 +223,11 @@ fn migrate(conn: &Connection) -> Result<(), StoreError> {
              applied_at INTEGER NOT NULL
          );",
     )?;
-    for (version, sql) in [(1_i64, MIGRATION_0001), (2, MIGRATION_0002)] {
+    for (version, sql) in [
+        (1_i64, MIGRATION_0001),
+        (2, MIGRATION_0002),
+        (3, MIGRATION_0003),
+    ] {
         let applied = conn
             .query_row(
                 "SELECT version FROM schema_migrations WHERE version = ?1",

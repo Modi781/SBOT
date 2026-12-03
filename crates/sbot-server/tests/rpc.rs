@@ -503,6 +503,172 @@ async fn pairing_grants_remote_read_but_not_local_only_methods() {
 }
 
 #[tokio::test]
+async fn context_pack_crud_is_local_and_validates_sources() {
+    let harness = harness().await;
+    let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 5020)));
+
+    // Absolute paths, traversal and non-HTTP URLs are rejected before storage.
+    for sources in [
+        json!([{"kind": "file", "uri": "/etc/passwd"}]),
+        json!([{"kind": "folder", "uri": "../outside"}]),
+        json!([{"kind": "url", "uri": "ftp://example.com/file"}]),
+        json!([{"kind": "url", "uri": "https://user:pass@example.com/"}]),
+    ] {
+        let (status, _, body) = rpc_call(
+            &harness,
+            rpc_body(
+                "context_pack.create",
+                json!({"name": "bad", "sources": sources}),
+            ),
+            Some("test-token"),
+            loopback,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["error"]["message"], "invalid_source_uri");
+    }
+
+    let (status, _, created) = rpc_call(
+        &harness,
+        rpc_body(
+            "context_pack.create",
+            json!({
+                "name": "Research",
+                "sources": [
+                    {"kind": "file", "uri": "notes.md", "label": "notes"},
+                    {"kind": "url", "uri": "https://example.com/article"}
+                ]
+            }),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let pack_id = created["result"]["context_pack"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(pack_id.starts_with("ctx_"));
+    assert_eq!(
+        created["result"]["context_pack"]["sources"][0]["kind"],
+        "file"
+    );
+    assert_eq!(created["result"]["context_pack"]["state"], "active");
+
+    let (_, _, listed) = rpc_call(
+        &harness,
+        rpc_body("context_pack.list", json!({})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(
+        listed["result"]["context_packs"].as_array().unwrap().len(),
+        1
+    );
+
+    let (_, _, fetched) = rpc_call(
+        &harness,
+        rpc_body("context_pack.get", json!({"context_pack_id": pack_id})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(fetched["result"]["context_pack"]["name"], "Research");
+
+    let (_, _, updated) = rpc_call(
+        &harness,
+        rpc_body(
+            "context_pack.update",
+            json!({
+                "context_pack_id": pack_id,
+                "sources": [{"kind": "folder", "uri": "docs"}]
+            }),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(
+        updated["result"]["context_pack"]["sources"][0]["kind"],
+        "folder"
+    );
+
+    let (_, _, deleted) = rpc_call(
+        &harness,
+        rpc_body("context_pack.delete", json!({"context_pack_id": pack_id})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(deleted["result"]["deleted"], true);
+
+    let (_, _, missing) = rpc_call(
+        &harness,
+        rpc_body("context_pack.get", json!({"context_pack_id": pack_id})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(missing["error"]["message"], "not_found");
+}
+
+#[tokio::test]
+async fn context_pack_reads_allow_remote_but_writes_are_local_only() {
+    let harness = harness().await;
+    let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 5021)));
+    let (_, _, created) = rpc_call(
+        &harness,
+        rpc_body("pairing.create", json!({"connection_mode": "quick"})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    let sid = created["result"]["sid"].as_str().unwrap().to_owned();
+    let code = created["result"]["code"].as_str().unwrap().to_owned();
+    let (_, _, claimed) = rpc_call(
+        &harness,
+        rpc_body("pairing.claim", json!({"sid": sid, "code": code})),
+        None,
+        Some(remote_addr(5022)),
+    )
+    .await;
+    let capability = claimed["result"]["token"].as_str().unwrap().to_owned();
+
+    let (status, _, listed) = rpc_call(
+        &harness,
+        rpc_body("context_pack.list", json!({})),
+        Some(&capability),
+        Some(remote_addr(5023)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(listed["result"]["context_packs"].is_array());
+
+    for body in [
+        rpc_body(
+            "context_pack.create",
+            json!({"name": "remote", "sources": []}),
+        ),
+        rpc_body(
+            "context_pack.update",
+            json!({"context_pack_id": "ctx_01J8Z9V6R6A0M2N4P6Q8S0T2V0", "sources": []}),
+        ),
+        rpc_body(
+            "context_pack.delete",
+            json!({"context_pack_id": "ctx_01J8Z9V6R6A0M2N4P6Q8S0T2V0"}),
+        ),
+    ] {
+        let (status, _, denied) =
+            rpc_call(&harness, body, Some(&capability), Some(remote_addr(5024))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(denied["error"]["code"], 40301);
+        assert_eq!(denied["error"]["message"], "local_only");
+    }
+}
+
+#[tokio::test]
 async fn task_create_maps_to_engine_and_lists_from_store() {
     let harness = harness().await;
     let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 5008)));

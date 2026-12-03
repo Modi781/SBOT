@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use sbot_domain::{
-    Approval, ApprovalDecision, Artifact, AutonomyLevel, EventEnvelope, Notification, Receipt,
-    RiskLevel, Run, Task, TaskState, WorkspaceId,
+    Approval, ApprovalDecision, Artifact, AutonomyLevel, ContextPack, ContextPackId, ContextSource,
+    EventEnvelope, Notification, Receipt, RiskLevel, Run, Task, TaskState, WorkspaceId,
 };
 
 fn default_limit() -> usize {
@@ -35,6 +35,9 @@ pub struct TaskCreateParams {
     pub risk_ceiling: Option<RiskLevel>,
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    /// Optional context pack to attach and inject into the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_pack_id: Option<ContextPackId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -386,6 +389,66 @@ pub struct MemoryImportResult {
     pub errors: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextPackCreateParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub sources: Vec<ContextSource>,
+    /// Optional task to attach immediately; the task must be in the workspace.
+    #[serde(default)]
+    pub task_id: Option<sbot_domain::TaskId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextPackListParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextPackGetParams {
+    pub context_pack_id: ContextPackId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextPackUpdateParams {
+    pub context_pack_id: ContextPackId,
+    pub sources: Vec<ContextSource>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextPackDeleteParams {
+    pub context_pack_id: ContextPackId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextPackCreateResult {
+    pub context_pack: ContextPack,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextPackListResult {
+    pub context_packs: Vec<ContextPack>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextPackGetResult {
+    pub context_pack: ContextPack,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextPackUpdateResult {
+    pub context_pack: ContextPack,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextPackDeleteResult {
+    pub deleted: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PolicyGetParams {}
 
@@ -576,6 +639,56 @@ mod tests {
         assert!(!params.include_secret);
         assert!(!params.promote_imported);
         assert!(params.confirm.is_none());
+    }
+
+    #[test]
+    fn context_pack_create_params_parse_sources() {
+        let raw = r#"{
+            "name": "Research",
+            "sources": [
+                {"kind": "file", "uri": "notes.md", "label": "notes"},
+                {"kind": "folder", "uri": "docs"},
+                {"kind": "url", "uri": "https://example.com/a"}
+            ]
+        }"#;
+        let params: ContextPackCreateParams = serde_json::from_str(raw).unwrap();
+        assert!(params.workspace_id.is_none());
+        assert!(params.task_id.is_none());
+        assert_eq!(params.name.as_deref(), Some("Research"));
+        assert_eq!(params.sources.len(), 3);
+        assert_eq!(params.sources[0].kind.as_str(), "file");
+        assert_eq!(params.sources[0].label(), "notes");
+        assert_eq!(params.sources[1].kind.as_str(), "folder");
+        assert_eq!(params.sources[2].label(), "https://example.com/a");
+    }
+
+    #[test]
+    fn context_pack_params_and_results_round_trip() {
+        let id = ContextPackId::new();
+        let raw = serde_json::to_string(&ContextPackGetParams {
+            context_pack_id: id,
+        })
+        .unwrap();
+        let decoded: ContextPackGetParams = serde_json::from_str(&raw).unwrap();
+        assert_eq!(decoded.context_pack_id, id);
+
+        let delete: ContextPackDeleteResult = serde_json::from_str(r#"{"deleted": true}"#).unwrap();
+        assert!(delete.deleted);
+
+        let update: ContextPackUpdateParams =
+            serde_json::from_str(&format!(r#"{{"context_pack_id": "{id}", "sources": []}}"#))
+                .unwrap();
+        assert!(update.sources.is_empty());
+    }
+
+    #[test]
+    fn task_create_params_accept_context_pack_id() {
+        let id = ContextPackId::new();
+        let params: TaskCreateParams = serde_json::from_str(&format!(
+            r#"{{"title": "t", "input": "i", "context_pack_id": "{id}"}}"#
+        ))
+        .unwrap();
+        assert_eq!(params.context_pack_id, Some(id));
     }
 
     #[test]

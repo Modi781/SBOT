@@ -19,9 +19,10 @@ use chrono::{DateTime, TimeDelta, Utc};
 use clap::Parser;
 use sbot_client::{ClientConfig, ClientError, SbotClient, new_idempotency_key};
 use sbot_domain::{
-    Approval, ApprovalDecision, ApprovalId, ApprovalState, AutonomyLevel, Memory, MemoryId,
-    MemoryKind, MemoryState, MemoryTier, Notification, NotificationId, NotificationState, Receipt,
-    RiskLevel, TaskId, TaskReport, TaskState, WorkspaceId,
+    Approval, ApprovalDecision, ApprovalId, ApprovalState, AutonomyLevel, ContextPack,
+    ContextPackId, ContextSource, ContextSourceKind, Memory, MemoryId, MemoryKind, MemoryState,
+    MemoryTier, Notification, NotificationId, NotificationState, Receipt, RiskLevel, TaskId,
+    TaskReport, TaskState, WorkspaceId,
 };
 use sbot_protocol::methods;
 use sbot_protocol::params::*;
@@ -29,7 +30,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::cli::{
-    Cli, Command, DeviceCommand, InboxCommand, MemoryCommand, ReceiptCommand, TaskCommand,
+    Cli, Command, ContextCommand, DeviceCommand, InboxCommand, MemoryCommand, ReceiptCommand,
+    TaskCommand,
 };
 use crate::render::RenderedEvent;
 
@@ -208,6 +210,7 @@ async fn dispatch(ctx: Ctx, command: Command) -> anyhow::Result<()> {
         }
         Command::Inbox { command } => cmd_inbox(&ctx, command).await,
         Command::Receipt { command } => cmd_receipt(&ctx, command).await,
+        Command::Context { command } => cmd_context(&ctx, command).await,
         Command::Workspaces => cmd_workspaces(&ctx).await,
         Command::Memory { command } => cmd_memory(&ctx, command).await,
         Command::Device { command } => cmd_device(&ctx, command).await,
@@ -243,6 +246,7 @@ async fn cmd_run(
         autonomy: Some(autonomy),
         risk_ceiling: Some(risk),
         idempotency_key: Some(new_idempotency_key()),
+        context_pack_id: None,
     };
     let created = ctx.client.create_task(params).await.ctx(&ctx.server)?;
 
@@ -1248,6 +1252,134 @@ fn print_receipt(receipt: &Receipt, indent: &str, now: DateTime<Utc>) {
 // workspaces / memory / device / status / brief
 // ---------------------------------------------------------------------------
 
+async fn cmd_context(ctx: &Ctx, command: ContextCommand) -> anyhow::Result<()> {
+    match command {
+        ContextCommand::Create {
+            name,
+            files,
+            folders,
+            urls,
+        } => {
+            let mut sources = Vec::new();
+            for uri in files {
+                sources.push(ContextSource {
+                    kind: ContextSourceKind::File,
+                    uri,
+                    label: None,
+                });
+            }
+            for uri in folders {
+                sources.push(ContextSource {
+                    kind: ContextSourceKind::Folder,
+                    uri,
+                    label: None,
+                });
+            }
+            for uri in urls {
+                sources.push(ContextSource {
+                    kind: ContextSourceKind::Url,
+                    uri,
+                    label: None,
+                });
+            }
+            if sources.is_empty() {
+                bail!("provide at least one --file, --folder or --url source");
+            }
+            let result = ctx
+                .client
+                .create_context_pack(ContextPackCreateParams {
+                    workspace_id: ctx.workspace,
+                    name: Some(name),
+                    sources,
+                    task_id: None,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Created context pack {} ({} sources).",
+                result.context_pack.id,
+                result.context_pack.sources.len()
+            );
+            Ok(())
+        }
+        ContextCommand::List => {
+            let result = ctx
+                .client
+                .list_context_packs(ContextPackListParams {
+                    workspace_id: ctx.workspace,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            if result.context_packs.is_empty() {
+                println!("No context packs.");
+                return Ok(());
+            }
+            println!("{:<28} {:<10} {:<30} SOURCES", "ID", "STATE", "NAME");
+            for pack in result.context_packs {
+                println!(
+                    "{:<28} {:<10} {:<30} {}",
+                    pack.id,
+                    pack.state.as_str(),
+                    render::truncate(pack.name.as_deref().unwrap_or("-"), 30),
+                    pack.sources.len()
+                );
+            }
+            Ok(())
+        }
+        ContextCommand::Get { context_pack_id } => {
+            let context_pack_id = parse_context_pack_id(&context_pack_id)?;
+            let result = ctx
+                .client
+                .get_context_pack(ContextPackGetParams { context_pack_id })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            print_context_pack(&result.context_pack);
+            Ok(())
+        }
+        ContextCommand::Delete { context_pack_id } => {
+            let context_pack_id = parse_context_pack_id(&context_pack_id)?;
+            let result = ctx
+                .client
+                .delete_context_pack(ContextPackDeleteParams { context_pack_id })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(
+                    &json!({"deleted": result.deleted, "context_pack_id": context_pack_id}),
+                );
+            }
+            println!("Deleted context pack {context_pack_id}.");
+            Ok(())
+        }
+    }
+}
+
+fn print_context_pack(pack: &ContextPack) {
+    println!("Context pack {}  [{}]", pack.id, pack.state.as_str());
+    println!("  name: {}", pack.name.as_deref().unwrap_or("-"));
+    println!(
+        "  task: {}",
+        pack.task_id
+            .map_or_else(|| "-".to_owned(), |id| id.to_string())
+    );
+    println!("  sources: {}", pack.sources.len());
+    for source in &pack.sources {
+        match &source.label {
+            Some(label) => println!("  - {} {} ({label})", source.kind.as_str(), source.uri),
+            None => println!("  - {} {}", source.kind.as_str(), source.uri),
+        }
+    }
+}
+
 async fn cmd_workspaces(ctx: &Ctx) -> anyhow::Result<()> {
     let result = ctx.client.list_workspaces().await.ctx(&ctx.server)?;
     if ctx.out.json {
@@ -1790,6 +1922,11 @@ fn parse_workspace(raw: &str) -> anyhow::Result<WorkspaceId> {
 fn parse_task_id(raw: &str) -> anyhow::Result<TaskId> {
     raw.parse()
         .map_err(|error| anyhow!("invalid task id `{raw}`: {error}"))
+}
+
+fn parse_context_pack_id(raw: &str) -> anyhow::Result<ContextPackId> {
+    raw.parse()
+        .map_err(|error| anyhow!("invalid context pack id `{raw}`: {error}"))
 }
 
 fn parse_approval_id(raw: &str) -> anyhow::Result<ApprovalId> {
