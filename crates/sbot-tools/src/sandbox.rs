@@ -939,12 +939,19 @@ impl ResourceLimits {
     fn from_policy(policy: &SandboxPolicy) -> Self {
         Self {
             cpu_secs: policy.max_cpu_secs,
+            // macOS dyld maps the multi-gigabyte shared cache into the address
+            // space, so RLIMIT_AS=1 GiB makes even `/bin/sh` fail before exec.
+            // Keep address-space limits on Linux; macOS reports the configured
+            // value but enforces CPU/process limits only.
+            #[cfg(target_os = "linux")]
             memory_bytes: policy
                 .max_memory_mb
                 .map(|mb| mb.saturating_mul(1024 * 1024)),
+            #[cfg(not(target_os = "linux"))]
+            memory_bytes: None,
             // RLIMIT_NPROC is a per-UID limit, so existing tasks count against
-            // it. Add the current task count as headroom; otherwise a default of
-            // 256 makes every fork fail on a busy developer machine.
+            // it. Add the current task count plus a floor as headroom; otherwise
+            // a default of 256 makes every fork fail on a busy machine.
             processes: policy.max_processes.map(process_limit_with_headroom),
         }
     }
@@ -994,7 +1001,9 @@ fn set_rlimit(resource: libc::c_int, value: u64) -> io::Result<()> {
 
 #[cfg(unix)]
 fn process_limit_with_headroom(max_processes: u32) -> u64 {
-    u64::from(max_processes).saturating_add(current_user_task_count())
+    u64::from(max_processes)
+        .saturating_add(current_user_task_count())
+        .saturating_add(1024)
 }
 
 #[cfg(target_os = "linux")]

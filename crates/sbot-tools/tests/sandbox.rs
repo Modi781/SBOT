@@ -1,7 +1,9 @@
 //! Tests for `SandboxPolicy` validation, macOS profile generation, Linux
 //! Landlock enforcement, Unix limits metadata and `shell.exec` integration.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde_json::json;
