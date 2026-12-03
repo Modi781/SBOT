@@ -1043,7 +1043,12 @@ pub struct PairingRevokeParams {
 pub struct WatchdogStatusResult {
     pub running: bool,
     pub last_tick_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub active_runs: usize,
     pub alerts: Vec<Value>,
+    /// Serialized `WatchdogConfigView` (rule and grace thresholds).
+    #[serde(default)]
+    pub config: Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

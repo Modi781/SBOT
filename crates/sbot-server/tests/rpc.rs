@@ -21,7 +21,7 @@ use sbot_domain::{
 };
 use sbot_engine::{
     ApprovalOutcome, CreateTaskRequest, CreatedTask, EngineApi, EngineError, InboundEvent,
-    InboundOutcome, SecondCode, TaskDetail, UndoOutcome, WatchdogSnapshot,
+    InboundOutcome, SecondCode, TaskDetail, UndoOutcome, WatchdogConfigView, WatchdogSnapshot,
 };
 use sbot_protocol::{INVALID_PARAMS, METHOD_NOT_FOUND, app_codes};
 use sbot_server::{Server, ServerConfig, ServerState, session_token_for};
@@ -326,6 +326,18 @@ impl EngineApi for FakeEngine {
             last_tick_at: Some(Utc::now()),
             active_runs: 1,
             alerts: vec![json!({"kind": "test"})],
+            config: WatchdogConfigView {
+                no_progress_secs: 300,
+                prompt_secs: 60,
+                restart_secs: 180,
+                terminate_secs: 240,
+                long_task_grace_secs: 900,
+                loop_repeat_threshold: 5,
+                error_threshold: 3,
+                backlog_threshold: 64,
+                provider_error_threshold: 5,
+                long_task_tools: vec!["browser.navigate".to_owned(), "pty.exec".to_owned()],
+            },
         })
     }
 
@@ -2135,6 +2147,15 @@ async fn secondary_methods_are_wired() {
     )
     .await;
     assert_eq!(watchdog["result"]["running"], true);
+    assert_eq!(watchdog["result"]["active_runs"], 1);
+    let config = &watchdog["result"]["config"];
+    assert_eq!(config["no_progress_secs"], 300);
+    assert_eq!(config["long_task_grace_secs"], 900);
+    let tools = config["long_task_tools"]
+        .as_array()
+        .expect("long task tool list");
+    let tools: Vec<&str> = tools.iter().filter_map(|tool| tool.as_str()).collect();
+    assert_eq!(tools, vec!["browser.navigate", "pty.exec"]);
 
     let (_, _, policy) = rpc_call(
         &harness,

@@ -50,6 +50,7 @@ const NAV_ITEMS = [
   { key: "context-packs", label: "Context", glyph: "Cp", href: "#/context-packs" },
   { key: "memory", label: "Memory", glyph: "Mm", href: "#/memory" },
   { key: "devices", label: "Devices", glyph: "Dv", href: "#/devices" },
+  { key: "watchdog", label: "Watchdog", glyph: "Wd", href: "#/watchdog" },
   { key: "settings", label: "Settings", glyph: "St", href: "#/settings" },
 ];
 
@@ -109,6 +110,7 @@ let state = {
   eventsByTask: {},
   deltas: {},
   watchdogAlerts: [],
+  watchdogInterventions: [],
 
   inboxSummary: null,
   brief: null,
@@ -682,6 +684,7 @@ function parseRoute() {
   }
   if (head === "memory") return { name: "memory", id: null, query };
   if (head === "devices") return { name: "devices", id: null, query };
+  if (head === "watchdog") return { name: "watchdog", id: null, query };
   if (head === "settings") return { name: "settings", id: null, query };
   return { name: "inbox", id: null, query };
 }
@@ -1244,6 +1247,9 @@ function renderCurrentScreen() {
       break;
     case "devices":
       nodes = renderDevicesScreen();
+      break;
+    case "watchdog":
+      nodes = renderWatchdogScreen();
       break;
     case "settings":
       nodes = renderSettingsScreen();
@@ -4880,6 +4886,241 @@ async function pollPairing() {
   schedulePairingPoll(3000);
 }
 
+/* ------------------------------------------------------------- watchdog */
+
+function renderWatchdogScreen() {
+  const nodes = [
+    screenHead("Operations", "Watchdog", "Health, alerts, interventions and thresholds.", [
+      button("Refresh", () => loadRoute({ quiet: true, forceRender: true }), {
+        size: "sm",
+        title: "Reload watchdog status and recent interventions",
+      }),
+    ]),
+  ];
+  nodes.push(...screenAlerts());
+  if (
+    loadingOrError(
+      nodes,
+      Boolean(state.watchdog) || state.watchdogInterventions.length > 0,
+    )
+  ) {
+    return nodes;
+  }
+
+  const watchdog = state.watchdog;
+  if (!watchdog) {
+    nodes.push(
+      emptyBlock(
+        "Watchdog unavailable",
+        "No watchdog status was returned by the daemon.",
+        [button("Retry", () => loadRoute({ quiet: false, forceRender: true }))],
+      ),
+    );
+    return nodes;
+  }
+
+  const alerts = Array.isArray(watchdog.alerts) ? watchdog.alerts : [];
+
+  const statusSection = el("section", { class: "settings-section" });
+  statusSection.append(el("h2", { class: "settings-title", text: "Status" }));
+  statusSection.append(
+    el(
+      "div",
+      { class: "kv-grid" },
+      kv("Running", watchdog.running ? "yes" : "no"),
+      kv("Last tick", watchdog.last_tick_at ? formatRelativeTime(watchdog.last_tick_at) : "—"),
+      kv("Active runs", String(watchdog.active_runs ?? 0)),
+      kv("Alerts", String(alerts.length)),
+    ),
+  );
+  nodes.push(statusSection);
+
+  const alertsSection = el("section", { class: "settings-section" });
+  alertsSection.append(el("h2", { class: "settings-title", text: "Alerts" }));
+  if (!alerts.length) {
+    alertsSection.append(el("div", { class: "small-note", text: "No watchdog alerts." }));
+  } else {
+    alertsSection.append(
+      el(
+        "div",
+        { class: "stack", role: "list" },
+        alerts
+          .slice()
+          .reverse()
+          .map((alert) => renderWatchdogAlertCard(alert)),
+      ),
+    );
+  }
+  nodes.push(alertsSection);
+
+  const interventionsSection = el("section", { class: "settings-section" });
+  interventionsSection.append(el("h2", { class: "settings-title", text: "Interventions" }));
+  interventionsSection.append(
+    el("div", {
+      class: "small-note",
+      text: 'Latest 50 audit entries whose action starts with "watchdog".',
+    }),
+  );
+  if (state.settingsErrors.watchdog) {
+    interventionsSection.append(
+      errorBlock({ message: state.settingsErrors.watchdog }, () =>
+        loadRoute({ quiet: true, forceRender: true }),
+      ),
+    );
+  } else if (!state.watchdogInterventions.length) {
+    interventionsSection.append(
+      el("div", { class: "small-note mt-2", text: "No watchdog interventions recorded." }),
+    );
+  } else {
+    interventionsSection.append(
+      el(
+        "div",
+        { class: "table-wrap mt-2" },
+        el(
+          "table",
+          { class: "data-table" },
+          el(
+            "thead",
+            {},
+            el(
+              "tr",
+              {},
+              ["Time", "Action", "Actor", "Target", "Summary"].map((heading) =>
+                el("th", { scope: "col", text: heading }),
+              ),
+            ),
+          ),
+          el(
+            "tbody",
+            {},
+            state.watchdogInterventions.map((entry) =>
+              el(
+                "tr",
+                {},
+                el("td", { class: "mono", text: entry.ts ? formatRelativeTime(entry.ts) : "—" }),
+                el("td", {}, badge(String(entry.action || "—"), "mono")),
+                el("td", { text: entry.actor || "—" }),
+                el("td", { class: "mono", text: truncate(entry.target || "—", 24) }),
+                el("td", { text: watchdogInterventionSummary(entry) }),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+  nodes.push(interventionsSection);
+
+  nodes.push(renderWatchdogRulesSection(watchdog.config));
+  return nodes;
+}
+
+function renderWatchdogAlertCard(alert) {
+  const taskId = typeof alert?.task_id === "string" && alert.task_id ? alert.task_id : null;
+  const runId = typeof alert?.run_id === "string" && alert.run_id ? alert.run_id : null;
+  const action = String(alert?.action || "alert").replace(/_/g, " ");
+  const meta = [
+    taskId ? `task ${taskId}` : null,
+    runId ? `run ${runId}` : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const actions = [];
+  if (taskId) {
+    actions.push(button("Open task", () => navigate(taskHref(taskId)), { size: "sm" }));
+    actions.push(
+      button("Diagnose", () => openDiagnosis(taskId), {
+        size: "sm",
+        variant: "quiet",
+        title: "Explain why this task is stuck, failed or waiting",
+      }),
+    );
+  }
+  return el(
+    "div",
+    { class: "alert-card", role: "listitem" },
+    el(
+      "div",
+      { class: "row" },
+      badge(action, "badge-warning"),
+      el("span", { class: "muted", text: alert?.at ? formatRelativeTime(alert.at) : "—" }),
+      el("span", { class: "spacer" }),
+    ),
+    el("div", { class: "card-title mt-2", text: String(alert?.reason || "No reason recorded.") }),
+    el("div", {
+      class: "small-note mono mt-1",
+      text: meta || "No task or run reference.",
+    }),
+    actions.length ? el("div", { class: "card-actions mt-2" }, actions) : null,
+  );
+}
+
+function watchdogInterventionSummary(entry) {
+  const detail = entry?.detail;
+  if (detail && typeof detail === "object") {
+    for (const key of ["reason", "summary", "message"]) {
+      const value = detail[key];
+      if (typeof value === "string" && value.trim()) return truncate(value.trim(), 140);
+    }
+    return truncate(formatJson(detail), 140);
+  }
+  if (typeof detail === "string" && detail.trim()) return truncate(detail.trim(), 140);
+  return "—";
+}
+
+function renderWatchdogRulesSection(config) {
+  const rules = config && typeof config === "object" ? config : {};
+  const section = el("section", { class: "settings-section" });
+  section.append(el("h2", { class: "settings-title", text: "Rules & grace" }));
+  section.append(
+    el(
+      "div",
+      { class: "kv-grid" },
+      kv("No progress", formatThresholdSecs(rules.no_progress_secs)),
+      kv("Prompt after", formatThresholdSecs(rules.prompt_secs)),
+      kv("Restart after", formatThresholdSecs(rules.restart_secs)),
+      kv("Terminate after", formatThresholdSecs(rules.terminate_secs)),
+      kv("Long-task grace", formatThresholdSecs(rules.long_task_grace_secs)),
+      kv("Loop repeat threshold", thresholdText(rules.loop_repeat_threshold)),
+      kv("Model error threshold", thresholdText(rules.error_threshold)),
+      kv("Provider error threshold", thresholdText(rules.provider_error_threshold)),
+      kv("Backlog threshold", thresholdText(rules.backlog_threshold)),
+    ),
+  );
+  const tools = Array.isArray(rules.long_task_tools) ? rules.long_task_tools : [];
+  section.append(el("div", { class: "kv-key mt-3", text: "Long-task tools" }));
+  section.append(
+    tools.length
+      ? el(
+          "div",
+          { class: "chips mt-2" },
+          tools.map((tool) => el("span", { class: "chip", text: String(tool) })),
+        )
+      : el("div", { class: "small-note mt-1", text: "No long-task tools configured." }),
+  );
+  section.append(
+    el("div", {
+      class: "small-note mt-3",
+      text: "Threshold changes are configuration-only in M1; a local restart and operator approval are required.",
+    }),
+  );
+  return section;
+}
+
+function formatThresholdSecs(value) {
+  const seconds = Number(value);
+  if (!Number.isFinite(seconds) || seconds < 0) return "—";
+  if (seconds === 0) return "0s";
+  if (seconds % 3600 === 0) return `${seconds / 3600}h`;
+  if (seconds % 60 === 0) return `${seconds / 60}m`;
+  if (seconds < 60) return `${seconds}s`;
+  return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+}
+
+function thresholdText(value) {
+  return value === undefined || value === null ? "—" : String(value);
+}
+
 /* ------------------------------------------------------------- settings */
 
 function renderSettingsScreen() {
@@ -5894,6 +6135,7 @@ function resetSessionData() {
   state.watchdog = null;
   state.serverInfo = null;
   state.watchdogAlerts = [];
+  state.watchdogInterventions = [];
   state.receiptDetail = null;
   state.brief = null;
   state.undoFailures = {};
@@ -6150,6 +6392,9 @@ async function loadForRoute(route) {
     case "devices":
       await loadDevices();
       break;
+    case "watchdog":
+      await loadWatchdog();
+      break;
     case "settings":
       await loadSettings();
       break;
@@ -6367,6 +6612,33 @@ async function loadSettings() {
   state.costs = costs;
   state.watchdog = watchdog;
   state.serverInfo = server;
+  state.settingsErrors = errors;
+}
+
+async function loadWatchdog() {
+  const [statusResult, auditResult] = await Promise.allSettled([
+    client.rpc("watchdog.status", {}),
+    client.rpc("audit.list", {
+      workspace_id: state.workspaceId || undefined,
+      action: "watchdog",
+      limit: 50,
+    }),
+  ]);
+  if (statusResult.status === "rejected") throw statusResult.reason;
+  state.watchdog = statusResult.value;
+
+  const errors = { ...state.settingsErrors };
+  delete errors.watchdog;
+  if (auditResult.status === "fulfilled") {
+    state.watchdogInterventions = Array.isArray(auditResult.value?.entries)
+      ? auditResult.value.entries
+      : [];
+  } else {
+    const info = extractInfo(auditResult.reason);
+    if (info.authRequired) throw auditResult.reason;
+    state.watchdogInterventions = [];
+    errors.watchdog = info.message;
+  }
   state.settingsErrors = errors;
 }
 

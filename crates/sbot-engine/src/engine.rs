@@ -4741,6 +4741,7 @@ impl EngineApi for Engine {
             last_tick_at,
             active_runs,
             alerts,
+            config: (&self.config.watchdog).into(),
         })
     }
 
@@ -5344,5 +5345,59 @@ mod recovery_tests {
             notification.category == NotificationCategory::Anomaly
                 && notification.payload["task_id"] == json!(task.id)
         }));
+    }
+}
+
+#[cfg(test)]
+mod watchdog_tests {
+    use super::*;
+    use sbot_memory::{MemoryService, MemorySettings, StoreMemoryRepository};
+
+    fn build(config: WatchdogConfig) -> Arc<Engine> {
+        let store = Arc::new(Store::open_in_memory().expect("store"));
+        let memory: Arc<dyn MemoryPort> = Arc::new(MemoryService::new(
+            Arc::new(StoreMemoryRepository::new(Arc::clone(&store))),
+            MemorySettings::default(),
+        ));
+        Engine::new(
+            EngineDeps {
+                store,
+                gateway: Arc::new(sbot_model::Gateway::empty()),
+                tools: Arc::new(ToolRegistry::builtin()),
+                policy: Arc::new(PolicyEngine::from_default_toml().expect("policy")),
+                memory,
+            },
+            EngineConfig {
+                watchdog: config,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn status_exposes_sorted_config_view() {
+        let engine = build(WatchdogConfig {
+            no_progress_after: chrono::Duration::seconds(300),
+            prompt_after: chrono::Duration::seconds(60),
+            restart_after: chrono::Duration::seconds(180),
+            terminate_after: chrono::Duration::seconds(240),
+            long_task_grace: chrono::Duration::seconds(900),
+            long_task_tools: ["pty.exec".to_owned(), "browser.navigate".to_owned()]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        });
+
+        let snapshot = engine.watchdog_status().await.expect("watchdog status");
+        assert!(!snapshot.running);
+        assert_eq!(snapshot.config.no_progress_secs, 300);
+        assert_eq!(snapshot.config.prompt_secs, 60);
+        assert_eq!(snapshot.config.restart_secs, 180);
+        assert_eq!(snapshot.config.terminate_secs, 240);
+        assert_eq!(snapshot.config.long_task_grace_secs, 900);
+        assert_eq!(
+            snapshot.config.long_task_tools,
+            vec!["browser.navigate".to_owned(), "pty.exec".to_owned()]
+        );
     }
 }

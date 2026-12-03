@@ -2050,7 +2050,10 @@ async fn handle(
             encode(WatchdogStatusResult {
                 running: snapshot.running,
                 last_tick_at: snapshot.last_tick_at,
+                active_runs: snapshot.active_runs,
                 alerts: snapshot.alerts,
+                config: serde_json::to_value(snapshot.config)
+                    .map_err(|_| RpcError::new(app_codes::INTERNAL, "internal_error"))?,
             })
         }
         methods::WATCHDOG_DIAGNOSE => {

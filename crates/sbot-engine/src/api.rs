@@ -177,6 +177,47 @@ pub struct WatchdogSnapshot {
     pub last_tick_at: Option<DateTime<Utc>>,
     pub active_runs: usize,
     pub alerts: Vec<Value>,
+    #[serde(default)]
+    pub config: WatchdogConfigView,
+}
+
+/// Wire-friendly view of the watchdog rule and grace configuration.
+///
+/// Durations are exposed as whole seconds so the Web console and CLI can
+/// render them without a Rust-specific duration encoding. `long_task_tools`
+/// is sorted for stable output.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WatchdogConfigView {
+    pub no_progress_secs: u64,
+    pub prompt_secs: u64,
+    pub restart_secs: u64,
+    pub terminate_secs: u64,
+    pub long_task_grace_secs: u64,
+    pub loop_repeat_threshold: usize,
+    pub error_threshold: u32,
+    pub backlog_threshold: usize,
+    pub provider_error_threshold: u32,
+    pub long_task_tools: Vec<String>,
+}
+
+impl From<&sbot_watchdog::WatchdogConfig> for WatchdogConfigView {
+    fn from(config: &sbot_watchdog::WatchdogConfig) -> Self {
+        let secs = |duration: chrono::Duration| duration.num_seconds().max(0) as u64;
+        let mut long_task_tools: Vec<String> = config.long_task_tools.iter().cloned().collect();
+        long_task_tools.sort();
+        Self {
+            no_progress_secs: secs(config.no_progress_after),
+            prompt_secs: secs(config.prompt_after),
+            restart_secs: secs(config.restart_after),
+            terminate_secs: secs(config.terminate_after),
+            long_task_grace_secs: secs(config.long_task_grace),
+            loop_repeat_threshold: config.loop_repeat_threshold,
+            error_threshold: config.error_threshold,
+            backlog_threshold: config.backlog_threshold,
+            provider_error_threshold: config.provider_error_threshold,
+            long_task_tools,
+        }
+    }
 }
 
 /// Trust classification of the content that started a task.
@@ -509,6 +550,47 @@ mod tests {
             SourceTrust::User,
             "only InboundEvent.trust may override the source mapping"
         );
+    }
+
+    #[test]
+    fn watchdog_config_view_rounds_durations_and_sorts_tools() {
+        let config = sbot_watchdog::WatchdogConfig {
+            no_progress_after: chrono::Duration::milliseconds(1500),
+            prompt_after: chrono::Duration::seconds(90),
+            restart_after: chrono::Duration::seconds(180),
+            terminate_after: chrono::Duration::seconds(240),
+            loop_repeat_threshold: 7,
+            long_task_tools: ["pty.exec".to_owned(), "browser.navigate".to_owned()]
+                .into_iter()
+                .collect(),
+            long_task_grace: chrono::Duration::seconds(900),
+            error_threshold: 4,
+            backlog_threshold: 32,
+            provider_error_threshold: 6,
+        };
+        let view = WatchdogConfigView::from(&config);
+        assert_eq!(view.no_progress_secs, 1);
+        assert_eq!(view.prompt_secs, 90);
+        assert_eq!(view.restart_secs, 180);
+        assert_eq!(view.terminate_secs, 240);
+        assert_eq!(view.long_task_grace_secs, 900);
+        assert_eq!(view.loop_repeat_threshold, 7);
+        assert_eq!(view.error_threshold, 4);
+        assert_eq!(view.backlog_threshold, 32);
+        assert_eq!(view.provider_error_threshold, 6);
+        assert_eq!(view.long_task_tools, vec!["browser.navigate", "pty.exec"]);
+    }
+
+    #[test]
+    fn watchdog_snapshot_config_defaults_for_old_payloads() {
+        let snapshot: WatchdogSnapshot = serde_json::from_value(json!({
+            "running": false,
+            "last_tick_at": null,
+            "active_runs": 0,
+            "alerts": [],
+        }))
+        .expect("snapshot without config");
+        assert_eq!(snapshot.config, WatchdogConfigView::default());
     }
 
     #[test]
