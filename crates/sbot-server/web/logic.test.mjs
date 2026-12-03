@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 import {
   INBOX_GROUPS,
+  OFFLINE_QUEUE_MAX,
   applyEventsToState,
   applyPushToState,
   backoffDelay,
@@ -13,6 +14,7 @@ import {
   countdownText,
   countdownUrgency,
   diagnosticsConfirmOptions,
+  enqueueOfflineCommand,
   escapeHtml,
   eventKindToPushMethod,
   formatCost,
@@ -23,6 +25,7 @@ import {
   formatState,
   groupNotifications,
   groupReportCitations,
+  isQueueableRpc,
   isTerminalTaskState,
   memoryVersionSummary,
   mergeTaskEvents,
@@ -39,6 +42,7 @@ import {
   taskActions,
   truncate,
   validateContextSourceDraft,
+  withoutOfflineCommand,
 } from "./logic.mjs";
 
 const NOW = 1_700_000_000_000;
@@ -719,4 +723,131 @@ test("diagnosticsConfirmOptions demands a review checkbox", () => {
     options.requireCheckbox,
     "I understand the bundle may contain local metadata and will review it before sharing.",
   );
+});
+
+test("offline queue allowlist covers only safe idempotent mutations", () => {
+  for (const method of [
+    "task.stop",
+    "task.stop_all",
+    "task.pause",
+    "task.resume",
+    "memory.update",
+    "settings.update",
+  ]) {
+    assert.equal(isQueueableRpc(method), true, method);
+  }
+  for (const method of [
+    "task.create",
+    "task.retry",
+    "task.purge",
+    "approval.respond",
+    "approval.batch_respond",
+    "receipt.undo",
+    "pairing.create",
+    "pairing.claim",
+    "pairing.revoke",
+    "email.send",
+    "email.draft",
+    "memory.delete",
+    "sync.since",
+    "",
+  ]) {
+    assert.equal(isQueueableRpc(method), false, method);
+  }
+  assert.equal(isQueueableRpc(null), false);
+  assert.equal(isQueueableRpc(undefined), false);
+  assert.equal(isQueueableRpc({ method: "task.stop" }), false);
+});
+
+test("enqueueOfflineCommand appends in FIFO order and assigns ids", () => {
+  const first = enqueueOfflineCommand([], { method: "task.pause", params: { task_id: "a" } });
+  assert.equal(first.accepted, true);
+  assert.equal(first.dropped, false);
+  assert.equal(first.queue.length, 1);
+  assert.equal(first.queue[0].method, "task.pause");
+  assert.equal(typeof first.queue[0].id, "string");
+  assert.ok(first.queue[0].id.length > 0);
+  assert.equal(Number.isNaN(Date.parse(first.queue[0].queued_at)), false);
+
+  const second = enqueueOfflineCommand(first.queue, { method: "task.resume", params: { task_id: "a" } });
+  assert.equal(second.accepted, true);
+  assert.deepEqual(
+    second.queue.map((entry) => entry.method),
+    ["task.pause", "task.resume"],
+  );
+  assert.notEqual(second.queue[0].id, second.queue[1].id);
+});
+
+test("enqueueOfflineCommand does not mutate the input queue or supplied entry", () => {
+  const queue = [{ id: "one", method: "task.stop", params: { task_id: "a" }, queued_at: "t0" }];
+  const entry = { method: "memory.update", params: { memory_id: "b" } };
+  const result = enqueueOfflineCommand(queue, entry);
+  assert.equal(result.accepted, true);
+  assert.equal(queue.length, 1);
+  assert.equal(result.queue.length, 2);
+  assert.equal(entry.id, undefined);
+  assert.equal(entry.queued_at, undefined);
+  assert.equal(result.queue[0].id, "one");
+});
+
+test("enqueueOfflineCommand keeps the newest intent and drops the oldest when full", () => {
+  let queue = [];
+  for (const taskId of ["a", "b", "c"]) {
+    queue = enqueueOfflineCommand(queue, { method: "task.stop", params: { task_id: taskId } }, 2).queue;
+  }
+  assert.deepEqual(
+    queue.map((entry) => entry.params.task_id),
+    ["b", "c"],
+  );
+
+  const overflow = enqueueOfflineCommand(queue, { method: "task.pause", params: { task_id: "d" } }, 2);
+  assert.equal(overflow.accepted, true);
+  assert.equal(overflow.dropped, true);
+  assert.deepEqual(
+    overflow.queue.map((entry) => entry.params.task_id),
+    ["c", "d"],
+  );
+  assert.equal(OFFLINE_QUEUE_MAX, 50);
+
+  let many = [];
+  for (let i = 0; i < 51; i += 1) {
+    many = enqueueOfflineCommand(many, { method: "task.stop", params: { task_id: String(i) } }).queue;
+  }
+  assert.equal(many.length, OFFLINE_QUEUE_MAX);
+  assert.equal(many[0].params.task_id, "1");
+  assert.equal(many[many.length - 1].params.task_id, "50");
+});
+
+test("enqueueOfflineCommand rejects non-allowlisted methods and malformed params", () => {
+  for (const entry of [
+    { method: "approval.respond", params: { approval_id: "ap_1", decision: "approve" } },
+    { method: "task.create", params: { title: "x" } },
+    { method: "task.stop", params: null },
+    { method: "task.stop", params: ["task_1"] },
+    { method: "task.stop" },
+    { method: "not.a.method", params: {} },
+    {},
+    null,
+  ]) {
+    const result = enqueueOfflineCommand([], entry, 5);
+    assert.equal(result.accepted, false, JSON.stringify(entry));
+    assert.equal(result.dropped, false);
+    assert.deepEqual(result.queue, []);
+  }
+});
+
+test("withoutOfflineCommand removes one id and preserves the rest", () => {
+  const queue = [
+    { id: "a", method: "task.stop", params: {} },
+    { id: "b", method: "task.resume", params: {} },
+    { id: "c", method: "memory.update", params: {} },
+  ];
+  const next = withoutOfflineCommand(queue, "b");
+  assert.deepEqual(
+    next.map((entry) => entry.id),
+    ["a", "c"],
+  );
+  assert.equal(queue.length, 3);
+  assert.deepEqual(withoutOfflineCommand(queue, "missing"), queue);
+  assert.deepEqual(withoutOfflineCommand(null, "a"), []);
 });

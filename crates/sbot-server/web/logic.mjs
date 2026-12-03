@@ -23,6 +23,23 @@ export const PRIORITY_RANK = Object.freeze({
   urgent: 3,
 });
 
+/** Bounded FIFO of user intents accepted while the daemon is unreachable. */
+export const OFFLINE_QUEUE_MAX = 50;
+export const OFFLINE_QUEUE_KEY = "sbot.offline.queue";
+
+// Deliberately small allowlist: idempotent or server-state-guarded mutations that
+// are safe to repeat after a reconnect. Approvals, receipts/undo, email, pairing,
+// task creation/retry and purge are never queued: a timed-out retry could create
+// a second task even though the first request was already applied.
+const QUEUEABLE_RPC_METHODS = Object.freeze([
+  "task.stop",
+  "task.stop_all",
+  "task.pause",
+  "task.resume",
+  "memory.update",
+  "settings.update",
+]);
+
 const NEED_RANK = Object.freeze({
   needs_decision: 0,
   needs_input: 1,
@@ -799,6 +816,59 @@ export function backoffDelay(attempt, options = {}) {
   const spread = raw * jitter;
   const value = raw - spread + random() * spread * 2;
   return Math.round(Math.min(max, Math.max(base * 0.5, value)));
+}
+
+/** True only for the small set of safe, idempotent mutations we may replay. */
+export function isQueueableRpc(method) {
+  return typeof method === "string" && QUEUEABLE_RPC_METHODS.includes(method);
+}
+
+let offlineCommandSeq = 0;
+
+function offlineCommandId() {
+  offlineCommandSeq += 1;
+  return `offline-${Date.now().toString(36)}-${offlineCommandSeq}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+/**
+ * Append a command to the offline queue without mutating the input queue.
+ * Invalid methods/params are rejected; a full queue drops its oldest entry so
+ * the most recent user intent survives. Returns `{queue, accepted, dropped}`.
+ */
+export function enqueueOfflineCommand(queue, entry, max = OFFLINE_QUEUE_MAX) {
+  const base = Array.isArray(queue) ? queue.slice() : [];
+  const rejected = { queue: base, accepted: false, dropped: false };
+  if (!entry || typeof entry !== "object" || !isQueueableRpc(entry.method)) return rejected;
+  if (!isObject(entry.params)) return rejected;
+
+  const limit = Number.isFinite(max) && max >= 1 ? Math.trunc(max) : OFFLINE_QUEUE_MAX;
+  const next = base;
+  let dropped = false;
+  while (next.length >= limit) {
+    next.shift();
+    dropped = true;
+  }
+  next.push({
+    ...entry,
+    method: entry.method,
+    params: entry.params,
+    id:
+      typeof entry.id === "string" && entry.id.length > 0
+        ? entry.id
+        : offlineCommandId(),
+    queued_at:
+      typeof entry.queued_at === "string" && entry.queued_at.length > 0
+        ? entry.queued_at
+        : new Date().toISOString(),
+  });
+  return { queue: next, accepted: true, dropped };
+}
+
+/** Return a copy of the queue with one command id removed; never mutates. */
+export function withoutOfflineCommand(queue, id) {
+  const list = Array.isArray(queue) ? queue : [];
+  if (id === undefined || id === null) return list.slice();
+  return list.filter((entry) => entry?.id !== id);
 }
 
 const TERMINAL_TASK_STATES = new Set(["done", "failed", "cancelled", "rejected"]);

@@ -1,6 +1,8 @@
 import {
   INBOX_GROUPS,
   INBOX_GROUP_LABELS,
+  OFFLINE_QUEUE_KEY,
+  OFFLINE_QUEUE_MAX,
   applyEventsToState,
   applyPushToState,
   backoffDelay,
@@ -10,6 +12,7 @@ import {
   contextPackSourceCounts,
   countdownUrgency,
   diagnosticsConfirmOptions,
+  enqueueOfflineCommand,
   eventKindToPushMethod,
   formatCost,
   formatDuration,
@@ -20,6 +23,7 @@ import {
   formatTimestamp,
   groupNotifications,
   groupReportCitations,
+  isQueueableRpc,
   isTerminalTaskState,
   memoryVersionSummary,
   mergeTaskEvents,
@@ -34,6 +38,7 @@ import {
   suggestTaskExportPath,
   taskActions,
   truncate,
+  withoutOfflineCommand,
 } from "./logic.mjs";
 
 const TOKEN_KEY = "sbot.session.token";
@@ -91,6 +96,7 @@ let state = {
   connection: "idle",
   hadOnline: false,
   online: navigator.onLine !== false,
+  queuedCount: 0,
   lastSeq: 0,
   workspaceId: null,
   workspaces: [],
@@ -215,6 +221,35 @@ function extractInfo(error) {
   );
 }
 
+/**
+ * Classify a replay failure:
+ * - stop: auth/policy failures; keep the whole queue for a future session.
+ * - resolved: the object/state no longer exists (404/409); server wins.
+ * - network: transport still down; keep the remainder and retry later.
+ * - error: permanent failure for this entry only; drop it and notify.
+ */
+function replayDisposition(error) {
+  const info = extractInfo(error);
+  const status = Number(info.httpStatus) || null;
+  const code = Number(info.code) || null;
+  if (
+    status === 401 ||
+    status === 403 ||
+    info.authRequired === true ||
+    info.policyDenied === true ||
+    code === 40101 ||
+    code === 40102 ||
+    code === 40301
+  ) {
+    return "stop";
+  }
+  if (status === 404 || status === 409 || code === 40401 || code === 40901 || code === 40902) {
+    return "resolved";
+  }
+  if (info.kind === "network" || info.kind === "timeout") return "network";
+  return "error";
+}
+
 function readStored(key) {
   try {
     return sessionStorage.getItem(key);
@@ -237,6 +272,67 @@ function removeStored(key) {
   } catch {
     /* ignore */
   }
+}
+
+function readQueueStored() {
+  try {
+    return localStorage.getItem(OFFLINE_QUEUE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeQueueStored(value) {
+  try {
+    localStorage.setItem(OFFLINE_QUEUE_KEY, value);
+  } catch {
+    /* Queue persistence is best-effort; the in-memory queue still works. */
+  }
+}
+
+function removeQueueStored() {
+  try {
+    localStorage.removeItem(OFFLINE_QUEUE_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+/** Load and validate the persisted offline queue, dropping malformed entries. */
+function loadOfflineQueue() {
+  const raw = readQueueStored();
+  if (!raw) return [];
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    removeQueueStored();
+    return [];
+  }
+  if (!Array.isArray(parsed)) {
+    removeQueueStored();
+    return [];
+  }
+  const queue = [];
+  for (const item of parsed) {
+    if (!isObj(item) || !isQueueableRpc(item.method) || !isObj(item.params)) continue;
+    queue.push({
+      id: typeof item.id === "string" && item.id ? item.id : nextUid("offline"),
+      method: item.method,
+      params: item.params,
+      queued_at:
+        typeof item.queued_at === "string" && item.queued_at
+          ? item.queued_at
+          : new Date().toISOString(),
+    });
+  }
+  const trimmed = queue.slice(-OFFLINE_QUEUE_MAX);
+  if (trimmed.length === 0) {
+    if (parsed.length > 0) removeQueueStored();
+  } else if (trimmed.length !== parsed.length) {
+    writeQueueStored(JSON.stringify(trimmed));
+  }
+  return trimmed;
 }
 
 function consumeUrlToken() {
@@ -321,10 +417,18 @@ class ClientPort {
     this.onStatus = null;
     this.onAuthLost = null;
     this.rpcId = 0;
+    this.offlineQueue = loadOfflineQueue();
+    this.replayingQueue = false;
+    this.queueFlushPromise = null;
+    this.queueGeneration = 0;
   }
 
   get hasToken() {
     return typeof this.token === "string" && this.token.length > 0;
+  }
+
+  get queuedCount() {
+    return this.offlineQueue.length;
   }
 
   async bootstrap() {
@@ -357,8 +461,19 @@ class ClientPort {
 
   clearToken() {
     this.token = null;
+    // Invalidate any in-flight replay before dropping the queue.
+    this.queueGeneration += 1;
+    this.offlineQueue = [];
+    removeQueueStored();
     removeStored(TOKEN_KEY);
     removeStored(LOCAL_KEY);
+    this.setStatus("queued", { queued: 0 });
+    this.emit({ type: "queue", queued: 0 });
+  }
+
+  persistOfflineQueue() {
+    if (this.offlineQueue.length === 0) removeQueueStored();
+    else writeQueueStored(JSON.stringify(this.offlineQueue));
   }
 
   async fetchLocalSession() {
@@ -407,7 +522,7 @@ class ClientPort {
     if (typeof this.onStatus === "function") this.onStatus(status, detail || {});
   }
 
-  async rpc(method, params = {}) {
+  async rpc(method, params = {}, options = {}) {
     if (!this.hasToken) {
       throw new ClientError({
         code: 40101,
@@ -437,6 +552,22 @@ class ClientPort {
       });
     } catch (error) {
       const aborted = error && error.name === "AbortError";
+      // Only network/timeout failures reach this branch; HTTP error responses
+      // are handled below and never queued. Replay itself never re-queues.
+      if (!options.replaying && isQueueableRpc(method)) {
+        const result = enqueueOfflineCommand(this.offlineQueue, { method, params });
+        if (result.accepted) {
+          this.offlineQueue = result.queue;
+          this.persistOfflineQueue();
+          const entry = this.offlineQueue[this.offlineQueue.length - 1];
+          this.setStatus("queued", {
+            queued: this.offlineQueue.length,
+            dropped: result.dropped,
+          });
+          this.emit({ type: "queue", queued: this.offlineQueue.length, id: entry.id });
+          return { queued: true, id: entry.id };
+        }
+      }
       throw new ClientError({
         kind: aborted ? "timeout" : "network",
         message: aborted
@@ -468,13 +599,17 @@ class ClientPort {
         localOnly: false,
       };
       info.authRequired = true;
+      info.httpStatus = 401;
       this.handleAuthLoss(info);
       throw new ClientError(info);
     }
 
     if (payload && payload.error) {
       const info = this.redact(parseRpcError(payload.error));
-      if (info && info.authRequired) this.handleAuthLoss(info);
+      if (info) {
+        info.httpStatus = response.status;
+        if (info.authRequired) this.handleAuthLoss(info);
+      }
       throw new ClientError(info);
     }
 
@@ -483,10 +618,74 @@ class ClientPort {
         code: response.status === 403 ? 40301 : response.status,
         message: `The daemon returned HTTP ${response.status}.`,
       }));
+      info.httpStatus = response.status;
       throw new ClientError(info);
     }
 
     return payload ? payload.result ?? null : null;
+  }
+
+  /**
+   * Replay the offline queue FIFO. Concurrent callers share the in-flight run.
+   * Auth/policy failures stop replay; a 401 additionally goes through the
+   * existing auth-loss path, which clears the token and queue. 404/409 are
+   * treated as resolved because server state is authoritative; network errors
+   * stop and keep the remainder; other errors drop the entry and report a notice.
+   */
+  flushOfflineQueue() {
+    if (this.replayingQueue) return this.queueFlushPromise || Promise.resolve();
+    if (!this.hasToken || this.offlineQueue.length === 0) return Promise.resolve();
+    this.replayingQueue = true;
+    const generation = this.queueGeneration;
+    const run = this.replayOfflineQueue(generation)
+      .catch(() => {})
+      .finally(() => {
+        if (this.queueFlushPromise === run) {
+          this.replayingQueue = false;
+          this.queueFlushPromise = null;
+          // If the session changed while a replay was in flight, a queue may
+          // have been added under the new token after its open event fired.
+          if (
+            generation !== this.queueGeneration &&
+            this.hasToken &&
+            this.offlineQueue.length > 0
+          ) {
+            void this.flushOfflineQueue();
+          }
+        }
+      });
+    this.queueFlushPromise = run;
+    return run;
+  }
+
+  async replayOfflineQueue(generation) {
+    let replayed = 0;
+    while (this.offlineQueue.length > 0) {
+      if (generation !== this.queueGeneration || !this.hasToken) return;
+      const entry = this.offlineQueue[0];
+      let disposition = "resolved";
+      try {
+        await this.rpc(entry.method, entry.params, { replaying: true });
+        replayed += 1;
+      } catch (error) {
+        disposition = replayDisposition(error);
+        if (disposition === "stop" || disposition === "network") {
+          this.setStatus("queued", {
+            queued: this.offlineQueue.length,
+            blocked: disposition === "stop",
+          });
+          return;
+        }
+        if (disposition === "error") {
+          this.emit({ type: "queue-error", entry, error });
+        }
+      }
+      if (generation !== this.queueGeneration) return;
+      this.offlineQueue = withoutOfflineCommand(this.offlineQueue, entry.id);
+      this.persistOfflineQueue();
+      this.emit({ type: "queue", queued: this.offlineQueue.length });
+    }
+    this.setStatus("queued", { queued: 0, replayed });
   }
 
   redact(info) {
@@ -530,6 +729,9 @@ class ClientPort {
       this.setStatus("online", {});
       this.armHeartbeat();
       this.emit({ type: "open" });
+      // Replay queued intents before the open handler's sync.since catch-up.
+      // flushOfflineQueue is idempotent for concurrent callers.
+      void this.flushOfflineQueue();
     });
 
     socket.addEventListener("message", (event) => {
@@ -940,7 +1142,20 @@ function screenAlerts() {
       el("div", {
         class: "offline-note",
         role: "status",
-        text: "Offline — showing the last data received. Actions will fail until the connection returns.",
+        text: "Offline — showing the last data received. Safe task changes are queued; other actions fail until the connection returns.",
+      }),
+    );
+  }
+  const queued = Number(state.queuedCount) || 0;
+  if (queued > 0) {
+    nodes.push(
+      el("div", {
+        class: "offline-note",
+        role: "status",
+        "aria-live": "polite",
+        text: `${queued} command${queued === 1 ? "" : "s"} queued while offline; ${
+          queued === 1 ? "it" : "they"
+        } will replay in order after reconnect.`,
       }),
     );
   }
@@ -1030,6 +1245,14 @@ function setNotice(message) {
   state.actionNotice = message;
   state.actionError = null;
   state.localOnlyNotice = null;
+}
+
+function isQueuedResult(result) {
+  return Boolean(result && result.queued === true);
+}
+
+function queuedNotice(label) {
+  setNotice(`${label} queued while offline. It will replay in order after reconnect.`);
 }
 
 function reportError(error, options = {}) {
@@ -1579,6 +1802,12 @@ function renderTasksScreen() {
             const result = await client.rpc("task.stop_all", {
               workspace_id: state.workspaceId || undefined,
             });
+            if (isQueuedResult(result)) {
+              setBusy(btn, false);
+              queuedNotice("Stop all");
+              renderAll({ force: true });
+              return;
+            }
             const summary = stopAllSummary(result);
             setNotice(summary.text);
             announce(summary.text);
@@ -1879,7 +2108,13 @@ function renderTaskScreen(taskId) {
           const btn = event.currentTarget;
           setBusy(btn, true);
           try {
-            await client.rpc("task.pause", { task_id: task.id });
+            const result = await client.rpc("task.pause", { task_id: task.id });
+            if (isQueuedResult(result)) {
+              setBusy(btn, false);
+              queuedNotice("Pause");
+              renderAll({ force: true });
+              return;
+            }
             setNotice("Task paused.");
             await loadRoute({ quiet: true });
           } catch (error) {
@@ -1899,7 +2134,13 @@ function renderTaskScreen(taskId) {
           const btn = event.currentTarget;
           setBusy(btn, true);
           try {
-            await client.rpc("task.resume", { task_id: task.id });
+            const result = await client.rpc("task.resume", { task_id: task.id });
+            if (isQueuedResult(result)) {
+              setBusy(btn, false);
+              queuedNotice("Resume");
+              renderAll({ force: true });
+              return;
+            }
             setNotice("Task resumed.");
             await loadRoute({ quiet: true });
           } catch (error) {
@@ -1926,7 +2167,13 @@ function renderTaskScreen(taskId) {
           if (!confirmed) return;
           setBusy(btn, true);
           try {
-            await client.rpc("task.stop", { task_id: task.id });
+            const result = await client.rpc("task.stop", { task_id: task.id });
+            if (isQueuedResult(result)) {
+              setBusy(btn, false);
+              queuedNotice("Stop");
+              renderAll({ force: true });
+              return;
+            }
             setNotice("Task stopped.");
             await loadRoute({ quiet: true });
           } catch (error) {
@@ -1947,6 +2194,12 @@ function renderTaskScreen(taskId) {
           setBusy(btn, true);
           try {
             const result = await client.rpc("task.retry", { task_id: task.id });
+            if (isQueuedResult(result)) {
+              setBusy(btn, false);
+              queuedNotice("Retry");
+              renderAll({ force: true });
+              return;
+            }
             if (result?.task) {
               mergeTask(result.task);
               state.eventsByTask[result.task.id] = [];
@@ -4117,6 +4370,12 @@ function renderMemoryCard(memory) {
             memory_id: memory.id,
             pinned: !memory.pinned,
           });
+          if (isQueuedResult(result)) {
+            setBusy(btn, false);
+            queuedNotice("Memory change");
+            renderAll({ force: true });
+            return;
+          }
           if (result?.memory) replaceMemory(result.memory);
           setNotice(result?.memory?.pinned ? "Memory pinned." : "Memory unpinned.");
           renderAll({ force: true });
@@ -4201,6 +4460,12 @@ function memoryStateButton(memory, nextState, label) {
           memory_id: memory.id,
           state: nextState,
         });
+        if (isQueuedResult(result)) {
+          setBusy(btn, false);
+          queuedNotice("Memory change");
+          renderAll({ force: true });
+          return;
+        }
         if (result?.memory) replaceMemory(result.memory);
         setNotice(`Memory ${formatState(nextState).toLowerCase()}.`);
         await loadRoute({ quiet: true });
@@ -5872,6 +6137,11 @@ function renderSettingsEditor() {
     setBusy(save, true);
     try {
       const result = await client.rpc("settings.update", { settings: parsed.value });
+      if (isQueuedResult(result)) {
+        setBusy(save, false);
+        queuedNotice("Settings update");
+        return;
+      }
       state.settings = result?.settings ?? parsed.value;
       setNotice("Settings saved.");
       renderAll({ force: true });
@@ -6463,6 +6733,8 @@ function showGate(message) {
       return;
     }
     setBusy(submit, true);
+    // A gate login starts a fresh session; never replay an older token's queue.
+    client.clearToken();
     client.setToken(token, false, "manual");
     const ok = await startSession();
     setBusy(submit, false);
@@ -7047,6 +7319,8 @@ async function onSocketOpen() {
   if (state.syncing) return;
   state.syncing = true;
   try {
+    // Queued intents go first so sync.since observes their server-side effects.
+    await client.flushOfflineQueue();
     const { events, latestSeq } = await client.syncSince(state.lastSeq);
     await applySyncResult(events, latestSeq);
     await loadRoute({ quiet: true, forceRender: false });
@@ -7125,6 +7399,8 @@ function bindGlobalEvents() {
       stopTicker();
       client.close();
       resetSessionData();
+      // A new identity must not inherit another session's queued intents.
+      client.clearToken();
       client.setToken(incomingToken, false, "url");
       state.isLocal = false;
       state.authSource = "url";
@@ -7239,6 +7515,7 @@ function bindGlobalEvents() {
       scheduleRender();
       return;
     }
+    client.flushOfflineQueue();
     client.reconnectNow();
     loadRoute({ quiet: true, forceRender: false });
   });
@@ -7268,6 +7545,11 @@ function bindGlobalEvents() {
 const client = new ClientPort();
 
 client.onStatus = (status, detail) => {
+  if (status === "queued") {
+    state.queuedCount = Number(detail?.queued) || 0;
+    scheduleRender();
+    return;
+  }
   updateConnectionUI(status, detail);
   if (status === "offline") {
     state.hadOnline = true;
@@ -7286,10 +7568,20 @@ client.subscribe((message) => {
     onSocketOpen();
   } else if (message.type === "push") {
     handlePush(message.push);
+  } else if (message.type === "queue") {
+    state.queuedCount = Number(message.queued) || 0;
+    scheduleRender();
+  } else if (message.type === "queue-error") {
+    const info = extractInfo(message.error);
+    setNotice(
+      `Queued ${message.entry?.method || "command"} could not be replayed: ${info.message}`,
+    );
+    scheduleRender();
   }
 });
 
 async function boot() {
+  state.queuedCount = client.queuedCount;
   document.documentElement.classList.toggle("app-paused", document.hidden);
   setupNavigation();
   bindGlobalEvents();
