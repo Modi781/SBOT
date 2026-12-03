@@ -23,10 +23,20 @@
 //! (reported in sandbox metadata as `pty_device_roots`); workspace and temp
 //! roots are unchanged.
 //!
+//! Stdin: when `input` is supplied it is written to a private `0600` temp file,
+//! that file is added to the sandbox read roots, and the command's stdin is
+//! redirected from it (`< file`). BSD `script(1)` does not forward piped stdin,
+//! so file redirection makes delivery deterministic on both Linux and macOS;
+//! the file is deleted when the invocation finishes. The user command is
+//! passed to `sh -c` as a single value (via a fixed wrapper using environment
+//! variables), never concatenated into wrapper text. With `input`, stdin is
+//! not a TTY.
+//!
 //! Output handling: NUL bytes are dropped, CRLF is normalized to LF, remaining
-//! carriage returns and ANSI escape sequences are stripped so the model sees
-//! plain text. `rows`/`cols` are best-effort metadata (`script(1)` has no
-//! portable resize option); they are also exported as `LINES`/`COLUMNS`.
+//! carriage returns, ANSI escape sequences, and macOS `script(1)`'s
+//! `^D`/backspace startup artifact are stripped so the model sees plain text.
+//! `rows`/`cols` are best-effort metadata (`script(1)` has no portable resize
+//! option); they are also exported as `LINES`/`COLUMNS`.
 //!
 //! Risk: base **R2** (arbitrary command with workspace side effects); escalated
 //! to **R3** by the same deterministic classifier used by `shell.exec`.
@@ -56,10 +66,12 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Stdio;
 #[cfg(unix)]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
 use std::time::Instant;
 
 #[cfg(unix)]
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt};
 #[cfg(unix)]
 use tokio::process::Command;
 
@@ -87,6 +99,23 @@ pub const MAX_STREAM_BYTES: usize = 256 * 1024;
 #[cfg_attr(not(unix), allow(dead_code))]
 pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
+/// Environment variables carrying the command and temp stdin path to the
+/// fixed wrapper shell used when `input` is supplied.
+#[cfg(unix)]
+const PTY_COMMAND_ENV: &str = "SBOT_PTY_COMMAND";
+#[cfg(unix)]
+const PTY_STDIN_ENV: &str = "SBOT_PTY_STDIN";
+/// Fixed wrapper used when stdin is redirected from a file. The user command
+/// arrives as an environment value expanded as one quoted word (never
+/// concatenated into this text); the env vars are unset before the inner shell
+/// starts so the command sees the same scrubbed environment as `shell.exec`.
+#[cfg(unix)]
+const PTY_STDIN_WRAPPER: &str = "cmd=$SBOT_PTY_COMMAND; stdin=$SBOT_PTY_STDIN; \
+     unset SBOT_PTY_COMMAND SBOT_PTY_STDIN; exec /bin/sh -c \"$cmd\" < \"$stdin\"";
+
+#[cfg(unix)]
+static STDIN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PtyExecTool;
 
@@ -110,6 +139,10 @@ struct PtyArgs {
     cols: Option<u64>,
 }
 
+// Fields are resolved on every platform for identical validation, but only
+// the Unix PTY runner consumes them; non-Unix targets validate and discard the
+// plan before returning `Unsupported`.
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, Copy)]
 struct Plan {
     timeout: Duration,
@@ -146,7 +179,7 @@ impl Tool for PtyExecTool {
                 "input": {
                     "type": "string",
                     "maxLength": MAX_INPUT_BYTES,
-                    "description": "Optional stdin data written up front; stdin is closed afterwards."
+                    "description": "Optional stdin data, written to a private temp file and redirected into the command; stdin is not a TTY when set."
                 },
                 "rows": {
                     "type": "integer",
@@ -274,10 +307,16 @@ fn unsupported_pty() -> ToolError {
 pub const PTY_DEVICE_ROOTS: &[&str] = &["/dev/ptmx", "/dev/pts", "/dev/tty", "/dev/null"];
 
 /// Derive the sandbox policy used by a PTY invocation: the caller's policy
-/// plus the PTY device nodes that exist on this system.
+/// plus the PTY device nodes that exist on this system and the temp stdin file
+/// (read-only) when one is used.
 #[cfg(unix)]
-fn pty_sandbox_policy(policy: &SandboxPolicy) -> SandboxPolicy {
+fn pty_sandbox_policy(policy: &SandboxPolicy, stdin_path: Option<&Path>) -> SandboxPolicy {
     let mut policy = policy.clone();
+    if let Some(path) = stdin_path
+        && !policy.read_roots.iter().any(|root| root == path)
+    {
+        policy.read_roots.push(path.to_path_buf());
+    }
     for root in PTY_DEVICE_ROOTS {
         let path = PathBuf::from(root);
         if !path.exists() {
@@ -293,9 +332,59 @@ fn pty_sandbox_policy(policy: &SandboxPolicy) -> SandboxPolicy {
     policy
 }
 
+/// Private stdin file for one invocation. The file is `0600`, created with
+/// `create_new` (no symlink following), and removed on drop, including timeout,
+/// cancellation and spawn-failure paths.
+#[cfg(unix)]
+struct StdinFile {
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl StdinFile {
+    fn create(ctx: &ToolContext, input: &str) -> Result<Self, ToolError> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let sequence = STDIN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("sbot-pty-{}-{sequence}.stdin", ctx.run_id.as_str()));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|err| ToolError::io(path.display().to_string(), err))?;
+        file.write_all(input.as_bytes())
+            .map_err(|err| ToolError::io(path.display().to_string(), err))?;
+        file.flush()
+            .map_err(|err| ToolError::io(path.display().to_string(), err))?;
+        Ok(Self { path })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StdinFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 #[cfg(unix)]
 async fn run_pty(ctx: ToolContext, args: PtyArgs, plan: Plan) -> Result<ToolStart, ToolError> {
-    let sandbox = Sandbox::build(pty_sandbox_policy(&ctx.sandbox), &ctx.workspace_root);
+    // Create stdin before building the sandbox so the temp file can be added to
+    // the sandbox read roots. The guard deletes it on every return path.
+    let stdin_file = args
+        .input
+        .as_deref()
+        .map(|input| StdinFile::create(&ctx, input))
+        .transpose()?;
+    let stdin_path = stdin_file.as_ref().map(|file| file.path.as_path());
+
+    let sandbox = Sandbox::build(
+        pty_sandbox_policy(&ctx.sandbox, stdin_path),
+        &ctx.workspace_root,
+    );
     if let Some(err) = sandbox.policy_error() {
         return Err(ToolError::invalid(
             NAME,
@@ -306,7 +395,7 @@ async fn run_pty(ctx: ToolContext, args: PtyArgs, plan: Plan) -> Result<ToolStar
     let sandboxed = sandbox.enabled();
     let script = find_script_program()?;
 
-    let mut command = build_command(&ctx, &args, &plan, &script, &sandbox, sandboxed);
+    let mut command = build_command(&ctx, &args, &plan, &script, &sandbox, sandboxed, stdin_path);
     if sandboxed {
         sandbox
             .configure_std(command.as_std_mut())
@@ -326,7 +415,7 @@ async fn run_pty(ctx: ToolContext, args: PtyArgs, plan: Plan) -> Result<ToolStar
             sandbox_meta.mark_fallback(format!(
                 "sandbox-exec could not be started ({err}); command ran without Seatbelt"
             ));
-            build_command(&ctx, &args, &plan, &script, &sandbox, false)
+            build_command(&ctx, &args, &plan, &script, &sandbox, false, stdin_path)
                 .spawn()
                 .map_err(|err| ToolError::Spawn(format!("{NAME}: {err}")))?
         }
@@ -338,15 +427,6 @@ async fn run_pty(ctx: ToolContext, args: PtyArgs, plan: Plan) -> Result<ToolStar
 
     let stdout_task = tokio::spawn(read_capped(child.stdout.take(), MAX_STREAM_BYTES));
     let stderr_task = tokio::spawn(read_capped(child.stderr.take(), MAX_STREAM_BYTES));
-    let stdin_task = args.input.as_ref().map(|input| {
-        let mut stdin = child.stdin.take().expect("stdin is piped");
-        let data = input.as_bytes().to_vec();
-        tokio::spawn(async move {
-            if stdin.write_all(&data).await.is_ok() {
-                let _ = stdin.shutdown().await;
-            }
-        })
-    });
 
     let outcome = {
         let wait = child.wait();
@@ -366,9 +446,6 @@ async fn run_pty(ctx: ToolContext, args: PtyArgs, plan: Plan) -> Result<ToolStar
         WaitOutcome::Exited(status) => {
             let stdout = join_output(stdout_task).await;
             let stderr = join_output(stderr_task).await;
-            if let Some(task) = stdin_task {
-                let _ = task.await;
-            }
             Ok(ToolStart::Completed(build_output(
                 status,
                 stdout,
@@ -376,6 +453,7 @@ async fn run_pty(ctx: ToolContext, args: PtyArgs, plan: Plan) -> Result<ToolStar
                 started.elapsed(),
                 plan,
                 sandbox_meta,
+                args.input.as_ref().map_or(0, String::len),
             )))
         }
         WaitOutcome::TimedOut => {
@@ -383,9 +461,6 @@ async fn run_pty(ctx: ToolContext, args: PtyArgs, plan: Plan) -> Result<ToolStar
             let _ = child.wait().await;
             let _ = join_output(stdout_task).await;
             let _ = join_output(stderr_task).await;
-            if let Some(task) = stdin_task {
-                let _ = task.await;
-            }
             Err(ToolError::Timeout {
                 tool: NAME.to_owned(),
                 timeout_ms: millis(plan.timeout),
@@ -396,9 +471,6 @@ async fn run_pty(ctx: ToolContext, args: PtyArgs, plan: Plan) -> Result<ToolStar
             let _ = child.wait().await;
             let _ = join_output(stdout_task).await;
             let _ = join_output(stderr_task).await;
-            if let Some(task) = stdin_task {
-                let _ = task.await;
-            }
             Err(ToolError::Cancelled {
                 tool: NAME.to_owned(),
             })
@@ -407,9 +479,6 @@ async fn run_pty(ctx: ToolContext, args: PtyArgs, plan: Plan) -> Result<ToolStar
             let _ = child.kill().await;
             let _ = join_output(stdout_task).await;
             let _ = join_output(stderr_task).await;
-            if let Some(task) = stdin_task {
-                let _ = task.await;
-            }
             Err(ToolError::io(NAME, err))
         }
     }
@@ -448,7 +517,8 @@ fn find_script_program() -> Result<PathBuf, ToolError> {
 }
 
 /// Build the `script(1)` invocation, optionally wrapped by the platform
-/// sandbox. The command is always one argv element.
+/// sandbox. The user command is always one argv element (or one environment
+/// value expanded as a single word when stdin redirection is in use).
 #[cfg(unix)]
 fn build_command(
     ctx: &ToolContext,
@@ -457,7 +527,18 @@ fn build_command(
     script: &Path,
     sandbox: &Sandbox,
     with_sandbox: bool,
+    stdin_path: Option<&Path>,
 ) -> Command {
+    // When stdin comes from a file, use a fixed wrapper that reads the command
+    // and path from environment variables and redirects the inner shell's stdin
+    // (`< "$SBOT_PTY_STDIN"`). The user command is never spliced into the
+    // wrapper text, preserving argv-only semantics.
+    let command_arg = if stdin_path.is_some() {
+        OsString::from(PTY_STDIN_WRAPPER)
+    } else {
+        OsString::from(&args.command)
+    };
+
     // `script -c` runs the command through `sh -c`; macOS script(1) takes the
     // command as positional arguments after the typescript file instead.
     #[cfg(target_os = "macos")]
@@ -466,14 +547,14 @@ fn build_command(
         OsString::from("/dev/null"),
         OsString::from("/bin/sh"),
         OsString::from("-c"),
-        OsString::from(&args.command),
+        command_arg,
     ];
     #[cfg(not(target_os = "macos"))]
     let argv: Vec<OsString> = vec![
         OsString::from("-q"),
         OsString::from("-e"),
         OsString::from("-c"),
-        OsString::from(&args.command),
+        command_arg,
         OsString::from("/dev/null"),
     ];
 
@@ -488,11 +569,7 @@ fn build_command(
         .args(argv)
         .current_dir(&ctx.workspace_root)
         .env_clear()
-        .stdin(if args.input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -512,6 +589,10 @@ fn build_command(
     command.env("NO_COLOR", "1");
     command.env("LINES", plan.rows.to_string());
     command.env("COLUMNS", plan.cols.to_string());
+    if let Some(path) = stdin_path {
+        command.env(PTY_COMMAND_ENV, &args.command);
+        command.env(PTY_STDIN_ENV, path.as_os_str());
+    }
     command
 }
 
@@ -586,6 +667,7 @@ fn build_output(
     elapsed: Duration,
     plan: Plan,
     sandbox_meta: SandboxMetadata,
+    stdin_bytes: usize,
 ) -> ToolOutput {
     use std::os::unix::process::ExitStatusExt;
 
@@ -633,6 +715,7 @@ fn build_output(
             "cols": plan.cols,
             "stdout_bytes": stdout.0.len(),
             "stderr_bytes": stderr.0.len(),
+            "stdin_bytes": stdin_bytes,
             "duration_ms": millis(elapsed),
             "sandbox": sandbox_value,
         }),
@@ -644,16 +727,18 @@ fn build_output(
     }
 }
 
-/// Turn raw PTY bytes into model-facing text: drop NULs, normalize CRLF to LF,
-/// drop stray carriage returns and strip ANSI escape sequences.
+/// Turn raw PTY bytes into model-facing text: drop NUL/EOT/backspace bytes,
+/// normalize CRLF to LF, drop stray carriage returns, strip macOS `script(1)`'s
+/// `^D`+backspace startup artifact and strip ANSI escape sequences.
 #[cfg_attr(not(unix), allow(dead_code))]
 fn sanitize_output(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
+    let text = strip_caret_eot(&text);
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
-            '\0' => {}
+            '\0' | '\u{4}' | '\u{8}' => {}
             '\r' => {
                 if chars.peek() == Some(&'\n') {
                     chars.next();
@@ -663,6 +748,30 @@ fn sanitize_output(bytes: &[u8]) -> String {
             '\u{1b}' | '\u{9b}' => strip_escape(ch, &mut chars),
             ch => out.push(ch),
         }
+    }
+    out
+}
+
+/// macOS `script(1)` echoes a literal `^D` followed by backspaces (`^D\b\b`)
+/// while initializing the PTY. Remove that artifact, but keep a bare `^D` that
+/// the command itself printed.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn strip_caret_eot(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '^' && chars.peek() == Some(&'D') {
+            let mut lookahead = chars.clone();
+            lookahead.next();
+            if lookahead.peek() == Some(&'\u{8}') {
+                chars.next();
+                while chars.peek() == Some(&'\u{8}') {
+                    chars.next();
+                }
+                continue;
+            }
+        }
+        out.push(ch);
     }
     out
 }
@@ -738,6 +847,16 @@ mod tests {
     fn sanitize_strips_osc_titles() {
         let raw = b"\x1b]0;title\x07visible\n";
         assert_eq!(sanitize_output(raw), "visible\n");
+    }
+
+    #[test]
+    fn sanitize_strips_macos_eot_backspace_artifacts() {
+        // BSD script(1) emits a literal caret EOT plus backspaces at startup.
+        assert_eq!(sanitize_output(b"^D\x08\x08hi\n"), "hi\n");
+        // The raw control-byte spelling (EOT + backspaces) is also removed.
+        assert_eq!(sanitize_output(b"\x04\x08\x08hi\n"), "hi\n");
+        // Standalone backspaces and a bare ^D in real output are not corrupted.
+        assert_eq!(sanitize_output(b"a\x08b ^D\n"), "ab ^D\n");
     }
 
     #[test]
