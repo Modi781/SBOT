@@ -273,7 +273,7 @@ export function formatRisk(risk) {
     description: "Unrated risk",
     tone: "danger",
     requiresApproval: true,
-    requiresSecondCode: false,
+    requiresSecondCode: true,
     unknown: true,
   };
 }

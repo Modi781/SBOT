@@ -147,6 +147,7 @@ test("formatRisk exposes text for every level and requires second code only for 
   const unknown = formatRisk("RX");
   assert.equal(unknown.unknown, true);
   assert.equal(unknown.tone, "danger");
+  assert.equal(unknown.requiresSecondCode, true);
 });
 
 test("countdownText formats seconds, minutes, hours and expiry", () => {

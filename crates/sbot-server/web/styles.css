@@ -184,6 +184,7 @@ a:hover {
 /* ---------------------------------------------------------------- shell */
 
 .app-shell {
+  min-height: 100vh;
   min-height: 100dvh;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -2216,6 +2217,7 @@ pre.code {
 /* --------------------------------------------------------------- token gate */
 
 .gate {
+  min-height: 100vh;
   min-height: 100dvh;
   display: grid;
   place-items: center;
@@ -2356,6 +2358,7 @@ pre.code {
     grid-template-areas:
       "top top top"
       "side main inspector";
+    height: 100vh;
     height: 100dvh;
     overflow: hidden;
   }
@@ -2565,6 +2568,7 @@ pre.code {
     position: fixed;
     z-index: 50;
     inset: auto 0 0 0;
+    max-height: 78vh;
     max-height: 78dvh;
     border-left: 0;
     border-top: 1px solid var(--color-line);
@@ -2592,6 +2596,7 @@ pre.code {
 
   .modal {
     width: 100%;
+    max-height: 88vh;
     max-height: 88dvh;
     border-radius: var(--radius-4) var(--radius-4) 0 0;
     border-bottom: 0;

@@ -436,7 +436,7 @@ class ClientPort {
     }
 
     if (response.status === 401) {
-      const info = parseRpcError(payload && payload.error) || {
+      const info = this.redact(parseRpcError(payload && payload.error)) || {
         code: 40101,
         kind: "unauthenticated",
         message: "Session token was rejected. Enter a pairing token.",
@@ -449,20 +449,30 @@ class ClientPort {
     }
 
     if (payload && payload.error) {
-      const info = parseRpcError(payload.error);
+      const info = this.redact(parseRpcError(payload.error));
       if (info && info.authRequired) this.handleAuthLoss(info);
       throw new ClientError(info);
     }
 
     if (!response.ok) {
-      const info = parseRpcError({
+      const info = this.redact(parseRpcError({
         code: response.status === 403 ? 40301 : response.status,
         message: `The daemon returned HTTP ${response.status}.`,
-      });
+      }));
       throw new ClientError(info);
     }
 
     return payload ? payload.result ?? null : null;
+  }
+
+  redact(info) {
+    if (!info || !this.token) return info;
+    for (const key of ["message", "rawMessage"]) {
+      if (typeof info[key] === "string" && info[key].includes(this.token)) {
+        info[key] = info[key].split(this.token).join("[redacted]");
+      }
+    }
+    return info;
   }
 
   handleAuthLoss(info) {
@@ -4458,6 +4468,7 @@ function handleAuthLost(info) {
 
 function showGate(message) {
   stopPairingPoll();
+  stopTicker();
   closeModal();
   closeNav();
   closeInspector();
