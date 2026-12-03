@@ -10,3 +10,6 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 ulid = { workspace = true }
 chrono = { workspace = true }
+
+[dev-dependencies]
+proptest = "1"

@@ -30,6 +30,7 @@ chrono = { workspace = true }
 ulid = { workspace = true }
 
 [dev-dependencies]
+proptest = "1"
 tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]

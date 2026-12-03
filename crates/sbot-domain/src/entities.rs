@@ -38,6 +38,9 @@ pub enum ChannelKind {
     Webhook,
     Timer,
     Web,
+    /// `as_str` and the persisted/JSON wire form are both `github`; the
+    /// variant-level rename overrides serde's `git_hub` split.
+    #[serde(rename = "github")]
     GitHub,
 }
 

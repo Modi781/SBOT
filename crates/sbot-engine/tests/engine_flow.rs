@@ -1,6 +1,7 @@
 //! End-to-end engine tests against an in-memory store, the builtin tool set,
 //! the default policy and a scripted mock model.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -9,6 +10,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use futures::StreamExt;
 use futures::stream::BoxStream;
+use proptest::prelude::*;
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -1527,6 +1529,64 @@ async fn idempotency_key_returns_the_same_task() {
         .await
         .expect("tasks");
     assert_eq!(tasks.len(), 1);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(8))]
+
+    #[test]
+    fn create_task_is_idempotent_for_arbitrary_keys(
+        keys in prop::collection::vec("[a-zA-Z0-9:_-]{1,40}", 5..=5),
+    ) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async move {
+            let provider = Arc::new(MockProvider::scripted(
+                (0..5)
+                    .map(|_| {
+                        vec![
+                            CompletionEvent::TextDelta("done".to_owned()),
+                            CompletionEvent::Done,
+                        ]
+                    })
+                    .collect(),
+            ));
+            let harness = build_harness(provider, "mock").await;
+            let mut unique: HashSet<String> = HashSet::new();
+
+            for key in keys {
+                let mut create = request("Idempotent property", "Idempotent property");
+                create.idempotency_key = Some(key.clone());
+                let first = harness
+                    .engine
+                    .create_task(create.clone())
+                    .await
+                    .expect("first create");
+                let second = harness
+                    .engine
+                    .create_task(create)
+                    .await
+                    .expect("second create");
+                prop_assert_eq!(first.task.id, second.task.id);
+                prop_assert_eq!(first.run.id, second.run.id);
+                unique.insert(key);
+            }
+
+            let tasks = harness
+                .store
+                .list_tasks(harness.workspace, None, 100)
+                .await
+                .expect("tasks");
+            prop_assert_eq!(tasks.len(), unique.len(), "one task per idempotency key");
+            let task_ids: HashSet<TaskId> = tasks.iter().map(|task| task.id).collect();
+            prop_assert_eq!(task_ids.len(), tasks.len(), "task ids must be unique");
+            Ok(())
+        })
+        .expect("engine idempotency property");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

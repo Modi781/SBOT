@@ -42,6 +42,25 @@ jobs:
       - name: Test web logic
         run: node --test crates/sbot-server/web/logic.test.mjs
 
+  # Critical path: domain/store/policy/model/protocol/engine. Adapter crates
+  # (tools/channels/server/client/daemon/relay/watchdog/memory), apps and
+  # xtask are excluded; see docs/tech/TESTING.md and ADR-0043.
+  coverage:
+    name: critical-path coverage (>=70% lines)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - name: Critical-path coverage
+        run: scripts/coverage.sh
+
   # Performance gates are noisy on shared CI runners and are not required for
   # every PR. They run on main pushes and on demand, with generous budgets.
   perf:
