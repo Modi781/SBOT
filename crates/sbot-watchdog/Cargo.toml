@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 sbot-domain = { workspace = true }
 sbot-store = { workspace = true }
+serde = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
