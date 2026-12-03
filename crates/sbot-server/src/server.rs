@@ -787,6 +787,7 @@ pub(crate) fn auth_error(error: AuthError) -> RpcError {
     match error {
         AuthError::Missing => RpcError::new(app_codes::UNAUTHENTICATED, "unauthenticated"),
         AuthError::Invalid => RpcError::new(app_codes::UNAUTHENTICATED, "invalid_token"),
+        AuthError::ReauthRequired => RpcError::new(app_codes::TOKEN_EXPIRED, "reauth_required"),
         AuthError::Capability(_) => RpcError::new(app_codes::POLICY_DENIED, "capability_denied"),
         AuthError::LocalOnly => RpcError::new(app_codes::POLICY_DENIED, "local_only"),
     }

@@ -3766,6 +3766,10 @@ impl EngineApi for Engine {
         self.create_task_inner(request).await
     }
 
+    fn default_risk_ceiling(&self) -> RiskLevel {
+        self.config.risk_ceiling
+    }
+
     async fn send_task(&self, task_id: TaskId, message: String) -> Result<(), EngineError> {
         if message.trim().is_empty() {
             return Err(EngineError::Validation(

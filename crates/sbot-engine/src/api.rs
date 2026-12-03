@@ -402,6 +402,11 @@ pub trait EngineApi: Send + Sync {
     ) -> Result<SecondCode, EngineError>;
     async fn task_detail(&self, task_id: TaskId) -> Result<TaskDetail, EngineError>;
     async fn watchdog_status(&self) -> Result<WatchdogSnapshot, EngineError>;
+    /// Risk ceiling applied when a task omits `risk_ceiling`. The server
+    /// compares it against a capability token's cap before creating the task.
+    fn default_risk_ceiling(&self) -> RiskLevel {
+        RiskLevel::R2
+    }
     fn subscribe(&self) -> broadcast::Receiver<EventEnvelope>;
 }
 

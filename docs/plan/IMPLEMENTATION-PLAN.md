@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.10 |
+| 版本 | v0.11 |
 | 日期 | 2026-12-03 |
-| 状态 | 实施中（本轮新增 23+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算；剩余见快照） |
+| 状态 | 实施中（本轮新增 24+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束；剩余见快照） |
 | 基线 | [PRD v0.7](../product/PRD.md) · [技术架构 v0.6](../tech/ARCHITECTURE.md) · [记忆 v0.7](../tech/MEMORY.md) · [UI 架构 v0.2](../tech/UI-ARCHITECTURE.md) · [路线图 v0.6](ROADMAP.md) · [模型 Provider 规划 v0.1](../product/MODEL-PROVIDERS.md) · `design/preview` 44 张原型板 |
 | 用法 | 按依赖顺序推进；`[ ]` 即工作项，完成后勾选；不含时间估算，以验收门槛而非日期驱动 |
 
@@ -27,7 +27,8 @@
 - 控制面：`39cf609` 一键停止、`23727d2` 单控制端角色、`22ff17d` 策略命中/模拟。
 - 记忆/可观测/UI：`048657c` 记忆冲突与 supersede、`d7455a5` 引擎指标、`3592ea3` `task.trace`、`e643a10` ui-core/ui-kit、`cbc39ef` Watchdog 加固。
 - 设备/本机协议/信道：`bb64db3` 设备注册/绑定/离线恢复与能力路由、`b99830e` Unix Socket JSON-RPC + CLI 客户端、`c106991` 邮件草稿审批发送。
-- 记忆续作：`c2553e8` 情节记忆检索/链式召回、`30b4d93` 按任务记忆模式；本提交补齐上下文预算五区与 `read_object` 溢出续读（ADR-0024）。
+- 记忆续作：`c2553e8` 情节记忆检索/链式召回、`30b4d93` 按任务记忆模式；`61f5b14` 上下文预算五区与 `read_object` 溢出续读（ADR-0024）。
+- 安全/远程：本提交补齐能力令牌的工作区绑定、风险上限（默认 R2）、过期必须重新配对（`reauth_required`）与对象 id 跨工作区校验（ADR-0025）。
 - 运维：`03b33a8` 安装/服务/签名模板 + 安全 CI。
 
 **已落地（已勾选）**
@@ -50,13 +51,14 @@
 - 上下文预算：五区（fixed/task/recent/recall/reference）固定顺序与占比、core 记忆固定区、Inline & Spill（`.sbot/context/<sha256>.txt`，0600 原子写）、全文上限 + `next_offset` 续读游标、R0 `read_object` 按字符偏移续读（hex id 校验 + canonicalize 防逃逸），组装失败回退不阻塞，见 [ADR-0024](../adr/0024-context-budget-and-spill.md)。
 - 信道：CLI、飞书长连接 + Webhook + 卡片审批 + 线程回复、通用 HMAC Webhook、IMAP 轮询（规则/只读/回复头）、SMTP、邮件草稿审批工作流（`email.draft.*`，审批后经 Outbox 发送）。
 - 客户端/远程：CLI、Web 控制台（收件箱/任务/审批/回执/记忆/设备/设置/策略规则与模拟/上下文包/诊断/一键停止全部）、配对/TLS/Quick + Named Tunnel、WebSocket 同步、成员与审批委托、单控制端角色/只读观察者/控制权接管。
+- 令牌约束：配对会话/令牌绑定工作区与风险上限（默认 R2）；`dispatch` 注入/拒绝跨工作区请求，按对象 id 反查工作区，`task.create` 与 approve/modify 审批强制风险上限；过期令牌返回 `40102 reauth_required`，不静默刷新，见 [ADR-0025](../adr/0025-capability-token-scope.md)。
 - 运维：Prometheus `/metrics`、脱敏诊断包、systemd/launchd/Windows 服务模板。
 
 **仍待补齐（未勾选）**
 
 - M1-D5 Windows AppContainer/Job Object 隔离；Linux/macOS 已接入但域名级网络白名单不可表达。
 - M1-H12 真实 e5/Qwen 权重/ANN/黄金集；当前为离线 hash 回退 + 暴力余弦（H5 上下文预算已补齐）。
-- M1-K3 Named Tunnel 自动安装/轮换；M1-K6 令牌绑定工作区/风险上限与刷新语义。
+- M1-K3 Named Tunnel 自动安装/轮换。
 - M1-L 桌面驾驶舱（GPUI/NSH）；M1-P 已建 ui-core/ui-kit 基础，控制台/桌面/移动接线、AppShell 响应式与 P5 复用审计仍待做；M1 桌面目前由浏览器控制台承担（ADR-0002）。
 - M1-M1/M2 OpenTelemetry Span（指标已落地）；M1-N1/N3/N5/N6 安装器/签名实跑/首次配置/资源预算；M1-O 混沌、性能与发布门禁。
 
@@ -326,7 +328,7 @@ S0 决策冻结
 - [ ] **M1-K3 Cloudflare Named Tunnel**：接入向导、域名路由、开机自启、健康检查、异常重启、token Keychain、轮换/吊销。
 - [ ] **M1-K4 Quick Tunnel**：演示模式；随机 URL、无 SLA、无 SSE、WebSocket 实测；产品内明确标注“仅演示”。
 - [ ] **M1-K5 TLS 会话与令牌完整化**：HTTPS/WSS、短期能力令牌、限流与重放防护、会话轮换；E2EE（X25519 + HKDF + ChaCha20-Poly1305）在 M2 实现。
-- [ ] **M1-K6 能力令牌**：工作区、动作、风险上限、TTL；M1 刷新需重新配对/账号认证；R3 使用独立 6 位确认码；吊销会话与一键停止全部任务。已落地：动作能力 + TTL、R3 独立 6 位确认码、会话吊销、`task.stop_all`（引擎/RPC/CLI/Web，审计汇总）；待补：令牌绑定工作区/风险上限与刷新语义。
+- [x] **M1-K6 能力令牌**：工作区、动作、风险上限、TTL；M1 刷新需重新配对/账号认证；R3 使用独立 6 位确认码；吊销会话与一键停止全部任务。实现：动作能力 + TTL、R3 独立 6 位确认码、会话吊销、`task.stop_all` 已有；新增配对会话/令牌 `workspace_id` + `max_risk`（默认 R2，`pairing.create` 可指定且校验工作区存在），`dispatch` 注入/拒绝跨工作区请求并按 `task_id`/`approval_id`/`memory_id`/`device_id`/`context_pack_id`/`draft_id` 反查归属，无参方法只返回绑定工作区；`task.create` 按有效风险、approve/modify 审批按审批风险强制上限（reject 不受限），批量逐项跳过；过期令牌返回 `40102 reauth_required`，刷新即重新配对，见 [ADR-0025](../adr/0025-capability-token-scope.md)。
 - [ ] **M1-K7 同步与离线**：心跳 20–30s；指数退避；`sync.since`；命令队列；重连按序提交；幂等防重复；冲突以服务端事件为准。
 - [x] **M1-K8 单控制端**：默认单控制端；只读观察者可选；控制权切换提示。实现：`ClientRole::{Controller,Viewer}`、首个配对为 Controller/后续为 Viewer、`control.status`/`control.take_over`、5 分钟无活动可接管并降级旧控制端、Viewer 只读方法白名单与 40350 `not_controller`、本地令牌始终为 Controller；配对/RPC 矩阵测试。
 - [x] **M1-K9 Web 控制台**：原型 08 / 22 / 23；复用 `ui-kit` 共享屏幕；任务列表、时间线、审批、停止、回执/撤销、设备状态、一键停止、同步状态、TLS 状态。
@@ -702,3 +704,4 @@ S0 决策冻结
 | v0.8 | 2026-12-03 | 补齐记忆冲突/supersede、引擎指标、`task.trace`、策略命中/模拟、Watchdog 真实观测与动作阶梯、ui-core/ui-kit 基础、每日/每周简报、输入来源标签与安全验收；新增 ADR-0019/0020；勾选项增至 62，剩余集中在桌面/移动接线、D1/D8、H 系列、M1 Span/N-O 门禁 |
 | v0.9 | 2026-12-03 | 补齐设备注册/心跳/离线恢复与按能力路由（迁移 0007）、本机 Unix Socket JSON-RPC 与 CLI 客户端（D1/D8）、邮件草稿审批发送工作流（迁移 0008、ADR-0021）、情节记忆检索/链式召回（ADR-0022）、按任务记忆模式（ADR-0023）；全量 42 套件绿；勾选项 67，剩余集中在 H5/H12、K3/K6 残余、桌面/移动接线、M1 Span 与 N/O 门禁、全部 M2/M3 |
 | v0.10 | 2026-12-03 | 补齐上下文预算五区（fixed/task/recent/recall/reference）、Inline & Spill、全文上限与 `next_offset` 续读游标、R0 `read_object` 按需续读；core 记忆固定区、组装失败回退不阻塞（ADR-0024）；全量 workspace 测试绿；勾选项 68、未勾选 256，剩余集中在 H12、K3/K6 残余、桌面/移动接线、M1 Span 与 N/O 门禁、全部 M2/M3 |
+| v0.11 | 2026-12-03 | 补齐能力令牌工作区绑定与风险上限（默认 R2）、dispatch 级跨工作区拒绝与对象 id 归属校验、无参方法按绑定工作区过滤、审批 approve/modify 风险上限、过期令牌 `reauth_required`（ADR-0025）；全量 workspace 测试绿；勾选项 69、未勾选 255，剩余集中在 H 系列余项、K3、桌面/移动接线、M1 Span 与 N/O 门禁、全部 M2/M3 |

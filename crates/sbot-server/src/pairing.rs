@@ -17,6 +17,8 @@ use subtle::ConstantTimeEq;
 use thiserror::Error;
 use ulid::Ulid;
 
+use sbot_domain::{RiskLevel, WorkspaceId};
+
 pub const PAIRING_TTL_SECS: i64 = 300;
 pub const CAPABILITY_TTL_SECS: i64 = 15 * 60;
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -47,6 +49,8 @@ pub enum PairingError {
     AlreadyClaimed,
     #[error("invalid or expired capability token")]
     InvalidToken,
+    #[error("capability token expired; re-pair to continue")]
+    ReauthRequired,
     #[error("pairing session is revoked")]
     Revoked,
     #[error("too many pairing attempts")]
@@ -79,6 +83,10 @@ pub struct PairingSession {
     pub code: String,
     pub endpoint: String,
     pub connection_mode: String,
+    /// Workspace the resulting capability token is bound to.
+    pub workspace_id: WorkspaceId,
+    /// Highest risk the token may authorize.
+    pub max_risk: RiskLevel,
     pub protocol_version: u32,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
@@ -100,6 +108,10 @@ pub struct PairedClient {
     pub expires_at: DateTime<Utc>,
     pub capabilities: Vec<String>,
     pub role: ClientRole,
+    /// Workspace the token is bound to; RPCs may only target this workspace.
+    pub workspace_id: WorkspaceId,
+    /// Highest risk the token may authorize for tasks and approvals.
+    pub max_risk: RiskLevel,
     /// When the client most recently became the controller.
     pub controller_since: Option<DateTime<Utc>>,
     pub revoked: bool,
@@ -112,6 +124,8 @@ pub struct ClaimedPairing {
     pub expires_at: DateTime<Utc>,
     pub capabilities: Vec<String>,
     pub role: ClientRole,
+    pub workspace_id: WorkspaceId,
+    pub max_risk: RiskLevel,
 }
 
 /// Public identity of the workspace controller.
@@ -158,6 +172,8 @@ impl PairingManager {
         &self,
         endpoint: impl Into<String>,
         connection_mode: impl Into<String>,
+        workspace_id: WorkspaceId,
+        max_risk: RiskLevel,
     ) -> Result<PairingSession, PairingError> {
         let now = Utc::now();
         let sid = format!("pair_{}", Ulid::new());
@@ -167,6 +183,8 @@ impl PairingManager {
             code,
             endpoint: endpoint.into(),
             connection_mode: connection_mode.into(),
+            workspace_id,
+            max_risk,
             protocol_version: PROTOCOL_VERSION,
             created_at: now,
             expires_at: now + Duration::seconds(PAIRING_TTL_SECS),
@@ -212,6 +230,8 @@ impl PairingManager {
         session.claimed = true;
         session.device_name = device_name.clone();
         session.platform = platform.clone();
+        let workspace_id = session.workspace_id;
+        let max_risk = session.max_risk;
 
         // The first active pairing claim owns the workspace controller role;
         // every later claim starts as a read-only viewer.
@@ -236,6 +256,8 @@ impl PairingManager {
             expires_at,
             capabilities: capabilities.clone(),
             role,
+            workspace_id,
+            max_risk,
             controller_since: (role == ClientRole::Controller).then_some(now),
             revoked: false,
         };
@@ -247,6 +269,8 @@ impl PairingManager {
             expires_at,
             capabilities,
             role,
+            workspace_id,
+            max_risk,
         })
     }
 
@@ -257,8 +281,11 @@ impl PairingManager {
             .clients
             .get_mut(&hash_token(token))
             .ok_or(PairingError::InvalidToken)?;
-        if client.revoked || now >= client.expires_at {
+        if client.revoked {
             return Err(PairingError::InvalidToken);
+        }
+        if now >= client.expires_at {
+            return Err(PairingError::ReauthRequired);
         }
         client.last_seen_at = now;
         Ok(client.clone())
@@ -425,6 +452,19 @@ impl PairingManager {
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Inner>, PairingError> {
         self.inner.lock().map_err(|_| PairingError::InvalidToken)
     }
+
+    /// Test-only helper: move a client's expiry into the past so tests can
+    /// exercise re-pairing without sleeping for the full capability TTL. It is
+    /// not reachable from RPC and is hidden from generated documentation.
+    #[doc(hidden)]
+    pub fn expire_client_for_test(&self, token: &str) {
+        let mut inner = self.lock().unwrap();
+        let client = inner
+            .clients
+            .get_mut(&hash_token(token))
+            .expect("client exists");
+        client.expires_at = Utc::now() - Duration::seconds(1);
+    }
 }
 
 fn is_active(client: &PairedClient, now: DateTime<Utc>) -> bool {
@@ -475,11 +515,16 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 mod tests {
     use super::*;
 
+    fn ws() -> WorkspaceId {
+        WorkspaceId::new()
+    }
+
     #[test]
     fn pairing_create_and_claim() {
         let manager = PairingManager::new();
+        let workspace_id = ws();
         let session = manager
-            .create_session("https://example.test", "named")
+            .create_session("https://example.test", "named", workspace_id, RiskLevel::R2)
             .unwrap();
         assert_eq!(session.code.len(), 6);
         assert_eq!(session.protocol_version, 1);
@@ -496,6 +541,8 @@ mod tests {
                 .capabilities
                 .contains(&"approval.respond".to_owned())
         );
+        assert_eq!(claimed.workspace_id, workspace_id);
+        assert_eq!(claimed.max_risk, RiskLevel::R2);
         assert!(manager.authorize(&claimed.token).is_ok());
         assert!(
             manager
@@ -505,9 +552,46 @@ mod tests {
     }
 
     #[test]
+    fn claim_copies_workspace_and_risk_to_the_client() {
+        let manager = PairingManager::new();
+        let workspace_id = ws();
+        let session = manager
+            .create_session("http://localhost", "quick", workspace_id, RiskLevel::R1)
+            .unwrap();
+        let claimed = manager
+            .claim(&session.sid, &session.code, None, None)
+            .unwrap();
+        assert_eq!(claimed.workspace_id, workspace_id);
+        assert_eq!(claimed.max_risk, RiskLevel::R1);
+
+        let clients = manager.clients().unwrap();
+        assert_eq!(clients.len(), 1);
+        assert_eq!(clients[0].workspace_id, workspace_id);
+        assert_eq!(clients[0].max_risk, RiskLevel::R1);
+    }
+
+    #[test]
+    fn expired_token_requires_repairing() {
+        let manager = PairingManager::new();
+        let session = manager
+            .create_session("http://localhost", "quick", ws(), RiskLevel::R2)
+            .unwrap();
+        let claimed = manager
+            .claim(&session.sid, &session.code, None, None)
+            .unwrap();
+        manager.expire_client_for_test(&claimed.token);
+        assert!(matches!(
+            manager.authorize(&claimed.token),
+            Err(PairingError::ReauthRequired)
+        ));
+    }
+
+    #[test]
     fn wrong_code_is_rejected_and_counted() {
         let manager = PairingManager::new();
-        let session = manager.create_session("http://localhost", "quick").unwrap();
+        let session = manager
+            .create_session("http://localhost", "quick", ws(), RiskLevel::R2)
+            .unwrap();
         assert!(matches!(
             manager.claim(&session.sid, "000000", None, None),
             Err(PairingError::CodeMismatch)
@@ -518,7 +602,9 @@ mod tests {
     #[test]
     fn revoke_invalidates_tokens() {
         let manager = PairingManager::new();
-        let session = manager.create_session("http://localhost", "quick").unwrap();
+        let session = manager
+            .create_session("http://localhost", "quick", ws(), RiskLevel::R2)
+            .unwrap();
         let claimed = manager
             .claim(&session.sid, &session.code, None, None)
             .unwrap();
@@ -536,7 +622,9 @@ mod tests {
     #[test]
     fn tokens_are_hashed_at_rest() {
         let manager = PairingManager::new();
-        let session = manager.create_session("http://localhost", "quick").unwrap();
+        let session = manager
+            .create_session("http://localhost", "quick", ws(), RiskLevel::R2)
+            .unwrap();
         let claimed = manager
             .claim(&session.sid, &session.code, None, None)
             .unwrap();
@@ -547,7 +635,9 @@ mod tests {
     }
 
     fn pair(manager: &PairingManager, name: &str) -> (String, String, ClientRole) {
-        let session = manager.create_session("http://localhost", "quick").unwrap();
+        let session = manager
+            .create_session("http://localhost", "quick", ws(), RiskLevel::R2)
+            .unwrap();
         let claimed = manager
             .claim(&session.sid, &session.code, Some(name.to_owned()), None)
             .unwrap();

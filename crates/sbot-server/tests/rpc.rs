@@ -13,9 +13,10 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use sbot_domain::{
-    ActionRequest, Approval, ApprovalDecision, ApprovalId, ApprovalState, AutonomyLevel, Mandate,
-    Notification, NotificationCategory, NotificationId, NotificationState, Priority, RiskLevel,
-    Run, RunState, Task, TaskId, TaskState, UndoState, Workspace, WorkspaceId,
+    ActionRequest, Approval, ApprovalDecision, ApprovalId, ApprovalState, AutonomyLevel,
+    ContextPack, ContextPackId, ContextPackState, Mandate, Notification, NotificationCategory,
+    NotificationId, NotificationState, Priority, RiskLevel, Run, RunState, Task, TaskId, TaskState,
+    UndoState, Workspace, WorkspaceId,
 };
 use sbot_engine::{
     ApprovalOutcome, CreateTaskRequest, CreatedTask, EngineApi, EngineError, InboundEvent,
@@ -549,6 +550,460 @@ async fn pairing_grants_remote_read_but_not_local_only_methods() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(settings["error"]["code"], 40301);
     assert_eq!(settings["error"]["message"], "local_only");
+}
+
+#[tokio::test]
+async fn paired_token_is_bound_to_workspace() {
+    let harness = harness().await;
+    let default_workspace = harness
+        .store
+        .get_or_create_default_workspace()
+        .await
+        .expect("default workspace");
+    let second = harness
+        .store
+        .create_workspace(Workspace {
+            id: WorkspaceId::new(),
+            name: "Second".to_owned(),
+            settings: json!({}),
+            created_at: Utc::now(),
+        })
+        .await
+        .expect("second workspace");
+
+    let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 5030)));
+    let (status, _, created) = rpc_call(
+        &harness,
+        rpc_body(
+            "pairing.create",
+            json!({
+                "connection_mode": "quick",
+                "workspace_id": second.id.to_string(),
+            }),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(created["result"]["workspace_id"], second.id.to_string());
+    assert_eq!(created["result"]["max_risk"], "R2");
+
+    let sid = created["result"]["sid"].as_str().unwrap().to_owned();
+    let code = created["result"]["code"].as_str().unwrap().to_owned();
+    let (status, _, claimed) = rpc_call(
+        &harness,
+        rpc_body("pairing.claim", json!({"sid": sid, "code": code})),
+        None,
+        Some(remote_addr(5031)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(claimed["result"]["workspace_id"], second.id.to_string());
+    assert_eq!(claimed["result"]["max_risk"], "R2");
+    let token = claimed["result"]["token"].as_str().unwrap().to_owned();
+
+    // No workspace in the request: the dispatcher injects the bound one.
+    let (status, _, listed) = rpc_call(
+        &harness,
+        rpc_body("task.list", json!({})),
+        Some(&token),
+        Some(remote_addr(5032)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(listed["result"]["tasks"].is_array());
+
+    // Another workspace is denied even though the method itself is readable.
+    let (status, _, denied) = rpc_call(
+        &harness,
+        rpc_body(
+            "task.list",
+            json!({"workspace_id": default_workspace.id.to_string()}),
+        ),
+        Some(&token),
+        Some(remote_addr(5033)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(denied["error"]["code"], 40301);
+    assert_eq!(denied["error"]["message"], "workspace_scope_denied");
+    assert_eq!(
+        denied["error"]["data"]["token_workspace"],
+        second.id.to_string()
+    );
+    assert_eq!(
+        denied["error"]["data"]["requested"],
+        default_workspace.id.to_string()
+    );
+}
+
+#[tokio::test]
+async fn paired_token_risk_ceiling_caps_task_and_approvals() {
+    let harness = harness().await;
+    let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 5040)));
+    let (_, _, created) = rpc_call(
+        &harness,
+        rpc_body(
+            "pairing.create",
+            json!({"connection_mode": "quick", "max_risk": "R1"}),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(created["result"]["max_risk"], "R1");
+    let sid = created["result"]["sid"].as_str().unwrap().to_owned();
+    let code = created["result"]["code"].as_str().unwrap().to_owned();
+    let (_, _, claimed) = rpc_call(
+        &harness,
+        rpc_body("pairing.claim", json!({"sid": sid, "code": code})),
+        None,
+        Some(remote_addr(5041)),
+    )
+    .await;
+    assert_eq!(claimed["result"]["max_risk"], "R1");
+    let token = claimed["result"]["token"].as_str().unwrap().to_owned();
+
+    // An explicit risk above the token cap is denied.
+    let (_, _, too_risky) = rpc_call(
+        &harness,
+        rpc_body(
+            "task.create",
+            json!({"title": "too risky", "input": "x", "risk_ceiling": "R2"}),
+        ),
+        Some(&token),
+        Some(remote_addr(5042)),
+    )
+    .await;
+    assert_eq!(too_risky["error"]["code"], 40301);
+    assert_eq!(too_risky["error"]["message"], "risk_ceiling_exceeded");
+
+    // Omitted risk falls back to the engine default (R2) and is also denied.
+    let (_, _, default_risky) = rpc_call(
+        &harness,
+        rpc_body(
+            "task.create",
+            json!({"title": "default risky", "input": "x"}),
+        ),
+        Some(&token),
+        Some(remote_addr(5043)),
+    )
+    .await;
+    assert_eq!(default_risky["error"]["code"], 40301);
+    assert_eq!(default_risky["error"]["message"], "risk_ceiling_exceeded");
+
+    // At or below the cap the task is created.
+    let (_, _, allowed) = rpc_call(
+        &harness,
+        rpc_body(
+            "task.create",
+            json!({"title": "within cap", "input": "x", "risk_ceiling": "R1"}),
+        ),
+        Some(&token),
+        Some(remote_addr(5044)),
+    )
+    .await;
+    assert!(allowed["result"]["task"]["id"].is_string());
+
+    // Seed an R2 approval owned by a locally created task.
+    let (_, _, local_created) = rpc_call(
+        &harness,
+        rpc_body(
+            "task.create",
+            json!({"title": "approval target", "input": "write a file"}),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    let task_id: TaskId = local_created["result"]["task"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let task = harness.store.get_task(task_id).await.unwrap().unwrap();
+    let run = harness
+        .store
+        .list_runs(task_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let approval_id = ApprovalId::new();
+    harness
+        .store
+        .create_approval(Approval {
+            id: approval_id,
+            workspace_id: task.workspace_id,
+            task_id,
+            run_id: run.id,
+            action: ActionRequest {
+                tool: "fs.write".to_owned(),
+                arguments: json!({"path": "report.md"}),
+                summary: "Write report".to_owned(),
+                impact: "Creates a file".to_owned(),
+                preview: None,
+                reversible: true,
+                compensator: None,
+                idempotency_key: "idem-risk-ceiling".to_owned(),
+            },
+            risk: RiskLevel::R2,
+            policy_rule_id: None,
+            state: ApprovalState::Pending,
+            requested_at: Utc::now(),
+            expires_at: Utc::now() + ChronoDuration::minutes(10),
+            decided_at: None,
+            decided_by: None,
+            delegation_id: None,
+            decision: None,
+            second_confirmed: false,
+        })
+        .await
+        .unwrap();
+
+    // Approving an R2 approval exceeds the R1 token cap.
+    let (_, _, denied_approval) = rpc_call(
+        &harness,
+        rpc_body(
+            "approval.respond",
+            json!({"approval_id": approval_id, "decision": {"kind": "approve"}}),
+        ),
+        Some(&token),
+        Some(remote_addr(5045)),
+    )
+    .await;
+    assert_eq!(denied_approval["error"]["code"], 40301);
+    assert_eq!(denied_approval["error"]["message"], "risk_ceiling_exceeded");
+
+    // Rejections stay allowed regardless of the approval's risk.
+    let (status, _, rejected) = rpc_call(
+        &harness,
+        rpc_body(
+            "approval.respond",
+            json!({
+                "approval_id": approval_id,
+                "decision": {"kind": "reject", "reason": "not now"},
+            }),
+        ),
+        Some(&token),
+        Some(remote_addr(5046)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rejected["result"]["approval"]["state"], "rejected");
+    assert_eq!(
+        harness.engine.decision_for(approval_id),
+        Some(ApprovalDecision::Reject {
+            reason: Some("not now".to_owned()),
+        })
+    );
+}
+
+#[tokio::test]
+async fn bound_token_cannot_read_task_from_another_workspace() {
+    let harness = harness().await;
+    let default = harness
+        .store
+        .get_or_create_default_workspace()
+        .await
+        .expect("default workspace");
+    let other = create_second_workspace(&harness, "Other").await;
+    let foreign_task = insert_task_in_workspace(&harness, other.id, "foreign task").await;
+    let own_task = insert_task_in_workspace(&harness, default.id, "own task").await;
+    let token = paired_capability_for(&harness, 5100, default.id).await;
+
+    let (status, _, denied) = rpc_call(
+        &harness,
+        rpc_body("task.get", json!({"task_id": foreign_task.to_string()})),
+        Some(&token),
+        Some(remote_addr(5101)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(denied["error"]["code"], 40301);
+    assert_eq!(denied["error"]["message"], "workspace_scope_denied");
+    assert_eq!(
+        denied["error"]["data"]["token_workspace"],
+        default.id.to_string()
+    );
+    assert_eq!(denied["error"]["data"]["requested"], other.id.to_string());
+
+    // The same token can still read its own workspace.
+    let (_, _, own) = rpc_call(
+        &harness,
+        rpc_body("task.get", json!({"task_id": own_task.to_string()})),
+        Some(&token),
+        Some(remote_addr(5102)),
+    )
+    .await;
+    assert_eq!(own["result"]["task"]["id"], own_task.to_string());
+}
+
+#[tokio::test]
+async fn bound_token_settings_get_returns_bound_workspace_settings() {
+    let harness = harness().await;
+    let default = harness
+        .store
+        .get_or_create_default_workspace()
+        .await
+        .expect("default workspace");
+    let other = create_second_workspace(&harness, "Other").await;
+    harness
+        .store
+        .set_settings(default.id, json!({"marker": "default", "theme": "dark"}))
+        .await
+        .unwrap();
+    harness
+        .store
+        .set_settings(other.id, json!({"marker": "bound", "theme": "light"}))
+        .await
+        .unwrap();
+    let token = paired_capability_for(&harness, 5110, other.id).await;
+
+    let (status, _, body) = rpc_call(
+        &harness,
+        rpc_body("settings.get", json!({})),
+        Some(&token),
+        Some(remote_addr(5111)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["result"]["settings"]["marker"], "bound");
+    assert_eq!(body["result"]["settings"]["theme"], "light");
+}
+
+#[tokio::test]
+async fn bound_token_workspace_list_returns_only_bound_workspace() {
+    let harness = harness().await;
+    harness
+        .store
+        .get_or_create_default_workspace()
+        .await
+        .expect("default workspace");
+    let other = create_second_workspace(&harness, "Other").await;
+    let token = paired_capability_for(&harness, 5120, other.id).await;
+
+    let (status, _, body) = rpc_call(
+        &harness,
+        rpc_body("workspace.list", json!({})),
+        Some(&token),
+        Some(remote_addr(5121)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let workspaces = body["result"]["workspaces"].as_array().unwrap();
+    assert_eq!(workspaces.len(), 1);
+    assert_eq!(workspaces[0]["id"], other.id.to_string());
+}
+
+#[tokio::test]
+async fn bound_token_cannot_read_context_pack_from_another_workspace() {
+    let harness = harness().await;
+    let default = harness
+        .store
+        .get_or_create_default_workspace()
+        .await
+        .expect("default workspace");
+    let other = create_second_workspace(&harness, "Other").await;
+    let make_pack = |workspace_id: WorkspaceId, name: &str| ContextPack {
+        id: ContextPackId::new(),
+        workspace_id,
+        task_id: None,
+        name: Some(name.to_owned()),
+        sources: Vec::new(),
+        state: ContextPackState::Active,
+        created_at: Utc::now(),
+    };
+    let foreign = harness
+        .store
+        .create_context_pack(make_pack(default.id, "foreign"))
+        .await
+        .unwrap();
+    let own = harness
+        .store
+        .create_context_pack(make_pack(other.id, "own"))
+        .await
+        .unwrap();
+    let token = paired_capability_for(&harness, 5130, other.id).await;
+
+    let (status, _, denied) = rpc_call(
+        &harness,
+        rpc_body(
+            "context_pack.get",
+            json!({"context_pack_id": foreign.id.to_string()}),
+        ),
+        Some(&token),
+        Some(remote_addr(5131)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(denied["error"]["code"], 40301);
+    assert_eq!(denied["error"]["message"], "workspace_scope_denied");
+    assert_eq!(
+        denied["error"]["data"]["token_workspace"],
+        other.id.to_string()
+    );
+    assert_eq!(denied["error"]["data"]["requested"], default.id.to_string());
+
+    let (_, _, own_pack) = rpc_call(
+        &harness,
+        rpc_body(
+            "context_pack.get",
+            json!({"context_pack_id": own.id.to_string()}),
+        ),
+        Some(&token),
+        Some(remote_addr(5132)),
+    )
+    .await;
+    assert_eq!(own_pack["result"]["context_pack"]["id"], own.id.to_string());
+}
+
+#[tokio::test]
+async fn expired_paired_token_requires_repairing() {
+    let harness = harness().await;
+    let workspace = harness
+        .store
+        .get_or_create_default_workspace()
+        .await
+        .expect("default workspace");
+    let pairing = harness.state.authorizer.pairing();
+    let session = pairing
+        .create_session("http://localhost", "quick", workspace.id, RiskLevel::R2)
+        .unwrap();
+    let claimed = pairing
+        .claim(&session.sid, &session.code, None, None)
+        .unwrap();
+    pairing.expire_client_for_test(&claimed.token);
+
+    let (status, _, body) = rpc_call(
+        &harness,
+        rpc_body("task.list", json!({})),
+        Some(&claimed.token),
+        Some(remote_addr(5050)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"]["code"], 40102);
+    assert_eq!(body["error"]["message"], "reauth_required");
+
+    // Re-pairing issues a fresh token that works again.
+    let session = pairing
+        .create_session("http://localhost", "quick", workspace.id, RiskLevel::R2)
+        .unwrap();
+    let claimed = pairing
+        .claim(&session.sid, &session.code, None, None)
+        .unwrap();
+    let (status, _, body) = rpc_call(
+        &harness,
+        rpc_body("task.list", json!({})),
+        Some(&claimed.token),
+        Some(remote_addr(5051)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["result"]["tasks"].is_array());
 }
 
 #[tokio::test]
@@ -1489,6 +1944,82 @@ async fn pair_client(harness: &Harness, port: u16, name: &str) -> (String, Strin
     .await;
     let token = claimed["result"]["token"].as_str().unwrap().to_owned();
     (sid, token)
+}
+
+async fn paired_capability_for(harness: &Harness, port: u16, workspace_id: WorkspaceId) -> String {
+    let (_, _, created) = rpc_call(
+        harness,
+        rpc_body(
+            "pairing.create",
+            json!({
+                "connection_mode": "quick",
+                "workspace_id": workspace_id.to_string(),
+            }),
+        ),
+        Some("test-token"),
+        Some(SocketAddr::from(([127, 0, 0, 1], port))),
+    )
+    .await;
+    let sid = created["result"]["sid"].as_str().unwrap().to_owned();
+    let code = created["result"]["code"].as_str().unwrap().to_owned();
+    let (_, _, claimed) = rpc_call(
+        harness,
+        rpc_body("pairing.claim", json!({"sid": sid, "code": code})),
+        None,
+        Some(remote_addr(port + 1)),
+    )
+    .await;
+    claimed["result"]["token"].as_str().unwrap().to_owned()
+}
+
+async fn create_second_workspace(harness: &Harness, name: &str) -> Workspace {
+    harness
+        .store
+        .create_workspace(Workspace {
+            id: WorkspaceId::new(),
+            name: name.to_owned(),
+            settings: json!({}),
+            created_at: Utc::now(),
+        })
+        .await
+        .expect("second workspace")
+}
+
+async fn insert_task_in_workspace(
+    harness: &Harness,
+    workspace_id: WorkspaceId,
+    title: &str,
+) -> TaskId {
+    let now = Utc::now();
+    let task = Task {
+        id: TaskId::new(),
+        workspace_id,
+        thread_id: None,
+        title: title.to_owned(),
+        state: TaskState::Running,
+        mandate: Mandate::for_task("Seed goal", "tester"),
+        policy_version: 1,
+        device_id: None,
+        memory_mode: Default::default(),
+        created_at: now,
+        ended_at: None,
+    };
+    let task_id = task.id;
+    let run = Run {
+        id: sbot_domain::RunId::new(),
+        task_id,
+        state: RunState::Running,
+        model: Some("fake-model".to_owned()),
+        started_at: now,
+        ended_at: None,
+        report: None,
+    };
+    harness
+        .store
+        .create_task_with_run(task, run)
+        .await
+        .expect("seed task");
+    task_id
 }
 
 #[tokio::test]

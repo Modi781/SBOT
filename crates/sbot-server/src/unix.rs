@@ -123,6 +123,7 @@ fn token_matches(supplied: &str, expected: &str) -> bool {
 fn auth_error(error: AuthError) -> RpcError {
     match error {
         AuthError::Missing | AuthError::Invalid => RpcError::new(INVALID_REQUEST, "unauthorized"),
+        AuthError::ReauthRequired => RpcError::new(40102, "reauth_required"),
         AuthError::Capability(capability) => {
             RpcError::new(40301, format!("capability: {capability}"))
         }

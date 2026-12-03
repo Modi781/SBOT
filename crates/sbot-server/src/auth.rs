@@ -11,6 +11,8 @@ use chrono::{DateTime, Utc};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 
+use sbot_domain::{RiskLevel, WorkspaceId};
+
 use crate::pairing::{ClientRole, PairingError, PairingManager, generate_token};
 
 #[derive(Debug, Error)]
@@ -19,6 +21,8 @@ pub enum AuthError {
     Missing,
     #[error("invalid credentials")]
     Invalid,
+    #[error("capability token expired; re-pair to continue")]
+    ReauthRequired,
     #[error("capability not granted: {0}")]
     Capability(String),
     #[error("local-only operation")]
@@ -33,6 +37,11 @@ pub struct AuthContext {
     pub capabilities: Vec<String>,
     pub expires_at: Option<DateTime<Utc>>,
     pub role: ClientRole,
+    /// Workspace the capability token is bound to. `None` for local callers
+    /// (unrestricted) and for the public pairing-claim context.
+    pub workspace_id: Option<WorkspaceId>,
+    /// Highest risk the capability token may authorize. `None` is unrestricted.
+    pub max_risk: Option<RiskLevel>,
     /// Token hash of the paired client, used for per-RPC liveness tracking.
     pub pairing_key: Option<String>,
 }
@@ -50,6 +59,8 @@ impl AuthContext {
                 .collect(),
             expires_at: None,
             role: ClientRole::Controller,
+            workspace_id: None,
+            max_risk: None,
             pairing_key: None,
         }
     }
@@ -63,6 +74,8 @@ impl AuthContext {
             capabilities: Vec::new(),
             expires_at: None,
             role: ClientRole::Viewer,
+            workspace_id: None,
+            max_risk: None,
             pairing_key: None,
         }
     }
@@ -141,6 +154,7 @@ impl Authorizer {
             }
             let client = self.pairing.authorize(token).map_err(|err| match err {
                 PairingError::InvalidToken => AuthError::Invalid,
+                PairingError::ReauthRequired => AuthError::ReauthRequired,
                 _ => AuthError::Invalid,
             })?;
             return Ok(AuthContext {
@@ -150,6 +164,8 @@ impl Authorizer {
                 capabilities: client.capabilities,
                 expires_at: Some(client.expires_at),
                 role: client.role,
+                workspace_id: Some(client.workspace_id),
+                max_risk: Some(client.max_risk),
                 pairing_key: Some(crate::pairing::hash_token(token)),
             });
         }
@@ -233,9 +249,10 @@ mod tests {
     #[test]
     fn paired_token_has_capabilities_but_not_admin() {
         let authorizer = Authorizer::new("secret", false);
+        let workspace_id = WorkspaceId::new();
         let session = authorizer
             .pairing()
-            .create_session("http://localhost", "quick")
+            .create_session("http://localhost", "quick", workspace_id, RiskLevel::R2)
             .unwrap();
         let claimed = authorizer
             .pairing()
@@ -250,5 +267,29 @@ mod tests {
         assert!(!context.local);
         assert!(context.require("approval.respond").is_ok());
         assert!(context.require_local().is_err());
+        assert_eq!(context.workspace_id, Some(workspace_id));
+        assert_eq!(context.max_risk, Some(RiskLevel::R2));
+    }
+
+    #[test]
+    fn expired_token_requires_repairing() {
+        let authorizer = Authorizer::new("secret", false);
+        let workspace_id = WorkspaceId::new();
+        let session = authorizer
+            .pairing()
+            .create_session("http://localhost", "quick", workspace_id, RiskLevel::R1)
+            .unwrap();
+        let claimed = authorizer
+            .pairing()
+            .claim(&session.sid, &session.code, None, None)
+            .unwrap();
+        authorizer.pairing().expire_client_for_test(&claimed.token);
+        assert!(matches!(
+            authorizer.authorize(
+                Some(&claimed.token),
+                Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)))
+            ),
+            Err(AuthError::ReauthRequired)
+        ));
     }
 }

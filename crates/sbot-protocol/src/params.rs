@@ -797,17 +797,26 @@ pub struct ContextPackListParams {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextPackGetParams {
+    /// Scope hint; paired tokens are bound to their workspace regardless.
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
     pub context_pack_id: ContextPackId,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextPackUpdateParams {
+    /// Scope hint; paired tokens are bound to their workspace regardless.
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
     pub context_pack_id: ContextPackId,
     pub sources: Vec<ContextSource>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextPackDeleteParams {
+    /// Scope hint; paired tokens are bound to their workspace regardless.
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
     pub context_pack_id: ContextPackId,
 }
 
@@ -943,6 +952,13 @@ pub struct PairingCreateParams {
     pub endpoint: Option<String>,
     #[serde(default)]
     pub connection_mode: Option<String>,
+    /// Workspace the capability token is bound to; defaults to the daemon's
+    /// default workspace.
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    /// Highest risk the token may authorize; defaults to `R2`.
+    #[serde(default)]
+    pub max_risk: Option<RiskLevel>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -952,6 +968,8 @@ pub struct PairingCreateResult {
     pub endpoint: String,
     pub protocol_version: u32,
     pub expires_at: DateTime<Utc>,
+    pub workspace_id: WorkspaceId,
+    pub max_risk: RiskLevel,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -968,6 +986,7 @@ pub struct PairingClaimParams {
 pub struct PairingClaimResult {
     pub token: String,
     pub workspace_id: WorkspaceId,
+    pub max_risk: RiskLevel,
     pub expires_at: DateTime<Utc>,
     pub capabilities: Vec<String>,
 }
@@ -1342,6 +1361,7 @@ mod tests {
     fn context_pack_params_and_results_round_trip() {
         let id = ContextPackId::new();
         let raw = serde_json::to_string(&ContextPackGetParams {
+            workspace_id: None,
             context_pack_id: id,
         })
         .unwrap();

@@ -18,12 +18,12 @@ use url::Url;
 use crate::outbox::{OutboxPayload, enqueue_outbox};
 use sbot_channels::OutboundMessage;
 use sbot_domain::{
-    ApprovalDelegation, ApprovalId, ContextPack, ContextPackId, ContextPackState, ContextSource,
-    ContextSourceKind, DelegationId, DelegationScope, DelegationState, Device, DeviceStatus,
-    DomainError, EmailDraft, EmailDraftId, EmailDraftState, MemberStatus, Memory, MemoryId,
-    MemoryKind, MemoryScope, MemorySource, MemoryState, MemoryTier, Notification,
-    NotificationCategory, NotificationId, NotificationState, Priority, Sensitivity, TaskId,
-    WorkspaceId, WorkspaceMember,
+    ApprovalDecision, ApprovalDelegation, ApprovalId, ContextPack, ContextPackId, ContextPackState,
+    ContextSource, ContextSourceKind, DelegationId, DelegationScope, DelegationState, Device,
+    DeviceStatus, DomainError, EmailDraft, EmailDraftId, EmailDraftState, MemberStatus, Memory,
+    MemoryId, MemoryKind, MemoryScope, MemorySource, MemoryState, MemoryTier, Notification,
+    NotificationCategory, NotificationId, NotificationState, Priority, RiskLevel, Sensitivity,
+    TaskId, WorkspaceId, WorkspaceMember,
 };
 use sbot_engine::{
     AttentionGate, CreateTaskRequest, EngineError, TaskDetail, build_brief, group_inbox,
@@ -44,7 +44,11 @@ use crate::pairing::PairingError;
 use crate::server::{ServerState, auth_error};
 
 /// Dispatch one JSON-RPC request. The response always carries the request id.
-pub async fn dispatch(state: &ServerState, mut context: AuthContext, request: Request) -> Response {
+pub async fn dispatch(
+    state: &ServerState,
+    mut context: AuthContext,
+    mut request: Request,
+) -> Response {
     if request.jsonrpc != JSONRPC_VERSION {
         return Response::failure(
             request.id,
@@ -60,10 +64,132 @@ pub async fn dispatch(state: &ServerState, mut context: AuthContext, request: Re
         return Response::failure(request.id, error);
     }
 
+    // A capability token is bound to one workspace. Injecting the bound id here
+    // keeps every method scoped without each handler having to remember it;
+    // local callers carry no binding and stay unrestricted.
+    if let Some(workspace_id) = context.workspace_id
+        && let Err(error) = bind_request_workspace(&mut request, workspace_id)
+    {
+        return Response::failure(request.id, error);
+    }
+
+    // Id-bearing params (task.get, approval.respond, ...) must not reach a
+    // resource owned by another workspace. Local callers carry no binding.
+    if let Err(error) = enforce_id_scope(state, &context, &request).await {
+        return Response::failure(request.id, error);
+    }
+
     match handle(state, &context, &request).await {
         Ok(result) => Response::success(request.id, result),
         Err(error) => Response::failure(request.id, error),
     }
+}
+
+/// Point a request at the token's workspace, or deny a conflicting explicit
+/// workspace. Non-object params are left untouched for the handler to reject.
+fn bind_request_workspace(
+    request: &mut Request,
+    workspace_id: WorkspaceId,
+) -> Result<(), RpcError> {
+    if request.params.is_null() {
+        request.params = json!({ "workspace_id": workspace_id });
+        return Ok(());
+    }
+    let Value::Object(map) = &mut request.params else {
+        return Ok(());
+    };
+    match map.get("workspace_id") {
+        None | Some(Value::Null) => {
+            map.insert("workspace_id".to_owned(), json!(workspace_id));
+        }
+        Some(Value::String(requested)) if requested != &workspace_id.to_string() => {
+            return Err(
+                RpcError::new(app_codes::POLICY_DENIED, "workspace_scope_denied").with_data(
+                    json!({
+                        "token_workspace": workspace_id,
+                        "requested": requested,
+                    }),
+                ),
+            );
+        }
+        Some(_) => {}
+    }
+    Ok(())
+}
+
+/// Read a string param and parse it as the expected domain id. Absent or
+/// malformed values are ignored so the handler can reject them normally.
+fn id_param<T: std::str::FromStr>(map: &serde_json::Map<String, Value>, key: &str) -> Option<T> {
+    map.get(key)
+        .and_then(Value::as_str)
+        .and_then(|value| value.parse().ok())
+}
+
+/// Reject a resource that belongs to a workspace other than the token's.
+fn ensure_workspace_scope(
+    token_workspace: WorkspaceId,
+    resource_workspace: WorkspaceId,
+) -> Result<(), RpcError> {
+    if token_workspace == resource_workspace {
+        return Ok(());
+    }
+    Err(
+        RpcError::new(app_codes::POLICY_DENIED, "workspace_scope_denied").with_data(json!({
+            "token_workspace": token_workspace,
+            "requested": resource_workspace,
+        })),
+    )
+}
+
+/// Deny id-bearing params that point at another workspace. Missing resources
+/// fall through to the handler's own not_found path.
+async fn enforce_id_scope(
+    state: &ServerState,
+    context: &AuthContext,
+    request: &Request,
+) -> Result<(), RpcError> {
+    let Some(bound) = context.workspace_id else {
+        return Ok(());
+    };
+    let Value::Object(map) = &request.params else {
+        return Ok(());
+    };
+
+    if let Some(id) = id_param::<TaskId>(map, "task_id")
+        && let Some(task) = state.store.get_task(id).await.map_err(store_error)?
+    {
+        ensure_workspace_scope(bound, task.workspace_id)?;
+    }
+    if let Some(id) = id_param::<ApprovalId>(map, "approval_id")
+        && let Some(approval) = state.store.get_approval(id).await.map_err(store_error)?
+    {
+        ensure_workspace_scope(bound, approval.workspace_id)?;
+    }
+    if let Some(id) = id_param::<sbot_domain::MemoryId>(map, "memory_id")
+        && let Some(memory) = state.store.get_memory(id).await.map_err(store_error)?
+    {
+        ensure_workspace_scope(bound, memory.workspace_id)?;
+    }
+    if let Some(id) = id_param::<sbot_domain::DeviceId>(map, "device_id")
+        && let Some(device) = state.store.get_device(id).await.map_err(store_error)?
+    {
+        ensure_workspace_scope(bound, device.workspace_id)?;
+    }
+    if let Some(id) = id_param::<ContextPackId>(map, "context_pack_id")
+        && let Some(pack) = state
+            .store
+            .get_context_pack(id)
+            .await
+            .map_err(store_error)?
+    {
+        ensure_workspace_scope(bound, pack.workspace_id)?;
+    }
+    if let Some(id) = id_param::<EmailDraftId>(map, "draft_id")
+        && let Some(draft) = state.store.get_email_draft(id).await.map_err(store_error)?
+    {
+        ensure_workspace_scope(bound, draft.workspace_id)?;
+    }
+    Ok(())
 }
 
 fn authorize_method(context: &AuthContext, method: &str) -> Result<(), RpcError> {
@@ -212,6 +338,52 @@ fn local_only(context: &AuthContext) -> Result<(), RpcError> {
     context.require_local().map_err(auth_error)
 }
 
+/// Clamp a requested risk to the capability token's ceiling. Local contexts
+/// carry no ceiling and are unrestricted. Expired tokens are rejected before
+/// dispatch (re-pairing is required); the ceiling never refreshes silently.
+fn enforce_risk_ceiling(context: &AuthContext, risk: RiskLevel) -> Result<(), RpcError> {
+    if let Some(max) = context.max_risk
+        && risk > max
+    {
+        return Err(
+            RpcError::new(app_codes::POLICY_DENIED, "risk_ceiling_exceeded").with_data(json!({
+                "requested": risk.as_str(),
+                "max": max.as_str(),
+            })),
+        );
+    }
+    Ok(())
+}
+
+/// Apply the token ceiling to an approval decision and reject approvals from
+/// another workspace. Rejections never raise risk and stay allowed otherwise;
+/// approve/modify decisions are capped at the approval's risk.
+async fn enforce_approval_risk(
+    state: &ServerState,
+    context: &AuthContext,
+    approval_id: ApprovalId,
+    decision: &ApprovalDecision,
+) -> Result<(), RpcError> {
+    let Some(approval) = state
+        .store
+        .get_approval(approval_id)
+        .await
+        .map_err(store_error)?
+    else {
+        return Ok(());
+    };
+    if let Some(bound) = context.workspace_id {
+        ensure_workspace_scope(bound, approval.workspace_id)?;
+    }
+    if !matches!(
+        decision,
+        ApprovalDecision::Approve | ApprovalDecision::ModifyApprove { .. }
+    ) {
+        return Ok(());
+    }
+    enforce_risk_ceiling(context, approval.risk)
+}
+
 async fn handle(
     state: &ServerState,
     context: &AuthContext,
@@ -220,12 +392,23 @@ async fn handle(
     match request.method.as_str() {
         methods::WORKSPACE_LIST => {
             let _: WorkspaceListParams = parse_params(request)?;
-            let workspaces = state.store.list_workspaces().await.map_err(store_error)?;
+            let mut workspaces = state.store.list_workspaces().await.map_err(store_error)?;
+            // A bound token only sees the workspace it can actually use.
+            if let Some(bound) = context.workspace_id {
+                workspaces.retain(|workspace| workspace.id == bound);
+            }
             encode(WorkspaceListResult { workspaces })
         }
         methods::TASK_CREATE => {
             let params: TaskCreateParams = parse_params(request)?;
             let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            // The token ceiling covers the effective task risk: an omitted
+            // risk_ceiling falls back to the engine default rather than
+            // slipping past a lower token cap.
+            let risk = params
+                .risk_ceiling
+                .unwrap_or(state.engine.default_risk_ceiling());
+            enforce_risk_ceiling(context, risk)?;
             let device = params
                 .device
                 .as_deref()
@@ -410,6 +593,7 @@ async fn handle(
                 second_code,
                 delegation_id,
             } = params;
+            enforce_approval_risk(state, context, approval_id, &decision).await?;
             let (delegation, decided_by) = resolve_approval_delegation(
                 state,
                 approval_id,
@@ -445,6 +629,14 @@ async fn handle(
                     second_code,
                     delegation_id,
                 } = item;
+                // A per-item ceiling violation must not abort the batch: record
+                // it and keep responding to the remaining approvals.
+                if let Err(error) =
+                    enforce_approval_risk(state, context, approval_id, &decision).await
+                {
+                    errors.push(format!("{}: {}", approval_id, error.message));
+                    continue;
+                }
                 let resolved = resolve_approval_delegation(
                     state,
                     approval_id,
@@ -1356,13 +1548,15 @@ async fn handle(
         }
         methods::CONTEXT_PACK_GET => {
             let params: ContextPackGetParams = parse_params(request)?;
-            let workspace_id = resolve_workspace(state, None).await?;
+            let workspace_id =
+                resolve_workspace(state, params.workspace_id.or(context.workspace_id)).await?;
             let pack = fetch_context_pack(state, workspace_id, params.context_pack_id).await?;
             encode(ContextPackGetResult { context_pack: pack })
         }
         methods::CONTEXT_PACK_UPDATE => {
             let params: ContextPackUpdateParams = parse_params(request)?;
-            let workspace_id = resolve_workspace(state, None).await?;
+            let workspace_id =
+                resolve_workspace(state, params.workspace_id.or(context.workspace_id)).await?;
             fetch_context_pack(state, workspace_id, params.context_pack_id).await?;
             validate_context_sources(&params.sources)?;
             let pack = state
@@ -1374,7 +1568,8 @@ async fn handle(
         }
         methods::CONTEXT_PACK_DELETE => {
             let params: ContextPackDeleteParams = parse_params(request)?;
-            let workspace_id = resolve_workspace(state, None).await?;
+            let workspace_id =
+                resolve_workspace(state, params.workspace_id.or(context.workspace_id)).await?;
             fetch_context_pack(state, workspace_id, params.context_pack_id).await?;
             state
                 .store
@@ -1385,7 +1580,7 @@ async fn handle(
         }
         methods::POLICY_GET => {
             let _: PolicyGetParams = parse_params(request)?;
-            let workspace_id = resolve_workspace(state, None).await?;
+            let workspace_id = resolve_workspace(state, context.workspace_id).await?;
             let settings = state
                 .store
                 .get_settings(workspace_id)
@@ -1500,7 +1695,7 @@ async fn handle(
         }
         methods::SETTINGS_GET => {
             let _: SettingsGetParams = parse_params(request)?;
-            let workspace_id = resolve_workspace(state, None).await?;
+            let workspace_id = resolve_workspace(state, context.workspace_id).await?;
             let settings = state
                 .store
                 .get_settings(workspace_id)
@@ -1510,7 +1705,7 @@ async fn handle(
         }
         methods::SETTINGS_UPDATE => {
             let params: SettingsUpdateParams = parse_params(request)?;
-            let workspace_id = resolve_workspace(state, None).await?;
+            let workspace_id = resolve_workspace(state, context.workspace_id).await?;
             state
                 .store
                 .set_settings(workspace_id, params.settings)
@@ -1560,7 +1755,7 @@ async fn handle(
         }
         methods::SYNC_STATUS => {
             let _: SyncStatusResultParams = parse_params(request)?;
-            let workspace_id = resolve_workspace(state, None).await?;
+            let workspace_id = resolve_workspace(state, context.workspace_id).await?;
             let stats = state.store.stats(workspace_id).await.map_err(store_error)?;
             let latest_seq = state
                 .store
@@ -1600,12 +1795,15 @@ async fn handle(
                     .as_ref()
                     .map(|info| info.client_id.clone())
                     .unwrap_or_else(|| "local".to_owned());
-                record_control_change(
-                    state,
-                    &aggregate,
-                    json!({"role": "local", "previous_controller": &previous}),
-                )
-                .await;
+                if let Ok(workspace_id) = resolve_workspace(state, None).await {
+                    record_control_change(
+                        state,
+                        workspace_id,
+                        &aggregate,
+                        json!({"role": "local", "previous_controller": &previous}),
+                    )
+                    .await;
+                }
                 Ok(json!({
                     "role": "local",
                     "controller": Value::Null,
@@ -1622,16 +1820,19 @@ async fn handle(
                         .map(|info| info.client_id.as_str()),
                     "paired client took control"
                 );
-                record_control_change(
-                    state,
-                    &outcome.controller.client_id,
-                    json!({
-                        "role": "controller",
-                        "controller": &outcome.controller,
-                        "previous_controller": &outcome.previous_controller,
-                    }),
-                )
-                .await;
+                if let Ok(workspace_id) = resolve_workspace(state, context.workspace_id).await {
+                    record_control_change(
+                        state,
+                        workspace_id,
+                        &outcome.controller.client_id,
+                        json!({
+                            "role": "controller",
+                            "controller": &outcome.controller,
+                            "previous_controller": &outcome.previous_controller,
+                        }),
+                    )
+                    .await;
+                }
                 Ok(json!({
                     "role": "controller",
                     "controller": outcome.controller,
@@ -1641,6 +1842,17 @@ async fn handle(
         }
         methods::PAIRING_CREATE => {
             let params: PairingCreateParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            if state
+                .store
+                .get_workspace(workspace_id)
+                .await
+                .map_err(store_error)?
+                .is_none()
+            {
+                return Err(RpcError::new(app_codes::NOT_FOUND, "not_found"));
+            }
+            let max_risk = params.max_risk.unwrap_or(RiskLevel::R2);
             let endpoint = params.endpoint.unwrap_or_else(|| {
                 state
                     .public_endpoint
@@ -1651,7 +1863,7 @@ async fn handle(
             let session = state
                 .authorizer
                 .pairing()
-                .create_session(endpoint, mode)
+                .create_session(endpoint, mode, workspace_id, max_risk)
                 .map_err(pairing_error)?;
             encode(PairingCreateResult {
                 sid: session.sid,
@@ -1659,11 +1871,12 @@ async fn handle(
                 endpoint: session.endpoint,
                 protocol_version: session.protocol_version,
                 expires_at: session.expires_at,
+                workspace_id: session.workspace_id,
+                max_risk: session.max_risk,
             })
         }
         methods::PAIRING_CLAIM => {
             let params: PairingClaimParams = parse_params(request)?;
-            let workspace_id = resolve_workspace(state, None).await?;
             let claimed = state
                 .authorizer
                 .pairing()
@@ -1676,7 +1889,8 @@ async fn handle(
                 .map_err(pairing_error)?;
             encode(PairingClaimResult {
                 token: claimed.token,
-                workspace_id,
+                workspace_id: claimed.workspace_id,
+                max_risk: claimed.max_risk,
                 expires_at: claimed.expires_at,
                 capabilities: claimed.capabilities,
             })
@@ -2122,10 +2336,12 @@ async fn resolve_workspace(
 /// Record a control change on the event log so connected clients and
 /// `sync.since` observers see it. Best effort: the takeover already happened
 /// in memory, so a store failure is logged instead of failing the RPC.
-async fn record_control_change(state: &ServerState, aggregate_id: &str, payload: Value) {
-    let Ok(workspace_id) = resolve_workspace(state, None).await else {
-        return;
-    };
+async fn record_control_change(
+    state: &ServerState,
+    workspace_id: WorkspaceId,
+    aggregate_id: &str,
+    payload: Value,
+) {
     if let Err(error) = state
         .store
         .append_event(
@@ -2424,6 +2640,7 @@ fn pairing_error(error: PairingError) -> RpcError {
             RpcError::new(app_codes::INVALID_TRANSITION, "already_claimed")
         }
         PairingError::InvalidToken => RpcError::new(app_codes::UNAUTHENTICATED, "invalid_token"),
+        PairingError::ReauthRequired => RpcError::new(app_codes::TOKEN_EXPIRED, "reauth_required"),
         PairingError::Revoked => RpcError::new(app_codes::INVALID_TRANSITION, "pairing_revoked"),
         PairingError::TooManyAttempts => RpcError::new(app_codes::RATE_LIMITED, "rate_limited"),
         PairingError::NotController => not_controller(),
@@ -2701,6 +2918,8 @@ mod tests {
             capabilities: vec!["memory.read".to_owned()],
             expires_at: None,
             role: crate::pairing::ClientRole::Viewer,
+            workspace_id: None,
+            max_risk: None,
             pairing_key: None,
         }
     }
@@ -2879,6 +3098,8 @@ mod tests {
             capabilities: vec!["task.read".to_owned(), "task.write".to_owned()],
             expires_at: None,
             role: crate::pairing::ClientRole::Controller,
+            workspace_id: None,
+            max_risk: None,
             pairing_key: None,
         }
     }
@@ -3196,6 +3417,8 @@ mod tests {
             capabilities: vec!["task.read".to_owned(), "task.stop".to_owned()],
             expires_at: None,
             role: crate::pairing::ClientRole::Controller,
+            workspace_id: None,
+            max_risk: None,
             pairing_key: None,
         };
         let response = call(&state, &remote_stop, methods::TASK_STOP_ALL, json!({})).await;

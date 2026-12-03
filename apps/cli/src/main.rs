@@ -1537,7 +1537,10 @@ async fn cmd_context(ctx: &Ctx, command: ContextCommand) -> anyhow::Result<()> {
             let context_pack_id = parse_context_pack_id(&context_pack_id)?;
             let result = ctx
                 .client
-                .get_context_pack(ContextPackGetParams { context_pack_id })
+                .get_context_pack(ContextPackGetParams {
+                    workspace_id: None,
+                    context_pack_id,
+                })
                 .await
                 .ctx(&ctx.server)?;
             if ctx.out.json {
@@ -1550,7 +1553,10 @@ async fn cmd_context(ctx: &Ctx, command: ContextCommand) -> anyhow::Result<()> {
             let context_pack_id = parse_context_pack_id(&context_pack_id)?;
             let result = ctx
                 .client
-                .delete_context_pack(ContextPackDeleteParams { context_pack_id })
+                .delete_context_pack(ContextPackDeleteParams {
+                    workspace_id: None,
+                    context_pack_id,
+                })
                 .await
                 .ctx(&ctx.server)?;
             if ctx.out.json {
@@ -2229,6 +2235,7 @@ async fn cmd_device(ctx: &Ctx, command: DeviceCommand) -> anyhow::Result<()> {
                 .pairing_create(PairingCreateParams {
                     endpoint,
                     connection_mode: Some(mode),
+                    ..Default::default()
                 })
                 .await
                 .ctx(&ctx.server)?;
