@@ -325,14 +325,101 @@ impl fmt::Debug for HeaderNames<'_> {
     }
 }
 
+/// Default per-provider stream-open concurrency limit.
+pub const DEFAULT_PER_PROVIDER_CONCURRENCY: usize = 4;
+
+/// Retry policy for model stream opens.
+///
+/// `max_attempts` counts the first attempt. Delays grow exponentially from
+/// `base_backoff_ms` with a deterministic jitter and are capped by
+/// `max_backoff_ms`. A provider `retry_after` hint replaces the computed delay
+/// and is capped by the same upper bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RetryConfig {
+    /// Total attempts per candidate, including the first one. Must be >= 1.
+    pub max_attempts: u32,
+    /// Base delay for the exponential backoff, in milliseconds.
+    pub base_backoff_ms: u64,
+    /// Upper bound for a single backoff, in milliseconds.
+    pub max_backoff_ms: u64,
+    /// Maximum deterministic jitter added to a computed backoff, in milliseconds.
+    pub jitter_ms: u64,
+}
+
+impl Default for RetryConfig {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            base_backoff_ms: 200,
+            max_backoff_ms: 2_000,
+            jitter_ms: 100,
+        }
+    }
+}
+
+impl RetryConfig {
+    pub(crate) fn validate(&self) -> Result<(), ConfigError> {
+        if self.max_attempts == 0 {
+            return Err(ConfigError::Invalid(
+                "retry.max_attempts must be at least 1".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Per-provider circuit breaker policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CircuitBreakerConfig {
+    /// Consecutive retryable failures that open the breaker. `0` disables it.
+    pub failure_threshold: u32,
+    /// Time the breaker stays open before allowing a probe, in seconds.
+    pub cooldown_secs: u64,
+}
+
+impl Default for CircuitBreakerConfig {
+    fn default() -> Self {
+        Self {
+            failure_threshold: 3,
+            cooldown_secs: 30,
+        }
+    }
+}
+
 /// Top-level gateway configuration.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GatewayConfig {
     pub default_model: Option<String>,
+    /// Maximum concurrent stream opens per provider. `0` disables the limit.
+    pub per_provider_concurrency: usize,
+    pub retry: RetryConfig,
+    pub circuit_breaker: CircuitBreakerConfig,
+    /// Ordered fallback references keyed by role name or `provider/model`.
+    ///
+    /// Entries may themselves be role names or model references. Unknown
+    /// providers are rejected when a fallback is first used, not at config
+    /// load, because callers may register additional providers later.
+    pub fallbacks: BTreeMap<String, Vec<String>>,
     pub providers: Vec<ProviderConfig>,
     /// Role routing table, e.g. `router = "opencode-go/deepseek-v4.1-flash"`.
     pub roles: BTreeMap<String, String>,
+}
+
+impl Default for GatewayConfig {
+    fn default() -> Self {
+        Self {
+            default_model: None,
+            per_provider_concurrency: DEFAULT_PER_PROVIDER_CONCURRENCY,
+            retry: RetryConfig::default(),
+            circuit_breaker: CircuitBreakerConfig::default(),
+            fallbacks: BTreeMap::new(),
+            providers: Vec::new(),
+            roles: BTreeMap::new(),
+        }
+    }
 }
 
 impl GatewayConfig {
@@ -398,6 +485,10 @@ impl GatewayConfig {
 
         Self {
             default_model: Some("opencode-go/deepseek-v4.1-flash".to_owned()),
+            per_provider_concurrency: DEFAULT_PER_PROVIDER_CONCURRENCY,
+            retry: RetryConfig::default(),
+            circuit_breaker: CircuitBreakerConfig::default(),
+            fallbacks: BTreeMap::new(),
             providers,
             roles,
         }
@@ -447,6 +538,9 @@ impl GatewayConfig {
             ));
         }
 
+        self.retry.validate()?;
+        self.validate_fallbacks()?;
+
         let mut ids = HashSet::new();
         for provider in &self.providers {
             provider.validate()?;
@@ -456,6 +550,59 @@ impl GatewayConfig {
         }
         self.role_map()?;
         Ok(())
+    }
+
+    /// Validate fallback entries without requiring providers to be present.
+    ///
+    /// Provider and model existence is checked lazily by the gateway on first
+    /// use, so partial preset configurations remain loadable.
+    fn validate_fallbacks(&self) -> Result<(), ConfigError> {
+        for (target, chain) in &self.fallbacks {
+            let target = target.trim();
+            if target.is_empty() {
+                return Err(ConfigError::Invalid(
+                    "fallbacks must not contain an empty target".to_owned(),
+                ));
+            }
+            let target_reference = self.canonical_reference(target);
+            for entry in chain {
+                let entry = entry.trim();
+                if entry.is_empty() {
+                    return Err(ConfigError::Invalid(format!(
+                        "fallback for '{target}' must not be empty"
+                    )));
+                }
+                if entry == target {
+                    return Err(ConfigError::Invalid(format!(
+                        "fallback for '{target}' must not point at itself"
+                    )));
+                }
+                if let Some(target_reference) = target_reference.as_deref()
+                    && self.canonical_reference(entry).as_deref() == Some(target_reference)
+                {
+                    return Err(ConfigError::Invalid(format!(
+                        "fallback for '{target}' resolves to itself via '{entry}'"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve a role name through `[roles]`; model references are returned
+    /// as-is. Returns `None` for roles that are not configured.
+    fn canonical_reference(&self, target: &str) -> Option<String> {
+        let target = target.trim();
+        if target.is_empty() {
+            return None;
+        }
+        if let Some(role) = Role::parse(target) {
+            return self
+                .roles
+                .get(role.as_str())
+                .map(|model| model.trim().to_owned());
+        }
+        Some(target.to_owned())
     }
 }
 
@@ -1145,5 +1292,166 @@ auth = "x_api_key"
         // 800k * 2.5 + 200k * 1.25 + 500k * 10 + 100k * 20 = 9_250_000 micro-USD
         assert_eq!(pricing.cost_micros(&usage), 9_250_000);
         assert!(pricing.is_valid());
+    }
+
+    #[test]
+    fn resilience_defaults_are_backward_compatible() {
+        let config = GatewayConfig::default();
+        assert_eq!(config.per_provider_concurrency, 4);
+        assert_eq!(
+            config.retry,
+            RetryConfig {
+                max_attempts: 3,
+                base_backoff_ms: 200,
+                max_backoff_ms: 2_000,
+                jitter_ms: 100,
+            }
+        );
+        assert_eq!(
+            config.circuit_breaker,
+            CircuitBreakerConfig {
+                failure_threshold: 3,
+                cooldown_secs: 30,
+            }
+        );
+        assert!(config.fallbacks.is_empty());
+
+        let legacy = GatewayConfig::from_toml_str("default_model = \"alpha/chat\"\n")
+            .expect("legacy config still parses");
+        assert_eq!(legacy.retry, RetryConfig::default());
+        assert_eq!(legacy.per_provider_concurrency, 4);
+        assert_eq!(legacy.circuit_breaker, CircuitBreakerConfig::default());
+        assert!(legacy.fallbacks.is_empty());
+
+        let defaults = GatewayConfig::defaults();
+        assert_eq!(defaults.per_provider_concurrency, 4);
+        assert_eq!(defaults.retry, RetryConfig::default());
+        assert_eq!(defaults.circuit_breaker, CircuitBreakerConfig::default());
+    }
+
+    #[test]
+    fn parses_and_round_trips_resilience_config() {
+        let config = GatewayConfig::from_toml_str(
+            r#"
+per_provider_concurrency = 2
+
+[retry]
+max_attempts = 5
+base_backoff_ms = 40
+max_backoff_ms = 500
+jitter_ms = 17
+
+[circuit_breaker]
+failure_threshold = 4
+cooldown_secs = 7
+
+[fallbacks]
+worker = ["deepseek/deepseek-v4-pro", "openai/gpt-5.5"]
+"opencode-go/deepseek-v4.1-flash" = ["deepseek/deepseek-v4-pro"]
+
+[roles]
+worker = "opencode-go/deepseek-v4.1-flash"
+"#,
+        )
+        .expect("resilience config");
+
+        assert_eq!(config.per_provider_concurrency, 2);
+        assert_eq!(
+            config.retry,
+            RetryConfig {
+                max_attempts: 5,
+                base_backoff_ms: 40,
+                max_backoff_ms: 500,
+                jitter_ms: 17,
+            }
+        );
+        assert_eq!(
+            config.circuit_breaker,
+            CircuitBreakerConfig {
+                failure_threshold: 4,
+                cooldown_secs: 7,
+            }
+        );
+        assert_eq!(
+            config.fallbacks["worker"],
+            vec![
+                "deepseek/deepseek-v4-pro".to_owned(),
+                "openai/gpt-5.5".to_owned()
+            ]
+        );
+        assert_eq!(
+            config.fallbacks["opencode-go/deepseek-v4.1-flash"],
+            vec!["deepseek/deepseek-v4-pro".to_owned()]
+        );
+
+        let rendered = toml::to_string(&config).expect("serialize");
+        let reparsed = GatewayConfig::from_toml_str(&rendered).expect("reparse");
+        assert_eq!(reparsed, config);
+    }
+
+    #[test]
+    fn rejects_invalid_resilience_settings() {
+        let mut config = GatewayConfig::default();
+        config.retry.max_attempts = 0;
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::Invalid(message)) if message.contains("max_attempts")
+        ));
+
+        let mut config = GatewayConfig::default();
+        config
+            .fallbacks
+            .insert("worker".to_owned(), vec![String::new()]);
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::Invalid(message)) if message.contains("must not be empty")
+        ));
+
+        let mut config = GatewayConfig::default();
+        config
+            .fallbacks
+            .insert("worker".to_owned(), vec!["worker".to_owned()]);
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::Invalid(message)) if message.contains("itself")
+        ));
+
+        // A role key that resolves to the same model as its fallback.
+        let mut config = GatewayConfig::default();
+        config
+            .roles
+            .insert("worker".to_owned(), "alpha/model".to_owned());
+        config
+            .fallbacks
+            .insert("worker".to_owned(), vec!["alpha/model".to_owned()]);
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::Invalid(message)) if message.contains("itself")
+        ));
+
+        // A model key whose fallback is a role resolving to that model.
+        let mut config = GatewayConfig::default();
+        config
+            .roles
+            .insert("worker".to_owned(), "alpha/model".to_owned());
+        config
+            .fallbacks
+            .insert("alpha/model".to_owned(), vec!["worker".to_owned()]);
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::Invalid(message)) if message.contains("itself")
+        ));
+    }
+
+    #[test]
+    fn unknown_fallback_providers_are_not_rejected_at_load() {
+        let config = GatewayConfig::from_toml_str(
+            r#"
+[fallbacks]
+worker = ["ghost/model"]
+"#,
+        )
+        .expect("partial presets may be registered later");
+        assert_eq!(config.fallbacks["worker"], vec!["ghost/model".to_owned()]);
     }
 }

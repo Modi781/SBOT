@@ -23,7 +23,7 @@
 
 - 工程/协议：Rust workspace、CI 三平台、JSON-RPC 协议骨架、领域模型与状态机、SQLite 事件日志/投影/同步、闭环测试。
 - 存储/投递：Outbox worker（事务内排队、提交后投递、指数退避 + 抖动、死信事件与异常通知、按适配器令牌桶限流、崩溃后 `sending` 回收），见 [ADR-0016](../adr/0016-outbox-delivery.md)。
-- 模型：`ModelProvider` trait、四协议适配器（OpenAI Chat/Responses、Anthropic、Gemini）、P0 五家预设 + P1 七家配置预设（OpenRouter/Ollama/Qwen/Moonshot/GLM/SiliconFlow/Volcengine）、单任务模型覆盖（`task.create.model` / `sbot run --model`，角色名或 `provider/model`，precedence：任务 > worker 角色 > default）、Mock 契约测试、能力目录、模型网关测试与配置文档。
+- 模型：`ModelProvider` trait、四协议适配器（OpenAI Chat/Responses、Anthropic、Gemini）、P0 五家预设 + P1 七家配置预设（OpenRouter/Ollama/Qwen/Moonshot/GLM/SiliconFlow/Volcengine）、单任务模型覆盖（`task.create.model` / `sbot run --model`，precedence：任务 > worker 角色 > default）、重试 + 抖动、fallback 链、每 Provider 并发与熔断、Mock 契约测试、能力目录、模型网关测试与配置文档。
 - 工具：fs/shell/http、MCP（stdio/HTTP-SSE）、DOCX/XLSX/PPTX/PDF、日历/定时器、Git、浏览器 CDP、剪贴板、截图、PTY；补偿元数据/回执。
 - 引擎：Run 循环、任务时间/Token/成本/工具调用预算、审批生命周期、策略优先级/L0–L4/R0–R3、能力令牌、收据/撤销、Router Eval + 线程直通、注意力预算/DND/摘要、Watchdog。
 - 记忆：工作区/语义/core、候选审核、核心晋升、版本历史/回滚、`.sbotmem` 导入导出、上下文包 v0、FTS + 离线向量/质量切换/BM25 回退。
@@ -209,8 +209,8 @@ S0 决策冻结
 - [ ] **M1-C2 P0 五家 Provider**：OpenCode Go、DeepSeek、OpenAI、Anthropic、Gemini 均可配置接入并完成流式对话与工具调用。
 - [x] **M1-C3 P1 配置预设**：OpenRouter、Ollama、通义千问、Moonshot/Kimi、智谱 GLM、SiliconFlow、火山方舟；仅改配置不写代码。实现：`Preset` 13 个内置预设、别名解析、模型目录与 `Preset::ALL`/`GatewayConfig::presets()`；Gemini 纳入默认 P0 五家；`providers.example.toml` 与 MODEL-PROVIDERS 文档同步。
 - [x] **M1-C4 模型能力目录**：上下文、最大输出、流式、工具、并行工具、视觉、推理、JSON、嵌入；显式配置 > 动态发现 > 预设 > 保守未知；请求前校验。
-- [ ] **M1-C5 角色与路由**：`router/worker/utility/judge`；按显式指定、能力、预算、区域、可用性、降级链选择；用户可覆盖单任务模型。
-- [ ] **M1-C6 重试与降级**：429/5xx/超时指数退避 + 抖动；鉴权/参数/内容策略不重试；流式仅首 token 前重试；每 Provider 独立并发上限与熔断。
+- [x] **M1-C5 角色与路由**：`router/worker/utility/judge`；按显式指定、能力、预算、区域、可用性、降级链选择；用户可覆盖单任务模型。实现：显式 `task.create.model` > `roles.worker` > `default_model`；角色名与 `provider/model` 均解析为规范引用；能力/上下文校验在请求前完成；可用性不足由 C6 的 fallback + breaker 接管；区域选择在本地单机 M1 不适用，预算由 Run 预算执行。
+- [x] **M1-C6 重试与降级**：429/5xx/超时指数退避 + 抖动；鉴权/参数/内容策略不重试；流式仅首 token 前重试；每 Provider 独立并发上限与熔断。实现：`RetryConfig`（默认 3 次/200ms/2s/100ms 抖动）、`CircuitBreakerConfig`（默认 3 次失败/30s，半开探测）、`GatewayConfig.fallbacks` 降级链、`per_provider_concurrency`（默认 4）；能力不匹配/可用性失败才降级，鉴权与参数错误立即返回。
 - [ ] **M1-C7 成本账本**：输入/输出/缓存/推理 token；按请求、任务、工作区聚合；价格表可配置；未配置价格只记 token；预算超限暂停。
 - [ ] **M1-C8 密钥与脱敏**：环境变量/0600 配置文件；Keychain 适配器在 M1 末接入；日志只记录 `provider_id/model_id/key_ref`；错误与诊断包不回显密钥。
 - [x] **M1-C9 模型网关测试**：四协议 mock 契约测试；P0 在线冒烟测试（显式开启）；流式拼接、并行工具、用量、错误映射。

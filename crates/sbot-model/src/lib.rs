@@ -20,8 +20,8 @@ use futures_util::stream::BoxStream;
 
 pub use anthropic::AnthropicProvider;
 pub use config::{
-    AuthKind, Capabilities, ConfigError, GatewayConfig, ModelSpec, Preset, Pricing, Protocol,
-    ProviderConfig,
+    AuthKind, Capabilities, CircuitBreakerConfig, ConfigError, DEFAULT_PER_PROVIDER_CONCURRENCY,
+    GatewayConfig, ModelSpec, Preset, Pricing, Protocol, ProviderConfig, RetryConfig,
 };
 pub use error::ModelError;
 pub use gateway::{Gateway, ResolvedModel};

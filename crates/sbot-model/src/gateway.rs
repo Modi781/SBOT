@@ -1,17 +1,23 @@
 //! Model gateway: resolution, capability validation, routing and cost helpers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::Path;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::ModelProvider;
 use crate::anthropic::AnthropicProvider;
-use crate::config::{Capabilities, ConfigError, GatewayConfig, ModelSpec, Protocol};
+use crate::config::{
+    Capabilities, CircuitBreakerConfig, ConfigError, DEFAULT_PER_PROVIDER_CONCURRENCY,
+    GatewayConfig, ModelSpec, Protocol, RetryConfig,
+};
 use crate::error::ModelError;
 use crate::gemini::GeminiProvider;
 use crate::openai::OpenAiCompatProvider;
@@ -41,6 +47,82 @@ pub struct Gateway {
     catalog: BTreeMap<(String, String), ModelSpec>,
     default_model: Option<String>,
     roles: BTreeMap<Role, String>,
+    retry: RetryConfig,
+    fallbacks: BTreeMap<String, Vec<String>>,
+    per_provider_concurrency: usize,
+    circuit_breaker: CircuitBreakerConfig,
+    semaphores: Mutex<SemaphoreRegistry>,
+    breakers: Mutex<BTreeMap<String, BreakerState>>,
+}
+
+#[derive(Debug, Default)]
+struct SemaphoreRegistry {
+    limit: usize,
+    semaphores: BTreeMap<String, Arc<Semaphore>>,
+}
+
+#[derive(Debug, Default)]
+struct BreakerState {
+    consecutive_failures: u32,
+    open_until: Option<tokio::time::Instant>,
+    /// A half-open probe is in flight; all other requests skip the provider.
+    probing: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BreakerDecision {
+    Allowed,
+    /// Cooldown elapsed; this request owns the single half-open probe.
+    Probe,
+    Denied,
+}
+
+/// Clears a half-open probe flag if the attempt is cancelled before it records
+/// success or failure. Without this, a dropped request would leave the
+/// provider skipped forever.
+struct ProbeGuard<'a> {
+    gateway: &'a Gateway,
+    provider_id: &'a str,
+    active: bool,
+}
+
+impl<'a> ProbeGuard<'a> {
+    fn new(gateway: &'a Gateway, provider_id: &'a str) -> Self {
+        Self {
+            gateway,
+            provider_id,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for ProbeGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut breakers = lock(&self.gateway.breakers);
+            if let Some(state) = breakers.get_mut(self.provider_id) {
+                state.probing = false;
+            }
+        }
+    }
+}
+
+/// Holds a concurrency permit for as long as the returned stream lives.
+struct PermitStream {
+    inner: BoxStream<'static, Result<CompletionEvent, ModelError>>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl futures_util::Stream for PermitStream {
+    type Item = Result<CompletionEvent, ModelError>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.get_mut().inner.as_mut().poll_next(cx)
+    }
 }
 
 impl Gateway {
@@ -50,6 +132,12 @@ impl Gateway {
             catalog: BTreeMap::new(),
             default_model: None,
             roles: BTreeMap::new(),
+            retry: RetryConfig::default(),
+            fallbacks: BTreeMap::new(),
+            per_provider_concurrency: DEFAULT_PER_PROVIDER_CONCURRENCY,
+            circuit_breaker: CircuitBreakerConfig::default(),
+            semaphores: Mutex::new(SemaphoreRegistry::default()),
+            breakers: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -58,6 +146,10 @@ impl Gateway {
         config.validate()?;
         let mut gateway = Self::empty();
         gateway.default_model = config.default_model.clone();
+        gateway.retry = config.retry;
+        gateway.fallbacks = config.fallbacks.clone();
+        gateway.per_provider_concurrency = config.per_provider_concurrency;
+        gateway.circuit_breaker = config.circuit_breaker;
 
         for provider_config in &config.providers {
             let provider: Arc<dyn ModelProvider> = match provider_config.protocol {
@@ -114,6 +206,44 @@ impl Gateway {
 
     pub fn set_role_model(&mut self, role: Role, model: impl Into<String>) -> &mut Self {
         self.roles.insert(role, model.into());
+        self
+    }
+
+    pub fn retry_config(&self) -> RetryConfig {
+        self.retry
+    }
+
+    pub fn set_retry_config(&mut self, retry: RetryConfig) -> &mut Self {
+        self.retry = retry;
+        self
+    }
+
+    pub fn circuit_breaker_config(&self) -> CircuitBreakerConfig {
+        self.circuit_breaker
+    }
+
+    pub fn set_circuit_breaker_config(&mut self, config: CircuitBreakerConfig) -> &mut Self {
+        self.circuit_breaker = config;
+        self
+    }
+
+    pub fn per_provider_concurrency(&self) -> usize {
+        self.per_provider_concurrency
+    }
+
+    /// Set the maximum concurrent stream opens per provider. `0` disables the
+    /// limit. In-flight streams keep the permit they already acquired.
+    pub fn set_per_provider_concurrency(&mut self, limit: usize) -> &mut Self {
+        self.per_provider_concurrency = limit;
+        self
+    }
+
+    pub fn fallbacks(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.fallbacks
+    }
+
+    pub fn set_fallbacks(&mut self, fallbacks: BTreeMap<String, Vec<String>>) -> &mut Self {
+        self.fallbacks = fallbacks;
         self
     }
 
@@ -262,28 +392,326 @@ impl Gateway {
         })
     }
 
-    /// Stream a completion. Retries once on 429/5xx/network before the first
-    /// token; authentication and invalid-request errors are never retried.
+    /// Resolve the primary target and its configured fallbacks.
+    ///
+    /// The primary model is always first. Fallback entries are resolved with
+    /// the same rules as normal model targets (role name or `provider/model`)
+    /// and deduplicated by resolved provider/model. Entries that cannot be
+    /// resolved are skipped here and again when a fallback is actually needed.
+    pub fn candidate_chain(&self, role_or_model: &str) -> Result<Vec<ResolvedModel>, ModelError> {
+        let primary = self.resolve(role_or_model)?;
+        let mut chain = vec![primary.clone()];
+        let mut seen = HashSet::from([(primary.provider_id.clone(), primary.model_id.clone())]);
+        for reference in self.fallback_references(role_or_model, &primary) {
+            match self.resolve(&reference) {
+                Ok(candidate) => {
+                    let key = (candidate.provider_id.clone(), candidate.model_id.clone());
+                    if seen.insert(key) {
+                        chain.push(candidate);
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        fallback = reference.as_str(),
+                        error = %error,
+                        "skipping unresolvable model fallback"
+                    );
+                }
+            }
+        }
+        Ok(chain)
+    }
+
+    /// Ordered fallback references configured for the literal target, plus
+    /// references configured under the primary's canonical `provider/model`.
+    fn fallback_references(&self, target: &str, primary: &ResolvedModel) -> Vec<String> {
+        let target = target.trim();
+        let mut references = Vec::new();
+        if let Some(chain) = self.fallbacks.get(target) {
+            references.extend(chain.iter().cloned());
+        }
+        let primary_reference = primary.reference();
+        if primary_reference != target
+            && let Some(chain) = self.fallbacks.get(&primary_reference)
+        {
+            references.extend(chain.iter().cloned());
+        }
+        references
+    }
+
+    /// Stream a completion.
+    ///
+    /// The primary target is attempted first and retried up to
+    /// `retry.max_attempts` on retryable errors (429/5xx/network) before the
+    /// first token. Configured fallbacks are tried in order when the primary
+    /// fails for availability reasons or is skipped by its circuit breaker.
+    /// Authentication, invalid-request, content and unsupported errors from
+    /// the primary stop immediately without retry or fallback.
     pub async fn stream(
         &self,
         role_or_model: &str,
         request: CompletionRequest,
     ) -> Result<BoxStream<'static, Result<CompletionEvent, ModelError>>, ModelError> {
-        let resolved = self.resolve_and_validate(role_or_model, &request)?;
-        let provider = self.provider(&resolved.provider_id)?;
-        let mut request = request;
-        request.model = Some(resolved.model_id.clone());
+        let primary = self.resolve(role_or_model)?;
 
-        let mut attempted = false;
-        loop {
-            match provider.stream(request.clone()).await {
-                Ok(stream) => return Ok(stream),
-                Err(error) if error.is_retryable() && !attempted => {
-                    attempted = true;
-                    let delay = error.retry_after_ms().unwrap_or(50).min(1_000);
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
+        let primary_error: Option<ModelError>;
+        let mut primary_availability_failure = false;
+        match self.validate_request(&primary, &request) {
+            Err(error) => {
+                // A missing capability may still be available on a fallback;
+                // an over-long context is a user error and must not be masked.
+                if !matches!(error, ModelError::Unsupported { .. }) {
+                    return Err(error);
                 }
-                Err(error) => return Err(error),
+                primary_error = Some(error);
+            }
+            Ok(()) => match self.try_candidate(&primary, &request).await {
+                Ok(stream) => return Ok(stream),
+                Err(error) => {
+                    if !error.is_retryable() {
+                        return Err(error);
+                    }
+                    primary_availability_failure = true;
+                    primary_error = Some(error);
+                }
+            },
+        }
+
+        let mut last_fallback_error = None;
+        let mut seen = HashSet::from([(primary.provider_id.clone(), primary.model_id.clone())]);
+        for reference in self.fallback_references(role_or_model, &primary) {
+            let resolved = match self.resolve(&reference) {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    tracing::debug!(
+                        fallback = reference.as_str(),
+                        error = %error,
+                        "skipping unresolvable model fallback"
+                    );
+                    last_fallback_error = Some(error);
+                    continue;
+                }
+            };
+            let key = (resolved.provider_id.clone(), resolved.model_id.clone());
+            if !seen.insert(key) {
+                continue;
+            }
+            if let Err(error) = self.validate_request(&resolved, &request) {
+                tracing::debug!(
+                    fallback = reference.as_str(),
+                    error = %error,
+                    "skipping capability-incompatible model fallback"
+                );
+                last_fallback_error = Some(error);
+                continue;
+            }
+            match self.try_candidate(&resolved, &request).await {
+                Ok(stream) => return Ok(stream),
+                Err(error) => {
+                    tracing::debug!(
+                        fallback = reference.as_str(),
+                        error = %error,
+                        "model fallback failed"
+                    );
+                    last_fallback_error = Some(error);
+                }
+            }
+        }
+
+        match primary_error {
+            Some(primary_error) => {
+                // Availability failures prefer a non-retryable fallback error
+                // because it is more actionable (bad fallback key/config).
+                if primary_availability_failure
+                    && let Some(error) = last_fallback_error.filter(|error| !error.is_retryable())
+                {
+                    return Err(error);
+                }
+                Err(primary_error)
+            }
+            None => Err(last_fallback_error
+                .unwrap_or_else(|| ModelError::invalid_request("no eligible model candidate"))),
+        }
+    }
+
+    /// Attempt one candidate with retries, circuit breaker and concurrency cap.
+    async fn try_candidate(
+        &self,
+        resolved: &ResolvedModel,
+        request: &CompletionRequest,
+    ) -> Result<BoxStream<'static, Result<CompletionEvent, ModelError>>, ModelError> {
+        let provider = self.provider(&resolved.provider_id)?;
+        let mut request = request.clone();
+        request.model = Some(resolved.model_id.clone());
+        let reference = resolved.reference();
+        let max_attempts = self.retry.max_attempts.max(1);
+        let mut last_error = None;
+
+        for attempt in 1..=max_attempts {
+            let mut probe = match self.breaker_check(&resolved.provider_id) {
+                BreakerDecision::Denied => {
+                    return Err(
+                        last_error.unwrap_or_else(|| circuit_open_error(&resolved.provider_id))
+                    );
+                }
+                BreakerDecision::Allowed => None,
+                BreakerDecision::Probe => Some(ProbeGuard::new(self, &resolved.provider_id)),
+            };
+            let permit = self.acquire_permit(&resolved.provider_id).await?;
+            match provider.stream(request.clone()).await {
+                Ok(stream) => {
+                    if let Some(probe) = probe.as_mut() {
+                        probe.disarm();
+                    }
+                    self.breaker_record_success(&resolved.provider_id);
+                    return Ok(with_permit(stream, permit));
+                }
+                Err(error) => {
+                    drop(permit);
+                    if let Some(probe) = probe.as_mut() {
+                        probe.disarm();
+                    }
+                    if !error.is_retryable() {
+                        self.breaker_record_neutral(&resolved.provider_id);
+                        return Err(error);
+                    }
+                    let delay = self.retry_delay(attempt, &error, &reference);
+                    self.breaker_record_failure(&resolved.provider_id);
+                    last_error = Some(error);
+                    if attempt == max_attempts || self.breaker_is_open(&resolved.provider_id) {
+                        break;
+                    }
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+
+        Err(last_error.unwrap_or_else(|| circuit_open_error(&resolved.provider_id)))
+    }
+
+    /// Delay before retrying `attempt` (1-based) after `error`.
+    ///
+    /// Exponential backoff is `base_backoff_ms * 2^(attempt-1)` plus a
+    /// deterministic jitter derived from the candidate reference, capped by
+    /// `max_backoff_ms`. A provider `retry_after` replaces the computed delay
+    /// and is capped by the same bound.
+    fn retry_delay(&self, attempt: u32, error: &ModelError, reference: &str) -> Duration {
+        let delay_ms = match error.retry_after_ms() {
+            Some(retry_after) => retry_after,
+            None => {
+                let exponent = attempt.saturating_sub(1).min(32);
+                let backoff = self.retry.base_backoff_ms.saturating_mul(1u64 << exponent);
+                backoff.saturating_add(deterministic_jitter(
+                    self.retry.jitter_ms,
+                    attempt,
+                    reference,
+                ))
+            }
+        };
+        Duration::from_millis(delay_ms.min(self.retry.max_backoff_ms))
+    }
+
+    fn semaphore_for(&self, provider_id: &str) -> Option<Arc<Semaphore>> {
+        let limit = self.per_provider_concurrency;
+        if limit == 0 {
+            return None;
+        }
+        let mut registry = lock(&self.semaphores);
+        if registry.limit != limit {
+            // Configuration changed; streams already holding old permits keep
+            // them, new opens use the new limit.
+            registry.semaphores.clear();
+            registry.limit = limit;
+        }
+        let semaphore = registry
+            .semaphores
+            .entry(provider_id.to_owned())
+            .or_insert_with(|| Arc::new(Semaphore::new(limit)));
+        Some(Arc::clone(semaphore))
+    }
+
+    async fn acquire_permit(
+        &self,
+        provider_id: &str,
+    ) -> Result<Option<OwnedSemaphorePermit>, ModelError> {
+        let Some(semaphore) = self.semaphore_for(provider_id) else {
+            return Ok(None);
+        };
+        semaphore.acquire_owned().await.map(Some).map_err(|error| {
+            ModelError::network(format!(
+                "provider '{provider_id}' concurrency gate is closed: {error}"
+            ))
+        })
+    }
+
+    fn breaker_check(&self, provider_id: &str) -> BreakerDecision {
+        if self.circuit_breaker.failure_threshold == 0 {
+            return BreakerDecision::Allowed;
+        }
+        let mut breakers = lock(&self.breakers);
+        let state = breakers.entry(provider_id.to_owned()).or_default();
+        let now = tokio::time::Instant::now();
+        match state.open_until {
+            None => BreakerDecision::Allowed,
+            Some(until) if now < until => BreakerDecision::Denied,
+            Some(_) if state.probing => BreakerDecision::Denied,
+            Some(_) => {
+                // Cooldown elapsed: allow exactly one half-open probe.
+                state.probing = true;
+                BreakerDecision::Probe
+            }
+        }
+    }
+
+    fn breaker_is_open(&self, provider_id: &str) -> bool {
+        if self.circuit_breaker.failure_threshold == 0 {
+            return false;
+        }
+        let breakers = lock(&self.breakers);
+        let Some(state) = breakers.get(provider_id) else {
+            return false;
+        };
+        match state.open_until {
+            Some(until) => tokio::time::Instant::now() < until || state.probing,
+            None => false,
+        }
+    }
+
+    fn breaker_record_success(&self, provider_id: &str) {
+        let mut breakers = lock(&self.breakers);
+        if let Some(state) = breakers.get_mut(provider_id) {
+            *state = BreakerState::default();
+        }
+    }
+
+    fn breaker_record_failure(&self, provider_id: &str) {
+        if self.circuit_breaker.failure_threshold == 0 {
+            return;
+        }
+        let mut breakers = lock(&self.breakers);
+        let state = breakers.entry(provider_id.to_owned()).or_default();
+        state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+        let should_open =
+            state.probing || state.consecutive_failures >= self.circuit_breaker.failure_threshold;
+        state.probing = false;
+        if should_open {
+            state.open_until = Some(
+                tokio::time::Instant::now()
+                    + Duration::from_secs(self.circuit_breaker.cooldown_secs),
+            );
+        }
+    }
+
+    /// A non-retryable response means the provider is reachable. If a
+    /// half-open probe saw it, close the breaker; otherwise leave the failure
+    /// counter alone because auth/param errors never trip or reset it.
+    fn breaker_record_neutral(&self, provider_id: &str) {
+        let mut breakers = lock(&self.breakers);
+        if let Some(state) = breakers.get_mut(provider_id) {
+            state.probing = false;
+            if state.open_until.is_some() {
+                state.consecutive_failures = 0;
+                state.open_until = None;
             }
         }
     }
@@ -368,6 +796,49 @@ impl Gateway {
     }
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Deterministic, rand-free jitter in `0..=max_ms`.
+fn deterministic_jitter(max_ms: u64, attempt: u32, reference: &str) -> u64 {
+    if max_ms == 0 {
+        return 0;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in reference.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash ^= u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    hash ^= hash >> 12;
+    hash ^= hash << 25;
+    hash ^= hash >> 27;
+    hash.wrapping_mul(0x2545_F491_4F6C_DD1D) % max_ms.saturating_add(1)
+}
+
+fn circuit_open_error(provider_id: &str) -> ModelError {
+    ModelError::Server {
+        status: 503,
+        message: format!("circuit breaker open for provider '{provider_id}'"),
+    }
+}
+
+fn with_permit(
+    stream: BoxStream<'static, Result<CompletionEvent, ModelError>>,
+    permit: Option<OwnedSemaphorePermit>,
+) -> BoxStream<'static, Result<CompletionEvent, ModelError>> {
+    match permit {
+        Some(permit) => Box::pin(PermitStream {
+            inner: stream,
+            _permit: permit,
+        }),
+        None => stream,
+    }
+}
+
 impl fmt::Debug for Gateway {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Gateway")
@@ -375,6 +846,10 @@ impl fmt::Debug for Gateway {
             .field("default_model", &self.default_model)
             .field("roles", &self.roles)
             .field("models", &self.catalog.len())
+            .field("retry", &self.retry)
+            .field("fallbacks", &self.fallbacks)
+            .field("per_provider_concurrency", &self.per_provider_concurrency)
+            .field("circuit_breaker", &self.circuit_breaker)
             .finish()
     }
 }
@@ -393,10 +868,13 @@ fn conservative_spec(model_id: &str) -> ModelSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Pricing, ProviderConfig};
+    use crate::config::{Pricing, ProviderConfig, RetryConfig};
     use crate::mock::MockProvider;
     use crate::types::{ChatMessage, ToolCall, ToolDefinition};
+    use futures_util::Stream;
     use serde_json::json;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn spec(
         id: &str,
@@ -437,6 +915,145 @@ mod tests {
         gateway.register_provider(alpha.clone());
         gateway.register_provider(beta.clone());
         (gateway, alpha, beta)
+    }
+
+    #[derive(Debug)]
+    enum Step {
+        Events(Vec<CompletionEvent>),
+        Fail(ModelError),
+    }
+
+    struct ScriptedProvider {
+        id: String,
+        steps: Mutex<VecDeque<Step>>,
+        calls: AtomicUsize,
+    }
+
+    impl ScriptedProvider {
+        fn new(id: &str, steps: Vec<Step>) -> Self {
+            Self {
+                id: id.to_owned(),
+                steps: Mutex::new(steps.into()),
+                calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for ScriptedProvider {
+        fn id(&self) -> &str {
+            &self.id
+        }
+
+        async fn stream(
+            &self,
+            _request: CompletionRequest,
+        ) -> Result<BoxStream<'static, Result<CompletionEvent, ModelError>>, ModelError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let step = lock(&self.steps)
+                .pop_front()
+                .unwrap_or(Step::Events(vec![CompletionEvent::Done]));
+            match step {
+                Step::Events(events) => {
+                    Ok(futures_util::stream::iter(events.into_iter().map(Ok)).boxed())
+                }
+                Step::Fail(error) => Err(error),
+            }
+        }
+
+        async fn embed(&self, _request: EmbeddingRequest) -> Result<Vec<Vec<f32>>, ModelError> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct OpenGuard(Arc<AtomicUsize>);
+
+    impl Drop for OpenGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    struct CountedStream {
+        event: Option<CompletionEvent>,
+        _guard: OpenGuard,
+    }
+
+    impl Stream for CountedStream {
+        type Item = Result<CompletionEvent, ModelError>;
+
+        fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(self.get_mut().event.take().map(Ok))
+        }
+    }
+
+    struct ConcurrencyProvider {
+        id: String,
+        current: Arc<AtomicUsize>,
+        max: Arc<AtomicUsize>,
+        opens: Arc<AtomicUsize>,
+    }
+
+    impl ConcurrencyProvider {
+        fn new(id: &str) -> Self {
+            Self {
+                id: id.to_owned(),
+                current: Arc::new(AtomicUsize::new(0)),
+                max: Arc::new(AtomicUsize::new(0)),
+                opens: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for ConcurrencyProvider {
+        fn id(&self) -> &str {
+            &self.id
+        }
+
+        async fn stream(
+            &self,
+            _request: CompletionRequest,
+        ) -> Result<BoxStream<'static, Result<CompletionEvent, ModelError>>, ModelError> {
+            let current = self.current.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max.fetch_max(current, Ordering::SeqCst);
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::pin(CountedStream {
+                event: Some(CompletionEvent::Done),
+                _guard: OpenGuard(Arc::clone(&self.current)),
+            }))
+        }
+
+        async fn embed(&self, _request: EmbeddingRequest) -> Result<Vec<Vec<f32>>, ModelError> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn server_error() -> ModelError {
+        ModelError::Server {
+            status: 503,
+            message: "unavailable".into(),
+        }
+    }
+
+    fn chat_request() -> CompletionRequest {
+        CompletionRequest::new(vec![ChatMessage::user("hello")])
+    }
+
+    fn tool_request() -> CompletionRequest {
+        CompletionRequest::new(vec![ChatMessage::user("hello")]).with_tools(vec![ToolDefinition {
+            name: "tool".into(),
+            description: "d".into(),
+            parameters: json!({ "type": "object" }),
+        }])
+    }
+
+    fn mock_spec(id: &str, tool_calls: bool) -> ModelSpec {
+        spec(id, 100_000, tool_calls, true, false, None)
     }
 
     #[test]
@@ -719,5 +1336,467 @@ mod tests {
         let rendered = format!("{gateway:?}");
         assert!(rendered.contains("openai"));
         assert!(!rendered.contains("sk-hidden"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retryable_errors_are_retried_with_backoff_then_succeed() {
+        let provider = Arc::new(ScriptedProvider::new(
+            "alpha",
+            vec![
+                Step::Fail(server_error()),
+                Step::Fail(ModelError::RateLimited {
+                    message: "slow down".into(),
+                    retry_after_ms: Some(25),
+                }),
+                Step::Events(vec![
+                    CompletionEvent::TextDelta("ok".into()),
+                    CompletionEvent::Done,
+                ]),
+            ],
+        ));
+        let mut gateway = Gateway::empty();
+        gateway.register_provider(provider.clone());
+        gateway.register_model("alpha", mock_spec("chat", true));
+        gateway.set_retry_config(RetryConfig {
+            max_attempts: 3,
+            base_backoff_ms: 10,
+            max_backoff_ms: 100,
+            jitter_ms: 0,
+        });
+
+        let started = tokio::time::Instant::now();
+        let completion = gateway
+            .complete("alpha/chat", chat_request())
+            .await
+            .expect("eventually succeeds");
+        assert_eq!(completion.text, "ok");
+        assert_eq!(provider.calls(), 3);
+        // First backoff (10ms) plus the provider's retry_after (25ms).
+        assert!(started.elapsed() >= Duration::from_millis(35));
+    }
+
+    #[test]
+    fn retry_delay_is_exponential_capped_and_deterministic() {
+        let mut gateway = Gateway::empty();
+        gateway.set_retry_config(RetryConfig {
+            max_attempts: 5,
+            base_backoff_ms: 10,
+            max_backoff_ms: 25,
+            jitter_ms: 0,
+        });
+        let error = server_error();
+        assert_eq!(
+            gateway.retry_delay(1, &error, "alpha/chat"),
+            Duration::from_millis(10)
+        );
+        assert_eq!(
+            gateway.retry_delay(2, &error, "alpha/chat"),
+            Duration::from_millis(20)
+        );
+        assert_eq!(
+            gateway.retry_delay(3, &error, "alpha/chat"),
+            Duration::from_millis(25),
+            "backoff is capped by max_backoff_ms"
+        );
+
+        let rate_limited = ModelError::RateLimited {
+            message: "slow down".into(),
+            retry_after_ms: Some(5_000),
+        };
+        assert_eq!(
+            gateway.retry_delay(1, &rate_limited, "alpha/chat"),
+            Duration::from_millis(25),
+            "retry_after is capped by max_backoff_ms"
+        );
+
+        gateway.set_retry_config(RetryConfig {
+            max_attempts: 5,
+            base_backoff_ms: 10,
+            max_backoff_ms: 1_000,
+            jitter_ms: 100,
+        });
+        let first = gateway.retry_delay(2, &error, "alpha/chat");
+        let again = gateway.retry_delay(2, &error, "alpha/chat");
+        assert_eq!(first, again, "jitter must be deterministic");
+        assert!((Duration::from_millis(20)..=Duration::from_millis(120)).contains(&first));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn non_retryable_errors_are_not_retried_or_replaced() {
+        let primary = Arc::new(ScriptedProvider::new(
+            "alpha",
+            vec![Step::Fail(ModelError::Auth {
+                message: "bad key".into(),
+            })],
+        ));
+        let fallback = Arc::new(ScriptedProvider::new(
+            "beta",
+            vec![Step::Events(vec![
+                CompletionEvent::TextDelta("should not run".into()),
+                CompletionEvent::Done,
+            ])],
+        ));
+        let mut gateway = Gateway::empty();
+        gateway.register_provider(primary.clone());
+        gateway.register_provider(fallback.clone());
+        gateway.register_model("alpha", mock_spec("primary", true));
+        gateway.register_model("beta", mock_spec("backup", true));
+        gateway.set_retry_config(RetryConfig {
+            max_attempts: 5,
+            base_backoff_ms: 10,
+            max_backoff_ms: 20,
+            jitter_ms: 0,
+        });
+        gateway.set_fallbacks(BTreeMap::from([(
+            "alpha/primary".to_owned(),
+            vec!["beta/backup".to_owned()],
+        )]));
+
+        let error = gateway
+            .stream("alpha/primary", chat_request())
+            .await
+            .err()
+            .expect("auth fails");
+        assert!(matches!(error, ModelError::Auth { .. }));
+        assert_eq!(primary.calls(), 1, "auth errors are not retried");
+        assert_eq!(fallback.calls(), 0, "auth errors do not fall back");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fallback_is_used_after_primary_exhausts_retries() {
+        let primary = Arc::new(ScriptedProvider::new(
+            "alpha",
+            vec![Step::Fail(server_error()), Step::Fail(server_error())],
+        ));
+        let fallback = Arc::new(ScriptedProvider::new(
+            "beta",
+            vec![Step::Events(vec![
+                CompletionEvent::TextDelta("fallback".into()),
+                CompletionEvent::Done,
+            ])],
+        ));
+        let mut gateway = Gateway::empty();
+        gateway.register_provider(primary.clone());
+        gateway.register_provider(fallback.clone());
+        gateway.register_model("alpha", mock_spec("primary", true));
+        gateway.register_model("beta", mock_spec("backup", true));
+        gateway.set_retry_config(RetryConfig {
+            max_attempts: 2,
+            base_backoff_ms: 5,
+            max_backoff_ms: 10,
+            jitter_ms: 0,
+        });
+        gateway.set_fallbacks(BTreeMap::from([(
+            "alpha/primary".to_owned(),
+            vec!["beta/backup".to_owned()],
+        )]));
+
+        let completion = gateway
+            .complete("alpha/primary", chat_request())
+            .await
+            .expect("fallback succeeds");
+        assert_eq!(completion.text, "fallback");
+        assert_eq!(primary.calls(), 2);
+        assert_eq!(fallback.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn capability_mismatch_on_primary_falls_back_to_capable_model() {
+        let primary = Arc::new(ScriptedProvider::new(
+            "alpha",
+            vec![Step::Events(vec![CompletionEvent::Done])],
+        ));
+        let fallback = Arc::new(ScriptedProvider::new(
+            "beta",
+            vec![Step::Events(vec![
+                CompletionEvent::TextDelta("capable".into()),
+                CompletionEvent::Done,
+            ])],
+        ));
+        let mut gateway = Gateway::empty();
+        gateway.register_provider(primary.clone());
+        gateway.register_provider(fallback.clone());
+        gateway.register_model("alpha", mock_spec("no-tools", false));
+        gateway.register_model("beta", mock_spec("tools", true));
+        gateway.set_fallbacks(BTreeMap::from([(
+            "alpha/no-tools".to_owned(),
+            vec!["beta/tools".to_owned()],
+        )]));
+
+        let completion = gateway
+            .complete("alpha/no-tools", tool_request())
+            .await
+            .expect("capable fallback");
+        assert_eq!(completion.text, "capable");
+        assert_eq!(primary.calls(), 0);
+        assert_eq!(fallback.calls(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capability_incompatible_fallback_is_skipped() {
+        let primary = Arc::new(ScriptedProvider::new(
+            "alpha",
+            vec![Step::Fail(server_error())],
+        ));
+        let fallback = Arc::new(ScriptedProvider::new(
+            "beta",
+            vec![Step::Events(vec![
+                CompletionEvent::TextDelta("should not run".into()),
+                CompletionEvent::Done,
+            ])],
+        ));
+        let mut gateway = Gateway::empty();
+        gateway.register_provider(primary.clone());
+        gateway.register_provider(fallback.clone());
+        gateway.register_model("alpha", mock_spec("primary", true));
+        gateway.register_model("beta", mock_spec("no-tools", false));
+        gateway.set_retry_config(RetryConfig {
+            max_attempts: 1,
+            base_backoff_ms: 1,
+            max_backoff_ms: 1,
+            jitter_ms: 0,
+        });
+        gateway.set_fallbacks(BTreeMap::from([(
+            "alpha/primary".to_owned(),
+            vec!["beta/no-tools".to_owned()],
+        )]));
+
+        let error = gateway
+            .stream("alpha/primary", tool_request())
+            .await
+            .err()
+            .expect("no eligible fallback");
+        assert!(matches!(error, ModelError::Unsupported { .. }));
+        assert_eq!(primary.calls(), 1);
+        assert_eq!(fallback.calls(), 0, "incompatible fallback is skipped");
+    }
+
+    #[tokio::test]
+    async fn invalid_primary_is_not_replaced_by_fallback() {
+        let fallback = Arc::new(ScriptedProvider::new(
+            "alpha",
+            vec![Step::Events(vec![CompletionEvent::Done])],
+        ));
+        let mut gateway = Gateway::empty();
+        gateway.register_provider(fallback.clone());
+        gateway.register_model("alpha", mock_spec("chat", true));
+        gateway.set_fallbacks(BTreeMap::from([(
+            "ghost/model".to_owned(),
+            vec!["alpha/chat".to_owned()],
+        )]));
+
+        let error = gateway
+            .stream("ghost/model", chat_request())
+            .await
+            .err()
+            .expect("invalid primary");
+        assert!(matches!(error, ModelError::InvalidRequest { .. }));
+        assert_eq!(fallback.calls(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn circuit_opens_skips_provider_and_half_opens_after_cooldown() {
+        let provider = Arc::new(ScriptedProvider::new(
+            "alpha",
+            vec![
+                Step::Fail(server_error()),
+                Step::Events(vec![
+                    CompletionEvent::TextDelta("probe".into()),
+                    CompletionEvent::Done,
+                ]),
+            ],
+        ));
+        let mut gateway = Gateway::empty();
+        gateway.register_provider(provider.clone());
+        gateway.register_model("alpha", mock_spec("chat", true));
+        gateway.set_retry_config(RetryConfig {
+            max_attempts: 1,
+            base_backoff_ms: 1,
+            max_backoff_ms: 1,
+            jitter_ms: 0,
+        });
+        gateway.set_circuit_breaker_config(CircuitBreakerConfig {
+            failure_threshold: 1,
+            cooldown_secs: 10,
+        });
+
+        let first = gateway
+            .stream("alpha/chat", chat_request())
+            .await
+            .err()
+            .expect("first failure");
+        assert!(first.is_retryable());
+        assert_eq!(provider.calls(), 1);
+
+        let second = gateway
+            .stream("alpha/chat", chat_request())
+            .await
+            .err()
+            .expect("breaker open");
+        assert!(second.to_string().contains("circuit breaker"));
+        assert_eq!(provider.calls(), 1, "open breaker skips the provider");
+
+        tokio::time::advance(Duration::from_millis(10_001)).await;
+        let probe = gateway
+            .stream("alpha/chat", chat_request())
+            .await
+            .expect("half-open probe");
+        drop(probe);
+        assert_eq!(provider.calls(), 2, "probe reaches the provider");
+
+        let closed = gateway
+            .stream("alpha/chat", chat_request())
+            .await
+            .expect("breaker closed after success");
+        drop(closed);
+        assert_eq!(provider.calls(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auth_errors_do_not_trip_the_breaker() {
+        let provider = Arc::new(ScriptedProvider::new(
+            "alpha",
+            vec![
+                Step::Fail(ModelError::Auth {
+                    message: "bad key".into(),
+                }),
+                Step::Fail(ModelError::Auth {
+                    message: "bad key".into(),
+                }),
+            ],
+        ));
+        let mut gateway = Gateway::empty();
+        gateway.register_provider(provider.clone());
+        gateway.register_model("alpha", mock_spec("chat", true));
+        gateway.set_retry_config(RetryConfig {
+            max_attempts: 1,
+            base_backoff_ms: 1,
+            max_backoff_ms: 1,
+            jitter_ms: 0,
+        });
+        gateway.set_circuit_breaker_config(CircuitBreakerConfig {
+            failure_threshold: 1,
+            cooldown_secs: 60,
+        });
+
+        for _ in 0..2 {
+            let error = gateway
+                .stream("alpha/chat", chat_request())
+                .await
+                .err()
+                .expect("auth fails");
+            assert!(matches!(error, ModelError::Auth { .. }));
+        }
+        assert_eq!(provider.calls(), 2, "auth failures never open the breaker");
+    }
+
+    #[tokio::test]
+    async fn fallback_on_same_provider_releases_the_semaphore() {
+        let provider = Arc::new(ScriptedProvider::new(
+            "alpha",
+            vec![
+                Step::Fail(server_error()),
+                Step::Events(vec![
+                    CompletionEvent::TextDelta("backup".into()),
+                    CompletionEvent::Done,
+                ]),
+            ],
+        ));
+        let mut gateway = Gateway::empty();
+        gateway.register_provider(provider.clone());
+        gateway.register_model("alpha", mock_spec("primary", true));
+        gateway.register_model("alpha", mock_spec("backup", true));
+        gateway.set_retry_config(RetryConfig {
+            max_attempts: 1,
+            base_backoff_ms: 1,
+            max_backoff_ms: 1,
+            jitter_ms: 0,
+        });
+        gateway.set_per_provider_concurrency(1);
+        gateway.set_fallbacks(BTreeMap::from([(
+            "alpha/primary".to_owned(),
+            vec!["alpha/backup".to_owned()],
+        )]));
+
+        let completion = tokio::time::timeout(
+            Duration::from_secs(2),
+            gateway.complete("alpha/primary", chat_request()),
+        )
+        .await
+        .expect("fallback must not deadlock")
+        .expect("fallback succeeds");
+        assert_eq!(completion.text, "backup");
+        assert_eq!(provider.calls(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn per_provider_concurrency_caps_open_streams() {
+        let provider = Arc::new(ConcurrencyProvider::new("alpha"));
+        let mut gateway = Gateway::empty();
+        gateway.register_provider(provider.clone());
+        gateway.register_model("alpha", mock_spec("chat", true));
+        gateway.set_per_provider_concurrency(2);
+        let gateway = Arc::new(gateway);
+
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let gateway = Arc::clone(&gateway);
+            tasks.push(tokio::spawn(async move {
+                let stream = gateway
+                    .stream("alpha/chat", chat_request())
+                    .await
+                    .expect("open");
+                // Keep the stream alive so the permit is held.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                drop(stream);
+            }));
+        }
+        for task in tasks {
+            task.await.expect("task");
+        }
+
+        assert_eq!(provider.opens.load(Ordering::SeqCst), 8);
+        assert_eq!(
+            provider.max.load(Ordering::SeqCst),
+            2,
+            "per-provider concurrency cap must hold for the stream lifetime"
+        );
+    }
+
+    #[test]
+    fn fallback_chain_is_deduplicated_across_role_and_reference_keys() {
+        let mut gateway = Gateway::empty();
+        gateway.register_provider(Arc::new(MockProvider::echo().with_id("alpha")));
+        gateway.register_provider(Arc::new(MockProvider::echo().with_id("beta")));
+        gateway.register_model("alpha", mock_spec("a", true));
+        gateway.register_model("alpha", mock_spec("b", true));
+        gateway.register_model("beta", mock_spec("c", true));
+        gateway.register_model("beta", mock_spec("d", true));
+        gateway.set_role_model(Role::Worker, "alpha/a");
+        gateway.set_fallbacks(BTreeMap::from([
+            (
+                "worker".to_owned(),
+                vec![
+                    "alpha/b".to_owned(),
+                    "beta/c".to_owned(),
+                    "beta/c".to_owned(),
+                ],
+            ),
+            (
+                "alpha/a".to_owned(),
+                vec!["alpha/b".to_owned(), "beta/d".to_owned()],
+            ),
+        ]));
+
+        let chain = gateway.candidate_chain("worker").expect("candidate chain");
+        let references = chain
+            .iter()
+            .map(ResolvedModel::reference)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            references,
+            vec!["alpha/a", "alpha/b", "beta/c", "beta/d"],
+            "primary first, then role and canonical-reference fallbacks, deduplicated"
+        );
     }
 }

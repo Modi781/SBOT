@@ -366,17 +366,44 @@ api_key_env = "ARK_API_KEY"
 
 > 上述 P1 条目也可以省略 Base URL/协议/模型，直接使用内置预设：`ProviderConfig::preset("openrouter")`、`Preset::parse("kimi")` 等。别名见 2.2 节。
 
-### 6.2 配置规则
+### 6.2 重试、降级与熔断配置
+
+```toml
+# 每个 Provider 同时最多 4 个已打开的流；0 = 不限制
+per_provider_concurrency = 4
+
+[retry]
+max_attempts = 3          # 总尝试次数（含首次），必须 >= 1
+base_backoff_ms = 200     # 指数退避基数
+max_backoff_ms = 2000     # 单次退避上限，同时限制 retry_after
+jitter_ms = 100           # 确定性抖动上限，取值 0..=jitter_ms
+
+[circuit_breaker]
+failure_threshold = 3     # 连续可重试失败达到后熔断；0 = 关闭
+cooldown_secs = 30        # 熔断时长，之后放行一个半开探测
+
+[fallbacks]
+# 键可以是角色名，也可以是 provider/model 引用
+worker = ["deepseek/deepseek-v4-pro", "openai/gpt-6.1-sol"]
+"opencode-go/deepseek-v4.1-flash" = ["deepseek/deepseek-v4-pro"]
+```
+
+- 键为角色名时，网关会合并该角色解析后的 `provider/model` 键，最终候选链按解析结果去重。
+- 配置加载时只校验 `max_attempts >= 1`、降级条目非空且不得自降级；Provider/模型是否存在在首次使用时校验，因此允许先加载部分预设后再注册其余 Provider。
+- 省略以上字段时行为与旧配置兼容：3 次尝试、200/2000ms 退避、100ms 抖动、每 Provider 4 并发、连续 3 次失败后熔断 30s。
+
+### 6.3 配置规则
 
 - `protocol` 决定适配器；`id` 是用户可见的 Provider 标识，必须唯一。
 - 同一厂商多协议：配置多个 `providers` 条目，共享同一 `api_key_env`。
 - `api_key` 与 `api_key_env` 二选一；**推荐只写 `api_key_env`**。
 - 支持 `headers` 覆盖（代理、区域、OpenRouter 的 Referer/Title）。
-- 支持 `timeout_secs`、重试次数、代理、自定义 CA（企业网络）。
+- 支持 `timeout_secs`、重试次数、每 Provider 并发上限、熔断、代理、自定义 CA（企业网络）。
 - 模型引用格式：`provider/model`；按**第一个 `/`** 切分，保留模型内部的 `/`（OpenRouter 常见）。
 - 未指定 Provider 时使用 `default_model` 或唯一匹配的模型；多义时报错。
+- 降级链 `[fallbacks]` 的键与条目都可以是角色名或 `provider/model`；条目按顺序尝试并按解析结果去重，不允许指向自身。
 
-### 6.3 密钥管理
+### 6.4 密钥管理
 
 | 阶段 | 方案 |
 |---|---|
@@ -429,10 +456,30 @@ api_key_env = "ARK_API_KEY"
 
 ### 7.4 降级与重试
 
-- 429、5xx、连接超时：指数退避 + 抖动；可切换同能力模型。
-- 鉴权失败、内容策略、参数错误：**不重试**，直接返回可操作错误。
-- 流式请求：仅在**首 token 之前**允许重试；已输出内容后不重试，避免重复。
-- 每个 Provider 独立并发上限与熔断状态；避免雪崩。
+**重试**（仅流式首 token 之前）
+
+- 可重试：429、5xx、连接/网络错误。每个候选最多 `retry.max_attempts` 次（含首次）。
+- 退避：`base_backoff_ms * 2^(attempt-1)` 加确定性抖动（由候选引用与尝试序号导出，不使用随机数），单次不超过 `max_backoff_ms`；Provider 返回的 `Retry-After` 优先，但同样被 `max_backoff_ms` 截断。
+- 不可重试：鉴权（401/403）、参数/内容策略（4xx）、不支持的能力、响应解析失败。主候选出现这些错误时立即返回，不重试也不降级，避免掩盖用户/配置错误。
+
+**降级**
+
+- 候选链 = 主目标 + `[fallbacks]` 中该目标的条目（角色键与解析后的 `provider/model` 键合并），按解析后的 provider/model 去重。
+- 降级条目可以是角色或 `provider/model`；每个条目按同一请求重新做能力校验，不兼容的条目跳过，不影响后续条目。
+- 主目标因可用性失败（可重试错误耗尽或熔断跳过）或能力校验失败（`unsupported`）时进入降级；主目标解析失败（未知角色/Provider/模型引用）直接报错，不降级。
+- 全部候选失败时返回主目标错误；例外是主目标因可用性失败、且某个降级条目给出了非可重试错误（如降级 Provider 鉴权失败、降级键无效），此时返回该更具体错误。降级条目的可重试错误不会覆盖主错误。
+
+**熔断**（按 Provider）
+
+- 每个 Provider 独立统计连续可重试失败；达到 `failure_threshold` 后跳过该 Provider 的所有候选（包括作为降级候选），持续 `cooldown_secs`。
+- 冷却结束后放行一个半开探测；成功则清零并闭合，失败则重新计时。鉴权/参数错误不计数、不触发熔断。
+- 熔断跳过表现为可重试的 503 `model_server_error`，便于上层按可用性处理。
+
+**并发**
+
+- `per_provider_concurrency` 限制每个 Provider 同时打开的流数量；许可在流打开前获取，并持有到流结束或丢弃。
+- 重试/降级按候选顺序串行进行，失败候选的许可立即释放，因此同一 Provider 既做主候选又做降级候选不会死锁。
+- 嵌入（`embed`）暂不应用重试、降级、熔断或并发限制，保持原有行为。
 
 ### 7.5 成本
 
