@@ -14,6 +14,9 @@ pub const TASK_GET: &str = "task.get";
 pub const APPROVAL_LIST: &str = "approval.list";
 pub const APPROVAL_RESPOND: &str = "approval.respond";
 pub const APPROVAL_BATCH_RESPOND: &str = "approval.batch_respond";
+/// Local-only: reveal the one-time R3 confirmation code to the controlling
+/// desktop/CLI. Never exposed to paired remote clients.
+pub const APPROVAL_SECOND_CODE: &str = "approval.second_code";
 
 pub const RECEIPT_GET: &str = "receipt.get";
 pub const RECEIPT_UNDO: &str = "receipt.undo";

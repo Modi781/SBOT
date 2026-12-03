@@ -114,6 +114,17 @@ pub struct ApprovalRespondResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalSecondCodeParams {
+    pub approval_id: sbot_domain::ApprovalId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalSecondCodeResult {
+    pub code: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalBatchRespondParams {
     pub approvals: Vec<ApprovalRespondParams>,
 }
