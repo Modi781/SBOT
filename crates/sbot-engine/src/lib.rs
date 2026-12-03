@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod attention;
+pub mod credentials;
 pub mod engine;
 
 pub use api::{
@@ -11,5 +12,10 @@ pub use api::{
 pub use attention::{
     AttentionConfig, AttentionGate, Brief, DeliveryDecision, InboxGroupCount, InterruptionRequest,
     SnoozeOption, build_brief, group_inbox, is_due, snooze_until, sort_by_need,
+};
+pub use credentials::{
+    CREDENTIAL_SCHEME, CredentialBroker, CredentialError, CredentialHandle, MAX_REDACTED_BYTES,
+    REDACTED_CREDENTIAL, Secret, SecretString, collect_handles, redact_secrets, redact_value,
+    substitute_handles,
 };
 pub use engine::{Engine, EngineConfig, EngineDeps};

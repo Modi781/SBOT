@@ -43,6 +43,10 @@ use crate::api::{
     InboundOutcome, SecondCode, TaskDetail, UndoOutcome, WatchdogSnapshot,
 };
 use crate::attention::AttentionConfig;
+use crate::credentials::{
+    CredentialBroker, CredentialError, SecretString, collect_handles, redact_secrets, redact_value,
+    substitute_handles,
+};
 
 /// Upper bound for task titles and inputs.
 const MAX_TEXT_CHARS: usize = 100_000;
@@ -219,6 +223,7 @@ pub struct Engine {
     watchdog: Mutex<Watchdog>,
     watchdog_state: Mutex<WatchdogRuntime>,
     tokens: TokenIssuer,
+    credential_broker: std::sync::RwLock<Arc<CredentialBroker>>,
     self_ref: OnceLock<Weak<Engine>>,
 }
 
@@ -229,6 +234,7 @@ impl Engine {
         let watchdog = Watchdog::new(config.watchdog.clone());
         let limiter = Arc::new(Semaphore::new(config.concurrency.max(1)));
         let secret = format!("{}{}", ulid::Ulid::new(), ulid::Ulid::new());
+        let credential_broker = Arc::new(CredentialBroker::from_env());
         let engine = Arc::new(Self {
             deps,
             config,
@@ -245,6 +251,7 @@ impl Engine {
             watchdog: Mutex::new(watchdog),
             watchdog_state: Mutex::new(WatchdogRuntime::default()),
             tokens: TokenIssuer::new(secret),
+            credential_broker: std::sync::RwLock::new(credential_broker),
             self_ref: OnceLock::new(),
         });
         let _ = engine.self_ref.set(Arc::downgrade(&engine));
@@ -272,6 +279,125 @@ impl Engine {
         self.spawn_poller();
         self.spawn_watchdog_loop();
         Ok(())
+    }
+
+    /// Replace the credential broker after construction.
+    ///
+    /// The broker created by [`Engine::new`] auto-detects the environment and
+    /// the default credentials file and never fails at startup. Daemons can
+    /// install a vault-backed broker here, and tests can install an in-memory
+    /// broker without touching the environment or home directory.
+    pub fn set_credential_broker(self: &Arc<Self>, broker: Arc<CredentialBroker>) -> Arc<Self> {
+        *self
+            .credential_broker
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = broker;
+        Arc::clone(self)
+    }
+
+    fn credentials(&self) -> Arc<CredentialBroker> {
+        self.credential_broker
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn check_credentials(&self, handles: &[String]) -> Result<(), CredentialError> {
+        let broker = self.credentials();
+        for handle in handles {
+            broker.check(handle)?;
+        }
+        Ok(())
+    }
+
+    async fn audit_credential_error(
+        &self,
+        task: &Task,
+        run: &Run,
+        call: &ToolCall,
+        handles: &[String],
+        error: &CredentialError,
+    ) {
+        self.audit(
+            task.workspace_id,
+            "credential_error",
+            call.id.clone(),
+            json!({
+                "task_id": task.id,
+                "run_id": run.id,
+                "tool": call.name,
+                "handles": handles,
+                "error": error.to_string(),
+            }),
+        )
+        .await;
+    }
+
+    async fn audit_credential_use(
+        &self,
+        task: &Task,
+        run: &Run,
+        call: &ToolCall,
+        handles: &[String],
+    ) {
+        self.audit(
+            task.workspace_id,
+            "credential_use",
+            call.id.clone(),
+            json!({
+                "task_id": task.id,
+                "run_id": run.id,
+                "tool": call.name,
+                "handles": handles,
+            }),
+        )
+        .await;
+    }
+
+    /// Resolve every handle in `handle_args` and return an execution copy with
+    /// the handle strings replaced by secrets.
+    ///
+    /// This is called after approval (or immediately before an allow-listed
+    /// execution), never before policy evaluation. On failure a credential-free
+    /// tool error is returned to the model and audited.
+    async fn credential_injection(
+        &self,
+        task: &Task,
+        run: &Run,
+        call: &ToolCall,
+        handle_args: &Value,
+        messages: &mut Vec<ChatMessage>,
+    ) -> Result<Option<CredentialInjection>, EngineError> {
+        let handles = collect_handles(handle_args);
+        if handles.is_empty() {
+            return Ok(Some(CredentialInjection {
+                exec_args: handle_args.clone(),
+                secrets: Vec::new(),
+                handles,
+            }));
+        }
+
+        let broker = self.credentials();
+        let mut resolved = Vec::with_capacity(handles.len());
+        for handle in &handles {
+            match broker.resolve(handle) {
+                Ok(secret) => resolved.push((handle.clone(), secret)),
+                Err(error) => {
+                    self.audit_credential_error(task, run, call, &handles, &error)
+                        .await;
+                    messages.push(tool_message(call, format!("credential error: {error}")));
+                    return Ok(None);
+                }
+            }
+        }
+
+        let secrets = resolved.iter().map(|(_, secret)| secret.clone()).collect();
+        let exec_args = substitute_handles(handle_args, &resolved);
+        Ok(Some(CredentialInjection {
+            exec_args,
+            secrets,
+            handles,
+        }))
     }
 
     fn this(&self) -> Arc<Self> {
@@ -1227,12 +1353,33 @@ impl Engine {
                         continue;
                     }
                 };
-                let risk = self.deps.tools.risk(&call.name, &args);
+                let credential_handles = collect_handles(&args);
+                if let Err(error) = self.check_credentials(&credential_handles) {
+                    self.audit_credential_error(&task, &run, &call, &credential_handles, &error)
+                        .await;
+                    messages.push(tool_message(&call, format!("credential error: {error}")));
+                    continue;
+                }
+
+                let tool_risk = self.deps.tools.risk(&call.name, &args);
+                // Any credential handle forces R3: approval plus the one-time
+                // second confirmation, regardless of the tool's own risk.
+                let risk = if credential_handles.is_empty() {
+                    tool_risk
+                } else {
+                    tool_risk.max(RiskLevel::R3)
+                };
                 self.audit(
                     task.workspace_id,
                     "tool_requested",
                     call.id.clone(),
-                    json!({ "task_id": task.id, "run_id": run.id, "tool": call.name, "risk": risk }),
+                    json!({
+                        "task_id": task.id,
+                        "run_id": run.id,
+                        "tool": call.name,
+                        "risk": risk,
+                        "credentials": credential_handles,
+                    }),
                 )
                 .await;
 
@@ -1251,41 +1398,84 @@ impl Engine {
                     }
                     PolicyDecision::Ask { .. } => {
                         let decision = self
-                            .request_approval(&task, &run, &control, &call, &args, &decision)
+                            .request_approval(
+                                &task,
+                                &run,
+                                &control,
+                                &call,
+                                &args,
+                                &decision,
+                                risk,
+                                &credential_handles,
+                            )
                             .await?;
-                        let args = match decision {
+                        let approved_args = match decision {
                             ApprovalWait::Approved(args) => args,
                             ApprovalWait::Stop => return Ok(()),
                         };
-                        let digest = arguments_digest(&args);
+                        let digest = arguments_digest(&approved_args);
                         if let Err(err) = self.execute_approved(&run, &call, &digest) {
                             self.fail_run(&task, &run, &err.to_string()).await;
                             return Ok(());
                         }
+                        if control.cancel.is_cancelled() {
+                            self.finish_cancelled(&task, &run).await;
+                            return Ok(());
+                        }
+                        // Secrets are fetched only after approval succeeded and
+                        // immediately before execution.
+                        let Some(injection) = self
+                            .credential_injection(&task, &run, &call, &approved_args, &mut messages)
+                            .await?
+                        else {
+                            continue;
+                        };
                         self.execute_tool(
                             &task,
                             &run,
                             &control,
                             &call,
-                            args,
+                            &approved_args,
+                            injection.exec_args,
+                            &injection.secrets,
                             &mut messages,
                             &mut action_index,
                             &mut total_cost,
                         )
                         .await?;
+                        if !injection.handles.is_empty() {
+                            self.audit_credential_use(&task, &run, &call, &injection.handles)
+                                .await;
+                        }
                     }
                     PolicyDecision::Allow { .. } => {
+                        if control.cancel.is_cancelled() {
+                            self.finish_cancelled(&task, &run).await;
+                            return Ok(());
+                        }
+                        let Some(injection) = self
+                            .credential_injection(&task, &run, &call, &args, &mut messages)
+                            .await?
+                        else {
+                            continue;
+                        };
                         self.execute_tool(
                             &task,
                             &run,
                             &control,
                             &call,
-                            args,
+                            &args,
+                            injection.exec_args,
+                            &injection.secrets,
                             &mut messages,
                             &mut action_index,
                             &mut total_cost,
                         )
                         .await?;
+                        if !injection.handles.is_empty() {
+                            self.audit_credential_use(&task, &run, &call, &injection.handles)
+                                .await;
+                        }
                     }
                 }
                 control.touch();
@@ -1380,11 +1570,15 @@ impl Engine {
         run: &Run,
         control: &RunControl,
         call: &ToolCall,
-        args: Value,
+        handle_args: &Value,
+        exec_args: Value,
+        secrets: &[SecretString],
         messages: &mut Vec<ChatMessage>,
         action_index: &mut usize,
         total_cost: &mut u64,
     ) -> Result<(), EngineError> {
+        // Durable payloads keep the handle version; the substitutable copy is
+        // only passed to the tool itself.
         self.deps
             .store
             .append_event(
@@ -1396,7 +1590,7 @@ impl Engine {
                     "run_id": run.id,
                     "call_id": call.id,
                     "tool": call.name,
-                    "arguments": args,
+                    "arguments": handle_args,
                 }),
             )
             .await
@@ -1414,13 +1608,14 @@ impl Engine {
             .build();
         let started = std::time::Instant::now();
         let result = match ctx {
-            Ok(ctx) => self.deps.tools.execute(&call.name, ctx, args.clone()).await,
+            Ok(ctx) => self.deps.tools.execute(&call.name, ctx, exec_args).await,
             Err(err) => Err(sbot_tools::ToolError::invalid(
                 call.name.clone(),
                 err.to_string(),
             )),
         };
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let result = redact_tool_result(result, secrets);
 
         let finished_payload = match &result {
             Ok(output) => json!({
@@ -1441,7 +1636,7 @@ impl Engine {
                 "tool": call.name,
                 "ok": false,
                 "duration_ms": duration_ms,
-                "error": err.to_string(),
+                "error": redact_with_secrets(&err.to_string(), secrets),
             }),
         };
         self.deps
@@ -1459,12 +1654,13 @@ impl Engine {
             Ok(output) => output,
             Err(err) => {
                 *lock(&control.last_tool) = None;
-                messages.push(tool_message(call, format!("tool error: {err}")));
+                let error_text = redact_with_secrets(&err.to_string(), secrets);
+                messages.push(tool_message(call, format!("tool error: {error_text}")));
                 self.audit(
                     task.workspace_id,
                     "tool_failed",
                     call.id.clone(),
-                    json!({ "task_id": task.id, "tool": call.name, "error": err.to_string() }),
+                    json!({ "task_id": task.id, "tool": call.name, "error": error_text }),
                 )
                 .await;
                 return Ok(());
@@ -1495,8 +1691,8 @@ impl Engine {
 
         let action = ReceiptAction {
             tool: call.name.clone(),
-            summary: summarize_call(&call.name, &args),
-            arguments_digest: arguments_digest(&args),
+            summary: summarize_call(&call.name, handle_args),
+            arguments_digest: arguments_digest(handle_args),
             affected: output.affected.clone(),
             preview: output.preview.clone(),
             result: Some(truncate_bytes(&output.content, MAX_RESULT_BYTES)),
@@ -1562,8 +1758,9 @@ impl Engine {
         call: &ToolCall,
         args: &Value,
         decision: &PolicyDecision,
+        risk: RiskLevel,
+        credential_handles: &[String],
     ) -> Result<ApprovalWait, EngineError> {
-        let risk = self.deps.tools.risk(&call.name, args);
         let ttl = if risk == RiskLevel::R3 {
             self.config.approval_ttl_r3
         } else {
@@ -1573,6 +1770,21 @@ impl Engine {
             .reason()
             .unwrap_or("policy requires approval")
             .to_owned();
+        let impact = if credential_handles.is_empty() {
+            reason.clone()
+        } else {
+            format!(
+                "{reason}; requires credentials: {}",
+                credential_handles.join(", ")
+            )
+        };
+        let preview = serde_json::to_string_pretty(args).ok().map(|rendered| {
+            if credential_handles.is_empty() {
+                rendered
+            } else {
+                format!("{rendered}\ncredentials: {}", credential_handles.join(", "))
+            }
+        });
         let rule_id = decision.rule_id().to_owned();
         let created_at = now();
         let approval = Approval {
@@ -1584,8 +1796,8 @@ impl Engine {
                 tool: call.name.clone(),
                 arguments: args.clone(),
                 summary: summarize_call(&call.name, args),
-                impact: reason.clone(),
-                preview: serde_json::to_string_pretty(args).ok(),
+                impact,
+                preview,
                 reversible: call.name == "fs.write",
                 compensator: (call.name == "fs.write").then(|| "fs.restore".to_owned()),
                 idempotency_key: ulid::Ulid::new().to_string(),
@@ -2097,6 +2309,41 @@ impl StreamBatch {
 enum ApprovalWait {
     Approved(Value),
     Stop,
+}
+
+/// Arguments and secrets prepared just before a credential-bearing tool runs.
+struct CredentialInjection {
+    exec_args: Value,
+    secrets: Vec<SecretString>,
+    handles: Vec<String>,
+}
+
+fn redact_with_secrets(text: &str, secrets: &[SecretString]) -> String {
+    if secrets.is_empty() {
+        text.to_owned()
+    } else {
+        redact_secrets(text, secrets)
+    }
+}
+
+fn redact_tool_result(
+    result: Result<sbot_tools::ToolOutput, sbot_tools::ToolError>,
+    secrets: &[SecretString],
+) -> Result<sbot_tools::ToolOutput, sbot_tools::ToolError> {
+    if secrets.is_empty() {
+        return result;
+    }
+    result.map(|mut output| {
+        output.content = redact_secrets(&output.content, secrets);
+        output.preview = output
+            .preview
+            .map(|preview| redact_secrets(&preview, secrets));
+        output.affected = output
+            .affected
+            .map(|affected| redact_secrets(&affected, secrets));
+        redact_value(&mut output.metadata, secrets);
+        output
+    })
 }
 
 #[async_trait]
