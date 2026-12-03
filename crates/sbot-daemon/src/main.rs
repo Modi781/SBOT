@@ -14,7 +14,7 @@ use sbot_engine::attention::AttentionConfig;
 use sbot_engine::{Engine, EngineApi, EngineConfig, EngineDeps, InboundEvent};
 use sbot_memory::{MemoryPort, MemorySettings, StoreMemoryRepository, StoreMemoryService};
 use sbot_policy::PolicyEngine;
-use sbot_server::{Server, ServerConfig, TlsSettings, TunnelManager};
+use sbot_server::{NamedTunnelConfig, Server, ServerConfig, TlsSettings, TunnelManager};
 use sbot_store::Store;
 use sbot_tools::ToolRegistry;
 use sbot_watchdog::WatchdogConfig;
@@ -177,8 +177,13 @@ async fn main() -> Result<()> {
 
     // Keep the manager alive for the process lifetime so the child tunnel is
     // not dropped while the daemon runs.
+    let tunnel_mode = if args.tunnel && config.tunnel.mode.eq_ignore_ascii_case("off") {
+        "quick".to_owned()
+    } else {
+        config.tunnel.mode.clone()
+    };
     let mut tunnel = None;
-    if args.tunnel || config.tunnel.mode.eq_ignore_ascii_case("quick") {
+    if tunnel_mode.eq_ignore_ascii_case("quick") {
         let manager = match &config.tunnel.cloudflared_path {
             Some(path) => TunnelManager::with_cloudflared_path(bind.port(), path),
             None => TunnelManager::new(bind.port()),
@@ -196,10 +201,34 @@ async fn main() -> Result<()> {
             }
         }
         tunnel = Some(manager);
-    } else if config.tunnel.mode.eq_ignore_ascii_case("named") {
-        tracing::warn!(
-            "Named Tunnel requires cloudflared configuration; M1 daemon only starts Quick Tunnel automatically"
-        );
+    } else if tunnel_mode.eq_ignore_ascii_case("named") {
+        match config.tunnel.hostname.clone() {
+            Some(hostname) => {
+                let manager = match &config.tunnel.cloudflared_path {
+                    Some(path) => TunnelManager::with_cloudflared_path(bind.port(), path),
+                    None => TunnelManager::new(bind.port()),
+                };
+                let named = NamedTunnelConfig::new(hostname)
+                    .with_token_env(config.tunnel.token_env.clone());
+                match manager.start_named(named).await {
+                    Ok(status) => {
+                        server_config.public_endpoint = status.url.clone();
+                        tracing::info!(
+                            url = status.url.as_deref().unwrap_or("<pending>"),
+                            hostname = %status.hostname,
+                            "Named Tunnel started"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Named Tunnel unavailable; continuing locally");
+                    }
+                }
+                tunnel = Some(manager);
+            }
+            None => {
+                tracing::warn!("tunnel.mode=named requires tunnel.hostname; staying local");
+            }
+        }
     }
     let _tunnel = tunnel;
 
