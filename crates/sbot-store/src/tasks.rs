@@ -3,7 +3,8 @@
 use rusqlite::{Connection, params};
 use sbot_domain::{
     Approval, ApprovalDecision, ApprovalId, ApprovalState, Artifact, EventKind, ProjectItem,
-    ProjectItemKind, Run, RunId, RunState, Task, TaskId, TaskReport, TaskState, WorkspaceId,
+    ProjectItemKind, Run, RunId, RunState, Task, TaskId, TaskReport, TaskState, ThreadId,
+    WorkspaceId,
 };
 use serde_json::json;
 
@@ -276,6 +277,32 @@ impl Store {
                 params![workspace_id.as_str(), limit],
                 rows::task,
             ),
+        })
+        .await
+    }
+
+    /// List workspace tasks attached to one thread, newest first.
+    ///
+    /// The thread id is the only filter: callers that need a workspace check
+    /// pass the thread fetched with [`Store::get_thread`]. `limit` is clamped
+    /// to a sane SQL bound by the caller (and by the RPC layer).
+    pub async fn list_tasks_for_thread(
+        &self,
+        thread_id: ThreadId,
+        limit: usize,
+    ) -> Result<Vec<Task>, StoreError> {
+        let limit = codec::sql_limit(limit);
+        self.with_read(|conn| {
+            codec::query_vec(
+                conn,
+                &format!(
+                    "SELECT {TASK_COLUMNS} FROM tasks
+                     WHERE thread_id = ?1
+                     ORDER BY created_at DESC, id DESC LIMIT ?2"
+                ),
+                params![thread_id.as_str(), limit],
+                rows::task,
+            )
         })
         .await
     }

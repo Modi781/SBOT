@@ -5,13 +5,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use sbot_domain::{
-    Approval, ApprovalDecision, ApprovalDelegation, Artifact, AutonomyLevel, ChannelKind,
-    ContextPack, ContextPackId, ContextSource, DelegationId, DelegationScope, EventEnvelope,
-    Feedback, FeedbackId, FeedbackKind, FeedbackState, MemberRole, Memory, Notification, Project,
-    ProjectId, ProjectItem, ProjectItemKind, ProjectPolicy, ProjectStatus, Receipt, RiskLevel, Run,
-    RunState, Subscription, SubscriptionId, SubscriptionKind, SubscriptionState, Task, TaskId,
-    TaskState, Thread, ThreadId, Trigger, Watch, WatchAction, WatchCondition, WatchId, Workspace,
-    WorkspaceId, WorkspaceMember,
+    Approval, ApprovalDecision, ApprovalDelegation, Artifact, AutonomyLevel, ChannelId,
+    ChannelKind, ContextPack, ContextPackId, ContextSource, DelegationId, DelegationScope,
+    EventEnvelope, Feedback, FeedbackId, FeedbackKind, FeedbackState, MemberRole, Memory,
+    Notification, Project, ProjectId, ProjectItem, ProjectItemKind, ProjectPolicy, ProjectStatus,
+    Receipt, RiskLevel, Run, RunState, Subscription, SubscriptionId, SubscriptionKind,
+    SubscriptionState, Task, TaskId, TaskState, Thread, ThreadId, Trigger, TriggerId, Watch,
+    WatchAction, WatchCondition, WatchId, Workspace, WorkspaceId, WorkspaceMember,
 };
 
 fn default_limit() -> usize {
@@ -774,6 +774,77 @@ pub struct SubscriptionView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubscriptionListResult {
     pub subscriptions: Vec<SubscriptionView>,
+}
+
+/// Parameters for `threads.get`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadGetParams {
+    pub thread_id: ThreadId,
+}
+
+/// Channel identity rendered next to a thread header.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadChannelView {
+    pub id: ChannelId,
+    pub kind: ChannelKind,
+}
+
+/// One inbound trigger as shown in a thread timeline.
+///
+/// `text` is clipped by the server (500 characters). `clipped` tells the UI
+/// that the stored text was longer, so it can label the excerpt instead of
+/// implying the message ended there. Trigger text is untrusted input: clients
+/// must render it as text, never as markup.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadTriggerView {
+    pub id: TriggerId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    pub received_at: DateTime<Utc>,
+    pub text: String,
+    pub clipped: bool,
+}
+
+/// Task projection used by the thread detail table.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadTaskView {
+    pub id: TaskId,
+    pub title: String,
+    pub state: TaskState,
+    pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
+/// Project reference shown when at least one thread task is attributed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadProjectView {
+    pub id: ProjectId,
+    pub name: String,
+}
+
+/// Result of `threads.get`: one read-only thread aggregate.
+///
+/// `triggers` holds the last 50 received triggers in ascending receive order;
+/// `tasks` holds up to 100 workspace tasks attached to the thread, newest
+/// first. `direct_pass_task` is computed from the engine's live thread binding
+/// and is never stored. `subscriptions` contains only rows bound to this
+/// thread (all states, most recently active first).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadGetResult {
+    pub thread: Thread,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<ThreadChannelView>,
+    pub triggers: Vec<ThreadTriggerView>,
+    pub tasks: Vec<ThreadTaskView>,
+    pub subscriptions: Vec<Subscription>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_pass_task: Option<TaskId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ThreadProjectView>,
+    pub generated_at: DateTime<Utc>,
 }
 
 /// Create one watch rule. The server fills creator and timestamps.
@@ -3071,6 +3142,70 @@ mod tests {
         assert!(encoded["subscriptions"][0].get("task_id").is_none());
         let decoded: SubscriptionListResult = serde_json::from_value(encoded).unwrap();
         assert!(!decoded.subscriptions[0].direct_pass);
+    }
+
+    #[test]
+    fn thread_get_params_and_result_round_trip() {
+        let workspace_id = WorkspaceId::new();
+        let channel_id = ChannelId::new();
+        let thread_id = ThreadId::new();
+        let task_id = TaskId::new();
+        let project_id = ProjectId::new();
+
+        let params: ThreadGetParams =
+            serde_json::from_str(&format!(r#"{{"thread_id": "{thread_id}"}}"#)).unwrap();
+        assert_eq!(params.thread_id, thread_id);
+
+        let thread = Thread {
+            id: thread_id,
+            workspace_id,
+            channel_id,
+            external_id: "external-1".to_owned(),
+            title: Some("Release thread".to_owned()),
+            state: sbot_domain::ThreadState::Active,
+            created_at: Utc::now(),
+        };
+        let result = ThreadGetResult {
+            thread: thread.clone(),
+            channel: Some(ThreadChannelView {
+                id: channel_id,
+                kind: ChannelKind::GitHub,
+            }),
+            triggers: vec![ThreadTriggerView {
+                id: TriggerId::new(),
+                external_id: Some("comment-7".to_owned()),
+                actor: Some("alice".to_owned()),
+                received_at: Utc::now(),
+                text: "ship it".to_owned(),
+                clipped: true,
+            }],
+            tasks: vec![ThreadTaskView {
+                id: task_id,
+                title: "Ship release".to_owned(),
+                state: TaskState::Running,
+                created_at: Utc::now(),
+                ended_at: None,
+            }],
+            subscriptions: Vec::new(),
+            direct_pass_task: Some(task_id),
+            project: Some(ThreadProjectView {
+                id: project_id,
+                name: "Release 2.0".to_owned(),
+            }),
+            generated_at: Utc::now(),
+        };
+        let encoded = serde_json::to_value(&result).unwrap();
+        assert_eq!(encoded["thread"]["id"], thread_id.to_string());
+        assert_eq!(encoded["channel"]["kind"], "github");
+        assert_eq!(encoded["tasks"][0]["state"], "running");
+        assert!(encoded["tasks"][0].get("ended_at").is_none());
+        assert_eq!(encoded["direct_pass_task"], task_id.to_string());
+        assert_eq!(encoded["project"]["name"], "Release 2.0");
+        let decoded: ThreadGetResult = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.thread, thread);
+        assert_eq!(decoded.triggers.len(), 1);
+        assert!(decoded.triggers[0].clipped);
+        assert_eq!(decoded.subscriptions.len(), 0);
     }
 
     #[test]

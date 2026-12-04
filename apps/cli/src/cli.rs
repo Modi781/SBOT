@@ -100,6 +100,12 @@ pub enum Command {
         command: SubscriptionCommand,
     },
 
+    /// Inspect one thread's aggregate view.
+    Threads {
+        #[command(subcommand)]
+        command: ThreadCommand,
+    },
+
     /// Deterministic watch rules over inbound triggers.
     Watches {
         #[command(subcommand)]
@@ -594,6 +600,12 @@ pub enum SubscriptionCommand {
     Archive { subscription_id: String },
     /// Permanently remove a subscription.
     Delete { subscription_id: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ThreadCommand {
+    /// Show one thread's tasks, triggers, subscriptions and direct-pass task.
+    Show { thread_id: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1798,6 +1810,20 @@ mod tests {
         }
 
         assert!(Cli::try_parse_from(["sbot", "subscriptions", "add", "thread"]).is_err());
+    }
+
+    #[test]
+    fn thread_commands_parse() {
+        let cli = Cli::try_parse_from(["sbot", "threads", "show", "th_01J8Z9V6R6A0M2N4P6Q8S0T2V0"])
+            .unwrap();
+        match cli.command {
+            Command::Threads {
+                command: ThreadCommand::Show { thread_id },
+            } => assert_eq!(thread_id, "th_01J8Z9V6R6A0M2N4P6Q8S0T2V0"),
+            _ => panic!("expected threads show"),
+        }
+
+        assert!(Cli::try_parse_from(["sbot", "threads", "show"]).is_err());
     }
 
     #[test]

@@ -67,6 +67,8 @@ import {
   subscriptionStateLabel,
   suggestTaskExportPath,
   taskActions,
+  threadTaskSummary,
+  threadTriggerPreview,
   truncate,
   validateProjectDraft,
   validateSubscriptionDraft,
@@ -198,6 +200,7 @@ let state = {
 
   subscriptions: [],
   subscriptionFilter: "all",
+  threadDetail: null,
 
   watches: [],
 
@@ -975,6 +978,9 @@ function parseRoute() {
   }
   if (head === "memory") return { name: "memory", id: null, query };
   if (head === "subscriptions") return { name: "subscriptions", id: null, query };
+  if (head === "threads") {
+    return id ? { name: "thread", id, query } : { name: "subscriptions", id: null, query };
+  }
   if (head === "watches") return { name: "watches", id: null, query };
   if (head === "devices") return { name: "devices", id: null, query };
   if (head === "watchdog") return { name: "watchdog", id: null, query };
@@ -990,6 +996,7 @@ function routeKey(route = state.route) {
   if (route.name === "project") return "projects";
   if (route.name === "receipt") return "receipts";
   if (route.name === "context-pack") return "context-packs";
+  if (route.name === "thread") return "subscriptions";
   return route.name;
 }
 
@@ -1633,6 +1640,9 @@ function renderCurrentScreen() {
       break;
     case "subscriptions":
       nodes = renderSubscriptionsScreen();
+      break;
+    case "thread":
+      nodes = renderThreadScreen(route.id);
       break;
     case "watches":
       nodes = renderWatchesScreen();
@@ -6429,6 +6439,13 @@ function renderSubscriptionCard(view) {
         ? badge("direct pass", "badge-ok", "This thread currently routes new messages to an active task")
         : badge("no active task", "mono", "No active task is bound to this thread right now"),
       taskId ? el("a", { class: "btn btn-ghost btn-sm", href: taskHref(taskId), text: "Open active task" }) : null,
+      threadId
+        ? button("Open thread", () => openThreadDetail(threadId), {
+            size: "sm",
+            variant: "quiet",
+            title: "Tasks, recent triggers, subscriptions and the context graph for this thread",
+          })
+        : null,
       el("span", { class: "spacer" }),
       ...actions,
     ),
@@ -6569,6 +6586,446 @@ function openSubscriptionCreateDialog() {
     ],
     foot: [button("Cancel", () => closeModal(), { variant: "quiet" }), submit],
   });
+}
+
+/* -------------------------------------------------------------- threads */
+
+function renderThreadScreen(threadId) {
+  const detail =
+    state.threadDetail && state.threadDetail.thread?.id === threadId
+      ? state.threadDetail
+      : null;
+  const title =
+    detail?.thread?.title || detail?.thread?.external_id || threadId || "Thread";
+  const nodes = [
+    screenHead(
+      "Thread",
+      title,
+      "One read-only view of a thread: attached workspace tasks, recent inbound triggers, subscriptions and the context graph.",
+      [
+        el("a", {
+          class: "btn btn-ghost btn-sm",
+          href: "#/subscriptions",
+          text: "Subscriptions",
+        }),
+      ],
+    ),
+  ];
+  nodes.push(...screenAlerts());
+  if (!threadId) {
+    nodes.push(emptyBlock("No thread selected", "Open a subscription with a linked thread to view it."));
+    return nodes;
+  }
+  if (loadingOrError(nodes, Boolean(detail))) return nodes;
+  if (!detail) {
+    nodes.push(emptyBlock("Thread not found", "The thread may have been deleted or belongs to another workspace."));
+    return nodes;
+  }
+  nodes.push(
+    renderThreadDetail(detail, null, () =>
+      loadRoute({ quiet: false, forceRender: true }),
+    ),
+  );
+  return nodes;
+}
+
+function openThreadDetail(threadId) {
+  const dialog = openModal({
+    title: "Thread",
+    subtitle: truncate(threadId, 32),
+    wide: true,
+    body: loadingBlock("Loading thread"),
+    foot: [
+      button("Refresh", () => load(), { size: "sm", variant: "quiet" }),
+      button("Close", () => closeModal(), { variant: "quiet" }),
+    ],
+  });
+  const token = dialog.token;
+
+  async function load() {
+    if (token !== modalToken) return;
+    replaceModalBody(loadingBlock("Loading thread"));
+    try {
+      const result = await client.rpc("threads.get", { thread_id: threadId });
+      if (token !== modalToken) return;
+      replaceModalBody(renderThreadDetail(result, token, load));
+    } catch (error) {
+      if (token !== modalToken) return;
+      const info = extractInfo(error);
+      if (info.authRequired) {
+        closeModal();
+        handleAuthLost(info);
+        return;
+      }
+      replaceModalBody(errorBlock(info, load));
+    }
+  }
+
+  load();
+}
+
+function renderThreadDetail(result, token, reload) {
+  const thread = result?.thread && typeof result.thread === "object" ? result.thread : null;
+  if (!thread || typeof thread.id !== "string" || !thread.id) {
+    return errorBlock({ message: "The thread response was empty or malformed." });
+  }
+  const tasks = Array.isArray(result.tasks)
+    ? result.tasks.filter(
+        (task) => task && typeof task === "object" && typeof task.id === "string" && task.id,
+      )
+    : [];
+  const triggers = Array.isArray(result.triggers)
+    ? result.triggers.filter((trigger) => trigger && typeof trigger === "object")
+    : [];
+  const subscriptions = Array.isArray(result.subscriptions)
+    ? result.subscriptions.filter(
+        (subscription) =>
+          subscription &&
+          typeof subscription === "object" &&
+          typeof subscription.id === "string" &&
+          subscription.id,
+      )
+    : [];
+  const summary = threadTaskSummary(tasks);
+  const directPassTaskId =
+    typeof result.direct_pass_task === "string" ? result.direct_pass_task : null;
+  const activeTask =
+    tasks.find((task) => task.id === directPassTaskId) ||
+    tasks.find((task) => !isTerminalTaskState(task.state)) ||
+    null;
+  const graphTask = activeTask || tasks[0] || null;
+  const project =
+    result.project && typeof result.project === "object" && result.project.id
+      ? result.project
+      : null;
+  const channel =
+    result.channel && typeof result.channel === "object" ? result.channel : null;
+  const title = String(thread.title || thread.external_id || thread.id);
+  const createdAt = thread.created_at;
+
+  const header = el(
+    "section",
+    { class: "card card--flat" },
+    el(
+      "div",
+      { class: "card-head" },
+      el(
+        "div",
+        {},
+        el("div", { class: "card-title", text: title, title }),
+        el("div", {
+          class: "card-sub",
+          text: `${thread.id} · ${thread.external_id || "no external id"}`,
+        }),
+      ),
+      el("span", { class: "spacer" }),
+      directPassTaskId
+        ? badge("direct pass", "badge-ok", "This thread currently routes new messages to an active task")
+        : badge("no active task", "mono", "No active task is bound to this thread right now"),
+    ),
+    el(
+      "div",
+      { class: "chips mt-2" },
+      chip("channel", channel ? `${channel.kind || "unknown"} · ${channel.id || thread.channel_id}` : thread.channel_id || "unknown"),
+      chip("created", formatRelativeTime(createdAt)),
+      chip("tasks", `${summary.total} · ${summary.active} active · latest ${summary.latestLabel}`),
+    ),
+    el(
+      "div",
+      { class: "row mt-3" },
+      directPassTaskId
+        ? el("a", {
+            class: "btn btn-ghost btn-sm",
+            href: taskHref(directPassTaskId),
+            text: "Open active task",
+          })
+        : null,
+      project
+        ? el("a", {
+            class: "btn btn-ghost btn-sm",
+            href: projectHref(project.id),
+            text: `Project: ${project.name || project.id}`,
+          })
+        : null,
+      graphTask
+        ? button("Context graph", () => openContextGraph(graphTask), {
+            size: "sm",
+            variant: "quiet",
+            title: "Project the read-only context graph around the active or newest task",
+          })
+        : null,
+      el("span", { class: "spacer" }),
+      el("a", {
+        class: "btn btn-ghost btn-sm",
+        href: "#/subscriptions",
+        text: "All subscriptions",
+      }),
+    ),
+    el("div", {
+      class: "small-note mt-2",
+      text: createdAt ? `Created ${formatTimestamp(createdAt)}` : "",
+    }),
+  );
+
+  const tasksSection = el(
+    "section",
+    { class: "card mt-3" },
+    el(
+      "div",
+      { class: "card-head" },
+      el("div", { class: "card-title", text: "Tasks" }),
+      el("span", { class: "spacer" }),
+      badge(String(tasks.length), "mono"),
+    ),
+    tasks.length
+      ? el(
+          "div",
+          { class: "table-wrap mt-2" },
+          el(
+            "table",
+            { class: "data-table" },
+            el(
+              "thead",
+              {},
+              el(
+                "tr",
+                {},
+                ["Task", "State", "Created", "Ended"].map((heading) =>
+                  el("th", { scope: "col", text: heading }),
+                ),
+              ),
+            ),
+            el(
+              "tbody",
+              {},
+              tasks.map((task) =>
+                el(
+                  "tr",
+                  {},
+                  el(
+                    "td",
+                    {},
+                    el("a", {
+                      class: "mono",
+                      href: taskHref(task.id),
+                      text: task.title || task.id,
+                      title: task.id,
+                    }),
+                  ),
+                  el("td", {}, stateBadge(task.state)),
+                  el("td", {
+                    class: "mono",
+                    text: formatRelativeTime(task.created_at),
+                    title: formatTimestamp(task.created_at),
+                  }),
+                  el("td", {
+                    class: "mono",
+                    text: task.ended_at ? formatRelativeTime(task.ended_at) : "—",
+                    title: task.ended_at ? formatTimestamp(task.ended_at) : undefined,
+                  }),
+                ),
+              ),
+            ),
+          ),
+        )
+      : el("p", {
+          class: "small-note mt-2",
+          text: "No workspace task is attached to this thread yet.",
+        }),
+  );
+
+  const triggersSection = el(
+    "section",
+    { class: "card mt-3" },
+    el(
+      "div",
+      { class: "card-head" },
+      el(
+        "div",
+        {},
+        el("div", { class: "card-title", text: "Recent triggers" }),
+        el("div", {
+          class: "small-note",
+          text: "Inbound text is untrusted. Rendered as plain text, last 50 triggers, clipped to 500 characters.",
+        }),
+      ),
+      el("span", { class: "spacer" }),
+      badge("untrusted input", "badge-warn"),
+      badge(String(triggers.length), "mono"),
+    ),
+    triggers.length
+      ? el(
+          "div",
+          { class: "statelist mt-2", role: "list" },
+          triggers.map((trigger) => {
+            const preview = threadTriggerPreview(trigger);
+            return el(
+              "div",
+              { class: "card card--flat", role: "listitem" },
+              el(
+                "div",
+                { class: "row" },
+                badge(preview.actor, "mono", "Trigger actor"),
+                el("span", {
+                  class: "small-note",
+                  text: preview.timeLabel,
+                  title: formatTimestamp(preview.receivedAt),
+                }),
+                preview.externalId
+                  ? el("span", { class: "mono small-note", text: preview.externalId })
+                  : null,
+                el("span", { class: "spacer" }),
+                preview.clipped ? badge("clipped", "badge-warn", "Only an excerpt is shown") : null,
+              ),
+              el("div", { class: "mt-1", text: preview.excerpt }),
+            );
+          }),
+        )
+      : el("p", {
+          class: "small-note mt-2",
+          text: "No triggers have been received for this thread.",
+        }),
+  );
+
+  const subscriptionsSection = el(
+    "section",
+    { class: "card mt-3" },
+    el(
+      "div",
+      { class: "card-head" },
+      el("div", { class: "card-title", text: "Subscriptions" }),
+      el("span", { class: "spacer" }),
+      badge(String(subscriptions.length), "mono"),
+      state.isLocal ? null : localOnlyTag(),
+    ),
+    subscriptions.length
+      ? el(
+          "div",
+          { class: "table-wrap mt-2" },
+          el(
+            "table",
+            { class: "data-table" },
+            el(
+              "thead",
+              {},
+              el(
+                "tr",
+                {},
+                ["Kind", "State", "Label", "Target", "Actions"].map((heading) =>
+                  el("th", { scope: "col", text: heading }),
+                ),
+              ),
+            ),
+            el(
+              "tbody",
+              {},
+              subscriptions.map((subscription) => {
+                const stateName = String(subscription.state || "");
+                const actions = [];
+                if (state.isLocal) {
+                  if (stateName === "active") {
+                    actions.push(
+                      button(
+                        "Mute",
+                        (event) =>
+                          updateThreadSubscription(
+                            subscription.id,
+                            "muted",
+                            event.currentTarget,
+                            token,
+                            reload,
+                          ),
+                        { size: "sm", variant: "quiet" },
+                      ),
+                    );
+                  } else {
+                    actions.push(
+                      button(
+                        stateName === "archived" ? "Activate" : "Unmute",
+                        (event) =>
+                          updateThreadSubscription(
+                            subscription.id,
+                            "active",
+                            event.currentTarget,
+                            token,
+                            reload,
+                          ),
+                        { size: "sm", variant: "quiet" },
+                      ),
+                    );
+                  }
+                  if (stateName !== "archived") {
+                    actions.push(
+                      button(
+                        "Archive",
+                        (event) =>
+                          updateThreadSubscription(
+                            subscription.id,
+                            "archived",
+                            event.currentTarget,
+                            token,
+                            reload,
+                          ),
+                        { size: "sm", variant: "quiet" },
+                      ),
+                    );
+                  }
+                }
+                actions.push(
+                  el("a", {
+                    class: "btn btn-ghost btn-sm",
+                    href: "#/subscriptions",
+                    text: "Manage",
+                  }),
+                );
+                return el(
+                  "tr",
+                  {},
+                  el("td", { class: "mono", text: subscriptionKindLabel(subscription.kind) }),
+                  el("td", {}, badge(subscriptionStateLabel(stateName), `badge-state state-${stateName.replace(/[^a-z0-9_]/gi, "_")}`)),
+                  el("td", { text: subscription.label || "—" }),
+                  el("td", { class: "mono", text: subscription.target || "—" }),
+                  el("td", {}, el("div", { class: "row" }, ...actions)),
+                );
+              }),
+            ),
+          ),
+        )
+      : el("p", {
+          class: "small-note mt-2",
+          text: "No subscription is bound to this thread. Create one from the Subscriptions screen to track activity.",
+        }),
+  );
+
+  return el(
+    "div",
+    { class: "thread-detail" },
+    header,
+    tasksSection,
+    triggersSection,
+    subscriptionsSection,
+    el("div", {
+      class: "small-note mt-3",
+      text: `Read-only aggregate from threads.get${result.generated_at ? ` · generated ${formatRelativeTime(result.generated_at)}` : ""}. Trigger text and actor labels come from inbound channels.`,
+    }),
+  );
+}
+
+async function updateThreadSubscription(subscriptionId, nextState, btn, token, reload) {
+  setBusy(btn, true);
+  try {
+    await client.rpc("subscriptions.update", {
+      subscription_id: subscriptionId,
+      state: nextState,
+    });
+    if (token !== null && token !== modalToken) return;
+    setNotice(`Subscription ${subscriptionStateLabel(nextState).toLowerCase()}.`);
+    await reload();
+  } catch (error) {
+    if (token !== null && token !== modalToken) return;
+    setBusy(btn, false);
+    reportError(error);
+  }
 }
 
 /* --------------------------------------------------------------- watches */
@@ -10701,6 +11158,7 @@ function resetSessionData() {
   state.contextPacks = [];
   state.contextPacksError = null;
   state.contextPackDetail = null;
+  state.threadDetail = null;
   state.watches = [];
   state.diagnosticsPath = "";
   state.diagnosticsExport = null;
@@ -11026,6 +11484,9 @@ async function loadForRoute(route) {
     case "subscriptions":
       await loadSubscriptions();
       break;
+    case "thread":
+      await loadThreadDetail(route.id);
+      break;
     case "watches":
       await loadWatches();
       break;
@@ -11262,6 +11723,17 @@ async function loadSubscriptions() {
     limit: 200,
   });
   state.subscriptions = Array.isArray(result?.subscriptions) ? result.subscriptions : [];
+}
+
+async function loadThreadDetail(threadId) {
+  requireWorkspace();
+  if (!threadId) throw new ClientError({ message: "Missing thread id." });
+  if (state.threadDetail?.thread?.id !== threadId) state.threadDetail = null;
+  const result = await client.rpc("threads.get", { thread_id: threadId });
+  if (!result || typeof result !== "object" || !result.thread) {
+    throw new ClientError({ message: "The daemon returned an empty thread aggregate." });
+  }
+  state.threadDetail = result;
 }
 
 async function loadWatches() {

@@ -1315,6 +1315,64 @@ export function validateSubscriptionDraft(draft = {}) {
 }
 
 /**
+ * Aggregate the task section of a thread detail view.
+ *
+ * Only rows with a non-empty id are counted, so a malformed response cannot
+ * inflate the header. Active means any non-terminal state; the latest label
+ * uses task creation time (ended tasks keep their created_at).
+ */
+export function threadTaskSummary(tasks, now = Date.now()) {
+  const list = Array.isArray(tasks)
+    ? tasks.filter(
+        (task) =>
+          task && typeof task === "object" && typeof task.id === "string" && task.id.trim() !== "",
+      )
+    : [];
+  let active = 0;
+  let terminal = 0;
+  let latest = null;
+  for (const task of list) {
+    if (isTerminalTaskState(task.state)) terminal += 1;
+    else active += 1;
+    const created = toTime(task.created_at);
+    if (created !== null && (latest === null || created > latest)) latest = created;
+  }
+  return {
+    total: list.length,
+    active,
+    terminal,
+    latestLabel: latest === null ? "No tasks" : formatRelativeTime(latest, now),
+  };
+}
+
+/**
+ * Format one thread trigger for a chronological list.
+ *
+ * Trigger text is untrusted and already clipped by the server (500 chars);
+ * this helper applies a smaller display limit and reports clipping either from
+ * the server flag or from the local limit so the UI can label the excerpt.
+ */
+export function threadTriggerPreview(trigger, maxChars = 240, now = Date.now()) {
+  const source = trigger && typeof trigger === "object" ? trigger : {};
+  const text = String(source.text ?? "");
+  const limit = Math.max(1, Math.min(500, Math.trunc(asNumber(maxChars) ?? 240)));
+  const clipped = source.clipped === true || text.length > limit;
+  const excerpt = text === "" ? "(no text content)" : truncate(text, limit);
+  const actor =
+    typeof source.actor === "string" && source.actor.trim() !== ""
+      ? source.actor.trim()
+      : "unknown actor";
+  return {
+    actor,
+    externalId: typeof source.external_id === "string" ? source.external_id : "",
+    receivedAt: source.received_at ?? null,
+    timeLabel: formatRelativeTime(source.received_at, now),
+    excerpt,
+    clipped,
+  };
+}
+
+/**
  * Channel kinds accepted by a watch condition. The order mirrors the backend
  * `ChannelKind` wire values so the form and `watches.test` stay in sync.
  */

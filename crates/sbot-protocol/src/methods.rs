@@ -84,6 +84,10 @@ pub const SUBSCRIPTIONS_UPDATE: &str = "subscriptions.update";
 /// Local-only: permanently delete a subscription.
 pub const SUBSCRIPTIONS_DELETE: &str = "subscriptions.delete";
 
+/// Read one thread aggregate: channel, triggers, tasks, subscriptions,
+/// direct-pass task and project attribution.
+pub const THREADS_GET: &str = "threads.get";
+
 /// Create a deterministic watch rule (local controller only).
 pub const WATCHES_CREATE: &str = "watches.create";
 /// List watch rules.

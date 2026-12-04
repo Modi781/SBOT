@@ -74,6 +74,8 @@ import {
   subscriptionStateLabel,
   suggestTaskExportPath,
   taskActions,
+  threadTaskSummary,
+  threadTriggerPreview,
   truncate,
   validateContextSourceDraft,
   validateProjectDraft,
@@ -1488,6 +1490,83 @@ test("validateSubscriptionDraft accepts valid input and rejects bad drafts", () 
   assert.equal(validateSubscriptionDraft(), "Choose a subscription kind.");
   assert.equal(validateSubscriptionDraft(null), "Choose a subscription kind.");
   assert.equal(validateSubscriptionDraft("pr"), "Choose a subscription kind.");
+});
+
+test("threadTaskSummary counts active and terminal tasks and ignores malformed rows", () => {
+  assert.deepEqual(threadTaskSummary(null, NOW), {
+    total: 0,
+    active: 0,
+    terminal: 0,
+    latestLabel: "No tasks",
+  });
+  assert.deepEqual(threadTaskSummary("nope", NOW), {
+    total: 0,
+    active: 0,
+    terminal: 0,
+    latestLabel: "No tasks",
+  });
+  assert.deepEqual(
+    threadTaskSummary(
+      [
+        { id: "t1", state: "running", created_at: ago(10 * 60_000) },
+        { id: "t2", state: "done", created_at: ago(60_000) },
+        { id: "t3", state: "cancelled", created_at: ago(5 * 60_000) },
+        { id: "", state: "running", created_at: nowIso },
+        null,
+        42,
+      ],
+      NOW,
+    ),
+    { total: 3, active: 1, terminal: 2, latestLabel: "1m ago" },
+  );
+  assert.deepEqual(
+    threadTaskSummary([{ id: "t1", state: "blocked", created_at: "not-a-date" }], NOW),
+    { total: 1, active: 1, terminal: 0, latestLabel: "No tasks" },
+  );
+});
+
+test("threadTriggerPreview clips text, labels actors and keeps the clipped flag", () => {
+  const preview = threadTriggerPreview(
+    {
+      id: "trg_1",
+      external_id: "comment-7",
+      actor: " alice ",
+      received_at: ago(90_000),
+      text: "x".repeat(300),
+      clipped: false,
+    },
+    100,
+    NOW,
+  );
+  assert.equal(preview.actor, "alice");
+  assert.equal(preview.externalId, "comment-7");
+  assert.equal(preview.timeLabel, "1m ago");
+  assert.equal(preview.excerpt.length, 100);
+  assert.equal(preview.clipped, true);
+
+  const serverClipped = threadTriggerPreview(
+    { actor: "", text: "short", clipped: true, received_at: null },
+    240,
+    NOW,
+  );
+  assert.equal(serverClipped.actor, "unknown actor");
+  assert.equal(serverClipped.externalId, "");
+  assert.equal(serverClipped.timeLabel, "—");
+  assert.equal(serverClipped.clipped, true);
+  assert.equal(serverClipped.excerpt, "short");
+
+  const empty = threadTriggerPreview(null, 240, NOW);
+  assert.equal(empty.excerpt, "(no text content)");
+  assert.equal(empty.clipped, false);
+  assert.equal(empty.actor, "unknown actor");
+
+  // The display limit is clamped to 1..500 characters.
+  const clamped = threadTriggerPreview({ text: "y".repeat(600) }, 10_000, NOW);
+  assert.equal(clamped.excerpt.length, 500);
+  assert.equal(clamped.clipped, true);
+  const tiny = threadTriggerPreview({ text: "abc" }, 0, NOW);
+  assert.equal(tiny.excerpt.length, 1);
+  assert.equal(tiny.clipped, true);
 });
 
 test("watch channel and action constants mirror the backend wire values", () => {

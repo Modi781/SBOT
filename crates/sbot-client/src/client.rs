@@ -381,6 +381,15 @@ impl SbotClient {
         self.call(methods::SUBSCRIPTIONS_DELETE, &params).await
     }
 
+    /// `threads.get`. One read-only aggregate for a thread: channel, triggers,
+    /// tasks, subscriptions, direct-pass task and project attribution.
+    pub async fn get_thread(
+        &self,
+        params: ThreadGetParams,
+    ) -> Result<ThreadGetResult, ClientError> {
+        self.call(methods::THREADS_GET, &params).await
+    }
+
     /// `watches.create` (local-only). Creates a deterministic watch rule.
     pub async fn create_watch(
         &self,

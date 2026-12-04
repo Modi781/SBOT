@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use crate::cli::{
     AuditCommand, Cli, Command, ContextCommand, DelegationCommand, DeviceCommand,
     DiagnosticsCommand, EmailCommand, FeedbackCommand, InboxCommand, MemberCommand, MemoryCommand,
-    ProjectCommand, ReceiptCommand, SubscriptionCommand, TaskCommand, WatchCommand,
+    ProjectCommand, ReceiptCommand, SubscriptionCommand, TaskCommand, ThreadCommand, WatchCommand,
     WatchdogCommand, WorkspaceCommand,
 };
 use crate::render::RenderedEvent;
@@ -228,6 +228,7 @@ async fn dispatch(ctx: Ctx, command: Command) -> anyhow::Result<()> {
         Command::Email { command } => cmd_email(&ctx, command).await,
         Command::Feedback { command } => cmd_feedback(&ctx, command).await,
         Command::Subscriptions { command } => cmd_subscriptions(&ctx, command).await,
+        Command::Threads { command } => cmd_threads(&ctx, command).await,
         Command::Watches { command } => cmd_watches(&ctx, command).await,
         Command::Projects { command } => cmd_projects(&ctx, command).await,
         Command::StopAll => cmd_stop_all(&ctx).await,
@@ -2538,6 +2539,94 @@ async fn cmd_subscriptions(ctx: &Ctx, command: SubscriptionCommand) -> anyhow::R
                 result.subscription.id,
                 result.subscription.kind.as_str()
             );
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_threads(ctx: &Ctx, command: ThreadCommand) -> anyhow::Result<()> {
+    match command {
+        ThreadCommand::Show { thread_id } => {
+            let thread_id = thread_id
+                .parse()
+                .map_err(|error| anyhow!("invalid thread id `{thread_id}`: {error}"))?;
+            let result = ctx
+                .client
+                .get_thread(ThreadGetParams { thread_id })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!("Thread {}", result.thread.id);
+            println!(
+                "  title       {}",
+                result.thread.title.as_deref().unwrap_or("—")
+            );
+            println!("  external    {}", result.thread.external_id);
+            match &result.channel {
+                Some(channel) => {
+                    println!("  channel     {} ({})", channel.id, channel.kind.as_str())
+                }
+                None => println!("  channel     {}", result.thread.channel_id),
+            }
+            println!(
+                "  created     {}",
+                render::format_timestamp(result.thread.created_at)
+            );
+            match result.direct_pass_task {
+                Some(task_id) => println!("  direct pass {task_id}"),
+                None => println!("  direct pass no active task"),
+            }
+            if let Some(project) = &result.project {
+                println!("  project     {} ({})", project.name, project.id);
+            }
+            if result.tasks.is_empty() {
+                println!("Tasks: none");
+            } else {
+                println!("Tasks ({}):", result.tasks.len());
+                for task in &result.tasks {
+                    println!(
+                        "  {:<28} {:<18} {}",
+                        task.id,
+                        render::state_badge(task.state),
+                        render::truncate(&task.title, 60)
+                    );
+                }
+            }
+            if result.triggers.is_empty() {
+                println!("Triggers: none");
+            } else {
+                println!("Triggers ({}, oldest first):", result.triggers.len());
+                for trigger in &result.triggers {
+                    let actor = trigger.actor.as_deref().unwrap_or("unknown");
+                    let suffix = if trigger.clipped { "…" } else { "" };
+                    println!(
+                        "  {} {:<16} {}{}",
+                        render::format_timestamp(trigger.received_at),
+                        actor,
+                        render::truncate(&trigger.text, 100),
+                        suffix
+                    );
+                }
+            }
+            if result.subscriptions.is_empty() {
+                println!("Subscriptions: none");
+            } else {
+                println!("Subscriptions ({}):", result.subscriptions.len());
+                for subscription in &result.subscriptions {
+                    println!(
+                        "  {:<28} {:<14} {:<10} {}",
+                        subscription.id,
+                        subscription.kind.as_str(),
+                        subscription.state.as_str(),
+                        subscription
+                            .label
+                            .as_deref()
+                            .unwrap_or(&subscription.target)
+                    );
+                }
+            }
             Ok(())
         }
     }

@@ -811,7 +811,7 @@ fn spawn_named_child_locked(
         command.arg(argument);
     }
 
-    match command.spawn() {
+    match spawn_with_etxtbsy_retry(&mut command) {
         Ok(mut child) => {
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
@@ -838,6 +838,27 @@ fn spawn_named_child_locked(
             inner.last_error = Some(message);
             inner.healthy = false;
             Err(TunnelError::Spawn(error.to_string()))
+        }
+    }
+}
+
+/// Spawn a child, retrying briefly on Linux `ETXTBSY`.
+///
+/// A concurrent fork/exec can transiently inherit a writable descriptor for an
+/// executable that another thread is installing. The race is rare and short;
+/// cloudflared is a long-lived process, so a bounded retry is safer than
+/// surfacing a spurious failure to the supervisor.
+fn spawn_with_etxtbsy_retry(command: &mut Command) -> std::io::Result<Child> {
+    const ETXTBSY: i32 = 26;
+    let mut attempt = 0_u32;
+    loop {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error) if error.raw_os_error() == Some(ETXTBSY) && attempt < 3 => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error),
         }
     }
 }

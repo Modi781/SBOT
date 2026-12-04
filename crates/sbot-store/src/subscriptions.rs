@@ -180,6 +180,32 @@ impl Store {
         .await
     }
 
+    /// List subscriptions bound to one thread, most recently active first.
+    ///
+    /// The result is capped at [`SUBSCRIPTION_LIST_MAX`] rows. Threads are
+    /// workspace-scoped at creation, so a thread filter cannot cross
+    /// workspaces; the RPC handler still validates the thread's workspace.
+    pub async fn list_subscriptions_for_thread(
+        &self,
+        thread_id: ThreadId,
+        limit: usize,
+    ) -> Result<Vec<Subscription>, StoreError> {
+        let limit = codec::sql_limit(limit.min(SUBSCRIPTION_LIST_MAX));
+        self.with_read(|conn| {
+            codec::query_vec(
+                conn,
+                &format!(
+                    "SELECT {COLUMNS} FROM subscriptions
+                     WHERE thread_id = ?1
+                     ORDER BY last_activity_at DESC, updated_at DESC, id DESC LIMIT ?2"
+                ),
+                params![thread_id.as_str(), limit],
+                row,
+            )
+        })
+        .await
+    }
+
     /// Fetch one subscription regardless of state.
     pub async fn get_subscription(
         &self,

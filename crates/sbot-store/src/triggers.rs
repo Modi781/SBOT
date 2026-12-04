@@ -110,4 +110,33 @@ impl Store {
         })
         .await
     }
+
+    /// List the last `limit` triggers for a thread in ascending receive order.
+    ///
+    /// The SQL query keeps the newest rows with a bounded `LIMIT`, then the
+    /// small result is reversed so callers can render a chronological tail
+    /// without loading a potentially unbounded thread history.
+    pub async fn list_recent_triggers(
+        &self,
+        thread_id: ThreadId,
+        limit: usize,
+    ) -> Result<Vec<Trigger>, StoreError> {
+        let limit = codec::sql_limit(limit);
+        let mut triggers = self
+            .with_read(|conn| {
+                codec::query_vec(
+                    conn,
+                    &format!(
+                        "SELECT {TRIGGER_COLUMNS} FROM triggers
+                         WHERE thread_id = ?1
+                         ORDER BY received_at DESC, id DESC LIMIT ?2"
+                    ),
+                    params![thread_id.as_str(), limit],
+                    rows::trigger,
+                )
+            })
+            .await?;
+        triggers.reverse();
+        Ok(triggers)
+    }
 }

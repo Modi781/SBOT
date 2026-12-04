@@ -216,6 +216,11 @@ async fn enforce_id_scope(
     {
         ensure_workspace_scope(bound, project.workspace_id)?;
     }
+    if let Some(id) = id_param::<sbot_domain::ThreadId>(map, "thread_id")
+        && let Some(thread) = state.store.get_thread(id).await.map_err(store_error)?
+    {
+        ensure_workspace_scope(bound, thread.workspace_id)?;
+    }
     Ok(())
 }
 
@@ -263,6 +268,7 @@ fn required_capability(method: &str) -> Option<&'static str> {
         | methods::HEALTH_TEST
         | methods::FEEDBACK_LIST
         | methods::SUBSCRIPTIONS_LIST
+        | methods::THREADS_GET
         | methods::WATCHES_LIST
         | methods::WATCHES_TEST
         | methods::WATCHES_HITS
@@ -1876,6 +1882,103 @@ async fn handle(
                 tracing::error!(error = %error, "failed to record the subscription audit entry");
             }
             encode(SubscriptionResult { subscription })
+        }
+        methods::THREADS_GET => {
+            let params: ThreadGetParams = parse_params(request)?;
+            let thread = state
+                .store
+                .get_thread(params.thread_id)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "thread_not_found"))?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, thread.workspace_id)?;
+            }
+            // The channel row is optional so a deleted channel cannot make the
+            // thread unreadable; the thread itself already carries channel_id.
+            let channel = state
+                .store
+                .get_channel(thread.channel_id)
+                .await
+                .map_err(store_error)?
+                .filter(|channel| channel.workspace_id == thread.workspace_id)
+                .map(|channel| ThreadChannelView {
+                    id: channel.id,
+                    kind: channel.kind,
+                });
+
+            // Last 50 triggers, kept in ascending receive order so the modal
+            // reads like a conversation. Text is clipped server-side; the
+            // `clipped` flag preserves the fact that more text was stored.
+            let triggers = state
+                .store
+                .list_recent_triggers(thread.id, THREAD_TRIGGER_LIMIT)
+                .await
+                .map_err(store_error)?
+                .into_iter()
+                .map(|trigger| {
+                    let (text, clipped) = clip_thread_trigger_text(&trigger.content.text);
+                    ThreadTriggerView {
+                        id: trigger.id,
+                        external_id: trigger.external_id,
+                        actor: trigger.actor,
+                        received_at: trigger.received_at,
+                        text,
+                        clipped,
+                    }
+                })
+                .collect();
+
+            // A thread is owned by one workspace; filtering the task list is
+            // defensive against a manually edited database.
+            let tasks: Vec<sbot_domain::Task> = state
+                .store
+                .list_tasks_for_thread(thread.id, THREAD_TASK_LIMIT)
+                .await
+                .map_err(store_error)?
+                .into_iter()
+                .filter(|task| task.workspace_id == thread.workspace_id)
+                .collect();
+            let project = match tasks.iter().find_map(|task| task.project_id) {
+                Some(project_id) => state
+                    .store
+                    .get_project(project_id)
+                    .await
+                    .map_err(store_error)?
+                    .filter(|project| project.workspace_id == thread.workspace_id)
+                    .map(|project| ThreadProjectView {
+                        id: project.id,
+                        name: project.name,
+                    }),
+                None => None,
+            };
+            let tasks = tasks
+                .into_iter()
+                .map(|task| ThreadTaskView {
+                    id: task.id,
+                    title: task.title,
+                    state: task.state,
+                    created_at: task.created_at,
+                    ended_at: task.ended_at,
+                })
+                .collect();
+
+            let subscriptions = state
+                .store
+                .list_subscriptions_for_thread(thread.id, THREAD_SUBSCRIPTION_LIMIT)
+                .await
+                .map_err(store_error)?;
+            let direct_pass_task = state.engine.thread_active_task(thread.id).await;
+            encode(ThreadGetResult {
+                thread,
+                channel,
+                triggers,
+                tasks,
+                subscriptions,
+                direct_pass_task,
+                project,
+                generated_at: Utc::now(),
+            })
         }
         methods::WATCHES_CREATE => {
             let params: WatchCreateParams = parse_params(request)?;
@@ -3674,6 +3777,21 @@ const WORKSPACE_EXPORT_NOTE: &str = "Portable inspection and partial-migration a
 const PROJECT_OVERVIEW_TASK_LIMIT: usize = 200;
 const PROJECT_OVERVIEW_ITEM_LIMIT: usize = 1_000;
 const PROJECT_OVERVIEW_MEMORY_LIMIT: usize = 200;
+
+/// Bounds for one `threads.get` response.
+const THREAD_TRIGGER_LIMIT: usize = 50;
+const THREAD_TRIGGER_TEXT_MAX: usize = 500;
+const THREAD_TASK_LIMIT: usize = 100;
+const THREAD_SUBSCRIPTION_LIMIT: usize = 500;
+
+/// Clip untrusted trigger text at a UTF-8 boundary and report whether the
+/// stored text was longer. The web console renders the excerpt as text.
+fn clip_thread_trigger_text(text: &str) -> (String, bool) {
+    if text.chars().count() <= THREAD_TRIGGER_TEXT_MAX {
+        return (text.to_owned(), false);
+    }
+    (text.chars().take(THREAD_TRIGGER_TEXT_MAX).collect(), true)
+}
 
 /// Assemble the portable manifest for `workspace.export`.
 ///
@@ -6409,6 +6527,249 @@ mod tests {
             .unwrap();
         assert_eq!(created.detail["kind"], "email_thread");
         assert_eq!(created.detail["target"], "mail/thread-1");
+    }
+
+    #[tokio::test]
+    async fn threads_get_aggregates_scopes_and_read_auth() {
+        let state = test_state().await;
+        let workspace = state
+            .store
+            .get_or_create_default_workspace()
+            .await
+            .unwrap()
+            .id;
+        let channel = state
+            .store
+            .ensure_channel(Channel {
+                id: sbot_domain::ChannelId::new(),
+                workspace_id: workspace,
+                kind: ChannelKind::Cli,
+                config: json!({}),
+                enabled: true,
+                read_position: None,
+                created_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        let thread = state
+            .store
+            .get_or_create_thread(channel.id, "thread-1", Some("Release thread"))
+            .await
+            .unwrap();
+        let other_thread = state
+            .store
+            .get_or_create_thread(channel.id, "thread-2", None)
+            .await
+            .unwrap();
+
+        // 51 triggers prove the "last 50" bound and ascending order. The
+        // oldest is dropped; the first retained message carries long text.
+        let base = Utc::now() - chrono::Duration::seconds(60);
+        for index in 0..51 {
+            let text = if index == 1 {
+                "x".repeat(600)
+            } else {
+                format!("comment {index}")
+            };
+            state
+                .store
+                .insert_trigger(sbot_domain::Trigger {
+                    id: sbot_domain::TriggerId::new(),
+                    workspace_id: workspace,
+                    channel_id: channel.id,
+                    thread_id: thread.id,
+                    external_id: Some(format!("comment-{index}")),
+                    actor: Some("alice".to_owned()),
+                    content: sbot_domain::TriggerContent::text(text),
+                    disposition: sbot_domain::TriggerDisposition::Accepted,
+                    received_at: base + chrono::Duration::seconds(index),
+                })
+                .await
+                .unwrap();
+        }
+
+        let project = state
+            .store
+            .create_project(Project {
+                id: ProjectId::new(),
+                workspace_id: workspace,
+                name: "Release 2.0".to_owned(),
+                goal: None,
+                status: ProjectStatus::Active,
+                policy: ProjectPolicy::default(),
+                members: Vec::new(),
+                created_by: "local".to_owned(),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        let created_at = Utc::now();
+        let task = Task {
+            id: TaskId::new(),
+            workspace_id: workspace,
+            thread_id: Some(thread.id),
+            title: "Ship release".to_owned(),
+            state: TaskState::Done,
+            mandate: Mandate::for_task("ship release", "tester"),
+            policy_version: 1,
+            device_id: None,
+            project_id: Some(project.id),
+            memory_mode: Default::default(),
+            created_at,
+            ended_at: Some(created_at),
+        };
+        let task_id = task.id;
+        state
+            .store
+            .create_task_with_run(
+                task,
+                DomainRun {
+                    id: RunId::new(),
+                    task_id,
+                    state: RunState::Completed,
+                    model: Some("mock/test".to_owned()),
+                    started_at: created_at,
+                    ended_at: Some(created_at),
+                    report: None,
+                },
+            )
+            .await
+            .unwrap();
+        let unrelated = Task {
+            id: TaskId::new(),
+            workspace_id: workspace,
+            thread_id: Some(other_thread.id),
+            title: "Other thread".to_owned(),
+            state: TaskState::Done,
+            mandate: Mandate::for_task("other", "tester"),
+            policy_version: 1,
+            device_id: None,
+            project_id: None,
+            memory_mode: Default::default(),
+            created_at,
+            ended_at: Some(created_at),
+        };
+        let unrelated_id = unrelated.id;
+        state
+            .store
+            .create_task_with_run(
+                unrelated,
+                DomainRun {
+                    id: RunId::new(),
+                    task_id: unrelated_id,
+                    state: RunState::Completed,
+                    model: Some("mock/test".to_owned()),
+                    started_at: created_at,
+                    ended_at: Some(created_at),
+                    report: None,
+                },
+            )
+            .await
+            .unwrap();
+        let subscription = state
+            .store
+            .create_subscription(sbot_domain::Subscription {
+                id: SubscriptionId::new(),
+                workspace_id: workspace,
+                kind: sbot_domain::SubscriptionKind::Thread,
+                target: "thread/external-1".to_owned(),
+                thread_id: Some(thread.id),
+                label: Some("Release watch".to_owned()),
+                state: SubscriptionState::Active,
+                created_by: "local".to_owned(),
+                created_at,
+                updated_at: created_at,
+                last_activity_at: None,
+            })
+            .await
+            .unwrap();
+        let missing = sbot_domain::ThreadId::new();
+
+        let local = AuthContext::local();
+        let response = call(
+            &state,
+            &local,
+            methods::THREADS_GET,
+            json!({"thread_id": thread.id}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result = response.result.unwrap();
+        assert_eq!(result["thread"]["id"], thread.id.to_string());
+        assert_eq!(result["thread"]["external_id"], "thread-1");
+        assert_eq!(result["channel"]["id"], channel.id.to_string());
+        assert_eq!(result["channel"]["kind"], "cli");
+
+        let triggers = result["triggers"].as_array().unwrap();
+        assert_eq!(triggers.len(), 50);
+        assert_eq!(triggers[0]["external_id"], "comment-1");
+        assert_eq!(triggers[0]["actor"], "alice");
+        assert_eq!(triggers[0]["clipped"], true);
+        assert_eq!(triggers[0]["text"].as_str().unwrap().chars().count(), 500);
+        assert_eq!(triggers[49]["external_id"], "comment-50");
+        assert_eq!(triggers[49]["clipped"], false);
+
+        let tasks = result["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["id"], task_id.to_string());
+        assert_eq!(tasks[0]["state"], "done");
+        assert_eq!(
+            result["subscriptions"][0]["id"],
+            subscription.id.to_string()
+        );
+        assert_eq!(result["project"]["id"], project.id.to_string());
+        assert_eq!(result["project"]["name"], "Release 2.0");
+        assert!(result.get("direct_pass_task").is_none());
+        assert!(result["generated_at"].as_str().is_some());
+
+        // Unknown threads return a stable not_found error.
+        let response = call(
+            &state,
+            &local,
+            methods::THREADS_GET,
+            json!({"thread_id": missing}),
+        )
+        .await;
+        assert_eq!(response.error.unwrap().code, app_codes::NOT_FOUND);
+
+        // task.read is sufficient for remote viewers.
+        let viewer = AuthContext {
+            capabilities: vec!["task.read".to_owned()],
+            ..remote_read_context()
+        };
+        let response = call(
+            &state,
+            &viewer,
+            methods::THREADS_GET,
+            json!({"thread_id": thread.id}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+
+        // A token bound to another workspace cannot read this thread.
+        let other = state
+            .store
+            .create_workspace(Workspace {
+                id: WorkspaceId::new(),
+                name: "Other".to_owned(),
+                settings: json!({}),
+                created_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        let bound = AuthContext {
+            workspace_id: Some(other.id),
+            ..viewer
+        };
+        let response = call(
+            &state,
+            &bound,
+            methods::THREADS_GET,
+            json!({"thread_id": thread.id}),
+        )
+        .await;
+        assert_eq!(response.error.unwrap().code, app_codes::POLICY_DENIED);
     }
 
     #[tokio::test]

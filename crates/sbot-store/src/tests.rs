@@ -235,6 +235,113 @@ async fn get_channel_and_thread_return_stored_rows_and_none() {
 }
 
 #[tokio::test]
+async fn thread_tasks_and_subscriptions_are_filtered_and_bounded() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, channel, thread) = seed(&store).await;
+    let other_thread = store
+        .get_or_create_thread(channel.id, "external-2", None)
+        .await
+        .unwrap();
+
+    let older = Task {
+        thread_id: Some(thread.id),
+        created_at: now_ms() - Duration::seconds(10),
+        ..task(workspace.id, Some(thread.id))
+    };
+    let older_id = older.id;
+    store
+        .create_task_with_run(older, run(older_id))
+        .await
+        .unwrap();
+    let newer = Task {
+        thread_id: Some(thread.id),
+        ..task(workspace.id, Some(thread.id))
+    };
+    let newer_id = newer.id;
+    store
+        .create_task_with_run(newer, run(newer_id))
+        .await
+        .unwrap();
+    let elsewhere = Task {
+        thread_id: Some(other_thread.id),
+        ..task(workspace.id, Some(other_thread.id))
+    };
+    let elsewhere_id = elsewhere.id;
+    store
+        .create_task_with_run(elsewhere, run(elsewhere_id))
+        .await
+        .unwrap();
+
+    // Newest first, only rows attached to the requested thread.
+    let tasks = store.list_tasks_for_thread(thread.id, 10).await.unwrap();
+    assert_eq!(
+        tasks.iter().map(|task| task.id).collect::<Vec<_>>(),
+        vec![newer_id, older_id]
+    );
+    assert_eq!(
+        store
+            .list_tasks_for_thread(thread.id, 1)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let mut older_subscription = subscription(
+        workspace.id,
+        Some(thread.id),
+        SubscriptionKind::Thread,
+        "thread/external-1",
+    );
+    older_subscription.created_at = now_ms() - Duration::days(1);
+    older_subscription.updated_at = older_subscription.created_at;
+    let older_subscription = store.create_subscription(older_subscription).await.unwrap();
+    let newer_subscription = store
+        .create_subscription(subscription(
+            workspace.id,
+            Some(thread.id),
+            SubscriptionKind::Pr,
+            "pr/1",
+        ))
+        .await
+        .unwrap();
+    let other_subscription = store
+        .create_subscription(subscription(
+            workspace.id,
+            Some(other_thread.id),
+            SubscriptionKind::Thread,
+            "thread/external-2",
+        ))
+        .await
+        .unwrap();
+
+    let subscriptions = store
+        .list_subscriptions_for_thread(thread.id, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        subscriptions
+            .iter()
+            .map(|subscription| subscription.id)
+            .collect::<Vec<_>>(),
+        vec![newer_subscription.id, older_subscription.id]
+    );
+    assert!(
+        !subscriptions
+            .iter()
+            .any(|subscription| subscription.id == other_subscription.id)
+    );
+    assert_eq!(
+        store
+            .list_subscriptions_for_thread(thread.id, 1)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn open_applies_migration_and_persists() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nested").join("sbot.db");
@@ -914,6 +1021,42 @@ async fn trigger_insert_is_idempotent_on_external_id() {
     assert_eq!(stored.content.text, "hello");
     assert_eq!(store.list_triggers(thread.id).await.unwrap().len(), 1);
     assert_eq!(store.find_trigger(first.id).await.unwrap().unwrap(), first);
+}
+
+#[tokio::test]
+async fn list_recent_triggers_returns_the_tail_in_receive_order() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, channel, thread) = seed(&store).await;
+    let mut ids = Vec::new();
+    for index in 0..3 {
+        let trigger = Trigger {
+            id: sbot_domain::TriggerId::new(),
+            workspace_id: workspace.id,
+            channel_id: channel.id,
+            thread_id: thread.id,
+            external_id: Some(format!("msg-{index}")),
+            actor: Some("alice".to_owned()),
+            content: TriggerContent::text(format!("message {index}")),
+            disposition: TriggerDisposition::Accepted,
+            received_at: now_ms() + Duration::seconds(index),
+        };
+        ids.push(trigger.id);
+        store.insert_trigger(trigger).await.unwrap();
+    }
+
+    let recent = store.list_recent_triggers(thread.id, 2).await.unwrap();
+    assert_eq!(
+        recent.iter().map(|trigger| trigger.id).collect::<Vec<_>>(),
+        vec![ids[1], ids[2]]
+    );
+    assert_eq!(
+        store
+            .list_recent_triggers(thread.id, 10)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
 }
 
 async fn outbox_state(store: &Store, id: sbot_domain::OutboxId) -> String {

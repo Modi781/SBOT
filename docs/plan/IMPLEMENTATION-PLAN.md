@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.47 |
+| 版本 | v0.48 |
 | 日期 | 2026-12-04 |
-| 状态 | 实施中（本轮新增 60+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收/离线命令队列/性能门禁/混沌门禁/属性与覆盖率门禁/M2 健康中心/成本控制台/工作区导出与清除/运维控制台/反馈入口/上下文图谱/订阅管理/Watch 规则与监控台/项目聚合/项目记忆与归属/项目驾驶舱/项目验收/反馈候选；剩余见快照） |
+| 状态 | 实施中（本轮新增 61+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收/离线命令队列/性能门禁/混沌门禁/属性与覆盖率门禁/M2 健康中心/成本控制台/工作区导出与清除/运维控制台/反馈入口/上下文图谱/订阅管理/Watch 规则与监控台/项目聚合/项目记忆与归属/项目驾驶舱/项目验收/反馈候选/线程中心；剩余见快照） |
 | 基线 | [PRD v0.7](../product/PRD.md) · [技术架构 v0.6](../tech/ARCHITECTURE.md) · [记忆 v0.7](../tech/MEMORY.md) · [UI 架构 v0.2](../tech/UI-ARCHITECTURE.md) · [路线图 v0.6](ROADMAP.md) · [模型 Provider 规划 v0.1](../product/MODEL-PROVIDERS.md) · `design/preview` 44 张原型板 |
 | 用法 | 按依赖顺序推进；`[ ]` 即工作项，完成后勾选；不含时间估算，以验收门槛而非日期驱动 |
 
@@ -61,7 +61,8 @@
 - M2 项目记忆/归属：`2583930` 项目记忆分区（Project scope + project_id/scope_id 一致性校验、workspace recall 排除项目分区、project recall 合并 workspace+project core/relevant 去重、提取按任务项目落 Project scope）；线程/上下文包/artifact/decision 的 project_items 归属与 task.purge 清理；`projects.overview` 聚合任务/items/项目记忆；跨项目/跨工作区隔离测试（ADR-0054）。
 - M2 项目驾驶舱：`7869f96` `#/projects/<id>` overview-first 驾驶舱（统计卡、任务、交付物/决策/线程/上下文包 ID-first、项目记忆、成员、策略、编辑/归档/恢复/删除；`-32601` 回退旧接口）；共享创建/编辑弹窗；项目列表聚合摘要；纯 helpers 与响应式布局（ADR-0055）。
 - M2 项目验收：`75a08c8` `project_acceptance` 套件——项目内任务 A 结论被任务 B 召回且 workspace/其他项目不可见；归档后任务/记忆/上下文包归属可读、新任务 Validation，恢复后新任务完成且历史不丢；归档一个项目不影响另一个项目。
-- M2 反馈候选：本提交新增 `feedback.process`（local+controller）——remember/forget/correction 的 comment 转为 Candidate Memory（项目任务继承 Project scope/project_id，source_ref `feedback:<id>`），up/down 返回不可处理；空/超长 comment 拒绝；已处理反馈幂等返回 `candidate_memory_id`，审计不含 comment；CLI/Web Process 动作；策略/技能候选与 L3 回归评测未实现（ADR-0056）。
+- M2 反馈候选：`4f3e8ab` `feedback.process`（local+controller）——remember/forget/correction 的 comment 转为 Candidate Memory（项目任务继承 Project scope/project_id，source_ref `feedback:<id>`），up/down 返回不可处理；空/超长 comment 拒绝；已处理反馈幂等返回 `candidate_memory_id`，审计不含 comment；CLI/Web Process 动作；策略/技能候选与 L3 回归评测未实现（ADR-0056）。
+- M2 线程中心：本提交新增 `threads.get` 聚合（thread/channel/最近 50 triggers 裁剪/≤100 任务/订阅/direct-pass/项目）与 `#/threads/<id>`/订阅“Open thread”详情（任务表、触发器 untrusted 标签、订阅操作、上下文图谱入口）；新增 `list_tasks_for_thread`/`list_subscriptions_for_thread`/`list_recent_triggers` 有界查询；修复 named-tunnel 启动的 Linux ETXTBSY 瞬时重试（ADR-0057）。
 - 运维：`03b33a8` 安装/服务/签名模板 + 安全 CI。
 
 **已落地（已勾选）**
@@ -530,7 +531,7 @@ S0 决策冻结
 
 - [x] **M2-J1 订阅管理**：关注的 PR/邮件串/群话题；订阅/退订；直通状态。实现：迁移 0011 新建通用 `subscriptions`（id/workspace/kind thread|pr|email_thread|group_topic/target/thread_id/label/state active|muted|archived/created_by/timestamps/last_activity_at，唯一 workspace+kind+target），原 0001 内部 thread→task 绑定表重命名为 `thread_task_subscriptions` 并保留数据/索引；`SubscriptionKind/State/Id sub_` 与 Created/Updated/Deleted 事件；store CRUD/唯一冲突/线程归属/单调 activity touch；引擎在 filtered/direct/slow inbound 后最佳努力更新活动时间，`EngineApi::thread_active_task` 计算直通状态；`subscriptions.create/list/update/delete`（create task.write+controller、list task.read、update/delete 本地+controller）与审计；CLI 与 `#/subscriptions` 控制台（状态筛选、创建、Mute/Unmute/Archive/Delete、direct-pass 徽标+任务链接、最近活动）；无外部轮询，见 [ADR-0050](../adr/0050-subscriptions.md)。
 - [x] **M2-J2 上下文图谱**：引用边投影；链式召回可视化；来源追溯。实现：任务屏新增只读“Context graph”卡，弹窗调用 `memory.episodes {task_id, depth:2, limit:10}`；按深度列展示节点（kind 徽标/标题/可选中稳定 ID/root 标记），task 节点经 `taskHref` 跳转；边表 `from → relation → to`；artifact/memory/approval 节点提供来源追溯区；摘要显示节点/边数、最深深度与 truncated；加载/错误/重试/空态与 auth-lost 处理；`logic.mjs` 新增 `groupGraphNodes`（校验/去重/稳定排序/kind 计数）与 `graphEdges`（去重/排序/非法过滤）及 6 个测试；移动端单列，无图库依赖，见 [ADR-0049](../adr/0049-context-graph-ui.md)。
-- [ ] **M2-J3 线程中心 UI**：原型 11；订阅列表、线程详情、关联任务、图谱。
+- [x] **M2-J3 线程中心 UI**：原型 11；订阅列表、线程详情、关联任务、图谱。实现：`threads.get` 返回 thread、channel（id/kind）、最近 50 条触发消息（500 字符裁剪 + clipped）、最多 100 条同线程任务摘要、线程订阅、`direct_pass_task`、首个任务的项目、generated_at；store 新增 `list_tasks_for_thread`/`list_subscriptions_for_thread`/`list_recent_triggers` 有界 SQL；RPC task.read + workspace/`thread_id` scope；`#/threads/<id>` 与订阅“Open thread”复用线程详情（direct-pass/项目链接、任务表、带 untrusted 标签的触发器、订阅 Mute/Archive、`openContextGraph`、刷新/重试/空态/auth-lost）；CLI `threads show`；`threadTaskSummary`/`threadTriggerPreview` 纯函数测试；named-tunnel spawn 对 ETXTBSY 做 3 次 10ms 重试，见 [ADR-0057](../adr/0057-thread-center.md)。
 
 ### 4.11 M2-K 示范一次，重复执行
 
@@ -777,3 +778,4 @@ S0 决策冻结
 | v0.45 | 2026-12-04 | M2 项目驾驶舱：overview-first 详情、统计/任务/交付物/决策/线程/上下文包/项目记忆/成员/策略、创建编辑、归档恢复删除、列表摘要（ADR-0055）；全量 workspace 65 个 test result 绿、Web logic 83 测试；勾选项 102、未勾选 222，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-G4、M2-H/K 等其余 M2/M3 |
 | v0.46 | 2026-12-04 | M2 项目验收：项目内跨任务召回 + workspace/跨项目隔离 + 归档恢复数据完整性 + 项目间隔离（`project_acceptance`）；全量 workspace 66 个 test result 绿；勾选项 103、未勾选 221，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-H/K/N 等其余 M2/M3 |
 | v0.47 | 2026-12-04 | M2 反馈候选：`feedback.process` 将 remember/forget/correction 转 Candidate Memory（项目 scope 继承、幂等、审计不含 comment）、up/down 拒绝、CLI/Web Process（ADR-0056）；全量 workspace 66 个 test result 绿、Web logic 84 测试；勾选项 104、未勾选 220，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-H/K/N 等其余 M2/M3 |
+| v0.48 | 2026-12-04 | M2 线程中心：`threads.get` 聚合 + `#/threads/<id>`/订阅详情（任务/触发器/订阅/direct-pass/项目/图谱）、有界查询、ETXTBSY 重试（ADR-0057）；全量 workspace 66 个 test result 绿、Web logic 86 测试；勾选项 105、未勾选 219，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-B/D/E/H/I/K/N/O 等其余 M2/M3 |
