@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | Accepted（M2 复核） |
+| 状态 | Superseded in part by [ADR-0066](0066-nsh-mobile-gpui-desktop.md)（GPUI/NSH 后移结论已由 NSH 0.8 实现取代；Web 控制台仍保留） |
 | 日期 | 2026-12-03 |
-| 关联 | UI-ARCHITECTURE、PRD 8、IMPLEMENTATION-PLAN M0-E/M1-P |
+| 关联 | UI-ARCHITECTURE、PRD 8、IMPLEMENTATION-PLAN M0-E/M1-P、ADR-0066 |
 
 ## 背景
 
