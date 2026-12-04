@@ -1,0 +1,70 @@
+name: Desktop
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/desktop/**"
+      - "apps/mobile/**"
+      - "scripts/build-desktop.sh"
+      - ".github/workflows/desktop.yml"
+  pull_request:
+    paths:
+      - "apps/desktop/**"
+      - "apps/mobile/**"
+      - "scripts/build-desktop.sh"
+      - ".github/workflows/desktop.yml"
+
+jobs:
+  gpui:
+    name: sbot-desktop (GPUI + NSH)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install GPUI system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libxcb1-dev libx11-xcb-dev libxcb-xkb-dev \
+            libwayland-dev libzstd-dev libvulkan1
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/desktop -> target"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install NSH v0.8.0
+        env:
+          NSH_VERSION: "v0.8.0"
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          for dir in "$HOME/.local/bin" "$HOME/.nsh/bin"; do
+            if [ -d "$dir" ]; then echo "$dir" >> "$GITHUB_PATH"; fi
+          done
+
+      - name: Unit tests
+        run: cargo test --manifest-path apps/desktop/Cargo.toml
+
+      - name: Build the GPUI shell and shared NSH bundle
+        run: ./scripts/build-desktop.sh
+
+      - name: Assert artifacts
+        run: |
+          test -s apps/desktop/assets/bundle.js
+          test -x apps/desktop/target/debug/sbot-desktop
+
+      - name: Upload desktop binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbot-desktop-linux-x86_64
+          path: |
+            apps/desktop/target/debug/sbot-desktop
+            apps/desktop/assets/bundle.js
+          if-no-files-found: error

@@ -235,7 +235,28 @@ CLI 按 `--token` / `SBOT_TOKEN` → `$SBOT_DATA_DIR/local.token` → `~/.sbot/l
 - 修改设计 token 后运行 `node scripts/gen-nsh-theme.mjs`；`--check` 供 CI 校验
   `apps/mobile/theme.ts` / `theme.json` 是否最新。
 
-### 7. 信道接入
+### 7. 桌面端 GPUI
+
+`apps/desktop` 是一个独立的 GPUI 窗口，通过 `nsh-platform-gpui::AppView` 嵌入与移动端
+**同一份** NSH app；它不复制屏幕，只负责窗口、daemon 地址和本地令牌注入。
+
+```bash
+# 需要 nsh 0.8 与 Linux 图形开发库（xkbcommon/xcb/Wayland/Vulkan）
+./scripts/build-desktop.sh            # 生成 apps/desktop/assets/bundle.js 并编译
+SBOT_DESKTOP_URL=http://127.0.0.1:8787 \
+  SBOT_DATA_DIR=~/.sbot ./apps/desktop/target/debug/sbot-desktop
+```
+
+- 令牌顺序：`SBOT_TOKEN` → `$SBOT_DATA_DIR/local.token` → `~/.sbot/local.token` →
+  `$XDG_DATA_HOME/sbot/local.token`；日志只打印来源名，不打印令牌。
+- 没有令牌时仍会打开应用并显示移动端的配对页；可用 `host.params.daemon_url/token`
+  或界面内的能力令牌连接。
+- `apps/desktop` 有独立 `Cargo.lock`，不加入根 workspace，因此不会拖慢
+  `cargo test --workspace`；CI 由 `.github/workflows/desktop.yml` 单独构建。
+- Linux 需要 `libxkbcommon-x11`/`libxcb-xkb` 的 unversioned 开发库；`scripts/build-desktop.sh`
+  会在缺失时用 `.syslib` 符号链接兜底。
+
+### 8. 信道接入
 
 - **飞书（Webhook 入站）**：设置 `SBOT_FEISHU_VERIFICATION_TOKEN`，在飞书开放平台把事件订阅
   指向 `/webhook/feishu`；支持 URL 校验、v2 文本消息、自身消息过滤，3 秒内调用
@@ -246,7 +267,7 @@ CLI 按 `--token` / `SBOT_TOKEN` → `$SBOT_DATA_DIR/local.token` → `~/.sbot/l
   自动启动 IMAP 轮询（默认 INBOX，30s），按 Message-ID/References 归档线程、去重、标记已读。
 - 信道事件统一归一化为 Trigger，经 Router 筛选后创建任务；回复仍走原 Thread。
 
-### 8. 测试与质量门禁
+### 9. 测试与质量门禁
 
 ```bash
 cargo test --workspace
