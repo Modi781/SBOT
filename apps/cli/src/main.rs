@@ -3493,6 +3493,8 @@ async fn cmd_device(ctx: &Ctx, command: DeviceCommand) -> anyhow::Result<()> {
                     platform,
                     capabilities,
                     public_key: None,
+                    max_concurrent_tasks: sbot_domain::DEVICE_DEFAULT_MAX_CONCURRENT_TASKS,
+                    max_daily_tasks: 0,
                 })
                 .await
                 .ctx(&ctx.server)?;
@@ -3525,6 +3527,35 @@ async fn cmd_device(ctx: &Ctx, command: DeviceCommand) -> anyhow::Result<()> {
                 result.device.id,
                 wire_label(&result.device.status),
                 result.resumed_tasks.len()
+            );
+            Ok(())
+        }
+        DeviceCommand::Quota {
+            device_id,
+            max_concurrent,
+            max_daily,
+        } => {
+            let device_id = parse_device_id(&device_id)?;
+            let result = ctx
+                .client
+                .set_device_quotas(DeviceQuotasSetParams {
+                    device_id,
+                    max_concurrent_tasks: max_concurrent,
+                    max_daily_tasks: max_daily,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            let daily = if result.device.max_daily_tasks == 0 {
+                "unlimited".to_owned()
+            } else {
+                result.device.max_daily_tasks.to_string()
+            };
+            println!(
+                "Device {} quotas: max concurrent {}, max daily {}",
+                result.device.id, result.device.max_concurrent_tasks, daily
             );
             Ok(())
         }

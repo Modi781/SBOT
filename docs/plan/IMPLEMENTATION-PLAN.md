@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.52 |
+| 版本 | v0.53 |
 | 日期 | 2026-12-04 |
-| 状态 | 实施中（本轮新增 65+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收/离线命令队列/性能门禁/混沌门禁/属性与覆盖率门禁/M2 健康中心/成本控制台/工作区导出与清除/运维控制台/反馈入口/上下文图谱/订阅管理/Watch 规则与监控台/项目聚合/项目记忆与归属/项目驾驶舱/项目验收/反馈候选/线程中心/设备迁移/技能草案与版本/技能控制台/技能复用；剩余见快照） |
+| 状态 | 实施中（本轮新增 66+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收/离线命令队列/性能门禁/混沌门禁/属性与覆盖率门禁/M2 健康中心/成本控制台/工作区导出与清除/运维控制台/反馈入口/上下文图谱/订阅管理/Watch 规则与监控台/项目聚合/项目记忆与归属/项目驾驶舱/项目验收/反馈候选/线程中心/设备迁移/设备配额/技能草案与版本/技能控制台/技能复用；剩余见快照） |
 | 基线 | [PRD v0.7](../product/PRD.md) · [技术架构 v0.6](../tech/ARCHITECTURE.md) · [记忆 v0.7](../tech/MEMORY.md) · [UI 架构 v0.2](../tech/UI-ARCHITECTURE.md) · [路线图 v0.6](ROADMAP.md) · [模型 Provider 规划 v0.1](../product/MODEL-PROVIDERS.md) · `design/preview` 44 张原型板 |
 | 用法 | 按依赖顺序推进；`[ ]` 即工作项，完成后勾选；不含时间估算，以验收门槛而非日期驱动 |
 
@@ -65,7 +65,8 @@
 - M2 线程中心：`f4d8b00` `threads.get` 聚合（thread/channel/最近 50 triggers 裁剪/≤100 任务/订阅/direct-pass/项目）与 `#/threads/<id>`/订阅“Open thread”详情（任务表、触发器 untrusted 标签、订阅操作、上下文图谱入口）；新增 `list_tasks_for_thread`/`list_subscriptions_for_thread`/`list_recent_triggers` 有界查询；修复 named-tunnel 启动的 Linux ETXTBSY 瞬时重试（ADR-0057）。
 - M2 设备迁移：`d1a092d` `task.migrate`——仅 Proposed/Paused/WaitingInput/Blocked、目标在线且同工作区/心跳新鲜；取消旧 run/worker、重绑 `tasks.device_id`、创建新 run 并审计；RPC/CLI/Web 任务详情迁移选择；路径以 `path:local`/`path:remote` capability 表达（ADR-0058）。
 - M2 技能草案：`3837024` 迁移 0014 skills、Done 任务轨迹提取（redacted args/risk/approval/permissions、按 source_task 幂等）、draft 编辑、new_version lineage fork、activate 归档旧 active、archive、RPC/CLI 与审计；技能不绕过运行时审批（ADR-0059）。`d66c8c0` 补 `#/skills` 控制台（列表/状态筛选/详情步骤与权限/从 Done 任务提取/编辑名称描述/激活/归档/新版本，ADR-0060）。
-- M2 技能复用：本提交新增迁移 0015 `tasks.skill_id`、`skills.reuse`（active-only、prompt-guided 步骤摘要/工具名、不重放参数、普通策略/审批、失败可 retry 且继承 skill_id）、RPC/CLI/Web Use skill；审计不含输入文本（ADR-0061）。
+- M2 技能复用：`19a3282` 迁移 0015 `tasks.skill_id`、`skills.reuse`（active-only、prompt-guided 步骤摘要/工具名、不重放参数、普通策略/审批、失败可 retry 且继承 skill_id）、RPC/CLI/Web Use skill；审计不含输入文本（ADR-0061）。
+- M2 设备配额：本提交新增迁移 0016 `devices.max_concurrent_tasks`/`max_daily_tasks`、容量感知路由与 Blocked 原因、终态后 FIFO 自动恢复、`device.quotas.set`/CLI/Web usage 与配额编辑；带宽与抢占待产品定义（ADR-0062）。
 - 运维：`03b33a8` 安装/服务/签名模板 + 安全 CI。
 
 **已落地（已勾选）**
@@ -476,7 +477,7 @@ S0 决策冻结
 
 - [ ] **M2-B1 设备出站 mTLS**：`sbotd` 注册、证书轮换、能力上报、健康状态；无需公网 IP。
 - [x] **M2-B2 多设备路由**：按能力/路径/在线状态选择设备；任务迁移；设备离线排队与恢复。实现：既有 capability+online 路由、离线 Blocked 排队、心跳恢复新 Run；新增 `task.migrate`（task.write+controller）——目标设备必须同工作区、Online 且心跳新鲜（≤90s），允许 Proposed/Paused/WaitingInput/Blocked（Running 需先暂停、WaitingApproval/终态拒绝），取消旧 worker/非终态 run、`set_task_device` 重绑、启动新 Run（继承旧模型）并审计 `task_migrated`；RPC/CLI `sbot task migrate`/Web 任务详情在线设备选择+确认；`path:local`/`path:remote` 作为 required capability 标签参与路由（不新增独立路径维度），设备级并发配额留待 B3，见 [ADR-0058](../adr/0058-device-migration.md)。
-- [ ] **M2-B3 多设备并发与配额**：设备级并发、带宽、任务上限；冲突与抢占策略。
+- [ ] **M2-B3 多设备并发与配额**：设备级并发、带宽、任务上限；冲突与抢占策略。已落地：迁移 0016 `devices.max_concurrent_tasks`（默认 1，1..=64）与 `max_daily_tasks`（0=无限，UTC 日），设备注册/`device.quotas.set`/CLI/Web 配额编辑与 usage 计数；路由跳过并发/日限已满设备，显式设备满额时任务 Blocked 并通知，能力路由无可用容量时返回 Invalid；`resume_device_queue` FIFO 按剩余并发/日限自动恢复（不恢复最近 run 失败的 Blocked），任务终态后 best-effort 触发；不抢占运行中任务。待补：带宽配额与抢占策略（本地单机 M2 无明确对象，需产品定义）。
 - [ ] **M2-B4 Cloudflare Access**：Web 邮箱 OTP/SSO；原生 Service Token；访问策略与审计。
 - [ ] **M2-B5 自托管 Relay**：企业部署；只转发密文；健康检查、回退与切换提示。
 - [ ] **M2-B6 E2EE 与局域网直连**：X25519 + HKDF + ChaCha20-Poly1305；每条消息唯一 nonce；重放保护；会话轮换；mDNS/直连 WS；Web 资源签名/固定。
@@ -786,3 +787,4 @@ S0 决策冻结
 | v0.50 | 2026-12-04 | M2 技能草案与版本：迁移 0014 skills、Done 轨迹提取（脱敏参数/风险/审批/权限）、draft 编辑、new_version fork、activate 归档旧版、archive、RPC/CLI（ADR-0059）；全量 workspace 66 个 test result 绿；勾选项 108、未勾选 216，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-B1/B3/D/E/H/I/K3/N/O 等其余 M2/M3 |
 | v0.51 | 2026-12-04 | 技能控制台：`#/skills` 列表/筛选/详情/从任务提取/编辑/激活/归档/新版本，步骤只读+权限摘要（ADR-0060）；全量 workspace 66 个 test result 绿、Web logic 90 测试；勾选项仍 108，未勾选 216；K3 复用闭环仍待做 |
 | v0.52 | 2026-12-04 | M2 技能复用：迁移 0015 tasks.skill_id、`skills.reuse` prompt-guided guide 任务（active-only、不重放参数、普通策略/审批、retry 继承）、RPC/CLI/Web（ADR-0061）；全量 workspace 66 个 test result 绿、Web logic 91 测试、coverage 89.72% lines；勾选项 109、未勾选 215，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-A/B1/B3-B6/C/D/E/H/I/L3/L4/N/O 等其余 M2/M3 |
+| v0.53 | 2026-12-04 | M2 设备配额：迁移 0016 并发/日限、容量感知路由/Blocked、终态 FIFO 自动恢复、`device.quotas.set`/CLI/Web（ADR-0062）；全量 workspace 66 个 test result 绿；勾选项仍 109（B3 带宽/抢占待产品定义）、未勾选 215 |

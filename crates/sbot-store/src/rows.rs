@@ -326,6 +326,8 @@ pub(crate) fn device(row: &Row<'_>) -> Result<Device, StoreError> {
     let workspace_id: String = row.get("workspace_id")?;
     let capabilities_json: String = row.get("capabilities_json")?;
     let status: String = row.get("status")?;
+    let max_concurrent_tasks: i64 = row.get("max_concurrent_tasks")?;
+    let max_daily_tasks: i64 = row.get("max_daily_tasks")?;
     Ok(Device {
         id: codec::parse_id(&id, "device")?,
         workspace_id: codec::parse_id(&workspace_id, "workspace")?,
@@ -335,6 +337,8 @@ pub(crate) fn device(row: &Row<'_>) -> Result<Device, StoreError> {
         capabilities: codec::from_json(&capabilities_json, "device.capabilities")?,
         status: codec::decode_wire(&status, "device.status")?,
         last_seen_at: codec::opt_time(row.get("last_seen_at")?),
+        max_concurrent_tasks: codec::to_u32(max_concurrent_tasks, "device.max_concurrent_tasks")?,
+        max_daily_tasks: codec::to_u32(max_daily_tasks, "device.max_daily_tasks")?,
     })
 }
 

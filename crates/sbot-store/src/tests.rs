@@ -853,7 +853,7 @@ async fn migration_0014_adds_skills_table_to_existing_db() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 15);
+    assert_eq!(version, 16);
     drop(store);
 }
 
@@ -921,7 +921,93 @@ async fn migration_0015_adds_skill_id_to_existing_tasks() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 15);
+    assert_eq!(version, 16);
+    drop(store);
+}
+
+#[tokio::test]
+async fn migration_0016_adds_device_quota_columns_with_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy-device-quotas.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (
+                 version    INTEGER PRIMARY KEY,
+                 applied_at INTEGER NOT NULL
+             );",
+        )
+        .unwrap();
+        for (version, sql) in [
+            (1_i64, crate::MIGRATION_0001),
+            (2, crate::MIGRATION_0002),
+            (3, crate::MIGRATION_0003),
+            (4, crate::MIGRATION_0004),
+            (5, crate::MIGRATION_0005),
+            (6, crate::MIGRATION_0006),
+            (7, crate::MIGRATION_0007),
+            (8, crate::MIGRATION_0008),
+            (9, crate::MIGRATION_0009),
+            (10, crate::MIGRATION_0010),
+            (11, crate::MIGRATION_0011),
+            (12, crate::MIGRATION_0012),
+            (13, crate::MIGRATION_0013),
+            (14, crate::MIGRATION_0014),
+            (15, crate::MIGRATION_0015),
+        ] {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, 0)",
+                [version],
+            )
+            .unwrap();
+        }
+        // Pre-existing devices gain the default quota: one concurrent task
+        // and an unlimited daily quota.
+        conn.execute(
+            "INSERT INTO workspaces (id, name, settings_json, created_at)
+             VALUES ('ws_legacy', 'legacy', '{}', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO devices
+                 (id, workspace_id, name, platform, public_key, capabilities_json,
+                  status, last_seen_at)
+             VALUES ('dev_legacy', 'ws_legacy', 'legacy', 'linux', '', '[]', 'online', NULL)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(&path).unwrap();
+    let conn = Connection::open(&path).unwrap();
+    let columns: Vec<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(devices)").unwrap();
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1)).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    for expected in ["max_concurrent_tasks", "max_daily_tasks"] {
+        assert!(
+            columns.iter().any(|name| name == expected),
+            "migration 0016 must add devices.{expected}: {columns:?}"
+        );
+    }
+    let (concurrent, daily): (i64, i64) = conn
+        .query_row(
+            "SELECT max_concurrent_tasks, max_daily_tasks FROM devices WHERE id = 'dev_legacy'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(concurrent, 1);
+    assert_eq!(daily, 0);
+    let version: i64 = conn
+        .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(version, 16);
     drop(store);
 }
 
@@ -1140,6 +1226,8 @@ async fn set_task_device_preserves_state_and_emits_binding_event() {
         capabilities: Vec::new(),
         status: DeviceStatus::Online,
         last_seen_at: Some(now_ms()),
+        max_concurrent_tasks: 1,
+        max_daily_tasks: 0,
     };
     store.register_device(device.clone()).await.unwrap();
     let device_id = device.id;
@@ -2653,6 +2741,8 @@ async fn receipt_and_device_lifecycle() {
         capabilities: vec!["notify".to_owned()],
         status: DeviceStatus::Offline,
         last_seen_at: None,
+        max_concurrent_tasks: 1,
+        max_daily_tasks: 0,
     };
     let registered = store.register_device(device.clone()).await.unwrap();
     assert_eq!(registered, device);
@@ -2708,6 +2798,178 @@ async fn receipt_and_device_lifecycle() {
     assert_eq!(for_device.len(), 1);
     assert_eq!(for_device[0].id, bound.id);
     assert_eq!(for_device[0].device_id, Some(device.id));
+}
+
+#[tokio::test]
+async fn device_quotas_persist_emit_an_event_and_counts_are_scoped() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, thread) = seed(&store).await;
+    let device = Device {
+        id: sbot_domain::DeviceId::new(),
+        workspace_id: workspace.id,
+        name: "quota-device".to_owned(),
+        platform: "linux".to_owned(),
+        public_key: "pk".to_owned(),
+        capabilities: vec!["shell".to_owned()],
+        status: DeviceStatus::Online,
+        last_seen_at: Some(now_ms()),
+        max_concurrent_tasks: 1,
+        max_daily_tasks: 0,
+    };
+    let other = Device {
+        id: sbot_domain::DeviceId::new(),
+        workspace_id: workspace.id,
+        name: "other-device".to_owned(),
+        ..device.clone()
+    };
+    store.register_device(device.clone()).await.unwrap();
+    store.register_device(other.clone()).await.unwrap();
+
+    let updated = store.update_device_quotas(device.id, 3, 5).await.unwrap();
+    assert_eq!(updated.max_concurrent_tasks, 3);
+    assert_eq!(updated.max_daily_tasks, 5);
+    let fetched = store.get_device(device.id).await.unwrap().expect("device");
+    assert_eq!(fetched.max_concurrent_tasks, 3);
+    assert_eq!(fetched.max_daily_tasks, 5);
+
+    let events = store.events_since(workspace.id, 0, 100).await.unwrap();
+    let event = events
+        .iter()
+        .rev()
+        .find(|event| {
+            event.kind == EventKind::DeviceStatusChanged
+                && event.aggregate_id == device.id.as_str()
+                && event.payload["transition"] == "quotas_updated"
+        })
+        .expect("quota update event");
+    assert_eq!(event.payload["max_concurrent_tasks"], 3);
+    assert_eq!(event.payload["max_daily_tasks"], 5);
+
+    // Invalid values are rejected before touching the stored row.
+    for (concurrent, daily) in [(0, 0), (65, 0), (1, 10_001)] {
+        let error = store
+            .update_device_quotas(device.id, concurrent, daily)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, StoreError::Domain(_) | StoreError::Validation(_)),
+            "{concurrent}/{daily}: {error}"
+        );
+    }
+    assert_eq!(
+        store
+            .get_device(device.id)
+            .await
+            .unwrap()
+            .expect("device")
+            .max_concurrent_tasks,
+        3,
+        "invalid updates must not persist"
+    );
+
+    let running = Task {
+        id: sbot_domain::TaskId::new(),
+        device_id: Some(device.id),
+        ..task(workspace.id, Some(thread.id))
+    };
+    let running = store
+        .create_task_with_run(running.clone(), run(running.id))
+        .await
+        .unwrap()
+        .0;
+    store
+        .update_task_state(running.id, TaskState::Running, None)
+        .await
+        .unwrap();
+
+    let blocked = Task {
+        id: sbot_domain::TaskId::new(),
+        device_id: Some(device.id),
+        ..task(workspace.id, Some(thread.id))
+    };
+    let blocked = store
+        .create_task_with_run(blocked.clone(), run(blocked.id))
+        .await
+        .unwrap()
+        .0;
+    store
+        .update_task_state(blocked.id, TaskState::Running, None)
+        .await
+        .unwrap();
+    store
+        .update_task_state(blocked.id, TaskState::Blocked, Some("capacity"))
+        .await
+        .unwrap();
+
+    let done = Task {
+        id: sbot_domain::TaskId::new(),
+        device_id: Some(device.id),
+        ..task(workspace.id, Some(thread.id))
+    };
+    let done = store
+        .create_task_with_run(done.clone(), run(done.id))
+        .await
+        .unwrap()
+        .0;
+    store
+        .update_task_state(done.id, TaskState::Running, None)
+        .await
+        .unwrap();
+    store
+        .update_task_state(done.id, TaskState::Done, None)
+        .await
+        .unwrap();
+
+    let other_running = Task {
+        id: sbot_domain::TaskId::new(),
+        device_id: Some(other.id),
+        ..task(workspace.id, Some(thread.id))
+    };
+    let other_running = store
+        .create_task_with_run(other_running.clone(), run(other_running.id))
+        .await
+        .unwrap()
+        .0;
+    store
+        .update_task_state(other_running.id, TaskState::Running, None)
+        .await
+        .unwrap();
+
+    // Blocked queued tasks and terminal tasks do not occupy a slot.
+    assert_eq!(
+        store
+            .count_active_tasks_for_device(device.id)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store.count_active_tasks_for_device(other.id).await.unwrap(),
+        1
+    );
+
+    let since = now_ms() - Duration::days(1);
+    assert_eq!(
+        store
+            .count_tasks_created_for_device_since(device.id, since)
+            .await
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        store
+            .count_tasks_created_for_device_since(other.id, since)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store
+            .count_tasks_created_for_device_since(device.id, now_ms() + Duration::seconds(1))
+            .await
+            .unwrap(),
+        0
+    );
 }
 
 fn cost_action(
@@ -4350,6 +4612,8 @@ async fn purge_workspace_deletes_all_owned_rows_and_keeps_other_workspaces() {
         capabilities: vec!["notify".to_owned()],
         status: DeviceStatus::Offline,
         last_seen_at: None,
+        max_concurrent_tasks: 1,
+        max_daily_tasks: 0,
     };
     store.register_device(device).await.unwrap();
     let _notice = store

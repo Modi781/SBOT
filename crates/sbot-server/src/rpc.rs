@@ -318,6 +318,7 @@ fn required_capability(method: &str) -> Option<&'static str> {
         }
         methods::RECEIPT_UNDO => Some("receipt.undo"),
         methods::DEVICE_LIST => Some("device.read"),
+        methods::DEVICE_QUOTAS_SET => Some("device.write"),
         methods::EMAIL_DRAFT_LIST => Some("task.read"),
         methods::MEMORY_LIST
         | methods::MEMORY_SEARCH
@@ -389,6 +390,7 @@ fn requires_controller(method: &str) -> bool {
             | methods::DEVICE_REGISTER
             | methods::DEVICE_HEARTBEAT
             | methods::DEVICE_REVOKE
+            | methods::DEVICE_QUOTAS_SET
             | methods::EMAIL_DRAFT_CREATE
             | methods::EMAIL_DRAFT_SUBMIT
             | methods::EMAIL_DRAFT_APPROVE
@@ -2661,9 +2663,29 @@ async fn handle(
                     revoked: client.revoked,
                 })
                 .collect();
+            // Quota counters are read-only; devices are few enough that one
+            // count pair per device is cheaper than a denormalized table.
+            let day_start = Utc::now().date_naive().and_time(NaiveTime::MIN).and_utc();
+            let mut usage = Vec::with_capacity(devices.len());
+            for device in &devices {
+                usage.push(DeviceUsage {
+                    device_id: device.id,
+                    active_tasks: state
+                        .store
+                        .count_active_tasks_for_device(device.id)
+                        .await
+                        .map_err(store_error)?,
+                    tasks_created_today: state
+                        .store
+                        .count_tasks_created_for_device_since(device.id, day_start)
+                        .await
+                        .map_err(store_error)?,
+                });
+            }
             encode(DeviceListResult {
                 devices,
                 paired_clients,
+                usage,
             })
         }
         methods::DEVICE_REGISTER => {
@@ -2683,6 +2705,11 @@ async fn handle(
             if capabilities.iter().any(|capability| capability.len() > 64) {
                 return Err(RpcError::new(app_codes::BAD_PARAMS, "invalid_capability"));
             }
+            sbot_domain::validate_device_quotas(
+                params.max_concurrent_tasks,
+                params.max_daily_tasks,
+            )
+            .map_err(|_| RpcError::new(app_codes::BAD_PARAMS, "invalid_device_quota"))?;
             let now = Utc::now();
             let device = state
                 .store
@@ -2695,6 +2722,8 @@ async fn handle(
                     capabilities,
                     status: DeviceStatus::Online,
                     last_seen_at: Some(now),
+                    max_concurrent_tasks: params.max_concurrent_tasks,
+                    max_daily_tasks: params.max_daily_tasks,
                 })
                 .await
                 .map_err(store_error)?;
@@ -2733,6 +2762,47 @@ async fn handle(
                 .await
                 .map_err(store_error)?;
             Ok(json!({}))
+        }
+        methods::DEVICE_QUOTAS_SET => {
+            let params: DeviceQuotasSetParams = parse_params(request)?;
+            sbot_domain::validate_device_quotas(
+                params.max_concurrent_tasks,
+                params.max_daily_tasks,
+            )
+            .map_err(|_| RpcError::new(app_codes::BAD_PARAMS, "invalid_device_quota"))?;
+            let device = state
+                .store
+                .update_device_quotas(
+                    params.device_id,
+                    params.max_concurrent_tasks,
+                    params.max_daily_tasks,
+                )
+                .await
+                .map_err(store_error)?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, device.workspace_id)?;
+            }
+            if let Err(error) = state
+                .store
+                .append_audit(
+                    device.workspace_id,
+                    &context.principal_id,
+                    "device_quotas_updated",
+                    &device.id.as_str(),
+                    json!({
+                        "device_id": device.id,
+                        "max_concurrent_tasks": device.max_concurrent_tasks,
+                        "max_daily_tasks": device.max_daily_tasks,
+                    }),
+                )
+                .await
+            {
+                tracing::warn!(error = %error, "failed to record the device quota audit entry");
+            }
+            encode(DeviceResult {
+                device,
+                resumed_tasks: Vec::new(),
+            })
         }
         methods::MEMORY_LIST => {
             let params: MemoryListParams = parse_params(request)?;
@@ -8143,6 +8213,8 @@ mod tests {
             capabilities: vec!["shell".to_owned()],
             status: DeviceStatus::Online,
             last_seen_at: Some(Utc::now()),
+            max_concurrent_tasks: 1,
+            max_daily_tasks: 0,
         };
         store
             .register_device(device.clone())

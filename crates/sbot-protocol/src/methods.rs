@@ -59,6 +59,7 @@ pub const DEVICE_LIST: &str = "device.list";
 pub const DEVICE_REGISTER: &str = "device.register";
 pub const DEVICE_HEARTBEAT: &str = "device.heartbeat";
 pub const DEVICE_REVOKE: &str = "device.revoke";
+pub const DEVICE_QUOTAS_SET: &str = "device.quotas.set";
 
 pub const EMAIL_DRAFT_CREATE: &str = "email.draft.create";
 pub const EMAIL_DRAFT_LIST: &str = "email.draft.list";

@@ -35,6 +35,7 @@ pub const DEFAULT_CAPABILITIES: &[&str] = &[
     "memory.read",
     "settings.read",
     "device.read",
+    "device.write",
 ];
 
 #[derive(Debug, Error)]

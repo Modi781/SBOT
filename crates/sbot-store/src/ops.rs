@@ -5,7 +5,7 @@ use rusqlite::{Connection, params};
 use sbot_domain::{
     Device, DeviceId, DeviceStatus, EventKind, Notification, NotificationId, NotificationState,
     OutboxEntry, OutboxId, OutboxState, Receipt, ReceiptAction, Task, TaskId, UndoState,
-    WorkspaceId, now,
+    WorkspaceId, now, validate_device_quotas,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -18,8 +18,8 @@ const RECEIPT_COLUMNS: &str =
     "id, workspace_id, task_id, actions_json, state, undo_expires_at, undone_at, created_at";
 const NOTIFICATION_COLUMNS: &str = "id, workspace_id, user_id, category, priority, state, title,
      body, why, payload_json, created_at, read_at, snoozed_until, batch_id";
-const DEVICE_COLUMNS: &str =
-    "id, workspace_id, name, platform, public_key, capabilities_json, status, last_seen_at";
+const DEVICE_COLUMNS: &str = "id, workspace_id, name, platform, public_key, capabilities_json,
+     status, last_seen_at, max_concurrent_tasks, max_daily_tasks";
 const OUTBOX_COLUMNS: &str = "id, workspace_id, channel_id, idempotency_key, payload_json,
      state, attempts, next_attempt_at, created_at";
 const AUDIT_COLUMNS: &str =
@@ -543,6 +543,7 @@ impl Store {
 
     /// Register a device idempotently on its id, returning the stored row.
     pub async fn register_device(&self, device: Device) -> Result<Device, StoreError> {
+        validate_device_quotas(device.max_concurrent_tasks, device.max_daily_tasks)?;
         let device = Device {
             last_seen_at: codec::opt_truncate(device.last_seen_at),
             ..device
@@ -552,8 +553,8 @@ impl Store {
             let inserted = conn.execute(
                 "INSERT OR IGNORE INTO devices
                      (id, workspace_id, name, platform, public_key, capabilities_json,
-                      status, last_seen_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                      status, last_seen_at, max_concurrent_tasks, max_daily_tasks)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     device.id.as_str(),
                     device.workspace_id.as_str(),
@@ -563,6 +564,8 @@ impl Store {
                     capabilities_json,
                     codec::wire(&device.status)?,
                     codec::opt_millis(device.last_seen_at),
+                    i64::from(device.max_concurrent_tasks),
+                    i64::from(device.max_daily_tasks),
                 ],
             )?;
             if inserted == 0 {
@@ -617,6 +620,83 @@ impl Store {
                 codec::to_value(&updated, "device")?,
             )?;
             Ok(updated)
+        })
+        .await
+    }
+
+    /// Update a device's execution quotas and emit `device_status_changed`
+    /// with `transition = "quotas_updated"`.
+    pub async fn update_device_quotas(
+        &self,
+        id: DeviceId,
+        max_concurrent_tasks: u32,
+        max_daily_tasks: u32,
+    ) -> Result<Device, StoreError> {
+        validate_device_quotas(max_concurrent_tasks, max_daily_tasks)?;
+        self.with_write(|conn| {
+            let device = fetch_device(conn, id)?;
+            conn.execute(
+                "UPDATE devices
+                 SET max_concurrent_tasks = ?2, max_daily_tasks = ?3
+                 WHERE id = ?1",
+                params![
+                    id.as_str(),
+                    i64::from(max_concurrent_tasks),
+                    i64::from(max_daily_tasks),
+                ],
+            )?;
+            let updated = Device {
+                max_concurrent_tasks,
+                max_daily_tasks,
+                ..device
+            };
+            let mut payload = codec::to_value(&updated, "device")?;
+            if let Value::Object(map) = &mut payload {
+                map.insert("transition".to_owned(), json!("quotas_updated"));
+            }
+            append_event_tx(
+                conn,
+                updated.workspace_id,
+                EventKind::DeviceStatusChanged,
+                updated.id.as_str(),
+                payload,
+            )?;
+            Ok(updated)
+        })
+        .await
+    }
+
+    /// Count tasks currently occupying a device execution slot.
+    ///
+    /// `Blocked` tasks are queued and do not consume concurrency; `Proposed`
+    /// is a transient state inside task creation.
+    pub async fn count_active_tasks_for_device(&self, id: DeviceId) -> Result<u64, StoreError> {
+        self.with_read(|conn| {
+            count(
+                conn,
+                "SELECT COUNT(*) FROM tasks
+                 WHERE device_id = ?1
+                   AND state IN ('running', 'paused', 'waiting_approval', 'waiting_input')",
+                &[&id.as_str()],
+            )
+        })
+        .await
+    }
+
+    /// Count tasks created for a device at or after `since`.
+    pub async fn count_tasks_created_for_device_since(
+        &self,
+        id: DeviceId,
+        since: DateTime<Utc>,
+    ) -> Result<u64, StoreError> {
+        let since = codec::millis(since);
+        self.with_read(|conn| {
+            count(
+                conn,
+                "SELECT COUNT(*) FROM tasks
+                 WHERE device_id = ?1 AND created_at >= ?2",
+                &[&id.as_str(), &since],
+            )
         })
         .await
     }

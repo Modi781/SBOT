@@ -229,6 +229,7 @@ let state = {
   auditExportError: null,
 
   devices: [],
+  deviceUsage: [],
   pairedClients: [],
   pairing: null,
   pairingStatus: null,
@@ -9071,8 +9072,104 @@ function svgToDataUrl(svg) {
   }
 }
 
+function deviceQuotaView(device) {
+  const usage = state.deviceUsage.find((entry) => entry && entry.device_id === device.id) || {};
+  const maxConcurrent = Number(device.max_concurrent_tasks) > 0 ? Number(device.max_concurrent_tasks) : 1;
+  const maxDaily = Number(device.max_daily_tasks) || 0;
+  const active = Number(usage.active_tasks) || 0;
+  const createdToday = Number(usage.tasks_created_today) || 0;
+  return {
+    active,
+    maxConcurrent,
+    createdToday,
+    maxDaily,
+    concurrencyLabel: `${active}/${maxConcurrent}`,
+    dailyLabel: maxDaily > 0 ? `${createdToday}/${maxDaily}` : `${createdToday}/unlimited`,
+    atCapacity: active >= maxConcurrent,
+    dailyFull: maxDaily > 0 && createdToday >= maxDaily,
+  };
+}
+
+function openDeviceQuotaDialog(device) {
+  const quota = deviceQuotaView(device);
+  const formError = el("div", { class: "field-error", role: "alert" });
+  const concurrentInput = inputField({
+    type: "number",
+    value: String(quota.maxConcurrent),
+    name: "device_max_concurrent",
+    min: 1,
+    max: 64,
+    required: true,
+    ariaLabel: "Maximum concurrent tasks",
+  });
+  const dailyInput = inputField({
+    type: "number",
+    value: String(quota.maxDaily),
+    name: "device_max_daily",
+    min: 0,
+    max: 10000,
+    required: true,
+    ariaLabel: "Maximum tasks per UTC day",
+  });
+  const submit = button("Save quotas", () => submitQuotas(), { variant: "primary" });
+  const body = el(
+    "div",
+    { class: "form-grid" },
+    el("p", {
+      class: "small-note span-all",
+      text: `Current usage: ${quota.active} running of ${quota.maxConcurrent} concurrent slots; ${quota.createdToday} task(s) created today. Daily quotas reset at 00:00 UTC. Running tasks are never preempted.`,
+    }),
+    el(
+      "div",
+      {},
+      field("Max concurrent tasks", concurrentInput, "1-64. Queued tasks start FIFO when a slot frees."),
+    ),
+    el(
+      "div",
+      {},
+      field("Max daily tasks", dailyInput, "0 = unlimited, otherwise 1-10000 tasks created per UTC day."),
+    ),
+    el("div", { class: "form-actions span-all" }, formError),
+  );
+  openModal({
+    title: "Device quotas",
+    subtitle: `${device.name || device.id} · ${device.id}`,
+    body,
+    foot: [button("Cancel", () => closeModal(), { variant: "quiet" }), submit],
+  });
+
+  async function submitQuotas() {
+    formError.textContent = "";
+    const maxConcurrent = Number(concurrentInput.value);
+    const maxDaily = Number(dailyInput.value);
+    if (!Number.isInteger(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > 64) {
+      formError.textContent = "Max concurrent tasks must be an integer between 1 and 64.";
+      return;
+    }
+    if (!Number.isInteger(maxDaily) || maxDaily < 0 || maxDaily > 10000) {
+      formError.textContent = "Max daily tasks must be an integer between 0 (unlimited) and 10000.";
+      return;
+    }
+    submit.disabled = true;
+    try {
+      await client.rpc("device.quotas.set", {
+        device_id: device.id,
+        max_concurrent_tasks: maxConcurrent,
+        max_daily_tasks: maxDaily,
+      });
+      closeModal();
+      setNotice("Device quotas updated.");
+      await loadRoute({ quiet: true });
+    } catch (error) {
+      formError.textContent = extractInfo(error).message || "Failed to update device quotas.";
+      submit.disabled = false;
+    }
+  }
+}
+
 function renderDeviceCard(device) {
   const status = String(device.status || "offline");
+  const quota = deviceQuotaView(device);
   return el(
     "article",
     { class: "device-card", role: "listitem" },
@@ -9088,8 +9185,18 @@ function renderDeviceCard(device) {
       { class: "chips mt-2" },
       chip("platform", device.platform || "—"),
       device.last_seen_at ? chip("last seen", formatRelativeTime(device.last_seen_at)) : null,
+      chip("concurrency", quota.concurrencyLabel),
+      chip("today", quota.dailyLabel),
       ...(Array.isArray(device.capabilities) ? device.capabilities.slice(0, 6).map((cap) => badge(cap, "mono")) : []),
     ),
+    quota.atCapacity || quota.dailyFull
+      ? el("div", {
+          class: "small-note mt-2",
+          text: quota.dailyFull
+            ? "Daily quota reached: new tasks for this device queue until 00:00 UTC."
+            : "Concurrent quota reached: new tasks for this device queue FIFO.",
+        })
+      : null,
     el(
       "div",
       { class: "card-actions mt-3" },
@@ -9097,6 +9204,10 @@ function renderDeviceCard(device) {
         ? el(
             "span",
             { class: "row" },
+            button("Edit quotas", () => openDeviceQuotaDialog(device), {
+              size: "sm",
+              title: "Set the concurrent and daily task quotas for this device",
+            }),
             el("span", { class: "local-only", text: "local only" }),
             button(
               "Revoke device",
@@ -12922,6 +13033,7 @@ async function loadDevices() {
   requireWorkspace();
   const result = await client.rpc("device.list", { workspace_id: state.workspaceId });
   state.devices = Array.isArray(result?.devices) ? result.devices : [];
+  state.deviceUsage = Array.isArray(result?.usage) ? result.usage : [];
   state.pairedClients = Array.isArray(result?.paired_clients) ? result.paired_clients : [];
   if (state.pairing && !state.pairingClaimed) schedulePairingPoll(2500);
 }

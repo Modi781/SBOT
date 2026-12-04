@@ -321,6 +321,8 @@ async fn device_offline_blocks_then_heartbeat_resumes() {
         capabilities: vec!["shell".to_owned()],
         status: DeviceStatus::Offline,
         last_seen_at: Some(Utc::now()),
+        max_concurrent_tasks: 1,
+        max_daily_tasks: 0,
     };
     harness
         .store

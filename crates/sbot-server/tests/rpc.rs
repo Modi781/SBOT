@@ -3046,6 +3046,8 @@ async fn health_status_aggregates_channels_devices_and_metrics() {
             capabilities: vec!["shell".to_owned()],
             status: DeviceStatus::Online,
             last_seen_at: Some(now),
+            max_concurrent_tasks: 1,
+            max_daily_tasks: 0,
         })
         .await
         .expect("online device");
@@ -3060,6 +3062,8 @@ async fn health_status_aggregates_channels_devices_and_metrics() {
             capabilities: Vec::new(),
             status: DeviceStatus::Online,
             last_seen_at: Some(now - ChronoDuration::seconds(300)),
+            max_concurrent_tasks: 1,
+            max_daily_tasks: 0,
         })
         .await
         .expect("offline device");
@@ -3165,6 +3169,8 @@ async fn health_test_device_probe_reports_age() {
             capabilities: vec!["shell".to_owned(), "files".to_owned()],
             status: DeviceStatus::Online,
             last_seen_at: Some(now - ChronoDuration::seconds(5)),
+            max_concurrent_tasks: 1,
+            max_daily_tasks: 0,
         })
         .await
         .expect("online device");
@@ -3179,6 +3185,8 @@ async fn health_test_device_probe_reports_age() {
             capabilities: Vec::new(),
             status: DeviceStatus::Offline,
             last_seen_at: Some(now - ChronoDuration::seconds(400)),
+            max_concurrent_tasks: 1,
+            max_daily_tasks: 0,
         })
         .await
         .expect("offline device");
@@ -3233,6 +3241,131 @@ async fn health_test_device_probe_reports_age() {
         assert_eq!(body["error"]["code"], 40001);
         assert_eq!(body["error"]["message"], "invalid_target");
     }
+}
+
+#[tokio::test]
+async fn device_quotas_register_list_and_update() {
+    let harness = harness().await;
+    let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 7204)));
+    let workspace = harness
+        .store
+        .get_or_create_default_workspace()
+        .await
+        .expect("workspace")
+        .id;
+
+    let (status, _, body) = rpc_call(
+        &harness,
+        rpc_body(
+            "device.register",
+            json!({
+                "name": "quota-node",
+                "platform": "linux",
+                "capabilities": ["shell"],
+                "max_concurrent_tasks": 2,
+                "max_daily_tasks": 5,
+            }),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["error"].is_null(), "register failed: {body}");
+    let device_id = body["result"]["device"]["id"]
+        .as_str()
+        .expect("device id")
+        .to_owned();
+    assert_eq!(body["result"]["device"]["max_concurrent_tasks"], 2);
+    assert_eq!(body["result"]["device"]["max_daily_tasks"], 5);
+
+    let (_, _, listed) = rpc_call(
+        &harness,
+        rpc_body("device.list", json!({})),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(listed["result"]["devices"][0]["max_concurrent_tasks"], 2);
+    assert_eq!(listed["result"]["devices"][0]["max_daily_tasks"], 5);
+    let usage = listed["result"]["usage"].as_array().expect("usage");
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0]["device_id"], device_id);
+    assert_eq!(usage[0]["active_tasks"], 0);
+    assert_eq!(usage[0]["tasks_created_today"], 0);
+
+    let (status, _, updated) = rpc_call(
+        &harness,
+        rpc_body(
+            "device.quotas.set",
+            json!({
+                "device_id": device_id,
+                "max_concurrent_tasks": 3,
+                "max_daily_tasks": 1,
+            }),
+        ),
+        Some("test-token"),
+        loopback,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(updated["error"].is_null(), "quota set failed: {updated}");
+    assert_eq!(updated["result"]["device"]["max_concurrent_tasks"], 3);
+    assert_eq!(updated["result"]["device"]["max_daily_tasks"], 1);
+
+    let stored = harness
+        .store
+        .get_device(device_id.parse().expect("device id"))
+        .await
+        .expect("device")
+        .expect("exists");
+    assert_eq!(stored.max_concurrent_tasks, 3);
+    assert_eq!(stored.max_daily_tasks, 1);
+    let audit = harness
+        .store
+        .list_audit(workspace, 100)
+        .await
+        .expect("audit");
+    assert!(
+        audit.iter().any(|entry| {
+            entry.action == "device_quotas_updated"
+                && entry.target == device_id
+                && entry.detail["max_concurrent_tasks"] == 3
+        }),
+        "quota update must be audited: {audit:?}"
+    );
+
+    // Explicit zero concurrent capacity and an oversized daily quota are
+    // rejected as bad parameters, and the stored row is unchanged.
+    for (concurrent, daily) in [(0, 0), (1, 10_001)] {
+        let (status, _, rejected) = rpc_call(
+            &harness,
+            rpc_body(
+                "device.quotas.set",
+                json!({
+                    "device_id": device_id,
+                    "max_concurrent_tasks": concurrent,
+                    "max_daily_tasks": daily,
+                }),
+            ),
+            Some("test-token"),
+            loopback,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(rejected["error"]["code"], 40001, "{rejected}");
+        assert_eq!(rejected["error"]["message"], "invalid_device_quota");
+    }
+    assert_eq!(
+        harness
+            .store
+            .get_device(device_id.parse().expect("device id"))
+            .await
+            .expect("device")
+            .expect("exists")
+            .max_concurrent_tasks,
+        3
+    );
 }
 
 #[tokio::test]

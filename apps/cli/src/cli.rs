@@ -500,6 +500,17 @@ pub enum DeviceCommand {
     },
     /// Send a heartbeat for a registered device and resume its blocked tasks.
     Heartbeat { device_id: String },
+    /// Update a device's concurrent and daily task quotas.
+    Quota {
+        /// Device id (`dev_…`).
+        device_id: String,
+        /// Maximum tasks occupying the device at the same time (1-64).
+        #[arg(long)]
+        max_concurrent: u32,
+        /// Maximum tasks created per UTC day (0 = unlimited, max 10000).
+        #[arg(long)]
+        max_daily: u32,
+    },
     /// Create a pairing session (QR/link + 6-digit code).
     Pair {
         #[arg(long, default_value = "quick")]
@@ -1377,6 +1388,33 @@ mod tests {
                 assert_eq!(capabilities, vec!["shell"]);
             }
             _ => panic!("expected device register"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "sbot",
+            "device",
+            "quota",
+            "dev_1",
+            "--max-concurrent",
+            "2",
+            "--max-daily",
+            "10",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Device {
+                command:
+                    DeviceCommand::Quota {
+                        device_id,
+                        max_concurrent,
+                        max_daily,
+                    },
+            } => {
+                assert_eq!(device_id, "dev_1");
+                assert_eq!(max_concurrent, 2);
+                assert_eq!(max_daily, 10);
+            }
+            _ => panic!("expected device quota"),
         }
 
         let cli = Cli::try_parse_from(["sbot", "run", "work", "--device", "dev_1"]).unwrap();

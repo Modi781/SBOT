@@ -12,7 +12,7 @@ use std::sync::{Arc, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveTime, Utc};
 use futures::StreamExt;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, RwLock, Semaphore, broadcast, oneshot};
@@ -21,11 +21,11 @@ use tracing::Instrument;
 
 use sbot_domain::{
     Approval, ApprovalDecision, ApprovalId, ApprovalState, Artifact, ArtifactId, AutonomyLevel,
-    Channel, ChannelId, ChannelKind, ContextPackState, DeviceId, DeviceStatus, EventEnvelope,
-    EventKind, Mandate, MemoryState, Notification, NotificationCategory, NotificationId,
-    NotificationState, ProjectItemKind, ProjectStatus, Receipt, ReceiptAction, ReceiptId,
-    RiskLevel, Run, RunId, RunState, SkillState, Task, TaskId, TaskReport, TaskState, Thread,
-    ThreadId, Trigger, TriggerContent, TriggerDisposition, TriggerId, UndoState, Watch,
+    Channel, ChannelId, ChannelKind, ContextPackState, Device, DeviceId, DeviceStatus,
+    EventEnvelope, EventKind, Mandate, MemoryState, Notification, NotificationCategory,
+    NotificationId, NotificationState, ProjectItemKind, ProjectStatus, Receipt, ReceiptAction,
+    ReceiptId, RiskLevel, Run, RunId, RunState, SkillState, Task, TaskId, TaskReport, TaskState,
+    Thread, ThreadId, Trigger, TriggerContent, TriggerDisposition, TriggerId, UndoState, Watch,
     WatchAction, WatchHit, WatchHitId, WatchOutcome, WorkspaceId, now, validate_text,
 };
 use sbot_memory::MemoryPort;
@@ -391,6 +391,64 @@ pub struct Engine {
     /// In-process per-rule policy hit counts for the policy UI.
     policy_hits: std::sync::Mutex<HashMap<String, u64>>,
     self_ref: OnceLock<Weak<Engine>>,
+}
+
+/// Why a device-bound task was queued instead of started immediately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceBlockReason {
+    Offline,
+    AtCapacity,
+    DailyLimit,
+}
+
+impl DeviceBlockReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Offline => "device offline",
+            Self::AtCapacity => "device at capacity",
+            Self::DailyLimit => "daily task limit",
+        }
+    }
+
+    fn notification(self, device: &Device) -> (String, String) {
+        match self {
+            Self::Offline => (
+                format!("Task waiting for device: {}", device.name),
+                "The selected device is offline. The task will resume after its next heartbeat."
+                    .to_owned(),
+            ),
+            Self::AtCapacity => (
+                format!("Device at capacity: {}", device.name),
+                format!(
+                    "The selected device is running its maximum of {} concurrent task(s). \
+                     The task starts when a slot frees.",
+                    device.max_concurrent_tasks
+                ),
+            ),
+            Self::DailyLimit => (
+                format!("Daily task limit reached: {}", device.name),
+                format!(
+                    "The selected device reached its daily limit of {} task(s). \
+                     The task will resume after the UTC day rolls over.",
+                    device.max_daily_tasks
+                ),
+            ),
+        }
+    }
+}
+
+/// Capacity snapshot used by routing and queue draining.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceCapacity {
+    Available,
+    ConcurrentFull,
+    DailyLimit,
+}
+
+/// Start of the UTC day containing `at`. Daily quotas use UTC so every node
+/// agrees without timezone configuration.
+fn utc_day_start(at: DateTime<Utc>) -> DateTime<Utc> {
+    at.date_naive().and_time(NaiveTime::MIN).and_utc()
 }
 
 impl Engine {
@@ -1660,6 +1718,37 @@ impl Engine {
     // Task intake
     // -----------------------------------------------------------------
 
+    /// Current capacity of a device for one more task.
+    ///
+    /// Concurrency counts tasks occupying a slot (running, paused, waiting for
+    /// approval/input); queued `Blocked` tasks do not count. The daily quota
+    /// counts tasks created for the device since the current UTC day started,
+    /// including queued tasks, so a task blocked by today's limit cannot start
+    /// again until the next UTC day.
+    async fn device_capacity(&self, device: &Device) -> Result<DeviceCapacity, EngineError> {
+        let active = self
+            .deps
+            .store
+            .count_active_tasks_for_device(device.id)
+            .await
+            .map_err(map_store_error)?;
+        if active >= u64::from(device.max_concurrent_tasks.max(1)) {
+            return Ok(DeviceCapacity::ConcurrentFull);
+        }
+        if device.max_daily_tasks > 0 {
+            let today = self
+                .deps
+                .store
+                .count_tasks_created_for_device_since(device.id, utc_day_start(now()))
+                .await
+                .map_err(map_store_error)?;
+            if today >= u64::from(device.max_daily_tasks) {
+                return Ok(DeviceCapacity::DailyLimit);
+            }
+        }
+        Ok(DeviceCapacity::Available)
+    }
+
     #[allow(clippy::too_many_lines)]
     #[tracing::instrument(
         skip(self, request),
@@ -1759,7 +1848,7 @@ impl Engine {
                 .iter()
                 .all(|capability| device.capabilities.contains(capability))
         };
-        let (device_id, device_online) = match request.device {
+        let (device_id, device_block) = match request.device {
             Some(device_id) => {
                 let device = self
                     .deps
@@ -1783,7 +1872,19 @@ impl Engine {
                         "device {device_id} does not declare the required capabilities"
                     )));
                 }
-                (Some(device_id), device.status == DeviceStatus::Online)
+                // Explicitly requested devices stay bound even when they are
+                // offline or full: the task queues as Blocked and resumes
+                // later instead of failing or silently moving devices.
+                let block = if device.status != DeviceStatus::Online {
+                    Some(DeviceBlockReason::Offline)
+                } else {
+                    match self.device_capacity(&device).await? {
+                        DeviceCapacity::Available => None,
+                        DeviceCapacity::ConcurrentFull => Some(DeviceBlockReason::AtCapacity),
+                        DeviceCapacity::DailyLimit => Some(DeviceBlockReason::DailyLimit),
+                    }
+                };
+                (Some(device_id), block)
             }
             None if !required_capabilities.is_empty() => {
                 let devices = self
@@ -1792,20 +1893,28 @@ impl Engine {
                     .list_devices(workspace_id)
                     .await
                     .map_err(map_store_error)?;
-                let selected = devices.into_iter().find(|device| {
-                    device.status == DeviceStatus::Online && declares_required(device)
-                });
+                let mut selected = None;
+                for device in devices {
+                    if device.status != DeviceStatus::Online || !declares_required(&device) {
+                        continue;
+                    }
+                    if self.device_capacity(&device).await? == DeviceCapacity::Available {
+                        selected = Some(device.id);
+                        break;
+                    }
+                }
                 match selected {
-                    Some(device) => (Some(device.id), true),
+                    Some(device_id) => (Some(device_id), None),
                     None => {
                         return Err(EngineError::Invalid(format!(
-                            "no online device declares the required capabilities: {}",
+                            "no online device with available capacity declares the required \
+                             capabilities: {}",
                             required_capabilities.join(", ")
                         )));
                     }
                 }
             }
-            None => (None, true),
+            None => (None, None),
         };
 
         let mut idempotency = self.idempotency.lock().await;
@@ -1931,37 +2040,61 @@ impl Engine {
             .update_task_state(task.id, TaskState::Running, Some("task accepted"))
             .await
             .map_err(map_store_error)?;
-        let (task, run) = if device_online {
+        let (task, run) = if let Some(block) = device_block {
+            let reason = block.as_str();
+            let task = self
+                .deps
+                .store
+                .update_task_state(task.id, TaskState::Blocked, Some(reason))
+                .await
+                .map_err(map_store_error)?;
+            // Notifications need the device label and quota. The device id is
+            // always present when a block reason exists.
+            let device = match device_id {
+                Some(device_id) => self
+                    .deps
+                    .store
+                    .get_device(device_id)
+                    .await
+                    .map_err(map_store_error)?,
+                None => None,
+            };
+            let (title, body) = match &device {
+                Some(device) => {
+                    let (mut title, body) = block.notification(device);
+                    title = format!("{title}: {}", task.title);
+                    (title, body)
+                }
+                None => (
+                    format!("Task queued: {}", task.title),
+                    "The selected device cannot start the task yet.".to_owned(),
+                ),
+            };
+            let _ = self
+                .create_notification(
+                    workspace_id,
+                    NotificationCategory::NeedsInput,
+                    title,
+                    body,
+                    format!("{reason} at task creation"),
+                    json!({ "task_id": task.id, "device_id": device_id, "reason": reason }),
+                )
+                .await;
+            self.audit(
+                workspace_id,
+                "task_blocked_device",
+                task.id.to_string(),
+                json!({ "task_id": task.id, "device_id": device_id, "reason": reason }),
+            )
+            .await;
+            (task, run)
+        } else {
             let run = self
                 .deps
                 .store
                 .update_run_state(run.id, RunState::Running, Some("worker spawned"))
                 .await
                 .map_err(map_store_error)?;
-            (task, run)
-        } else {
-            let task = self
-                .deps
-                .store
-                .update_task_state(task.id, TaskState::Blocked, Some("device offline"))
-                .await
-                .map_err(map_store_error)?;
-            let _ = self.create_notification(
-                workspace_id,
-                NotificationCategory::NeedsInput,
-                format!("Task waiting for device: {}", task.title),
-                "The selected device is offline. The task will resume after its next heartbeat.",
-                "device offline at task creation".to_owned(),
-                json!({ "task_id": task.id, "device_id": device_id }),
-            )
-            .await;
-            self.audit(
-                workspace_id,
-                "task_blocked_device",
-                task.id.to_string(),
-                json!({ "task_id": task.id, "device_id": device_id }),
-            )
-            .await;
             (task, run)
         };
 
@@ -1995,14 +2128,14 @@ impl Engine {
                 "run_id": run.id,
                 "title": task.title,
                 "device_id": device_id,
-                "device_online": device_online,
+                "device_blocked": device_block.map(DeviceBlockReason::as_str),
                 "project_id": project_id,
                 "skill_id": skill_id,
             }),
         )
         .await;
         self.register_thread_task(&task).await;
-        if device_online {
+        if device_block.is_none() {
             self.spawn_worker(task.id, run.id, None).await;
         }
         Ok(CreatedTask { task, run })
@@ -2097,6 +2230,7 @@ impl Engine {
                 tracing::debug!(error = %err, "run already left running state");
             }
         }
+        self.schedule_device_queue_resume(task.device_id);
         Ok(task)
     }
 
@@ -2259,6 +2393,7 @@ impl Engine {
         )
         .await;
         self.remove_thread_task(task).await;
+        self.schedule_device_queue_resume(task.device_id);
     }
 
     async fn fail_run_by_ids(&self, task_id: TaskId, run_id: RunId, reason: &str) {
@@ -2328,6 +2463,7 @@ impl Engine {
         // A failed run leaves the task Blocked (non-terminal), so the thread
         // keeps its direct-pass binding.
         self.sync_thread_task(task).await;
+        self.schedule_device_queue_resume(task.device_id);
     }
 
     /// First per-run budget that has been exceeded, if any. Limits are
@@ -2536,6 +2672,7 @@ impl Engine {
         )
         .await;
         self.sync_thread_task(&task).await;
+        self.schedule_device_queue_resume(task.device_id);
         Ok(())
     }
 
@@ -4437,12 +4574,64 @@ impl Engine {
 
     /// Resume blocked tasks bound to a device after it comes back online.
     ///
-    /// Each task gets a fresh run; repeated heartbeats find no blocked task and
-    /// return an empty list, so the operation is idempotent.
+    /// Kept as the heartbeat entry point; the capacity-aware queue drain below
+    /// is also used when a run reaches a terminal state.
     pub async fn resume_device_tasks(
         &self,
         device_id: DeviceId,
     ) -> Result<Vec<TaskId>, EngineError> {
+        self.resume_device_queue(device_id).await
+    }
+
+    /// Start queued `Blocked` tasks for one device in FIFO order until the
+    /// device reaches its concurrent or daily quota.
+    ///
+    /// Each resumed task gets a fresh run. Repeated heartbeats and terminal
+    /// run events find no queued task (or no capacity) and return an empty
+    /// list, so the operation is idempotent. A blocked task whose latest run
+    /// failed is left for an explicit retry instead of being retried in a
+    /// loop.
+    pub async fn resume_device_queue(
+        &self,
+        device_id: DeviceId,
+    ) -> Result<Vec<TaskId>, EngineError> {
+        let Some(device) = self
+            .deps
+            .store
+            .get_device(device_id)
+            .await
+            .map_err(map_store_error)?
+        else {
+            return Ok(Vec::new());
+        };
+        if device.status != DeviceStatus::Online {
+            return Ok(Vec::new());
+        }
+        let active = self
+            .deps
+            .store
+            .count_active_tasks_for_device(device_id)
+            .await
+            .map_err(map_store_error)?;
+        let mut slots = u64::from(device.max_concurrent_tasks.max(1)).saturating_sub(active);
+        if slots == 0 {
+            return Ok(Vec::new());
+        }
+        let mut daily_remaining = if device.max_daily_tasks == 0 {
+            u64::MAX
+        } else {
+            let created = self
+                .deps
+                .store
+                .count_tasks_created_for_device_since(device_id, utc_day_start(now()))
+                .await
+                .map_err(map_store_error)?;
+            u64::from(device.max_daily_tasks).saturating_sub(created)
+        };
+        if daily_remaining == 0 {
+            return Ok(Vec::new());
+        }
+
         let tasks = self
             .deps
             .store
@@ -4451,17 +4640,24 @@ impl Engine {
             .map_err(map_store_error)?;
         let mut resumed = Vec::new();
         for task in tasks {
+            if slots == 0 || daily_remaining == 0 {
+                break;
+            }
             if task.state != TaskState::Blocked {
                 continue;
             }
-            let previous_model = self
+            // `fail_run` leaves the task Blocked for a user retry. Do not
+            // auto-restart it from the queue or a failing run would loop.
+            let runs = self
                 .deps
                 .store
                 .list_runs(task.id)
                 .await
-                .map_err(map_store_error)?
-                .last()
-                .and_then(|run| run.model.clone());
+                .map_err(map_store_error)?;
+            if runs.last().is_some_and(|run| run.state == RunState::Failed) {
+                continue;
+            }
+            let previous_model = runs.last().and_then(|run| run.model.clone());
             let model = previous_model.or_else(|| self.default_run_model());
             let created_at = now();
             let run = self
@@ -4481,7 +4677,7 @@ impl Engine {
             let run = self
                 .deps
                 .store
-                .update_run_state(run.id, RunState::Running, Some("device reconnected"))
+                .update_run_state(run.id, RunState::Running, Some("device capacity available"))
                 .await
                 .map_err(map_store_error)?;
             let task = self.ensure_task_state(task.id, TaskState::Running).await?;
@@ -4494,8 +4690,30 @@ impl Engine {
             .await;
             self.spawn_worker(task.id, run.id, None).await;
             resumed.push(task.id);
+            slots -= 1;
+            daily_remaining -= 1;
         }
         Ok(resumed)
+    }
+
+    /// Drain a device queue after a task released its slot. Best effort and
+    /// detached: a queueing failure is logged and never fails the completed
+    /// run path, and spawning also breaks the async auto-trait cycle between
+    /// the worker, finish paths and queue drain.
+    fn schedule_device_queue_resume(&self, device_id: Option<DeviceId>) {
+        let Some(device_id) = device_id else {
+            return;
+        };
+        let engine = self.this();
+        tokio::spawn(async move {
+            if let Err(err) = engine.resume_device_queue(device_id).await {
+                tracing::warn!(
+                    error = %err,
+                    device = %device_id,
+                    "failed to resume queued device tasks"
+                );
+            }
+        });
     }
 
     /// Move a non-running task to another online device in the same workspace.
@@ -6807,6 +7025,8 @@ mod skill_extraction_tests {
             capabilities: Vec::new(),
             status: DeviceStatus::Offline,
             last_seen_at: None,
+            max_concurrent_tasks: 1,
+            max_daily_tasks: 0,
         };
         store
             .register_device(device.clone())

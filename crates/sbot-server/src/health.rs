@@ -684,6 +684,8 @@ mod tests {
             capabilities: vec!["shell".to_owned()],
             status,
             last_seen_at,
+            max_concurrent_tasks: 1,
+            max_daily_tasks: 0,
         }
     }
 

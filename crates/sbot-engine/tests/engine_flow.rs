@@ -199,6 +199,8 @@ async fn register_device(
         capabilities: vec!["shell".to_owned()],
         status,
         last_seen_at: Some(Utc::now()),
+        max_concurrent_tasks: 1,
+        max_daily_tasks: 0,
     };
     store
         .register_device(device.clone())
@@ -1010,6 +1012,8 @@ async fn offline_device_blocks_then_heartbeat_resumes_the_task() {
         capabilities: vec!["shell".to_owned()],
         status: DeviceStatus::Offline,
         last_seen_at: Some(now),
+        max_concurrent_tasks: 1,
+        max_daily_tasks: 0,
     };
     harness
         .store
@@ -1077,6 +1081,8 @@ async fn capability_routing_selects_an_online_device_and_rejects_missing_capabil
         capabilities: vec!["shell".to_owned(), "browser".to_owned()],
         status: DeviceStatus::Online,
         last_seen_at: Some(Utc::now()),
+        max_concurrent_tasks: 1,
+        max_daily_tasks: 0,
     };
     harness
         .store
@@ -1096,6 +1102,286 @@ async fn capability_routing_selects_an_online_device_and_rejects_missing_capabil
         harness.engine.create_task(unsupported).await,
         Err(sbot_engine::EngineError::Invalid(_))
     ));
+}
+
+/// Holds the first completion until the test releases it, so another task can
+/// be created while the device quota is definitively occupied.
+struct QuotaGateProvider {
+    gate: Arc<tokio::sync::Notify>,
+    calls: AtomicU32,
+}
+
+#[async_trait]
+impl ModelProvider for QuotaGateProvider {
+    fn id(&self) -> &str {
+        "quota-gate"
+    }
+
+    async fn stream(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<BoxStream<'static, Result<CompletionEvent, ModelError>>, ModelError> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if call == 0 {
+            self.gate.notified().await;
+        }
+        Ok(futures::stream::iter(vec![
+            Ok(CompletionEvent::TextDelta(format!("quota run {call}"))),
+            Ok(CompletionEvent::Done),
+        ])
+        .boxed())
+    }
+
+    async fn embed(&self, _request: EmbeddingRequest) -> Result<Vec<Vec<f32>>, ModelError> {
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_concurrency_quota_blocks_then_resumes_after_completion() {
+    let provider = Arc::new(QuotaGateProvider {
+        gate: Arc::new(tokio::sync::Notify::new()),
+        calls: AtomicU32::new(0),
+    });
+    let harness = build_harness(provider.clone(), "quota-gate").await;
+    let device = register_device(
+        &harness.store,
+        harness.workspace,
+        "single-slot",
+        DeviceStatus::Online,
+    )
+    .await;
+    assert_eq!(device.max_concurrent_tasks, 1);
+
+    let mut first = request("First on device", "First on device");
+    first.device = Some(device.id);
+    let first = harness.engine.create_task(first).await.expect("first");
+    assert_eq!(first.task.state, TaskState::Running);
+
+    let mut second = request("Second on device", "Second on device");
+    second.device = Some(device.id);
+    let second = harness.engine.create_task(second).await.expect("second");
+    assert_eq!(second.task.state, TaskState::Blocked);
+    assert_eq!(second.task.device_id, Some(device.id));
+    let notifications = harness
+        .store
+        .list_notifications(harness.workspace, false)
+        .await
+        .expect("notifications");
+    assert!(
+        notifications.iter().any(|notification| {
+            notification.category == NotificationCategory::NeedsInput
+                && notification.payload["task_id"] == second.task.id.to_string()
+                && notification.payload["reason"] == "device at capacity"
+        }),
+        "capacity block must notify with a clear reason: {notifications:?}"
+    );
+    // No worker runs the blocked task yet.
+    assert_eq!(
+        harness
+            .store
+            .list_runs(second.task.id)
+            .await
+            .expect("runs")
+            .len(),
+        1
+    );
+
+    provider.gate.notify_one();
+    wait_task_state(&harness.store, first.task.id, TaskState::Done).await;
+    wait_task_state(&harness.store, second.task.id, TaskState::Done).await;
+    let runs = harness.store.list_runs(second.task.id).await.expect("runs");
+    assert_eq!(runs.len(), 2, "queued task must start a fresh run");
+    assert_eq!(runs[1].state, RunState::Completed);
+    assert_eq!(
+        harness
+            .store
+            .count_active_tasks_for_device(device.id)
+            .await
+            .expect("active"),
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_daily_quota_blocks_and_does_not_resume_same_day() {
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::TextDelta("first today".to_owned()),
+        CompletionEvent::Done,
+    ]]));
+    let harness = build_harness(provider, "mock").await;
+    let device = register_device(
+        &harness.store,
+        harness.workspace,
+        "daily-limited",
+        DeviceStatus::Online,
+    )
+    .await;
+    harness
+        .store
+        .update_device_quotas(device.id, 4, 1)
+        .await
+        .expect("quotas");
+
+    let mut first = request("First today", "First today");
+    first.device = Some(device.id);
+    let first = harness.engine.create_task(first).await.expect("first");
+    wait_task_state(&harness.store, first.task.id, TaskState::Done).await;
+
+    let mut second = request("Second today", "Second today");
+    second.device = Some(device.id);
+    let second = harness.engine.create_task(second).await.expect("second");
+    assert_eq!(second.task.state, TaskState::Blocked);
+    let notifications = harness
+        .store
+        .list_notifications(harness.workspace, false)
+        .await
+        .expect("notifications");
+    assert!(
+        notifications.iter().any(|notification| {
+            notification.payload["task_id"] == second.task.id.to_string()
+                && notification.payload["reason"] == "daily task limit"
+        }),
+        "daily block must notify with a clear reason: {notifications:?}"
+    );
+
+    // Same UTC day: even an explicit queue drain has no daily budget left
+    // because the blocked task itself already counts as created today.
+    assert!(
+        harness
+            .engine
+            .resume_device_queue(device.id)
+            .await
+            .expect("queue drain")
+            .is_empty()
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        harness
+            .store
+            .get_task(second.task.id)
+            .await
+            .expect("task")
+            .expect("exists")
+            .state,
+        TaskState::Blocked
+    );
+
+    let since = Utc::now() - chrono::Duration::days(1);
+    assert_eq!(
+        harness
+            .store
+            .count_tasks_created_for_device_since(device.id, since)
+            .await
+            .expect("count"),
+        2
+    );
+    // A new UTC day resets the count that gates queue draining.
+    assert_eq!(
+        harness
+            .store
+            .count_tasks_created_for_device_since(device.id, Utc::now() + chrono::Duration::days(1))
+            .await
+            .expect("count"),
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capability_routing_skips_a_device_at_capacity() {
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::TextDelta("routed to free slot".to_owned()),
+        CompletionEvent::Done,
+    ]]));
+    let harness = build_harness(provider, "mock").await;
+    let full = register_device(
+        &harness.store,
+        harness.workspace,
+        "full-node",
+        DeviceStatus::Online,
+    )
+    .await;
+    let free = register_device(
+        &harness.store,
+        harness.workspace,
+        "free-node",
+        DeviceStatus::Online,
+    )
+    .await;
+    // Occupy the first device without spawning a worker. Both devices declare
+    // `shell`, so only capacity can distinguish them.
+    let _occupying = seed_task_with_run(
+        &harness.store,
+        harness.workspace,
+        TaskState::Running,
+        RunState::Running,
+        Some(full.id),
+    )
+    .await;
+
+    let mut create = request("Capacity routed", "Capacity routed");
+    create.required_capabilities = vec!["shell".to_owned()];
+    let created = harness.engine.create_task(create).await.expect("create");
+    assert_eq!(created.task.device_id, Some(free.id));
+    assert_eq!(created.task.state, TaskState::Running);
+    wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capability_routing_skips_a_device_at_its_daily_limit() {
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::TextDelta("daily routed".to_owned()),
+        CompletionEvent::Done,
+    ]]));
+    let harness = build_harness(provider, "mock").await;
+    let exhausted = register_device(
+        &harness.store,
+        harness.workspace,
+        "daily-exhausted",
+        DeviceStatus::Online,
+    )
+    .await;
+    harness
+        .store
+        .update_device_quotas(exhausted.id, 8, 1)
+        .await
+        .expect("quotas");
+    let free = register_device(
+        &harness.store,
+        harness.workspace,
+        "daily-free",
+        DeviceStatus::Online,
+    )
+    .await;
+    // A finished task created today consumes the exhausted device's daily
+    // budget without occupying a concurrency slot.
+    let _counted = seed_task_with_run(
+        &harness.store,
+        harness.workspace,
+        TaskState::Done,
+        RunState::Completed,
+        Some(exhausted.id),
+    )
+    .await;
+
+    let mut create = request("Daily capacity routed", "Daily capacity routed");
+    create.required_capabilities = vec!["shell".to_owned()];
+    let created = harness.engine.create_task(create).await.expect("create");
+    assert_eq!(created.task.device_id, Some(free.id));
+    wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+}
+
+#[tokio::test]
+async fn device_quota_validation_rejects_out_of_range_values() {
+    for (concurrent, daily) in [(0_u32, 0_u32), (65, 0), (1, 10_001)] {
+        let error = sbot_domain::validate_device_quotas(concurrent, daily).unwrap_err();
+        assert!(
+            error.to_string().contains("must be between"),
+            "{concurrent}/{daily}: {error}"
+        );
+    }
+    assert!(sbot_domain::validate_device_quotas(1, 0).is_ok());
+    assert!(sbot_domain::validate_device_quotas(64, 10_000).is_ok());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1216,6 +1502,8 @@ async fn migrate_task_validates_target_and_task_state() {
         capabilities: Vec::new(),
         status: DeviceStatus::Online,
         last_seen_at: Some(Utc::now() - chrono::Duration::seconds(120)),
+        max_concurrent_tasks: 1,
+        max_daily_tasks: 0,
     };
     harness
         .store

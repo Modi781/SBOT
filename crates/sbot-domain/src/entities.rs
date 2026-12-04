@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::error::DomainError;
 use crate::ids::{
     ApprovalId, ArtifactId, ChannelId, ContextPackId, DelegationId, DeviceId, EmailDraftId,
     FeedbackId, MemoryId, NotificationId, OutboxId, ProjectId, ReceiptId, RunId, SubscriptionId,
@@ -660,6 +661,40 @@ pub enum DeviceStatus {
     Revoked,
 }
 
+/// Hard ceiling for a device's concurrent task quota.
+pub const DEVICE_MAX_CONCURRENT_TASKS_LIMIT: u32 = 64;
+/// Hard ceiling for a device's daily task quota (`0` means unlimited).
+pub const DEVICE_MAX_DAILY_TASKS_LIMIT: u32 = 10_000;
+/// Default concurrent task quota for devices created without an explicit value.
+pub const DEVICE_DEFAULT_MAX_CONCURRENT_TASKS: u32 = 1;
+
+fn default_device_max_concurrent_tasks() -> u32 {
+    DEVICE_DEFAULT_MAX_CONCURRENT_TASKS
+}
+
+/// Validate the per-device execution quotas.
+///
+/// Concurrent capacity must be at least one (a device that cannot run a task
+/// is meaningless) and at most [`DEVICE_MAX_CONCURRENT_TASKS_LIMIT`]. The
+/// daily quota uses `0` as "unlimited" and is capped at
+/// [`DEVICE_MAX_DAILY_TASKS_LIMIT`].
+pub fn validate_device_quotas(
+    max_concurrent_tasks: u32,
+    max_daily_tasks: u32,
+) -> Result<(), DomainError> {
+    if !(1..=DEVICE_MAX_CONCURRENT_TASKS_LIMIT).contains(&max_concurrent_tasks) {
+        return Err(DomainError::Validation(format!(
+            "max_concurrent_tasks must be between 1 and {DEVICE_MAX_CONCURRENT_TASKS_LIMIT}"
+        )));
+    }
+    if max_daily_tasks > DEVICE_MAX_DAILY_TASKS_LIMIT {
+        return Err(DomainError::Validation(format!(
+            "max_daily_tasks must be between 0 and {DEVICE_MAX_DAILY_TASKS_LIMIT} (0 = unlimited)"
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Device {
     pub id: DeviceId,
@@ -671,6 +706,13 @@ pub struct Device {
     pub capabilities: Vec<String>,
     pub status: DeviceStatus,
     pub last_seen_at: Option<DateTime<Utc>>,
+    /// Maximum tasks that may occupy this device at the same time.
+    #[serde(default = "default_device_max_concurrent_tasks")]
+    pub max_concurrent_tasks: u32,
+    /// Maximum tasks that may be created for this device per UTC day.
+    /// `0` means unlimited.
+    #[serde(default)]
+    pub max_daily_tasks: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

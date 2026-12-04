@@ -789,6 +789,15 @@ impl SbotClient {
         self.call_unit(methods::DEVICE_REVOKE, &params).await
     }
 
+    /// `device.quotas.set` (controller). Replaces a device's concurrent and
+    /// daily execution quotas.
+    pub async fn set_device_quotas(
+        &self,
+        params: DeviceQuotasSetParams,
+    ) -> Result<DeviceResult, ClientError> {
+        self.call(methods::DEVICE_QUOTAS_SET, &params).await
+    }
+
     /// `memory.list`.
     pub async fn list_memories(
         &self,

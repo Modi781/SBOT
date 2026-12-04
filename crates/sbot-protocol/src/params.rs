@@ -582,11 +582,28 @@ pub struct DeviceListParams {
     pub workspace_id: Option<WorkspaceId>,
 }
 
+/// Device quota counters exposed by `device.list`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeviceUsage {
+    pub device_id: sbot_domain::DeviceId,
+    /// Tasks currently occupying an execution slot on the device.
+    pub active_tasks: u64,
+    /// Tasks created for the device since the current UTC day started.
+    pub tasks_created_today: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceListResult {
     pub devices: Vec<sbot_domain::Device>,
     #[serde(default)]
     pub paired_clients: Vec<PairedClient>,
+    /// Per-device quota counters for the same workspace.
+    #[serde(default)]
+    pub usage: Vec<DeviceUsage>,
+}
+
+fn default_device_max_concurrent_tasks() -> u32 {
+    sbot_domain::DEVICE_DEFAULT_MAX_CONCURRENT_TASKS
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -599,6 +616,20 @@ pub struct DeviceRegisterParams {
     pub capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_key: Option<String>,
+    /// Maximum concurrent tasks; defaults to 1 for older clients.
+    #[serde(default = "default_device_max_concurrent_tasks")]
+    pub max_concurrent_tasks: u32,
+    /// Maximum tasks created per UTC day; `0` means unlimited.
+    #[serde(default)]
+    pub max_daily_tasks: u32,
+}
+
+/// `device.quotas.set`: replace a device's execution quotas.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceQuotasSetParams {
+    pub device_id: sbot_domain::DeviceId,
+    pub max_concurrent_tasks: u32,
+    pub max_daily_tasks: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2534,6 +2565,35 @@ mod tests {
         .unwrap();
         assert_eq!(params.name, "builder");
         assert_eq!(params.capabilities.len(), 2);
+        // Older clients omit quotas: one concurrent task and unlimited daily.
+        assert_eq!(params.max_concurrent_tasks, 1);
+        assert_eq!(params.max_daily_tasks, 0);
+
+        let quota_params: DeviceRegisterParams = serde_json::from_str(
+            r#"{"name":"builder","platform":"linux","max_concurrent_tasks":4,"max_daily_tasks":20}"#,
+        )
+        .unwrap();
+        assert_eq!(quota_params.max_concurrent_tasks, 4);
+        assert_eq!(quota_params.max_daily_tasks, 20);
+        let quota_device = sbot_domain::DeviceId::new();
+        let quotas: DeviceQuotasSetParams = serde_json::from_str(&format!(
+            r#"{{"device_id":"{quota_device}","max_concurrent_tasks":2,"max_daily_tasks":8}}"#
+        ))
+        .unwrap();
+        assert_eq!(quotas.device_id, quota_device);
+        assert_eq!(quotas.max_concurrent_tasks, 2);
+        assert_eq!(quotas.max_daily_tasks, 8);
+
+        // Device JSON from older daemons without quota fields still decodes
+        // with the documented defaults.
+        let old_device_id = sbot_domain::DeviceId::new();
+        let old_workspace_id = sbot_domain::WorkspaceId::new();
+        let device: sbot_domain::Device = serde_json::from_str(&format!(
+            r#"{{"id":"{old_device_id}","workspace_id":"{old_workspace_id}","name":"old","platform":"linux","public_key":"","capabilities":[],"status":"online","last_seen_at":null}}"#
+        ))
+        .unwrap();
+        assert_eq!(device.max_concurrent_tasks, 1);
+        assert_eq!(device.max_daily_tasks, 0);
 
         let device_id = sbot_domain::DeviceId::new();
         let heartbeat: DeviceHeartbeatParams =
