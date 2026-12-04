@@ -247,18 +247,25 @@ CLI 按 `--token` / `SBOT_TOKEN` → `$SBOT_DATA_DIR/local.token` → `~/.sbot/l
 **同一份** NSH app；它不复制屏幕，只负责窗口、daemon 地址和本地令牌注入。
 
 ```bash
-# 需要 nsh 0.8 与 Linux 图形开发库（xkbcommon/xcb/Wayland/Vulkan）
+# Windows（PowerShell 或 Git Bash）
+powershell -c "irm https://nsh.dev/install.ps1 | iex"
+nsh build apps/mobile/App.tsx --release -o apps/desktop/assets
+cargo build --manifest-path apps/desktop/Cargo.toml
+SBOT_TOKEN=... SBOT_DESKTOP_URL=http://127.0.0.1:8787 ./apps/desktop/target/debug/sbot-desktop.exe
+
+# Linux（需要 xkbcommon/xcb/Wayland/Vulkan 开发库）
 ./scripts/build-desktop.sh            # 生成 apps/desktop/assets/bundle.js 并编译
-SBOT_DESKTOP_URL=http://127.0.0.1:8787 \
-  SBOT_DATA_DIR=~/.sbot ./apps/desktop/target/debug/sbot-desktop
+SBOT_DESKTOP_URL=http://127.0.0.1:8787 SBOT_DATA_DIR=~/.sbot ./apps/desktop/target/debug/sbot-desktop
 ```
 
+- 窗口按显示可用区域自适应（设计尺寸 1440×900，标题栏与 DPI 已计入）；在 1440×900 屏上
+  以 1392×780 保持侧栏 + 主区 + 检查器三栏布局。
+- `bundle.js` 旁会生成 `assets/` 图标目录；桌面壳把 `asset:/` 解析到该目录，部署时需一起复制。
 - 令牌顺序：`SBOT_TOKEN` → `$SBOT_DATA_DIR/local.token` → `~/.sbot/local.token` →
   `$XDG_DATA_HOME/sbot/local.token`；日志只打印来源名，不打印令牌。
-- 没有令牌时仍会打开应用并显示移动端的配对页；可用 `host.params.daemon_url/token`
-  或界面内的能力令牌连接。
+- 没有令牌时仍会打开应用并显示首次连接页；可用 `/api/session`、粘贴令牌或界面内的配对流程连接。
 - `apps/desktop` 有独立 `Cargo.lock`，不加入根 workspace，因此不会拖慢
-  `cargo test --workspace`；CI 由 `.github/workflows/desktop.yml` 单独构建。
+  `cargo test --workspace`；CI 由 `.github/workflows/desktop.yml` 在 Linux 与 Windows 上单独构建。
 - Linux 需要 `libxkbcommon-x11`/`libxcb-xkb` 的 unversioned 开发库；`scripts/build-desktop.sh`
   会在缺失时用 `.syslib` 符号链接兜底。
 
