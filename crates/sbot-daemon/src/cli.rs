@@ -64,6 +64,9 @@ pub struct Args {
     /// Remove old spills, undo backups, logs and temp files, print JSON and exit.
     #[arg(long)]
     pub clean: bool,
+    /// Run local self-diagnosis, print a JSON report and exit.
+    #[arg(long)]
+    pub doctor: bool,
     /// Retention window in days for --clean and scheduled cleanup.
     #[arg(long, default_value_t = 30)]
     pub clean_days: u64,
@@ -85,6 +88,7 @@ impl Args {
     /// Whether the process should run a one-shot command instead of the daemon.
     pub fn has_one_shot_action(&self) -> bool {
         self.clean
+            || self.doctor
             || self.backup_to.is_some()
             || self.restore_from.is_some()
             || self.tunnel_rotate_from.is_some()
@@ -97,6 +101,7 @@ impl Args {
     pub fn one_shot_action_count(&self) -> usize {
         [
             self.clean,
+            self.doctor,
             self.backup_to.is_some(),
             self.restore_from.is_some(),
             self.tunnel_rotate_from.is_some(),
@@ -218,12 +223,31 @@ mod tests {
     }
 
     #[test]
+    fn doctor_flag_parses_and_conflicts_with_other_actions() {
+        let args = Args::try_parse_from(["sbotd", "--doctor"]).expect("parse doctor");
+        assert!(args.doctor);
+        assert!(args.has_one_shot_action());
+        assert_eq!(args.one_shot_action_count(), 1);
+
+        let conflict =
+            Args::try_parse_from(["sbotd", "--doctor", "--clean"]).expect("parse conflict");
+        assert_eq!(conflict.one_shot_action_count(), 2);
+        assert_eq!(
+            Args::try_parse_from(["sbotd", "--doctor", "--backup-to", "backup.db"])
+                .expect("parse backup conflict")
+                .one_shot_action_count(),
+            2
+        );
+    }
+
+    #[test]
     fn default_arguments_keep_normal_daemon_behavior() {
         let args = Args::try_parse_from(["sbotd"]).expect("parse defaults");
         assert!(args.backup_to.is_none());
         assert!(args.restore_from.is_none());
         assert!(!args.force);
         assert!(!args.clean);
+        assert!(!args.doctor);
         assert!(!args.clean_dry_run);
         assert!(!args.mock);
         assert!(!args.has_one_shot_action());

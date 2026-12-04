@@ -91,9 +91,11 @@ pub struct SetupSummary {
 #[derive(Debug, Error)]
 pub enum MaintenanceError {
     #[error(
-        "only one of --clean, --backup-to, --restore-from, --tunnel-rotate-from, --tunnel-revoke, --tunnel-status and --tunnel-setup may be used"
+        "only one of --clean, --doctor, --backup-to, --restore-from, --tunnel-rotate-from, --tunnel-revoke, --tunnel-status and --tunnel-setup may be used"
     )]
     ConflictingActions,
+    #[error("doctor reported {failed} failed check(s); inspect the JSON report")]
+    DoctorFailed { failed: usize },
     #[error("--hostname and --tunnel-token-file require --tunnel-setup")]
     SetupFlagsRequireSetup,
     #[error("--tunnel-setup requires --hostname <HOST>")]
@@ -133,6 +135,19 @@ pub async fn run_cli(args: &Args, config: &DaemonConfig) -> Result<(), Maintenan
         let policy = CleanupPolicy::from_days(args.clean_days, args.clean_dry_run);
         let summary = cleanup(&config.data_dir, &config.workspace_root, &policy);
         println!("{}", serde_json::to_string(&summary)?);
+        return Ok(());
+    }
+    if args.doctor {
+        let report = crate::doctor::diagnose(config);
+        println!("{}", serde_json::to_string(&report)?);
+        if !report.ok {
+            let failed = report
+                .checks
+                .iter()
+                .filter(|check| check.status == crate::doctor::STATUS_FAIL)
+                .count();
+            return Err(MaintenanceError::DoctorFailed { failed });
+        }
         return Ok(());
     }
     if let Some(destination) = &args.backup_to {
@@ -511,6 +526,59 @@ mod tests {
             .await
             .expect_err("conflicting actions");
         assert!(matches!(error, MaintenanceError::ConflictingActions));
+    }
+
+    #[tokio::test]
+    async fn doctor_cannot_be_combined_with_other_one_shot_actions() {
+        let args =
+            Args::try_parse_from(["sbotd", "--doctor", "--clean"]).expect("parse doctor + clean");
+        let error = run_cli(&args, &DaemonConfig::default())
+            .await
+            .expect_err("conflicting actions");
+        assert!(matches!(error, MaintenanceError::ConflictingActions));
+    }
+
+    #[tokio::test]
+    async fn doctor_succeeds_with_temp_paths_and_mock_model() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let data_dir = directory.path().join("data");
+        let workspace_root = directory.path().join("workspace");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        std::fs::create_dir_all(&workspace_root).expect("workspace");
+        let config = DaemonConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            data_dir,
+            workspace_root,
+            ..DaemonConfig::default()
+        };
+        let args = Args::try_parse_from(["sbotd", "--doctor"]).expect("parse doctor");
+        run_cli(&args, &config)
+            .await
+            .expect("doctor must not report failures");
+    }
+
+    #[tokio::test]
+    async fn doctor_failures_return_a_nonzero_exit_signal() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let data_dir = directory.path().join("data");
+        let workspace_root = directory.path().join("workspace");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        std::fs::create_dir_all(&workspace_root).expect("workspace");
+        std::fs::write(data_dir.join("sbot.db"), b"not a sqlite database").expect("corrupt db");
+        let config = DaemonConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            data_dir,
+            workspace_root,
+            ..DaemonConfig::default()
+        };
+        let args = Args::try_parse_from(["sbotd", "--doctor"]).expect("parse doctor");
+        let error = run_cli(&args, &config)
+            .await
+            .expect_err("corrupt database must fail the doctor");
+        match error {
+            MaintenanceError::DoctorFailed { failed } => assert!(failed >= 1),
+            other => panic!("unexpected error: {other}"),
+        }
     }
 
     #[tokio::test]

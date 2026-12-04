@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.54 |
+| 版本 | v0.55 |
 | 日期 | 2026-12-04 |
-| 状态 | 实施中（本轮新增 67+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收/离线命令队列/性能门禁/混沌门禁/属性与覆盖率门禁/M2 健康中心/成本控制台/工作区导出与清除/运维控制台/反馈入口/上下文图谱/订阅管理/Watch 规则与监控台/项目聚合/项目记忆与归属/项目驾驶舱/项目验收/反馈候选/线程中心/设备迁移/设备配额/技能草案与版本/技能控制台/技能复用/Watch 误报抑制；剩余见快照） |
+| 状态 | 实施中（本轮新增 68+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收/离线命令队列/性能门禁/混沌门禁/属性与覆盖率门禁/M2 健康中心/成本控制台/工作区导出与清除/运维控制台/反馈入口/上下文图谱/订阅管理/Watch 规则与监控台/项目聚合/项目记忆与归属/项目驾驶舱/项目验收/反馈候选/线程中心/设备迁移/设备配额/技能草案与版本/技能控制台/技能复用/Watch 误报抑制/Doctor 自愈诊断；剩余见快照） |
 | 基线 | [PRD v0.7](../product/PRD.md) · [技术架构 v0.6](../tech/ARCHITECTURE.md) · [记忆 v0.7](../tech/MEMORY.md) · [UI 架构 v0.2](../tech/UI-ARCHITECTURE.md) · [路线图 v0.6](ROADMAP.md) · [模型 Provider 规划 v0.1](../product/MODEL-PROVIDERS.md) · `design/preview` 44 张原型板 |
 | 用法 | 按依赖顺序推进；`[ ]` 即工作项，完成后勾选；不含时间估算，以验收门槛而非日期驱动 |
 
@@ -563,7 +563,7 @@ S0 决策冻结
 - [ ] **M2-N1 场景模板**：通信管家、研究助理、值守助手、会议助理、代码评审；含信道/技能/策略。
 - [ ] **M2-N2 一键安装**：模板预览、权限说明、安装后可改；原型 26 扩展。
 - [ ] **M2-N3 中英文**：文案、时区、语言、货币；错误与空状态本地化。
-- [ ] **M2-N4 引导与自愈**：新用户引导、错误自愈提示、模板更新。
+- [ ] **M2-N4 引导与自愈**：新用户引导、错误自愈提示、模板更新。已落地：首次配置 `#/welcome`/`onboarding.*` 检查清单与降级路径；新增 `sbotd --doctor`（只读诊断：config/data_dir/database quick_check+FK+schema_version、local_token 0600、workspace 可写、model/mock、bind、unix socket、TLS 文件、cloudflared、named tunnel hostname/token 来源），输出 JSON checks + action hints，fail 退出非零，不自动修复/迁移；Health/Welcome 展示 doctor 提示；ADR-0064。待补：场景模板更新机制（M2-N1/N2 另行实现）。
 
 ### 4.15 M2-O Web、扩展、语音与自动更新
 
@@ -790,3 +790,4 @@ S0 决策冻结
 | v0.52 | 2026-12-04 | M2 技能复用：迁移 0015 tasks.skill_id、`skills.reuse` prompt-guided guide 任务（active-only、不重放参数、普通策略/审批、retry 继承）、RPC/CLI/Web（ADR-0061）；全量 workspace 66 个 test result 绿、Web logic 91 测试、coverage 89.72% lines；勾选项 109、未勾选 215，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-A/B1/B3-B6/C/D/E/H/I/L3/L4/N/O 等其余 M2/M3 |
 | v0.53 | 2026-12-04 | M2 设备配额：迁移 0016 并发/日限、容量感知路由/Blocked、终态 FIFO 自动恢复、`device.quotas.set`/CLI/Web（ADR-0062）；全量 workspace 66 个 test result 绿；勾选项仍 109（B3 带宽/抢占待产品定义）、未勾选 215 |
 | v0.54 | 2026-12-04 | M2 Watch 误报抑制：迁移 0017 hourly cap + hit feedback、`suppressed/hourly_cap`、`watches.hit_feedback` 审计、CLI/Web 反馈控件（ADR-0063）；全量 workspace 66 个 test result 绿、Web logic 92 测试；勾选项 110、未勾选 214，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-A/B1/B3 残余/B4-B6/C/D/E/H/I/L3/L4/N/O/P |
+| v0.55 | 2026-12-04 | M2 自愈诊断：`sbotd --doctor` 只读 config/data_dir/DB/模型/tunnel/TLS/bind/socket 检查 + action hints（ADR-0064），Health/Welcome 提示；全量 workspace 66 个 test result 绿；勾选项仍 110（N4 模板更新待做）、未勾选 214 |

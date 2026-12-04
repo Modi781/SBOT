@@ -9439,6 +9439,12 @@ function renderHealthScreen() {
     ),
   );
   nodes.push(statusSection);
+  nodes.push(
+    el("div", {
+      class: "small-note mt-2",
+      text: "If a check fails, run `sbotd --doctor` for local remediation hints.",
+    }),
+  );
 
   const providersSection = el("section", { class: "settings-section" });
   providersSection.append(el("h2", { class: "settings-title", text: "Model providers" }));
@@ -10561,6 +10567,10 @@ function renderWelcomeScreen() {
     el("div", {
       class: "small-note",
       text: "About 10 minutes. A model is required; a channel and a paired device are optional.",
+    }),
+    el("div", {
+      class: "small-note mt-2",
+      text: "If a step fails, run `sbotd --doctor` on the daemon host for local remediation hints.",
     }),
   ];
   nodes.push(...screenAlerts());

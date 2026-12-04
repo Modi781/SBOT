@@ -4,6 +4,7 @@ pub mod briefs;
 pub mod cleanup;
 pub mod cli;
 pub mod config;
+pub mod doctor;
 pub mod feishu;
 pub mod logging;
 pub mod maintenance;
@@ -20,6 +21,7 @@ pub use briefs::{
 pub use cleanup::{CleanupPolicy, CleanupSummary, cleanup};
 pub use cli::Args;
 pub use config::{DaemonConfig, ModelConfig, TlsConfig, TunnelConfig};
+pub use doctor::{DoctorCheck, DoctorReport, diagnose};
 pub use feishu::spawn_feishu_long_connection;
 pub use maintenance::{BackupSummary, MaintenanceError, RestoreSummary, backup, restore, run_cli};
 pub use model_bootstrap::{ModelBootstrap, build_gateway, mock_bootstrap};

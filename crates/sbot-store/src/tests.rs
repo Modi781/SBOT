@@ -442,6 +442,14 @@ async fn open_applies_migration_and_persists() {
     );
 }
 
+#[test]
+fn latest_schema_version_matches_migration_head() {
+    assert_eq!(
+        crate::MIGRATIONS.last().map(|(version, _)| *version),
+        Some(crate::LATEST_SCHEMA_VERSION)
+    );
+}
+
 #[tokio::test]
 async fn migration_0006_adds_supersede_columns_to_existing_db() {
     let dir = tempfile::tempdir().unwrap();

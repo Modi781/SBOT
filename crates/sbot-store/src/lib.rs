@@ -65,6 +65,33 @@ const MIGRATION_0015: &str = include_str!("../../../migrations/sqlite/0015_skill
 const MIGRATION_0016: &str = include_str!("../../../migrations/sqlite/0016_device_quotas.sql");
 const MIGRATION_0017: &str = include_str!("../../../migrations/sqlite/0017_watch_suppression.sql");
 
+/// Highest SQLite migration version embedded in this build.
+///
+/// Bump this whenever a new `migrations/sqlite/NNNN_*.sql` file is added. The
+/// migration table below uses it as its array length, so adding an entry
+/// without updating this constant is a compile error.
+pub const LATEST_SCHEMA_VERSION: i64 = 17;
+
+const MIGRATIONS: [(i64, &str); LATEST_SCHEMA_VERSION as usize] = [
+    (1, MIGRATION_0001),
+    (2, MIGRATION_0002),
+    (3, MIGRATION_0003),
+    (4, MIGRATION_0004),
+    (5, MIGRATION_0005),
+    (6, MIGRATION_0006),
+    (7, MIGRATION_0007),
+    (8, MIGRATION_0008),
+    (9, MIGRATION_0009),
+    (10, MIGRATION_0010),
+    (11, MIGRATION_0011),
+    (12, MIGRATION_0012),
+    (13, MIGRATION_0013),
+    (14, MIGRATION_0014),
+    (15, MIGRATION_0015),
+    (16, MIGRATION_0016),
+    (17, MIGRATION_0017),
+];
+
 /// Upper bound for embedding dimensions accepted by the store.
 ///
 /// The limit is deliberately conservative: it catches corrupt BLOBs and
@@ -377,25 +404,7 @@ fn migrate(conn: &Connection) -> Result<(), StoreError> {
              applied_at INTEGER NOT NULL
          );",
     )?;
-    for (version, sql) in [
-        (1_i64, MIGRATION_0001),
-        (2, MIGRATION_0002),
-        (3, MIGRATION_0003),
-        (4, MIGRATION_0004),
-        (5, MIGRATION_0005),
-        (6, MIGRATION_0006),
-        (7, MIGRATION_0007),
-        (8, MIGRATION_0008),
-        (9, MIGRATION_0009),
-        (10, MIGRATION_0010),
-        (11, MIGRATION_0011),
-        (12, MIGRATION_0012),
-        (13, MIGRATION_0013),
-        (14, MIGRATION_0014),
-        (15, MIGRATION_0015),
-        (16, MIGRATION_0016),
-        (17, MIGRATION_0017),
-    ] {
+    for (version, sql) in MIGRATIONS {
         let applied = conn
             .query_row(
                 "SELECT version FROM schema_migrations WHERE version = ?1",
