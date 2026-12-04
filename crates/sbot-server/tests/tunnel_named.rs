@@ -259,19 +259,24 @@ async fn named_tunnel_reports_https_url_and_passes_token_via_environment() {
     let second = manager.start_named(&config).await.unwrap_err();
     assert!(matches!(second, TunnelError::AlreadyRunning));
 
+    // The shell creates both files before writing them: wait for their
+    // contents, not just their existence, so the read cannot see an empty file.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !(token_out.exists() && args_out.exists()) {
+    let (recorded_token, recorded_args) = loop {
+        let token = std::fs::read_to_string(&token_out).unwrap_or_default();
+        let args = std::fs::read_to_string(&args_out).unwrap_or_default();
+        if token == secret && args.lines().any(|line| line == "tunnel") {
+            break (token, args);
+        }
         assert!(
             std::time::Instant::now() < deadline,
             "fake cloudflared did not record token and arguments"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    };
 
-    let recorded_token = std::fs::read_to_string(&token_out).expect("read token file");
     assert_eq!(recorded_token, secret);
 
-    let recorded_args = std::fs::read_to_string(&args_out).expect("read args file");
     let arguments: Vec<&str> = recorded_args.lines().collect();
     assert!(arguments.contains(&"tunnel"));
     assert!(arguments.contains(&"--no-autoupdate"));
