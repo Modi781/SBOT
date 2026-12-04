@@ -27,6 +27,8 @@
 - `1043d79` Windows GPUI：`build.rs` cfg 门禁、Windows 依赖、窗口按显示可用区自适应、`asset:/` 图标解析；实测 Windows GPUI 窗口加载 1280×780 布局、图标与实时数据。
 - 端到端实测：`sbotd --tunnel` 的 Quick Tunnel 打开 `/m/?sid=…` → 手机页输入桌面 6 位码 → `pairing.claim` 换取能力令牌 → 远程 `task.list` 成功、`settings.update` 返回 local_only；二维码端点返回 `image/svg+xml`。
 - CI 全绿：UI #5（`nsh test` 7 + web dist 工件）、CI #191（三平台 fmt/clippy/test）、Security #90（audit/deny）、Desktop #4（Linux + Windows，Windows 工件 `sbot-desktop-windows-x86_64`）。
+- `scripts/start.sh` 一键启动（2026-12-04）：构建 `sbotd`、`/m/` 与 GPUI 桌面壳后启动；`.dev/` 隔离数据与日志，`--tunnel` 打印手机远程地址；实测本地 `/health`、`/m/` 200，桌面用 data-dir 令牌加载 bundle，Quick Tunnel 远程 `/m/` 200，退出时 daemon 与 `cloudflared` 一并清理。
+- Windows 隧道修复（2026-12-04）：`cloudflared` 探测同时尝试 `cloudflared.exe`（此前只拼无后缀名，Windows 误报 not installed），新增平台名单元测试；`cargo test -p sbot-server --lib` 78 passed，`cargo fmt --check` 通过。
 
 **上一轮新增提交（2026-12-03，均已推送到 `main`）**
 

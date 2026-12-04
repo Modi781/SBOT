@@ -65,6 +65,9 @@ cargo test --manifest-path apps/desktop/Cargo.toml
 
 ## Run
 
+The repository-level `scripts/start.sh` builds the daemon, the mobile web
+bundle and this shell, then starts both; add `--tunnel` for the phone QR flow.
+
 ```sh
 SBOT_DESKTOP_URL=http://127.0.0.1:8787 \
   apps/desktop/target/debug/sbot-desktop

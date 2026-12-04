@@ -5,6 +5,7 @@
 *.db-wal
 /data/
 .sbot/
+/.dev/
 node_modules/
 dist/
 

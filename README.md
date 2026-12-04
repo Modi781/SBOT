@@ -116,6 +116,26 @@ ZCode 的远程控制是把桌面窗口临时开放给手机浏览器；SBOT 从
 
 ---
 
+## 快速启动（开发）
+
+`scripts/start.sh` 把构建与启动串成一条命令：编译 `sbotd`、构建 `/m/` 移动网页与 GPUI 桌面壳，
+启动 daemon 并打开桌面窗口。
+
+```bash
+./scripts/start.sh                 # 本机：桌面窗口 + http://127.0.0.1:8787/m/
+./scripts/start.sh --tunnel        # 额外开启 Cloudflare Quick Tunnel，手机扫码可用
+./scripts/start.sh --release       # release 构建
+```
+
+- 运行状态隔离在 `.dev/`：`.dev/data`（SQLite、`local.token`、`sbotd.log`）与 `.dev/workspace`；
+  可用 `SBOT_DATA_DIR`、`SBOT_WORKSPACE_ROOT` 覆盖。
+- 默认使用 `mock/echo` 离线 Provider；`--no-mock` 改用已配置的 Provider。
+- 常用开关：`--no-build`（跳过构建）、`--no-web`（不构建 `/m/`）、`--no-desktop`（只跑 daemon）、
+  `--keep-daemon`（关闭桌面窗口后保留 daemon）、`--port <port>`。
+- `--tunnel` 启动后终端会打印远程 `/m/` 地址；在桌面「远程配对」页扫码并输入 6 位码即可。
+- 依赖 `nsh`（Windows：`powershell -c "irm https://nsh.dev/install.ps1 | iex"`）与 Bash；
+  Windows 使用 Git Bash 运行。脚本退出时会停止它启动的 daemon。
+
 ## 本地运行（当前实现）
 
 > 当前代码已实现 M1 的 **本地 Core + 浏览器控制台 + CLI** 主链路：事件存储、编排/执行循环、
