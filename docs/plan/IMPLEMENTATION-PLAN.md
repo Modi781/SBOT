@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.55 |
+| 版本 | v0.56 |
 | 日期 | 2026-12-04 |
-| 状态 | 实施中（本轮新增 68+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收/离线命令队列/性能门禁/混沌门禁/属性与覆盖率门禁/M2 健康中心/成本控制台/工作区导出与清除/运维控制台/反馈入口/上下文图谱/订阅管理/Watch 规则与监控台/项目聚合/项目记忆与归属/项目驾驶舱/项目验收/反馈候选/线程中心/设备迁移/设备配额/技能草案与版本/技能控制台/技能复用/Watch 误报抑制/Doctor 自愈诊断；剩余见快照） |
+| 状态 | 实施中（本轮新增 70+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收/离线命令队列/性能门禁/混沌门禁/属性与覆盖率门禁/M2 健康中心/成本控制台/工作区导出与清除/运维控制台/反馈入口/上下文图谱/订阅管理/Watch 规则与监控台/项目聚合/项目记忆与归属/项目驾驶舱/项目验收/反馈候选/线程中心/设备迁移/设备配额/技能草案与版本/技能控制台/技能复用/Watch 误报抑制/Doctor 自愈诊断/核心可用版真实模型与配置发现；剩余见快照） |
 | 基线 | [PRD v0.7](../product/PRD.md) · [技术架构 v0.6](../tech/ARCHITECTURE.md) · [记忆 v0.7](../tech/MEMORY.md) · [UI 架构 v0.2](../tech/UI-ARCHITECTURE.md) · [路线图 v0.6](ROADMAP.md) · [模型 Provider 规划 v0.1](../product/MODEL-PROVIDERS.md) · `design/preview` 44 张原型板 |
 | 用法 | 按依赖顺序推进；`[ ]` 即工作项，完成后勾选；不含时间估算，以验收门槛而非日期驱动 |
 
@@ -14,13 +14,14 @@
 
 ---
 
-## 实施状态快照（2026-12-03）
+## 实施状态快照（2026-12-04）
 
 > 本轮按“实现一个功能 → 测试/静态检查 → 原子提交 → push”推进；勾选项均可由仓库代码与测试复核。
 > 未勾选项不代表完全没有代码，而是尚未满足该项的完整验收描述，详见下方保留的 `[ ]`。
 
 **本轮新增提交（2026-12-03，均已推送到 `main`）**
 
+- 核心可用版（2026-12-04）：`f1e3c32` CLI 自动发现安装器 `~/.local/share/sbot/local.token`；`76bbacd` 真实模型 key-aware 选择（只从有 Key 的 Provider 选 default 与四角色）、`~/.config/sbot/sbot.toml`/`providers.toml` 自动发现、移除 `SBOT_CONFIG` 误解析、启动日志 `model/source`、README/示例配置同步。
 - 投递/恢复/审计：`318af69` Outbox worker、`65dd9f4` 崩溃恢复/完整性/备份、`e31a4f9` 审计导出/保留锚点。
 - 模型：`927821f` P1 预设、`39f74e9` 单任务模型覆盖、`c9f54e9` 重试/降级/熔断。
 - 信道：`ede6c51`/`bb874d9` 飞书线程回复/卡片审批/Outbox 回复、`fab1253` 邮件规则/回复头/草稿。
@@ -131,6 +132,16 @@ S0 决策冻结
 ```
 
 **关键路径**：领域模型 → 引擎闭环 → 异步工具 → 事件同步 → 远程 TLS/配对 → 回执/注意力 → 桌面与手机 Web → 审批闭环 → 内测 → 云端常驻 → 多设备 → 生态 → 团队 → GA。
+
+### 0.1 当前优先：核心可用版（2026-12-04 起）
+
+> 先交付可直接使用的核心版本，再继续 M2/M3 附加功能。完成标准是“安装后能用真实模型完成一次任务”，不以功能数量为准；未完成的附加功能继续保留在下方清单。
+
+- [x] **C1 真实模型开箱接入**：默认模型与 router/worker/utility/judge 只从实际有 Key（或 keyless auth）的 Provider 中选择；`mock/echo` 仅作“未显式指定”哨兵；显式 `--model`/`default_model` 指向无 Key Provider 时启动失败并提示缺少的环境变量，不静默回退；启动日志输出 `model/source/offline_mock`。实现：`GatewayConfig::select_available`、`ModelSource`、`SBOT_CONFIG` 不再被误当 Provider 配置（`76bbacd`，[ADR-0065](../adr/0065-core-model-config.md)）。
+- [x] **C2 配置自动发现**：无 `--config`/`SBOT_CONFIG` 时依次发现 `$XDG_CONFIG_HOME/sbot/sbot.toml`、`~/.config/sbot/sbot.toml`、`~/.sbot/config.toml`；Provider 注册表自动发现 `providers.toml`；示例配置与 README 同步（`76bbacd`）。
+- [x] **C3 安装后路径一致**：CLI 令牌查找加入 `$XDG_DATA_HOME/sbot/local.token`（默认 `~/.local/share/sbot/local.token`），安装后无需手动 `SBOT_DATA_DIR`（`f1e3c32`）。
+- [x] **C4 安装器实测**：`install.sh --no-service` → 无 `--config` 启动时自动发现安装器配置 → 无 Key 时 mock 回退 → `sbot run` 任务完成 → Web `/` 与 `/app.js` 返回 200。
+- [ ] **C5 真实 Key 冒烟**：由体验者提供任一 Provider Key 后，跑通真实流式任务、工具调用、审批与撤销（当前环境无云 Provider Key，未做在线冒烟）。
 
 ---
 
@@ -794,3 +805,4 @@ S0 决策冻结
 | v0.53 | 2026-12-04 | M2 设备配额：迁移 0016 并发/日限、容量感知路由/Blocked、终态 FIFO 自动恢复、`device.quotas.set`/CLI/Web（ADR-0062）；全量 workspace 66 个 test result 绿；勾选项仍 109（B3 带宽/抢占待产品定义）、未勾选 215 |
 | v0.54 | 2026-12-04 | M2 Watch 误报抑制：迁移 0017 hourly cap + hit feedback、`suppressed/hourly_cap`、`watches.hit_feedback` 审计、CLI/Web 反馈控件（ADR-0063）；全量 workspace 66 个 test result 绿、Web logic 92 测试；勾选项 110、未勾选 214，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-A/B1/B3 残余/B4-B6/C/D/E/H/I/L3/L4/N/O/P |
 | v0.55 | 2026-12-04 | M2 自愈诊断：`sbotd --doctor` 只读 config/data_dir/DB/模型/tunnel/TLS/bind/socket 检查 + action hints（ADR-0064），Health/Welcome 提示；全量 workspace 66 个 test result 绿；勾选项仍 110（N4 模板更新待做）、未勾选 214 |
+| v0.56 | 2026-12-04 | 核心可用版优先：真实模型 key-aware 选择（只从有 Key/keyless Provider 选 default 与 router/worker/utility/judge，`mock/echo` 仅哨兵，显式缺 Key 可操作报错，启动日志 `model/source/offline_mock`）、daemon 配置与 `providers.toml` 自动发现、移除 `SBOT_CONFIG` 误解析、CLI 自动发现安装器 `local.token`、README/示例配置同步（`f1e3c32`、`76bbacd`）；debug/release 安装器实测无 Key mock → CLI 任务 → Web 200；全量测试 451 passed，`engine_flow` 的 `healthy_long_tool_is_not_killed_by_the_watchdog` 在全量并发下超时（单独重跑 0.49s 通过，已知负载 flake）；新增核心项 C1–C4 勾选、C5 真实 Key 冒烟待做，累计勾选 114、未勾选 215 |
