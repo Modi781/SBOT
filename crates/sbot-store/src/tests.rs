@@ -13,8 +13,8 @@ use sbot_domain::{
     ProjectStatus, Receipt, RiskLevel, Run, RunState, Sensitivity, Skill, SkillId,
     SkillPermissions, SkillState, SkillStep, Subscription, SubscriptionId, SubscriptionKind,
     SubscriptionState, Task, TaskReport, TaskState, Thread, Trigger, TriggerContent,
-    TriggerDisposition, UndoState, Watch, WatchAction, WatchCondition, WatchHit, WatchHitId,
-    WatchId, WatchOutcome, Workspace, WorkspaceId, WorkspaceMember,
+    TriggerDisposition, UndoState, Watch, WatchAction, WatchCondition, WatchFeedback, WatchHit,
+    WatchHitId, WatchId, WatchOutcome, Workspace, WorkspaceId, WorkspaceMember,
 };
 use serde_json::json;
 
@@ -853,7 +853,7 @@ async fn migration_0014_adds_skills_table_to_existing_db() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 16);
+    assert_eq!(version, 17);
     drop(store);
 }
 
@@ -921,7 +921,7 @@ async fn migration_0015_adds_skill_id_to_existing_tasks() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 16);
+    assert_eq!(version, 17);
     drop(store);
 }
 
@@ -1007,7 +1007,134 @@ async fn migration_0016_adds_device_quota_columns_with_defaults() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 16);
+    assert_eq!(version, 17);
+    drop(store);
+}
+
+#[tokio::test]
+async fn migration_0017_adds_watch_suppression_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy-watch-suppression.db");
+    let workspace_id = WorkspaceId::new();
+    let channel_id = sbot_domain::ChannelId::new();
+    let thread_id = sbot_domain::ThreadId::new();
+    let watch_id = WatchId::new();
+    let trigger_id = sbot_domain::TriggerId::new();
+    let hit_id = WatchHitId::new();
+    let timestamp = sbot_domain::epoch_millis(now_ms());
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (
+                 version    INTEGER PRIMARY KEY,
+                 applied_at INTEGER NOT NULL
+             );",
+        )
+        .unwrap();
+        for (version, sql) in [
+            (1_i64, crate::MIGRATION_0001),
+            (2, crate::MIGRATION_0002),
+            (3, crate::MIGRATION_0003),
+            (4, crate::MIGRATION_0004),
+            (5, crate::MIGRATION_0005),
+            (6, crate::MIGRATION_0006),
+            (7, crate::MIGRATION_0007),
+            (8, crate::MIGRATION_0008),
+            (9, crate::MIGRATION_0009),
+            (10, crate::MIGRATION_0010),
+            (11, crate::MIGRATION_0011),
+            (12, crate::MIGRATION_0012),
+            (13, crate::MIGRATION_0013),
+            (14, crate::MIGRATION_0014),
+            (15, crate::MIGRATION_0015),
+            (16, crate::MIGRATION_0016),
+        ] {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, 0)",
+                [version],
+            )
+            .unwrap();
+        }
+        // A pre-0017 watch and hit must gain the new defaults: unlimited
+        // hourly cap and unrated feedback.
+        conn.execute(
+            "INSERT INTO workspaces (id, name, settings_json, created_at)
+             VALUES (?1, 'legacy', '{}', ?2)",
+            params![workspace_id.as_str(), timestamp],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channels (id, workspace_id, kind, config_json, enabled, created_at)
+             VALUES (?1, ?2, 'cli', '{}', 1, ?3)",
+            params![channel_id.as_str(), workspace_id.as_str(), timestamp],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO threads (id, workspace_id, channel_id, external_id, title, state, created_at)
+             VALUES (?1, ?2, ?3, 'legacy-thread', NULL, 'open', ?4)",
+            params![
+                thread_id.as_str(),
+                workspace_id.as_str(),
+                channel_id.as_str(),
+                timestamp
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO triggers
+                 (id, workspace_id, channel_id, thread_id, external_id, actor, content_json,
+                  disposition, received_at)
+             VALUES (?1, ?2, ?3, ?4, 'legacy-trigger', 'alice', '{}', 'accepted', ?5)",
+            params![
+                trigger_id.as_str(),
+                workspace_id.as_str(),
+                channel_id.as_str(),
+                thread_id.as_str(),
+                timestamp
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO watches
+                 (id, workspace_id, name, enabled, condition_json, action, cooldown_secs,
+                  created_by, created_at, updated_at)
+             VALUES (?1, ?2, 'legacy watch', 1, '{}', 'notify', 0, 'operator', ?3, ?3)",
+            params![watch_id.as_str(), workspace_id.as_str(), timestamp],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO watch_hits
+                 (id, watch_id, workspace_id, trigger_id, matched_at, action, outcome,
+                  task_id, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'notify', 'notified', NULL, '{}')",
+            params![
+                hit_id.as_str(),
+                watch_id.as_str(),
+                workspace_id.as_str(),
+                trigger_id.as_str(),
+                timestamp
+            ],
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(&path).unwrap();
+    let watch = store.get_watch(watch_id).await.unwrap().unwrap();
+    assert_eq!(
+        watch.max_hits_per_hour, 0,
+        "existing watches must default to an unlimited hourly cap"
+    );
+    let hits = store.list_watch_hits(workspace_id, None, 10).await.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].feedback, None);
+    let conn = Connection::open(&path).unwrap();
+    let version: i64 = conn
+        .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(version, 17);
     drop(store);
 }
 
@@ -5535,6 +5662,7 @@ fn watch_fixture(
         },
         action,
         cooldown_secs,
+        max_hits_per_hour: 0,
         created_by: "operator".to_owned(),
         created_at: now_ms(),
         updated_at: now_ms(),
@@ -5577,6 +5705,7 @@ fn watch_hit_fixture(
         action: watch.action,
         outcome,
         task_id: None,
+        feedback: None,
         payload: json!({"channel": "cli", "actor": "alice"}),
     }
 }
@@ -5588,9 +5717,11 @@ async fn watch_create_list_update_delete_and_events() {
 
     let mut fixture = watch_fixture(workspace.id, "  Deploy failures  ", WatchAction::Notify, 30);
     fixture.condition.actors = vec![" alice ".to_owned(), "alice".to_owned()];
+    fixture.max_hits_per_hour = 25;
     let created = store.create_watch(fixture.clone()).await.unwrap();
     assert_eq!(created.name, "Deploy failures");
     assert_eq!(created.condition.actors, vec!["alice".to_owned()]);
+    assert_eq!(created.max_hits_per_hour, 25);
     assert!(created.enabled);
     assert_eq!(created.created_by, "operator");
 
@@ -5605,12 +5736,14 @@ async fn watch_create_list_update_delete_and_events() {
     updated.name = "Deploy failures v2".to_owned();
     updated.action = WatchAction::AutoTask;
     updated.cooldown_secs = 300;
+    updated.max_hits_per_hour = 5;
     updated.enabled = false;
     updated.condition.keywords_all = vec!["deploy".to_owned(), "prod".to_owned()];
     updated.updated_at = now_ms() + Duration::seconds(1);
     let updated = store.update_watch(updated).await.unwrap();
     assert_eq!(updated.name, "Deploy failures v2");
     assert_eq!(updated.action, WatchAction::AutoTask);
+    assert_eq!(updated.max_hits_per_hour, 5);
     assert!(!updated.enabled);
     assert_eq!(updated.created_at, created.created_at);
     assert_eq!(updated.created_by, created.created_by);
@@ -5673,6 +5806,12 @@ async fn watch_validation_and_workspace_isolation() {
     invalid.name = "  ".to_owned();
     assert!(matches!(
         store.create_watch(invalid).await.unwrap_err(),
+        StoreError::Validation(_)
+    ));
+    let mut excessive_cap = watch_fixture(workspace.id, "cap", WatchAction::Notify, 0);
+    excessive_cap.max_hits_per_hour = 1_001;
+    assert!(matches!(
+        store.create_watch(excessive_cap).await.unwrap_err(),
         StoreError::Validation(_)
     ));
     let mut missing_workspace = watch_fixture(WorkspaceId::new(), "orphan", WatchAction::Notify, 0);
@@ -5835,6 +5974,180 @@ async fn watch_hits_track_cooldown_order_and_cascade() {
             .unwrap()
             .is_some()
     );
+}
+
+#[tokio::test]
+async fn watch_actionable_hit_cap_excludes_suppressed_and_feedback_round_trips() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, channel, thread) = seed(&store).await;
+    let watch = store
+        .create_watch(watch_fixture(
+            workspace.id,
+            "hourly cap",
+            WatchAction::Notify,
+            0,
+        ))
+        .await
+        .unwrap();
+    let base = now_ms();
+    let mut triggers = Vec::new();
+    for index in 0..4 {
+        let trigger = trigger_fixture(
+            &workspace,
+            &channel,
+            &thread,
+            &format!("cap-{index}"),
+            "alice",
+            "deploy failed",
+        );
+        store.insert_trigger(trigger.clone()).await.unwrap();
+        triggers.push(trigger);
+    }
+
+    // One actionable hit outside the window does not consume the cap.
+    store
+        .record_watch_hit(watch_hit_fixture(
+            &watch,
+            &triggers[0],
+            WatchOutcome::Notified,
+            base - Duration::hours(2),
+        ))
+        .await
+        .unwrap();
+    let notified = store
+        .record_watch_hit(watch_hit_fixture(
+            &watch,
+            &triggers[1],
+            WatchOutcome::Notified,
+            base - Duration::minutes(20),
+        ))
+        .await
+        .unwrap();
+    store
+        .record_watch_hit(watch_hit_fixture(
+            &watch,
+            &triggers[2],
+            WatchOutcome::Ignored,
+            base - Duration::minutes(10),
+        ))
+        .await
+        .unwrap();
+    store
+        .record_watch_hit(watch_hit_fixture(
+            &watch,
+            &triggers[3],
+            WatchOutcome::Suppressed,
+            base - Duration::minutes(1),
+        ))
+        .await
+        .unwrap();
+
+    let since = base - Duration::hours(1);
+    assert_eq!(
+        store
+            .count_actionable_watch_hits_since(watch.id, since)
+            .await
+            .unwrap(),
+        2,
+        "suppressed rows and hits older than the window must not count"
+    );
+    assert_eq!(
+        store
+            .count_actionable_watch_hits_since(watch.id, base + Duration::minutes(1))
+            .await
+            .unwrap(),
+        0,
+        "a window with no hits counts zero"
+    );
+
+    // Feedback is stored on the hit and returned by the list projection.
+    assert_eq!(
+        store
+            .get_watch_hit(notified.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .feedback,
+        None
+    );
+    let rated = store
+        .set_watch_hit_feedback(notified.id, WatchFeedback::Useful)
+        .await
+        .unwrap();
+    assert_eq!(rated.feedback, Some(WatchFeedback::Useful));
+    let listed = store
+        .list_watch_hits(workspace.id, Some(watch.id), 10)
+        .await
+        .unwrap();
+    let stored = listed.iter().find(|hit| hit.id == notified.id).unwrap();
+    assert_eq!(stored.feedback, Some(WatchFeedback::Useful));
+
+    // A real transition emits one updated WatchHit event.
+    let feedback_events = |events: &[sbot_domain::EventEnvelope]| {
+        events
+            .iter()
+            .filter(|event| {
+                event.kind == EventKind::WatchHit
+                    && event.payload["transition"] == json!("feedback_set")
+            })
+            .count()
+    };
+    let events = store.events_since(workspace.id, 0, 100).await.unwrap();
+    assert_eq!(feedback_events(&events), 1);
+    store
+        .set_watch_hit_feedback(notified.id, WatchFeedback::Useful)
+        .await
+        .unwrap();
+    let events = store.events_since(workspace.id, 0, 100).await.unwrap();
+    assert_eq!(feedback_events(&events), 1, "same verdict is a no-op");
+
+    // Correcting the verdict updates it and emits a second transition.
+    let corrected = store
+        .set_watch_hit_feedback(notified.id, WatchFeedback::FalsePositive)
+        .await
+        .unwrap();
+    assert_eq!(corrected.feedback, Some(WatchFeedback::FalsePositive));
+    let events = store.events_since(workspace.id, 0, 100).await.unwrap();
+    assert_eq!(feedback_events(&events), 2);
+
+    // Re-setting the same verdict is a no-op: no third event.
+    store
+        .set_watch_hit_feedback(notified.id, WatchFeedback::FalsePositive)
+        .await
+        .unwrap();
+    let events = store.events_since(workspace.id, 0, 100).await.unwrap();
+    assert_eq!(feedback_events(&events), 2);
+    assert!(
+        events
+            .iter()
+            .filter(|event| {
+                event.kind == EventKind::WatchHit
+                    && event.payload["transition"] == json!("feedback_set")
+            })
+            .all(|event| event.payload["watch_id"] == json!(watch.id)),
+        "feedback events carry the hit's watch id"
+    );
+    assert!(
+        events
+            .iter()
+            .filter(|event| {
+                event.kind == EventKind::WatchHit
+                    && event.payload["transition"] == json!("feedback_set")
+            })
+            .all(|event| event.payload.get("trigger_text").is_none()),
+        "feedback events must not copy trigger text"
+    );
+
+    assert!(matches!(
+        store
+            .set_watch_hit_feedback(WatchHitId::new(), WatchFeedback::Useful)
+            .await
+            .unwrap_err(),
+        StoreError::NotFound {
+            kind: "watch hit",
+            ..
+        }
+    ));
 }
 
 #[tokio::test]

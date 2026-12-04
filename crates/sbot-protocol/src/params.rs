@@ -11,8 +11,8 @@ use sbot_domain::{
     Notification, Project, ProjectId, ProjectItem, ProjectItemKind, ProjectPolicy, ProjectStatus,
     Receipt, RiskLevel, Run, RunState, Skill, SkillId, SkillPermissions, SkillState, SkillStep,
     Subscription, SubscriptionId, SubscriptionKind, SubscriptionState, Task, TaskId, TaskState,
-    Thread, ThreadId, Trigger, TriggerId, Watch, WatchAction, WatchCondition, WatchId, Workspace,
-    WorkspaceId, WorkspaceMember,
+    Thread, ThreadId, Trigger, TriggerId, Watch, WatchAction, WatchCondition, WatchFeedback,
+    WatchHit, WatchHitId, WatchId, Workspace, WorkspaceId, WorkspaceMember,
 };
 
 fn default_limit() -> usize {
@@ -897,6 +897,9 @@ pub struct WatchCreateParams {
     pub action: WatchAction,
     #[serde(default)]
     pub cooldown_secs: u64,
+    /// Maximum actionable hits per rolling hour; 0 (default) is unlimited.
+    #[serde(default)]
+    pub max_hits_per_hour: u32,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -923,6 +926,8 @@ pub struct WatchUpdateParams {
     pub action: Option<WatchAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cooldown_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_hits_per_hour: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
 }
@@ -973,6 +978,18 @@ pub struct WatchListResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WatchHitsResult {
     pub hits: Vec<sbot_domain::WatchHit>,
+}
+
+/// Attach an operator verdict to one recorded watch hit (local-only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchHitFeedbackParams {
+    pub hit_id: WatchHitId,
+    pub feedback: WatchFeedback,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchHitFeedbackResult {
+    pub hit: WatchHit,
 }
 
 /// Create a project. The server fills the creator and timestamps.
@@ -3372,7 +3389,8 @@ mod tests {
                     "keywords_any": ["failed", "error"]
                 },
                 "action": "auto_task",
-                "cooldown_secs": 120
+                "cooldown_secs": 120,
+                "max_hits_per_hour": 10
             }"#,
         )
         .unwrap();
@@ -3381,18 +3399,21 @@ mod tests {
         assert!(create.enabled);
         assert!(create.condition.case_insensitive);
         assert_eq!(create.cooldown_secs, 120);
+        assert_eq!(create.max_hits_per_hour, 10);
 
         let minimal: WatchCreateParams =
             serde_json::from_str(r#"{"name": "everything", "condition": {}, "action": "notify"}"#)
                 .unwrap();
         assert_eq!(minimal.cooldown_secs, 0);
+        assert_eq!(minimal.max_hits_per_hour, 0);
         assert!(minimal.enabled);
 
         let update: WatchUpdateParams = serde_json::from_str(
-            r#"{"watch_id": "wh_01J8Z9V6R6A0M2N4P6Q8S0T2V0", "enabled": false}"#,
+            r#"{"watch_id": "wh_01J8Z9V6R6A0M2N4P6Q8S0T2V0", "enabled": false, "max_hits_per_hour": 4}"#,
         )
         .unwrap();
         assert_eq!(update.enabled, Some(false));
+        assert_eq!(update.max_hits_per_hour, Some(4));
         assert!(update.name.is_none());
         assert!(update.condition.is_none());
 
@@ -3420,6 +3441,16 @@ mod tests {
         assert!(hits.watch_id.is_some());
         assert_eq!(hits.limit, 5);
 
+        let feedback: WatchHitFeedbackParams = serde_json::from_str(
+            r#"{"hit_id": "whh_01J8Z9V6R6A0M2N4P6Q8S0T2V0", "feedback": "false_positive"}"#,
+        )
+        .unwrap();
+        assert_eq!(feedback.feedback, WatchFeedback::FalsePositive);
+        assert_eq!(
+            serde_json::to_value(&feedback).unwrap()["feedback"],
+            "false_positive"
+        );
+
         let now = Utc::now();
         let watch = Watch {
             id: WatchId::new(),
@@ -3429,6 +3460,7 @@ mod tests {
             condition: create.condition.clone(),
             action: create.action,
             cooldown_secs: create.cooldown_secs,
+            max_hits_per_hour: create.max_hits_per_hour,
             created_by: "alice".to_owned(),
             created_at: now,
             updated_at: now,

@@ -167,12 +167,14 @@ pub struct EngineDeps {
     pub memory: Arc<dyn MemoryPort>,
 }
 
-/// One enabled watch that matched a trigger, with its cooldown snapshot.
+/// One enabled watch that matched a trigger, with its suppression snapshots.
 #[derive(Debug, Clone)]
 struct WatchCandidate {
     watch: Watch,
     /// The watch's cooldown was still active when the trigger arrived.
     cooldown: bool,
+    /// The watch already produced its actionable-hit quota for the last hour.
+    hourly_capped: bool,
 }
 
 /// Per-task run controls shared by the API surface and the worker task.
@@ -1401,7 +1403,27 @@ impl Engine {
                     None => false,
                 }
             };
-            candidates.push(WatchCandidate { watch, cooldown });
+            // Cooldown is the per-watch de-dupe: the same watch cannot fire
+            // twice inside its quiet window, regardless of trigger text. The
+            // hourly cap is a second, independent guard over actionable hits
+            // only, so suppression records never extend the cap window.
+            let hourly_capped = if watch.max_hits_per_hour == 0 {
+                false
+            } else {
+                let since = at - chrono::Duration::hours(1);
+                let actionable = self
+                    .deps
+                    .store
+                    .count_actionable_watch_hits_since(watch.id, since)
+                    .await
+                    .map_err(map_store_error)?;
+                actionable >= u64::from(watch.max_hits_per_hour)
+            };
+            candidates.push(WatchCandidate {
+                watch,
+                cooldown,
+                hourly_capped,
+            });
         }
         Ok(candidates)
     }
@@ -1424,11 +1446,15 @@ impl Engine {
         }
 
         let chosen_auto = candidates.iter().find(|candidate| {
-            !candidate.cooldown && candidate.watch.action == WatchAction::AutoTask
+            !candidate.cooldown
+                && !candidate.hourly_capped
+                && candidate.watch.action == WatchAction::AutoTask
         });
-        let has_ignore = candidates
-            .iter()
-            .any(|candidate| !candidate.cooldown && candidate.watch.action == WatchAction::Ignore);
+        let has_ignore = candidates.iter().any(|candidate| {
+            !candidate.cooldown
+                && !candidate.hourly_capped
+                && candidate.watch.action == WatchAction::Ignore
+        });
         let mut evaluations = Vec::with_capacity(candidates.len());
         let mut notifications = 0_usize;
 
@@ -1444,6 +1470,24 @@ impl Engine {
                         WatchOutcome::Suppressed,
                         None,
                         Some("cooldown"),
+                    )
+                    .await?,
+                );
+                continue;
+            }
+
+            if candidate.hourly_capped {
+                // The cap counts actionable hits only, so recording this
+                // suppressed row cannot extend the one-hour window.
+                evaluations.push(
+                    self.record_watch_hit(
+                        WatchHitId::new(),
+                        trigger,
+                        channel.clone(),
+                        watch,
+                        WatchOutcome::Suppressed,
+                        None,
+                        Some("hourly_cap"),
                     )
                     .await?,
                 );
@@ -1599,6 +1643,7 @@ impl Engine {
             "actor": trigger.actor,
             "action": watch.action.as_str(),
             "outcome": outcome.as_str(),
+            "max_hits_per_hour": watch.max_hits_per_hour,
         });
         if let Some(reason) = reason {
             payload["reason"] = json!(reason);
@@ -1615,6 +1660,7 @@ impl Engine {
             action: watch.action,
             outcome,
             task_id,
+            feedback: None,
             payload,
         };
         let hit = self

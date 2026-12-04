@@ -63,6 +63,7 @@ const MIGRATION_0013: &str = include_str!("../../../migrations/sqlite/0013_proje
 const MIGRATION_0014: &str = include_str!("../../../migrations/sqlite/0014_skills.sql");
 const MIGRATION_0015: &str = include_str!("../../../migrations/sqlite/0015_skill_tasks.sql");
 const MIGRATION_0016: &str = include_str!("../../../migrations/sqlite/0016_device_quotas.sql");
+const MIGRATION_0017: &str = include_str!("../../../migrations/sqlite/0017_watch_suppression.sql");
 
 /// Upper bound for embedding dimensions accepted by the store.
 ///
@@ -393,6 +394,7 @@ fn migrate(conn: &Connection) -> Result<(), StoreError> {
         (14, MIGRATION_0014),
         (15, MIGRATION_0015),
         (16, MIGRATION_0016),
+        (17, MIGRATION_0017),
     ] {
         let applied = conn
             .query_row(

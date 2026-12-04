@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.53 |
+| 版本 | v0.54 |
 | 日期 | 2026-12-04 |
-| 状态 | 实施中（本轮新增 66+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收/离线命令队列/性能门禁/混沌门禁/属性与覆盖率门禁/M2 健康中心/成本控制台/工作区导出与清除/运维控制台/反馈入口/上下文图谱/订阅管理/Watch 规则与监控台/项目聚合/项目记忆与归属/项目驾驶舱/项目验收/反馈候选/线程中心/设备迁移/设备配额/技能草案与版本/技能控制台/技能复用；剩余见快照） |
+| 状态 | 实施中（本轮新增 67+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收/离线命令队列/性能门禁/混沌门禁/属性与覆盖率门禁/M2 健康中心/成本控制台/工作区导出与清除/运维控制台/反馈入口/上下文图谱/订阅管理/Watch 规则与监控台/项目聚合/项目记忆与归属/项目驾驶舱/项目验收/反馈候选/线程中心/设备迁移/设备配额/技能草案与版本/技能控制台/技能复用/Watch 误报抑制；剩余见快照） |
 | 基线 | [PRD v0.7](../product/PRD.md) · [技术架构 v0.6](../tech/ARCHITECTURE.md) · [记忆 v0.7](../tech/MEMORY.md) · [UI 架构 v0.2](../tech/UI-ARCHITECTURE.md) · [路线图 v0.6](ROADMAP.md) · [模型 Provider 规划 v0.1](../product/MODEL-PROVIDERS.md) · `design/preview` 44 张原型板 |
 | 用法 | 按依赖顺序推进；`[ ]` 即工作项，完成后勾选；不含时间估算，以验收门槛而非日期驱动 |
 
@@ -66,7 +66,8 @@
 - M2 设备迁移：`d1a092d` `task.migrate`——仅 Proposed/Paused/WaitingInput/Blocked、目标在线且同工作区/心跳新鲜；取消旧 run/worker、重绑 `tasks.device_id`、创建新 run 并审计；RPC/CLI/Web 任务详情迁移选择；路径以 `path:local`/`path:remote` capability 表达（ADR-0058）。
 - M2 技能草案：`3837024` 迁移 0014 skills、Done 任务轨迹提取（redacted args/risk/approval/permissions、按 source_task 幂等）、draft 编辑、new_version lineage fork、activate 归档旧 active、archive、RPC/CLI 与审计；技能不绕过运行时审批（ADR-0059）。`d66c8c0` 补 `#/skills` 控制台（列表/状态筛选/详情步骤与权限/从 Done 任务提取/编辑名称描述/激活/归档/新版本，ADR-0060）。
 - M2 技能复用：`19a3282` 迁移 0015 `tasks.skill_id`、`skills.reuse`（active-only、prompt-guided 步骤摘要/工具名、不重放参数、普通策略/审批、失败可 retry 且继承 skill_id）、RPC/CLI/Web Use skill；审计不含输入文本（ADR-0061）。
-- M2 设备配额：本提交新增迁移 0016 `devices.max_concurrent_tasks`/`max_daily_tasks`、容量感知路由与 Blocked 原因、终态后 FIFO 自动恢复、`device.quotas.set`/CLI/Web usage 与配额编辑；带宽与抢占待产品定义（ADR-0062）。
+- M2 设备配额：`2eb312d` 迁移 0016 `devices.max_concurrent_tasks`/`max_daily_tasks`、容量感知路由与 Blocked 原因、终态后 FIFO 自动恢复、`device.quotas.set`/CLI/Web usage 与配额编辑；带宽与抢占待产品定义（ADR-0062）。
+- M2 Watch 抑制：本提交新增迁移 0017 hourly cap + hit feedback、`suppressed/hourly_cap`、`watches.hit_feedback` 与审计、Web 表单/命中反馈（ADR-0063）。
 - 运维：`03b33a8` 安装/服务/签名模板 + 安全 CI。
 
 **已落地（已勾选）**
@@ -509,7 +510,7 @@ S0 决策冻结
 - [x] **M2-F1 规则引擎与迁移**：新增 `watches`；多 Source 条件组合、频率、静默、自动处理；可测试、可回放。实现：迁移 0012 `watches`/`watch_hits`；`WatchCondition` 支持 channel_kinds/actors/keywords_all/keywords_any（AND across 字段，空=任意，默认忽略大小写）与校验；`WatchAction notify|auto_task|ignore`、`cooldown_secs`、`WatchOutcome notified/task_created/ignored/suppressed`；store CRUD/键值校验/冷却查询/命中记录与列表/级联；引擎 slow path 优先 AutoTask>Ignore>Notify，decisive watch 插入 trigger 后绕过 thread-direct/router，Notify 追加且每 trigger 上限 3，冷却命中记 suppressed 并可回放；RPC `watches.create/list/update/delete/test/hits`（变更本地+controller、读 task.read）与审计；CLI `watches list/add/test/hits/delete/toggle`；F2 自然语言、F3 监控中心 UI、F4 误报抑制未实现，见 [ADR-0051](../adr/0051-watches.md)。
 - [ ] **M2-F2 自然语言 Watch**：群关键词、VIP 邮件、URL 变化、文件落地、CI 失败、价格、日程冲突；1 分钟内生效。
 - [x] **M2-F3 监控中心 UI**：原型 10；Watch 列表、条件、动作、命中历史、静默/通知/自动处理。实现：新增 `#/watches` 与导航；列表按 updated_at 倒序显示 name/启停开关/action 徽标/条件摘要/cooldown/更新时间与 Edit/Test/Hits/Delete；创建/编辑弹窗支持名称、enabled、action、cooldown、channel 多选、actors/keywords_all/keywords_any 逗号输入、case_insensitive 与内联校验；Test 弹窗调用 `watches.test`（text/channel/actor）显示 matched+reason；Hits 弹窗调用 `watches.hits` 展示时间/outcome/action/reason/trigger/task 链接；启停走 `watches.update`，删除二次确认；远程会话变更控件禁用；`watchConditionSummary/watchActionLabel/watchHitLabel` 纯函数与 3 个测试；移动端表格转卡片，见 [ADR-0052](../adr/0052-watch-console.md)。
-- [ ] **M2-F4 误报抑制**：阈值、去重、冷却期、反馈；命中审计。
+- [x] **M2-F4 误报抑制**：阈值、去重、冷却期、反馈；命中审计。实现：迁移 0017 `watches.max_hits_per_hour`（0=无限，0..=1000）与 `watch_hits.feedback`；引擎在 cooldown 后检查近 1 小时 actionable hits（排除 suppressed），达到上限记录 `suppressed/hourly_cap` 且不参与 AutoTask/Ignore 优先级；suppressed 不占额度，超额后自动恢复；`watches.hit_feedback {hit_id, useful|false_positive}`（local+controller+task.write）写 hit feedback 并审计 `watch_hit_feedback`（仅 hit/watch id/verdict，无触发文本），重复同 verdict 幂等不重复事件；RPC/CLI `--max-hits-hour`/`hit-feedback`、Web 表单字段与 hit Feedback 徽标/按钮；去重沿用 watch 级 cooldown（ADR-0063）。
 
 ### 4.7 M2-G 项目空间
 
@@ -788,3 +789,4 @@ S0 决策冻结
 | v0.51 | 2026-12-04 | 技能控制台：`#/skills` 列表/筛选/详情/从任务提取/编辑/激活/归档/新版本，步骤只读+权限摘要（ADR-0060）；全量 workspace 66 个 test result 绿、Web logic 90 测试；勾选项仍 108，未勾选 216；K3 复用闭环仍待做 |
 | v0.52 | 2026-12-04 | M2 技能复用：迁移 0015 tasks.skill_id、`skills.reuse` prompt-guided guide 任务（active-only、不重放参数、普通策略/审批、retry 继承）、RPC/CLI/Web（ADR-0061）；全量 workspace 66 个 test result 绿、Web logic 91 测试、coverage 89.72% lines；勾选项 109、未勾选 215，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-A/B1/B3-B6/C/D/E/H/I/L3/L4/N/O 等其余 M2/M3 |
 | v0.53 | 2026-12-04 | M2 设备配额：迁移 0016 并发/日限、容量感知路由/Blocked、终态 FIFO 自动恢复、`device.quotas.set`/CLI/Web（ADR-0062）；全量 workspace 66 个 test result 绿；勾选项仍 109（B3 带宽/抢占待产品定义）、未勾选 215 |
+| v0.54 | 2026-12-04 | M2 Watch 误报抑制：迁移 0017 hourly cap + hit feedback、`suppressed/hourly_cap`、`watches.hit_feedback` 审计、CLI/Web 反馈控件（ADR-0063）；全量 workspace 66 个 test result 绿、Web logic 92 测试；勾选项 110、未勾选 214，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-A/B1/B3 残余/B4-B6/C/D/E/H/I/L3/L4/N/O/P |

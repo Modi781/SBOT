@@ -88,7 +88,9 @@ import {
   validateSubscriptionDraft,
   watchActionLabel,
   watchConditionSummary,
+  watchFeedbackLabel,
   watchHitLabel,
+  WATCH_HIT_FEEDBACKS,
   withoutOfflineCommand,
   workspaceExportSummary,
   workspacePurgeReady,
@@ -1648,6 +1650,19 @@ test("watchActionLabel and watchHitLabel label known values and pass through unk
   assert.equal(watchHitLabel("cooldown"), "cooldown");
   assert.equal(watchHitLabel("__proto__"), "__proto__");
   assert.equal(watchHitLabel(undefined), "Unknown");
+});
+
+test("watchFeedbackLabel and WATCH_HIT_FEEDBACKS mirror the backend verdicts", () => {
+  assert.deepEqual(
+    WATCH_HIT_FEEDBACKS.map((option) => option.value),
+    ["useful", "false_positive"],
+  );
+  assert.equal(watchFeedbackLabel("useful"), "Useful");
+  assert.equal(watchFeedbackLabel(" FALSE_POSITIVE "), "False positive");
+  assert.equal(watchFeedbackLabel("needs_review"), "needs_review");
+  assert.equal(watchFeedbackLabel("constructor"), "constructor");
+  assert.equal(watchFeedbackLabel(null), null);
+  assert.equal(watchFeedbackLabel(""), null);
 });
 
 test("project helpers label status and summarize policy defaults", () => {

@@ -6,16 +6,16 @@
 
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
-use sbot_domain::{EventKind, Watch, WatchHit, WatchId, WorkspaceId};
+use sbot_domain::{EventKind, Watch, WatchFeedback, WatchHit, WatchHitId, WatchId, WorkspaceId};
 
 use crate::codec;
 use crate::tasks::fetch_task;
 use crate::{Store, StoreError, append_event_tx};
 
 const COLUMNS: &str = "id, workspace_id, name, enabled, condition_json, action, cooldown_secs, \
-                       created_by, created_at, updated_at";
+                       max_hits_per_hour, created_by, created_at, updated_at";
 const HIT_COLUMNS: &str = "id, watch_id, workspace_id, trigger_id, matched_at, action, outcome, \
-                           task_id, payload_json";
+                           task_id, feedback, payload_json";
 
 /// Maximum rows returned by `watches.list`.
 pub const WATCH_LIST_MAX: usize = 500;
@@ -36,6 +36,7 @@ fn row(row: &rusqlite::Row<'_>) -> Result<Watch, StoreError> {
         condition: codec::from_json(&condition_json, "watch.condition")?,
         action: codec::decode_wire(&action, "watch.action")?,
         cooldown_secs: codec::to_u64(row.get("cooldown_secs")?, "watch.cooldown_secs")?,
+        max_hits_per_hour: codec::to_u32(row.get("max_hits_per_hour")?, "watch.max_hits_per_hour")?,
         created_by: row.get("created_by")?,
         created_at: codec::time(row.get("created_at")?),
         updated_at: codec::time(row.get("updated_at")?),
@@ -50,6 +51,7 @@ fn hit_row(row: &rusqlite::Row<'_>) -> Result<WatchHit, StoreError> {
     let action: String = row.get("action")?;
     let outcome: String = row.get("outcome")?;
     let task_id: Option<String> = row.get("task_id")?;
+    let feedback: Option<String> = row.get("feedback")?;
     let payload_json: String = row.get("payload_json")?;
     Ok(WatchHit {
         id: codec::parse_id(&id, "watch hit")?,
@@ -60,6 +62,9 @@ fn hit_row(row: &rusqlite::Row<'_>) -> Result<WatchHit, StoreError> {
         action: codec::decode_wire(&action, "watch_hit.action")?,
         outcome: codec::decode_wire(&outcome, "watch_hit.outcome")?,
         task_id: codec::parse_opt_id(task_id, "task")?,
+        feedback: feedback
+            .map(|raw| codec::decode_wire(&raw, "watch_hit.feedback"))
+            .transpose()?,
         payload: codec::from_json(&payload_json, "watch_hit.payload")?,
     })
 }
@@ -73,6 +78,19 @@ fn fetch(conn: &rusqlite::Connection, id: WatchId) -> Result<Watch, StoreError> 
     )?
     .ok_or_else(|| StoreError::NotFound {
         kind: "watch",
+        id: id.to_string(),
+    })
+}
+
+fn fetch_hit(conn: &rusqlite::Connection, id: WatchHitId) -> Result<WatchHit, StoreError> {
+    codec::query_opt(
+        conn,
+        &format!("SELECT {HIT_COLUMNS} FROM watch_hits WHERE id = ?1"),
+        params![id.as_str()],
+        hit_row,
+    )?
+    .ok_or_else(|| StoreError::NotFound {
+        kind: "watch hit",
         id: id.to_string(),
     })
 }
@@ -110,8 +128,8 @@ impl Store {
             conn.execute(
                 "INSERT INTO watches
                      (id, workspace_id, name, enabled, condition_json, action, cooldown_secs,
-                      created_by, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                      max_hits_per_hour, created_by, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     watch.id.as_str(),
                     watch.workspace_id.as_str(),
@@ -120,6 +138,7 @@ impl Store {
                     codec::to_json(&watch.condition, "watch.condition")?,
                     codec::wire(&watch.action)?,
                     codec::to_i64(watch.cooldown_secs, "watch.cooldown_secs")?,
+                    i64::from(watch.max_hits_per_hour),
                     &watch.created_by,
                     codec::millis(watch.created_at),
                     codec::millis(watch.updated_at),
@@ -203,6 +222,7 @@ impl Store {
                 condition: watch.condition,
                 action: watch.action,
                 cooldown_secs: watch.cooldown_secs,
+                max_hits_per_hour: watch.max_hits_per_hour,
                 created_by: existing.created_by,
                 created_at: existing.created_at,
                 updated_at: codec::truncate(watch.updated_at),
@@ -210,7 +230,7 @@ impl Store {
             conn.execute(
                 "UPDATE watches
                  SET name = ?2, enabled = ?3, condition_json = ?4, action = ?5,
-                     cooldown_secs = ?6, updated_at = ?7
+                     cooldown_secs = ?6, max_hits_per_hour = ?7, updated_at = ?8
                  WHERE id = ?1",
                 params![
                     updated.id.as_str(),
@@ -219,6 +239,7 @@ impl Store {
                     codec::to_json(&updated.condition, "watch.condition")?,
                     codec::wire(&updated.action)?,
                     codec::to_i64(updated.cooldown_secs, "watch.cooldown_secs")?,
+                    i64::from(updated.max_hits_per_hour),
                     codec::millis(updated.updated_at),
                 ],
             )?;
@@ -265,6 +286,83 @@ impl Store {
                 |row| row.get(0),
             )?;
             Ok(codec::opt_time(millis))
+        })
+        .await
+    }
+
+    /// Count actionable hits for a watch at or after `since`.
+    ///
+    /// Suppressed rows never count: they are decisions not to act, so a
+    /// cooldown or priority suppression cannot consume the hourly cap and
+    /// extend its own window. `notified`, `task_created` and `ignored` all
+    /// count because each one let the watch decide the trigger's fate.
+    pub async fn count_actionable_watch_hits_since(
+        &self,
+        watch_id: WatchId,
+        since: DateTime<Utc>,
+    ) -> Result<u64, StoreError> {
+        let since = codec::millis(since);
+        self.with_read(move |conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM watch_hits
+                 WHERE watch_id = ?1 AND matched_at >= ?2 AND outcome != 'suppressed'",
+                params![watch_id.as_str(), since],
+                |row| row.get(0),
+            )?;
+            codec::to_u64(count, "watch hit count")
+        })
+        .await
+    }
+
+    /// Fetch one recorded hit regardless of its watch or workspace.
+    pub async fn get_watch_hit(&self, id: WatchHitId) -> Result<Option<WatchHit>, StoreError> {
+        self.with_read(move |conn| {
+            codec::query_opt(
+                conn,
+                &format!("SELECT {HIT_COLUMNS} FROM watch_hits WHERE id = ?1"),
+                params![id.as_str()],
+                hit_row,
+            )
+        })
+        .await
+    }
+
+    /// Attach an operator verdict to one hit and emit `watch_hit`.
+    ///
+    /// The feedback column is the canonical value; the emitted event carries
+    /// the updated hit plus `"transition": "feedback_set"` so the audit trail
+    /// explains why an existing hit changed. Feedback never mutates the watch
+    /// rule, and re-setting the same verdict is a no-op (no duplicate event).
+    pub async fn set_watch_hit_feedback(
+        &self,
+        hit_id: WatchHitId,
+        feedback: WatchFeedback,
+    ) -> Result<WatchHit, StoreError> {
+        self.with_write(move |conn| {
+            let mut hit = fetch_hit(conn, hit_id)?;
+            if hit.feedback == Some(feedback) {
+                return Ok(hit);
+            }
+            conn.execute(
+                "UPDATE watch_hits SET feedback = ?2 WHERE id = ?1",
+                params![hit.id.as_str(), codec::wire(&feedback)?],
+            )?;
+            hit.feedback = Some(feedback);
+            let mut payload = codec::to_value(&hit, "watch_hit")?;
+            if let serde_json::Value::Object(map) = &mut payload {
+                map.insert(
+                    "transition".to_owned(),
+                    serde_json::Value::String("feedback_set".to_owned()),
+                );
+            }
+            append_event_tx(
+                conn,
+                hit.workspace_id,
+                EventKind::WatchHit,
+                hit.id.as_str(),
+                payload,
+            )?;
+            Ok(hit)
         })
         .await
     }
@@ -321,8 +419,8 @@ impl Store {
             conn.execute(
                 "INSERT INTO watch_hits
                      (id, watch_id, workspace_id, trigger_id, matched_at, action, outcome,
-                      task_id, payload_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                      task_id, feedback, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     hit.id.as_str(),
                     hit.watch_id.as_str(),
@@ -332,6 +430,9 @@ impl Store {
                     codec::wire(&hit.action)?,
                     codec::wire(&hit.outcome)?,
                     hit.task_id.map(|id| id.as_str()),
+                    hit.feedback
+                        .map(|feedback| codec::wire(&feedback))
+                        .transpose()?,
                     codec::to_json(&hit.payload, "watch_hit.payload")?,
                 ],
             )

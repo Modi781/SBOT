@@ -2074,6 +2074,34 @@ pre.code {
   border-color: var(--color-red);
 }
 
+.watch-hourly-cap {
+  margin-top: 2px;
+  color: var(--color-text-3);
+}
+
+.watch-feedback-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-1);
+}
+
+.watch-feedback-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.watch-feedback-useful {
+  color: var(--color-green);
+  border-color: rgba(95, 217, 168, 0.4);
+}
+
+.watch-feedback-false_positive {
+  color: var(--color-red);
+  border-color: var(--color-red);
+}
+
 .watch-toggle {
   display: inline-flex;
   align-items: center;

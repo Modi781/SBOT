@@ -7,6 +7,7 @@ import {
   SUBSCRIPTION_KINDS,
   WATCH_ACTIONS,
   WATCH_CHANNEL_KINDS,
+  WATCH_HIT_FEEDBACKS,
   applyEventsToState,
   applyPushToState,
   backoffDelay,
@@ -80,6 +81,7 @@ import {
   validateSubscriptionDraft,
   watchActionLabel,
   watchConditionSummary,
+  watchFeedbackLabel,
   watchHitLabel,
   withoutOfflineCommand,
   workspaceExportSummary,
@@ -102,6 +104,7 @@ const WATCH_HITS_LIMIT = 100;
 const WATCH_TERM_MAX = 32;
 const WATCH_TERM_LENGTH_MAX = 200;
 const WATCH_NAME_MAX = 200;
+const WATCH_MAX_HITS_PER_HOUR = 1000;
 const PROJECT_LIST_LIMIT = 500;
 const PROJECT_TASKS_LIMIT = 100;
 const SKILL_LIST_LIMIT = 500;
@@ -8112,6 +8115,12 @@ function watchCooldownLabel(secs) {
   return formatDuration(value * 1000);
 }
 
+function watchHourlyCapLabel(cap) {
+  const value = Number(cap);
+  if (!Number.isFinite(value) || value <= 0) return "No hourly cap";
+  return `${value}/h cap`;
+}
+
 function watchHitReason(hit) {
   const payload = hit?.payload;
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return "";
@@ -8209,6 +8218,10 @@ function renderWatchRow(watch) {
       "td",
       { dataset: { label: "Cooldown" } },
       el("span", { class: "small-note mono", text: watchCooldownLabel(watch?.cooldown_secs) }),
+      el("div", {
+        class: "small-note mono watch-hourly-cap",
+        text: watchHourlyCapLabel(watch?.max_hits_per_hour),
+      }),
     ),
     el(
       "td",
@@ -8400,6 +8413,16 @@ function openWatchEditor(watch) {
     name: "watch_cooldown",
     ariaLabel: "Cooldown seconds",
   });
+  const maxHits = inputField({
+    type: "number",
+    value: String(editing ? Number(watch.max_hits_per_hour) || 0 : 0),
+    min: "0",
+    max: String(WATCH_MAX_HITS_PER_HOUR),
+    step: "1",
+    inputmode: "numeric",
+    name: "watch_max_hits_hour",
+    ariaLabel: "Maximum hits per hour",
+  });
   const actors = inputField({
     value: termsValue(condition.actors),
     placeholder: "alice, bob",
@@ -8449,7 +8472,7 @@ function openWatchEditor(watch) {
     editing ? "Save watch" : "Create watch",
     async () => {
       error.textContent = "";
-      for (const node of [name, cooldown, actors, keywordsAll, keywordsAny]) {
+      for (const node of [name, cooldown, maxHits, actors, keywordsAll, keywordsAny]) {
         node.removeAttribute("aria-invalid");
       }
       const fail = (message, node) => {
@@ -8472,6 +8495,19 @@ function openWatchEditor(watch) {
       const cooldownValue = cooldownRaw ? Number(cooldownRaw) : 0;
       if (!Number.isSafeInteger(cooldownValue) || cooldownValue < 0) {
         fail("Cooldown must be a whole number of seconds (0 = none).", cooldown);
+        return;
+      }
+      const maxHitsRaw = String(maxHits.value ?? "").trim();
+      const maxHitsValue = maxHitsRaw ? Number(maxHitsRaw) : 0;
+      if (
+        !Number.isSafeInteger(maxHitsValue) ||
+        maxHitsValue < 0 ||
+        maxHitsValue > WATCH_MAX_HITS_PER_HOUR
+      ) {
+        fail(
+          `Max hits per hour must be a whole number from 0 to ${WATCH_MAX_HITS_PER_HOUR} (0 = unlimited).`,
+          maxHits,
+        );
         return;
       }
       const parsedActors = watchParseTerms(actors.value);
@@ -8503,6 +8539,7 @@ function openWatchEditor(watch) {
         },
         action: action.value,
         cooldown_secs: cooldownValue,
+        max_hits_per_hour: maxHitsValue,
         enabled: enabled.checked,
       };
       setBusy(save, true);
@@ -8546,6 +8583,11 @@ function openWatchEditor(watch) {
     el("div", { class: "span-all" }, field("Name", name, "Shown in notifications and auto-created task titles.")),
     field("Action", action, "Notify keeps routing; auto task bypasses the router; ignore drops the trigger."),
     field("Cooldown seconds", cooldown, "0 = no cooldown. Cooldown counts from the latest hit, including suppressed hits."),
+    field(
+      "Max hits per hour",
+      maxHits,
+      "0 = unlimited. Counts actionable hits (notified, task created, ignored) in the last rolling hour; suppressed hits never consume the cap.",
+    ),
     el(
       "div",
       { class: "span-all row watch-form-switches" },
@@ -8659,6 +8701,64 @@ function openWatchTest(watch) {
   });
 }
 
+function watchFeedbackCell(hit, reload) {
+  const current = hit?.feedback ?? null;
+  const label = watchFeedbackLabel(current);
+  const nodes = [];
+  if (label) {
+    nodes.push(
+      badge(label, `watch-feedback watch-feedback-${watchSafeKey(current)}`),
+    );
+  }
+  if (state.isLocal) {
+    const actions = el("div", {
+      class: "watch-feedback-actions",
+      role: "group",
+      "aria-label": "Rate this watch hit",
+    });
+    for (const option of WATCH_HIT_FEEDBACKS) {
+      const active = current === option.value;
+      actions.append(
+        button(
+          option.label,
+          async (event) => {
+            const control = event.currentTarget;
+            setBusy(control, true);
+            try {
+              await client.rpc("watches.hit_feedback", {
+                hit_id: hit.id,
+                feedback: option.value,
+              });
+              setNotice(`Hit marked as ${option.label.toLowerCase()}.`);
+              await reload();
+            } catch (error) {
+              setBusy(control, false);
+              const info = extractInfo(error);
+              if (info.authRequired) {
+                closeModal();
+                handleAuthLost(info);
+                return;
+              }
+              setNotice(info.message);
+            }
+          },
+          {
+            size: "sm",
+            variant: active ? "primary" : "quiet",
+            disabled: active,
+            title: active
+              ? `This hit is already marked ${option.label.toLowerCase()}`
+              : `Mark this hit as ${option.label.toLowerCase()}`,
+          },
+        ),
+      );
+    }
+    nodes.push(actions);
+  }
+  if (!nodes.length) nodes.push(el("span", { class: "small-note", text: "—" }));
+  return el("div", { class: "watch-feedback-cell" }, ...nodes);
+}
+
 function openWatchHits(watch) {
   const dialog = openModal({
     title: "Watch hits",
@@ -8691,14 +8791,14 @@ function openWatchHits(watch) {
         );
         return;
       }
-      const headings = ["Time", "Outcome", "Action", "Trigger", "Task", "Reason"];
+      const headings = ["Time", "Outcome", "Action", "Trigger", "Task", "Reason", "Feedback"];
       replaceModalBody(
         el(
           "div",
           { class: "stack" },
           el("div", {
             class: "small-note",
-            text: `Up to ${WATCH_HITS_LIMIT} evaluations, newest first. Suppressed rows explain cooldown, priority and notification-cap decisions.`,
+            text: `Up to ${WATCH_HITS_LIMIT} evaluations, newest first. Suppressed rows explain cooldown, hourly-cap, priority and notification-cap decisions. Rate a hit to flag rules that fire too broadly.`,
           }),
           el(
             "div",
@@ -8755,6 +8855,7 @@ function openWatchHits(watch) {
                         : "—",
                     ),
                     el("td", { class: "small-note", text: reason || "—" }),
+                    el("td", {}, watchFeedbackCell(hit, load)),
                   );
                 }),
               ),

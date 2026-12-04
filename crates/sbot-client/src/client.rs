@@ -438,6 +438,15 @@ impl SbotClient {
         self.call(methods::WATCHES_HITS, &params).await
     }
 
+    /// `watches.hit_feedback` (local-only). Rates one hit as useful or a
+    /// false positive; the verdict is stored on the hit and audited.
+    pub async fn set_watch_hit_feedback(
+        &self,
+        params: WatchHitFeedbackParams,
+    ) -> Result<WatchHitFeedbackResult, ClientError> {
+        self.call(methods::WATCHES_HIT_FEEDBACK, &params).await
+    }
+
     /// `projects.create`. The server fills the creator and timestamps.
     pub async fn create_project(
         &self,

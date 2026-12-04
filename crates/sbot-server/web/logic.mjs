@@ -1535,6 +1535,16 @@ const WATCH_HIT_LABELS = Object.freeze({
   suppressed: "Suppressed",
 });
 
+/** Operator verdicts accepted by `watches.hit_feedback`. */
+export const WATCH_HIT_FEEDBACKS = Object.freeze([
+  Object.freeze({ value: "useful", label: "Useful" }),
+  Object.freeze({ value: "false_positive", label: "False positive" }),
+]);
+
+const WATCH_FEEDBACK_LABELS = Object.freeze(
+  Object.fromEntries(WATCH_HIT_FEEDBACKS.map((option) => [option.value, option.label])),
+);
+
 function watchList(values) {
   if (!Array.isArray(values)) return [];
   const out = [];
@@ -1595,6 +1605,13 @@ export function watchHitLabel(value) {
   const raw = String(value ?? "").trim();
   if (!raw) return "Unknown";
   return watchOwnLabel(WATCH_HIT_LABELS, raw.toLowerCase()) || raw;
+}
+
+/** Human label for `watch_hits.feedback`; unrated hits return `null`. */
+export function watchFeedbackLabel(value) {
+  const raw = String(value ?? "").trim();
+  if (!raw) return null;
+  return watchOwnLabel(WATCH_FEEDBACK_LABELS, raw.toLowerCase()) || raw;
 }
 
 /**

@@ -7,8 +7,8 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use sbot_domain::{
-    ChannelKind, TaskId, TaskState, Watch, WatchAction, WatchCondition, WatchId, WatchOutcome,
-    WorkspaceId, now,
+    ChannelKind, TaskId, TaskState, Watch, WatchAction, WatchCondition, WatchFeedback, WatchHit,
+    WatchHitId, WatchId, WatchOutcome, WorkspaceId, now,
 };
 use sbot_engine::{Engine, EngineApi, EngineConfig, EngineDeps, InboundEvent};
 use sbot_memory::{MemoryPort, MemoryService, MemorySettings, StoreMemoryRepository};
@@ -126,6 +126,18 @@ async fn create_watch(
     condition: WatchCondition,
     cooldown_secs: u64,
 ) -> Watch {
+    create_watch_with_cap(store, workspace, name, action, condition, cooldown_secs, 0).await
+}
+
+async fn create_watch_with_cap(
+    store: &Store,
+    workspace: WorkspaceId,
+    name: &str,
+    action: WatchAction,
+    condition: WatchCondition,
+    cooldown_secs: u64,
+    max_hits_per_hour: u32,
+) -> Watch {
     store
         .create_watch(Watch {
             id: WatchId::new(),
@@ -135,6 +147,7 @@ async fn create_watch(
             condition,
             action,
             cooldown_secs,
+            max_hits_per_hour,
             created_by: "local".to_owned(),
             created_at: now(),
             updated_at: now(),
@@ -592,4 +605,167 @@ async fn watch_auto_task_wins_and_records_other_matches_as_suppressed() {
     assert_eq!(ignore_hit.payload["reason"], "auto_task_priority");
     assert_eq!(auto_hit.outcome, WatchOutcome::TaskCreated);
     assert_eq!(auto_hit.task_id, outcome.task_id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watch_hourly_cap_suppresses_actionable_hits_and_recovers() {
+    let router = Arc::new(MockProvider::scripted_with_id("router", Vec::new()));
+    let harness = build_harness(router.clone()).await;
+    let watch = create_watch_with_cap(
+        &harness.store,
+        harness.workspace,
+        "Capped task",
+        WatchAction::AutoTask,
+        keyword_condition("deploy"),
+        0,
+        2,
+    )
+    .await;
+
+    for index in 1..=4 {
+        harness
+            .engine
+            .submit_inbound(inbound(
+                ChannelKind::Cli,
+                &format!("msg-cap-{index}"),
+                "thread-cap",
+                "alice",
+                "deploy failed",
+            ))
+            .await
+            .expect("inbound");
+    }
+
+    let hits = harness
+        .store
+        .list_watch_hits(harness.workspace, Some(watch.id), 10)
+        .await
+        .expect("hits");
+    assert_eq!(hits.len(), 4, "every match is audited");
+    let capped = hits
+        .iter()
+        .filter(|hit| {
+            hit.outcome == WatchOutcome::Suppressed && hit.payload["reason"] == "hourly_cap"
+        })
+        .count();
+    let created = hits
+        .iter()
+        .filter(|hit| hit.outcome == WatchOutcome::TaskCreated)
+        .count();
+    assert_eq!(capped, 2, "hits after the cap are suppressed");
+    assert_eq!(created, 2, "only the first two matches act");
+    assert!(
+        hits.iter().all(|hit| hit.payload["max_hits_per_hour"] == 2),
+        "each hit snapshots the configured cap"
+    );
+    assert_eq!(
+        harness
+            .store
+            .list_tasks(harness.workspace, None, 10)
+            .await
+            .expect("tasks")
+            .len(),
+        2,
+        "suppressed hits must not create tasks"
+    );
+    assert_eq!(router.requests().len(), 0, "auto_task bypasses routing");
+
+    // A fresh watch with one actionable hit older than the rolling hour is
+    // immediately usable again; recency, not the row count, drives the cap.
+    let recovered = create_watch_with_cap(
+        &harness.store,
+        harness.workspace,
+        "Recovered task",
+        WatchAction::AutoTask,
+        keyword_condition("deploy"),
+        0,
+        1,
+    )
+    .await;
+    let old_hit = WatchHit {
+        id: WatchHitId::new(),
+        watch_id: recovered.id,
+        workspace_id: harness.workspace,
+        trigger_id: hits[0].trigger_id,
+        matched_at: now() - chrono::Duration::hours(2),
+        action: WatchAction::AutoTask,
+        outcome: WatchOutcome::TaskCreated,
+        task_id: None,
+        feedback: Some(WatchFeedback::Useful),
+        payload: json!({"reason": "old actionable hit"}),
+    };
+    let old_hit_id = old_hit.id;
+    harness.store.record_watch_hit(old_hit).await.unwrap();
+
+    harness
+        .engine
+        .submit_inbound(inbound(
+            ChannelKind::Cli,
+            "msg-cap-recovered",
+            "thread-cap",
+            "alice",
+            "deploy failed",
+        ))
+        .await
+        .expect("recovered inbound");
+    let recovered_hits = harness
+        .store
+        .list_watch_hits(harness.workspace, Some(recovered.id), 10)
+        .await
+        .expect("recovered hits");
+    assert_eq!(recovered_hits.len(), 2);
+    assert_eq!(
+        recovered_hits
+            .iter()
+            .filter(|hit| { hit.outcome == WatchOutcome::TaskCreated && hit.id != old_hit_id })
+            .count(),
+        1,
+        "the old hit is outside the rolling hour, so this match acts"
+    );
+    assert_eq!(
+        recovered_hits
+            .iter()
+            .find(|hit| hit.id == old_hit_id)
+            .unwrap()
+            .feedback,
+        Some(WatchFeedback::Useful),
+        "feedback survives the hit projection"
+    );
+
+    // Once the recovered watch has one actionable hit in the window, its
+    // next match is suppressed with the hourly reason.
+    harness
+        .engine
+        .submit_inbound(inbound(
+            ChannelKind::Cli,
+            "msg-cap-recovered-2",
+            "thread-cap",
+            "alice",
+            "deploy failed",
+        ))
+        .await
+        .expect("capped inbound");
+    let recovered_hits = harness
+        .store
+        .list_watch_hits(harness.workspace, Some(recovered.id), 10)
+        .await
+        .expect("recovered hits");
+    assert_eq!(recovered_hits.len(), 3);
+    assert_eq!(
+        recovered_hits
+            .iter()
+            .filter(|hit| {
+                hit.outcome == WatchOutcome::Suppressed && hit.payload["reason"] == "hourly_cap"
+            })
+            .count(),
+        1,
+        "the second match inside the hour is capped"
+    );
+    assert_eq!(
+        recovered_hits
+            .iter()
+            .filter(|hit| { hit.outcome == WatchOutcome::TaskCreated && hit.id != old_hit_id })
+            .count(),
+        1
+    );
 }

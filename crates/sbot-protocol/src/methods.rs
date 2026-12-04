@@ -103,6 +103,8 @@ pub const WATCHES_DELETE: &str = "watches.delete";
 pub const WATCHES_TEST: &str = "watches.test";
 /// List recorded watch evaluations, newest first.
 pub const WATCHES_HITS: &str = "watches.hits";
+/// Local-only: rate one recorded hit as useful or a false positive.
+pub const WATCHES_HIT_FEEDBACK: &str = "watches.hit_feedback";
 
 /// Create a project aggregate (controller only).
 pub const PROJECTS_CREATE: &str = "projects.create";

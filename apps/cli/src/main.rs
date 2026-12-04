@@ -24,7 +24,7 @@ use sbot_domain::{
     FeedbackKind, MemberRole, Memory, MemoryId, MemoryKind, MemoryState, MemoryTier, Notification,
     NotificationId, NotificationState, ProjectId, ProjectPolicy, ProjectStatus, Receipt, RiskLevel,
     SkillId, SkillState, SubscriptionKind, SubscriptionState, TaskId, TaskReport, TaskState,
-    WatchAction, WatchCondition, WatchId, WorkspaceId, WorkspaceMember,
+    WatchAction, WatchCondition, WatchFeedback, WatchHitId, WatchId, WorkspaceId, WorkspaceMember,
 };
 use sbot_protocol::methods;
 use sbot_protocol::params::*;
@@ -2729,6 +2729,7 @@ async fn cmd_watches(ctx: &Ctx, command: WatchCommand) -> anyhow::Result<()> {
             keywords_all,
             keywords_any,
             cooldown,
+            max_hits_hour,
             disabled,
             case_sensitive,
         } => {
@@ -2752,6 +2753,7 @@ async fn cmd_watches(ctx: &Ctx, command: WatchCommand) -> anyhow::Result<()> {
                     condition,
                     action,
                     cooldown_secs: cooldown,
+                    max_hits_per_hour: max_hits_hour,
                     enabled: !disabled,
                 })
                 .await
@@ -2823,22 +2825,37 @@ async fn cmd_watches(ctx: &Ctx, command: WatchCommand) -> anyhow::Result<()> {
             }
             let now = Utc::now();
             println!(
-                "{:<26} {:<28} {:<14} {:<10} {:<10} TASK",
-                "HIT", "WATCH", "OUTCOME", "ACTION", "WHEN"
+                "{:<26} {:<28} {:<14} {:<10} {:<14} {:<10} TASK",
+                "HIT", "WATCH", "OUTCOME", "ACTION", "FEEDBACK", "WHEN"
             );
             for hit in result.hits {
                 println!(
-                    "{:<26} {:<28} {:<14} {:<10} {:<10} {}",
+                    "{:<26} {:<28} {:<14} {:<10} {:<14} {:<10} {}",
                     hit.id,
                     render::truncate(&hit.watch_id.to_string(), 28),
                     hit.outcome.as_str(),
                     hit.action.as_str(),
+                    hit.feedback.map(|value| value.as_str()).unwrap_or("-"),
                     render::format_relative(hit.matched_at, now),
                     hit.task_id
                         .map(|id| render::truncate(&id.to_string(), 26))
                         .unwrap_or_else(|| "-".to_owned())
                 );
             }
+            Ok(())
+        }
+        WatchCommand::HitFeedback { hit_id, feedback } => {
+            let hit_id = parse_watch_hit_id(&hit_id)?;
+            let feedback = parse_watch_feedback(&feedback)?;
+            let result = ctx
+                .client
+                .set_watch_hit_feedback(WatchHitFeedbackParams { hit_id, feedback })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!("Rated hit {} as {}.", result.hit.id, feedback.as_str());
             Ok(())
         }
         WatchCommand::Delete { watch_id } => {
@@ -2869,6 +2886,7 @@ async fn cmd_watches(ctx: &Ctx, command: WatchCommand) -> anyhow::Result<()> {
                     condition: None,
                     action: None,
                     cooldown_secs: None,
+                    max_hits_per_hour: None,
                     enabled: Some(enabled),
                 })
                 .await
@@ -3385,6 +3403,18 @@ fn parse_watch_id(raw: &str) -> anyhow::Result<WatchId> {
 fn parse_watch_action(value: &str) -> anyhow::Result<WatchAction> {
     WatchAction::from_wire(&value.trim().to_ascii_lowercase())
         .ok_or_else(|| anyhow!("invalid watch action `{value}` (notify, auto_task, ignore)"))
+}
+
+fn parse_watch_hit_id(raw: &str) -> anyhow::Result<WatchHitId> {
+    raw.trim()
+        .parse()
+        .map_err(|error| anyhow!("invalid watch hit id `{raw}`: {error}"))
+}
+
+fn parse_watch_feedback(value: &str) -> anyhow::Result<WatchFeedback> {
+    let normalized = value.trim().to_ascii_lowercase().replace('-', "_");
+    WatchFeedback::from_wire(&normalized)
+        .ok_or_else(|| anyhow!("invalid watch feedback `{value}` (useful or false-positive)"))
 }
 
 fn parse_channel_kind(value: &str) -> anyhow::Result<ChannelKind> {

@@ -299,6 +299,7 @@ fn required_capability(method: &str) -> Option<&'static str> {
         | methods::WATCHES_CREATE
         | methods::WATCHES_UPDATE
         | methods::WATCHES_DELETE
+        | methods::WATCHES_HIT_FEEDBACK
         | methods::PROJECTS_CREATE
         | methods::PROJECTS_UPDATE
         | methods::PROJECTS_ARCHIVE
@@ -352,6 +353,7 @@ fn requires_controller(method: &str) -> bool {
             | methods::WATCHES_CREATE
             | methods::WATCHES_UPDATE
             | methods::WATCHES_DELETE
+            | methods::WATCHES_HIT_FEEDBACK
             | methods::PROJECTS_CREATE
             | methods::PROJECTS_UPDATE
             | methods::PROJECTS_ARCHIVE
@@ -436,6 +438,7 @@ fn is_local_only(method: &str) -> bool {
             | methods::WATCHES_CREATE
             | methods::WATCHES_UPDATE
             | methods::WATCHES_DELETE
+            | methods::WATCHES_HIT_FEEDBACK
             | methods::PROJECTS_DELETE
             | methods::SKILLS_EXTRACT
             | methods::SKILLS_UPDATE
@@ -2040,6 +2043,7 @@ async fn handle(
                 condition: params.condition,
                 action: params.action,
                 cooldown_secs: params.cooldown_secs,
+                max_hits_per_hour: params.max_hits_per_hour,
                 created_by: context.principal_id.clone(),
                 created_at: now,
                 updated_at: now,
@@ -2058,6 +2062,7 @@ async fn handle(
                         "action": watch.action,
                         "enabled": watch.enabled,
                         "cooldown_secs": watch.cooldown_secs,
+                        "max_hits_per_hour": watch.max_hits_per_hour,
                     }),
                 )
                 .await
@@ -2095,6 +2100,9 @@ async fn handle(
                 condition: params.condition.unwrap_or(existing.condition),
                 action: params.action.unwrap_or(existing.action),
                 cooldown_secs: params.cooldown_secs.unwrap_or(existing.cooldown_secs),
+                max_hits_per_hour: params
+                    .max_hits_per_hour
+                    .unwrap_or(existing.max_hits_per_hour),
                 created_by: existing.created_by,
                 created_at: existing.created_at,
                 updated_at: Utc::now(),
@@ -2117,6 +2125,7 @@ async fn handle(
                         "action": watch.action,
                         "enabled": watch.enabled,
                         "cooldown_secs": watch.cooldown_secs,
+                        "max_hits_per_hour": watch.max_hits_per_hour,
                     }),
                 )
                 .await
@@ -2203,6 +2212,43 @@ async fn handle(
                 .await
                 .map_err(store_error)?;
             encode(WatchHitsResult { hits })
+        }
+        methods::WATCHES_HIT_FEEDBACK => {
+            let params: WatchHitFeedbackParams = parse_params(request)?;
+            let existing = state
+                .store
+                .get_watch_hit(params.hit_id)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "watch_hit_not_found"))?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, existing.workspace_id)?;
+            }
+            let hit = state
+                .store
+                .set_watch_hit_feedback(params.hit_id, params.feedback)
+                .await
+                .map_err(store_error)?;
+            // Audit only ids and the verdict: hit payloads can quote trigger
+            // text and must not be copied into the audit log.
+            if let Err(error) = state
+                .store
+                .append_audit(
+                    hit.workspace_id,
+                    &context.principal_id,
+                    "watch_hit_feedback",
+                    &hit.id.to_string(),
+                    json!({
+                        "hit_id": hit.id,
+                        "watch_id": hit.watch_id,
+                        "feedback": hit.feedback,
+                    }),
+                )
+                .await
+            {
+                tracing::error!(error = %error, "failed to record the watch hit feedback audit entry");
+            }
+            encode(WatchHitFeedbackResult { hit })
         }
         methods::PROJECTS_CREATE => {
             let params: ProjectCreateParams = parse_params(request)?;
@@ -7119,7 +7165,8 @@ mod tests {
                     "keywords_any": ["failed", "error"]
                 },
                 "action": "notify",
-                "cooldown_secs": 60
+                "cooldown_secs": 60,
+                "max_hits_per_hour": 7
             }),
         )
         .await;
@@ -7130,6 +7177,7 @@ mod tests {
         assert_eq!(result["watch"]["enabled"], true);
         assert_eq!(result["watch"]["created_by"], "local");
         assert_eq!(result["watch"]["cooldown_secs"], 60);
+        assert_eq!(result["watch"]["max_hits_per_hour"], 7);
         let watch_id = result["watch"]["id"].as_str().unwrap().to_owned();
 
         // Empty filter entries are rejected before insert.
@@ -7236,13 +7284,126 @@ mod tests {
             &state,
             &local,
             methods::WATCHES_UPDATE,
-            json!({"watch_id": watch_id, "enabled": false, "action": "auto_task"}),
+            json!({
+                "watch_id": watch_id,
+                "enabled": false,
+                "action": "auto_task",
+                "max_hits_per_hour": 3
+            }),
         )
         .await;
         assert!(response.error.is_none(), "{:?}", response.error);
         let result = response.result.unwrap();
         assert_eq!(result["watch"]["enabled"], false);
         assert_eq!(result["watch"]["action"], "auto_task");
+        assert_eq!(result["watch"]["max_hits_per_hour"], 3);
+
+        // Feedback needs a persisted trigger and hit; scope checks and audit
+        // stay on ids only so trigger text never reaches the audit log.
+        let channel = state
+            .store
+            .ensure_channel(Channel {
+                id: sbot_domain::ChannelId::new(),
+                workspace_id: workspace,
+                kind: ChannelKind::Cli,
+                config: json!({}),
+                enabled: true,
+                read_position: None,
+                created_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        let thread = state
+            .store
+            .get_or_create_thread(channel.id, "watch-feedback-thread", None)
+            .await
+            .unwrap();
+        let trigger = sbot_domain::Trigger {
+            id: sbot_domain::TriggerId::new(),
+            workspace_id: workspace,
+            channel_id: channel.id,
+            thread_id: thread.id,
+            external_id: Some("watch-feedback-msg".to_owned()),
+            actor: Some("alice".to_owned()),
+            content: sbot_domain::TriggerContent::text("deploy failed on prod"),
+            disposition: sbot_domain::TriggerDisposition::Accepted,
+            received_at: Utc::now(),
+        };
+        state.store.insert_trigger(trigger.clone()).await.unwrap();
+        let hit = state
+            .store
+            .record_watch_hit(sbot_domain::WatchHit {
+                id: sbot_domain::WatchHitId::new(),
+                watch_id: watch_id.parse().unwrap(),
+                workspace_id: workspace,
+                trigger_id: trigger.id,
+                matched_at: Utc::now(),
+                action: sbot_domain::WatchAction::Notify,
+                outcome: sbot_domain::WatchOutcome::Notified,
+                task_id: None,
+                feedback: None,
+                payload: json!({"reason": "test"}),
+            })
+            .await
+            .unwrap();
+
+        let response = call(
+            &state,
+            &viewer,
+            methods::WATCHES_HIT_FEEDBACK,
+            json!({"hit_id": hit.id, "feedback": "useful"}),
+        )
+        .await;
+        assert_eq!(response.error.unwrap().code, app_codes::POLICY_DENIED);
+
+        let response = call(
+            &state,
+            &local,
+            methods::WATCHES_HIT_FEEDBACK,
+            json!({"hit_id": hit.id, "feedback": "false_positive"}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result = response.result.unwrap();
+        assert_eq!(result["hit"]["id"], json!(hit.id));
+        assert_eq!(result["hit"]["feedback"], "false_positive");
+
+        let response = call(
+            &state,
+            &local,
+            methods::WATCHES_HIT_FEEDBACK,
+            json!({"hit_id": hit.id, "feedback": "maybe"}),
+        )
+        .await;
+        assert_eq!(response.error.unwrap().code, INVALID_PARAMS);
+
+        let response = call(
+            &state,
+            &viewer,
+            methods::WATCHES_HITS,
+            json!({"watch_id": watch_id}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let hits = response.result.unwrap();
+        assert_eq!(hits["hits"][0]["feedback"], "false_positive");
+        assert_eq!(hits["hits"][0]["id"], json!(hit.id));
+
+        let entries = state.store.list_audit(workspace, 50).await.unwrap();
+        let feedback_entry = entries
+            .iter()
+            .find(|entry| entry.action == "watch_hit_feedback")
+            .expect("missing watch_hit_feedback audit entry");
+        assert_eq!(feedback_entry.detail["hit_id"], json!(hit.id));
+        assert_eq!(feedback_entry.detail["watch_id"], json!(watch_id));
+        assert_eq!(feedback_entry.detail["feedback"], "false_positive");
+        assert!(
+            feedback_entry.detail.get("text").is_none()
+                && feedback_entry.detail.get("trigger_text").is_none()
+                && feedback_entry.detail.get("trigger_id").is_none(),
+            "feedback audit must not copy trigger identifiers or text: {:?}",
+            feedback_entry.detail
+        );
 
         let response = call(
             &state,

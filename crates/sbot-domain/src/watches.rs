@@ -18,6 +18,8 @@ pub const WATCH_FILTER_MAX_ITEMS: usize = 32;
 pub const WATCH_FILTER_MAX_CHARS: usize = 200;
 /// Maximum length of a watch name or creator id.
 pub const WATCH_TEXT_MAX_CHARS: usize = 200;
+/// Largest hourly hit cap accepted by a watch (0 still means unlimited).
+pub const WATCH_MAX_HITS_PER_HOUR_LIMIT: u32 = 1_000;
 
 fn default_true() -> bool {
     true
@@ -69,8 +71,8 @@ pub enum WatchOutcome {
     TaskCreated,
     /// The trigger was dropped (Ignore action).
     Ignored,
-    /// The watch matched but the cooldown, a higher-priority action or the
-    /// notification cap prevented its side effect.
+    /// The watch matched but the cooldown, a higher-priority action, the
+    /// notification cap or the hourly hit cap prevented its side effect.
     Suppressed,
 }
 
@@ -90,6 +92,36 @@ impl WatchOutcome {
             "task_created" => Self::TaskCreated,
             "ignored" => Self::Ignored,
             "suppressed" => Self::Suppressed,
+            _ => return None,
+        })
+    }
+}
+
+/// Operator verdict on one recorded watch hit.
+///
+/// Feedback is advisory: it is stored and audited but never mutates the rule.
+/// Candidate suppression changes remain an explicit local decision (L2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchFeedback {
+    /// The hit was a real match and the action was appropriate.
+    Useful,
+    /// The hit should not have matched (rule too broad, stale condition, ...).
+    FalsePositive,
+}
+
+impl WatchFeedback {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Useful => "useful",
+            Self::FalsePositive => "false_positive",
+        }
+    }
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Some(match value {
+            "useful" => Self::Useful,
+            "false_positive" => Self::FalsePositive,
             _ => return None,
         })
     }
@@ -298,6 +330,12 @@ pub struct Watch {
     pub action: WatchAction,
     #[serde(default)]
     pub cooldown_secs: u64,
+    /// Maximum actionable hits per rolling hour; 0 means unlimited.
+    ///
+    /// Suppressed hits never consume the quota, so a cooldown or priority
+    /// suppression cannot extend the cap window.
+    #[serde(default)]
+    pub max_hits_per_hour: u32,
     pub created_by: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -308,6 +346,11 @@ impl Watch {
     pub fn validate(&self) -> Result<(), DomainError> {
         validate_text("watch.name", &self.name, WATCH_TEXT_MAX_CHARS)?;
         validate_text("watch.created_by", &self.created_by, WATCH_TEXT_MAX_CHARS)?;
+        if self.max_hits_per_hour > WATCH_MAX_HITS_PER_HOUR_LIMIT {
+            return Err(DomainError::Validation(format!(
+                "watch.max_hits_per_hour exceeds {WATCH_MAX_HITS_PER_HOUR_LIMIT}"
+            )));
+        }
         self.condition.validate()
     }
 
@@ -337,6 +380,9 @@ pub struct WatchHit {
     pub outcome: WatchOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<TaskId>,
+    /// Operator verdict, set after the fact through `watches.hit_feedback`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<WatchFeedback>,
     #[serde(default = "default_payload")]
     pub payload: Value,
 }
@@ -376,6 +422,12 @@ mod tests {
             let json = serde_json::to_string(&outcome).unwrap();
             assert_eq!(json, format!("\"{}\"", outcome.as_str()));
         }
+        for feedback in [WatchFeedback::Useful, WatchFeedback::FalsePositive] {
+            assert_eq!(WatchFeedback::from_wire(feedback.as_str()), Some(feedback));
+            let json = serde_json::to_string(&feedback).unwrap();
+            assert_eq!(json, format!("\"{}\"", feedback.as_str()));
+        }
+        assert_eq!(WatchFeedback::from_wire("maybe"), None);
     }
 
     #[test]
@@ -497,6 +549,7 @@ mod tests {
             condition: condition(),
             action: WatchAction::AutoTask,
             cooldown_secs: 60,
+            max_hits_per_hour: 12,
             created_by: "alice".to_owned(),
             created_at: now,
             updated_at: now,
@@ -504,6 +557,7 @@ mod tests {
         assert!(watch.id.as_str().starts_with("wh_"));
         let encoded = serde_json::to_value(&watch).unwrap();
         assert_eq!(encoded["action"], "auto_task");
+        assert_eq!(encoded["max_hits_per_hour"], 12);
         assert_eq!(encoded["condition"]["keywords_all"][0], "deploy");
         let decoded: Watch = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded, watch);
@@ -517,12 +571,56 @@ mod tests {
             action: WatchAction::Notify,
             outcome: WatchOutcome::Suppressed,
             task_id: Some(TaskId::new()),
+            feedback: Some(WatchFeedback::FalsePositive),
             payload: serde_json::json!({"reason": "cooldown"}),
         };
         assert!(hit.id.as_str().starts_with("whh_"));
         let encoded = serde_json::to_value(&hit).unwrap();
         assert_eq!(encoded["outcome"], "suppressed");
+        assert_eq!(encoded["feedback"], "false_positive");
         let decoded: WatchHit = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded, hit);
+
+        // Missing newer fields decode to their backwards-compatible defaults.
+        let legacy: WatchHit = serde_json::from_value(serde_json::json!({
+            "id": hit.id,
+            "watch_id": hit.watch_id,
+            "workspace_id": hit.workspace_id,
+            "trigger_id": hit.trigger_id,
+            "matched_at": now,
+            "action": "notify",
+            "outcome": "suppressed",
+            "payload": {},
+        }))
+        .unwrap();
+        assert_eq!(legacy.feedback, None);
+    }
+
+    #[test]
+    fn watch_validates_hourly_hit_cap() {
+        let now = Utc::now();
+        let mut watch = Watch {
+            id: WatchId::new(),
+            workspace_id: WorkspaceId::new(),
+            name: "cap".to_owned(),
+            enabled: true,
+            condition: WatchCondition::default(),
+            action: WatchAction::Notify,
+            cooldown_secs: 0,
+            max_hits_per_hour: WATCH_MAX_HITS_PER_HOUR_LIMIT,
+            created_by: "alice".to_owned(),
+            created_at: now,
+            updated_at: now,
+        };
+        assert!(watch.validate().is_ok());
+        watch.max_hits_per_hour = WATCH_MAX_HITS_PER_HOUR_LIMIT + 1;
+        assert!(watch.validate().is_err());
+
+        // Omitted and explicit zero both mean unlimited.
+        let encoded = serde_json::to_value(watch).unwrap();
+        let mut legacy = encoded.clone();
+        legacy.as_object_mut().unwrap().remove("max_hits_per_hour");
+        let decoded: Watch = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.max_hits_per_hour, 0);
     }
 }

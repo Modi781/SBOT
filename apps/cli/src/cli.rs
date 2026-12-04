@@ -665,6 +665,9 @@ pub enum WatchCommand {
         /// Quiet window after a hit, in seconds.
         #[arg(long, default_value_t = 0)]
         cooldown: u64,
+        /// Maximum actionable hits per rolling hour (0 = unlimited).
+        #[arg(long = "max-hits-hour", default_value_t = 0)]
+        max_hits_hour: u32,
         /// Create the rule disabled; enable later with `watches toggle`.
         #[arg(long)]
         disabled: bool,
@@ -690,6 +693,12 @@ pub enum WatchCommand {
         watch: Option<String>,
         #[arg(long, default_value_t = 50)]
         limit: usize,
+    },
+    /// Rate one recorded hit as `useful` or `false-positive`.
+    HitFeedback {
+        hit_id: String,
+        /// Verdict: useful or false-positive (false_positive is accepted).
+        feedback: String,
     },
     /// Permanently remove a watch rule and its hit log.
     Delete { watch_id: String },
@@ -1962,6 +1971,8 @@ mod tests {
             "error",
             "--cooldown",
             "60",
+            "--max-hits-hour",
+            "12",
         ])
         .unwrap();
         match cli.command {
@@ -1975,6 +1986,7 @@ mod tests {
                         keywords_all,
                         keywords_any,
                         cooldown,
+                        max_hits_hour,
                         disabled,
                         case_sensitive,
                     },
@@ -1986,6 +1998,7 @@ mod tests {
                 assert_eq!(keywords_all, vec!["deploy"]);
                 assert_eq!(keywords_any, vec!["failed", "error"]);
                 assert_eq!(cooldown, 60);
+                assert_eq!(max_hits_hour, 12);
                 assert!(!disabled);
                 assert!(!case_sensitive);
             }
@@ -2070,6 +2083,24 @@ mod tests {
                 assert_eq!(state, "off");
             }
             _ => panic!("expected watches toggle"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "sbot",
+            "watches",
+            "hit-feedback",
+            "whh_01J8Z9V6R6A0M2N4P6Q8S0T2V0",
+            "false-positive",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Watches {
+                command: WatchCommand::HitFeedback { hit_id, feedback },
+            } => {
+                assert_eq!(hit_id, "whh_01J8Z9V6R6A0M2N4P6Q8S0T2V0");
+                assert_eq!(feedback, "false-positive");
+            }
+            _ => panic!("expected watches hit-feedback"),
         }
 
         assert!(Cli::try_parse_from(["sbot", "watches", "add", "--action", "notify"]).is_err());
