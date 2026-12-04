@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.57 |
+| 版本 | v0.58 |
 | 日期 | 2026-12-04 |
-| 状态 | 实施中（本轮新增 78+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收/离线命令队列/性能门禁/混沌门禁/属性与覆盖率门禁/M2 健康中心/成本控制台/工作区导出与清除/运维控制台/反馈入口/上下文图谱/订阅管理/Watch 规则与监控台/项目聚合/项目记忆与归属/项目驾驶舱/项目验收/反馈候选/线程中心/设备迁移/设备配额/技能草案与版本/技能控制台/技能复用/Watch 误报抑制/Doctor 自愈诊断/核心可用版真实模型与配置发现/NSH 0.8 移动网页端/GPUI 桌面端共享同一 NSH app/跨平台 CI 修复与安全依赖升级；剩余见快照） |
+| 状态 | 实施中（本轮新增 78+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收/离线命令队列/性能门禁/混沌门禁/属性与覆盖率门禁/M2 健康中心/成本控制台/工作区导出与清除/运维控制台/反馈入口/上下文图谱/订阅管理/Watch 规则与监控台/项目聚合/项目记忆与归属/项目驾驶舱/项目验收/反馈候选/线程中心/设备迁移/设备配额/技能草案与版本/技能控制台/技能复用/Watch 误报抑制/Doctor 自愈诊断/核心可用版真实模型与配置发现/NSH 0.8 移动网页端/GPUI 桌面端共享同一 NSH app/跨平台 CI 修复与安全依赖升级/按 design/SBOT.pen 重构 NSH 桌面与手机 UI/扫码配对/Windows GPUI 构建；剩余见快照） |
 | 基线 | [PRD v0.7](../product/PRD.md) · [技术架构 v0.6](../tech/ARCHITECTURE.md) · [记忆 v0.7](../tech/MEMORY.md) · [UI 架构 v0.2](../tech/UI-ARCHITECTURE.md) · [路线图 v0.6](ROADMAP.md) · [模型 Provider 规划 v0.1](../product/MODEL-PROVIDERS.md) · `design/preview` 44 张原型板 |
 | 用法 | 按依赖顺序推进；`[ ]` 即工作项，完成后勾选；不含时间估算，以验收门槛而非日期驱动 |
 
@@ -19,7 +19,16 @@
 > 本轮按“实现一个功能 → 测试/静态检查 → 原子提交 → push”推进；勾选项均可由仓库代码与测试复核。
 > 未勾选项不代表完全没有代码，而是尚未满足该项的完整验收描述，详见下方保留的 `[ ]`。
 
-**本轮新增提交（2026-12-03，均已推送到 `main`）**
+**设计稿 UI 重构（2026-12-04，`main`）**
+
+- `f64e4ef` 设计令牌对齐 `.pen`（surface-3/text/green/blue-soft 等）、Lucide 图标 SVG 资源、共享原语（T/Mono、按钮、Chip、Card、进度、开关）；`e31e392` daemon `GET /api/pairing/{sid}/qr.svg` 与未领取/过期语义、Rust 测试。
+- `023228f` 手机端按 05/06/07/16–21/32 重建：五标签（收件箱/项目/任务/设备/我）、审批详情、任务接管、项目、任务、设备、我、每日简报、回执撤销、语音、扫码配对；`nsh test` 7 passed。
+- `0bf70b3` 桌面驾驶舱 01–04/09–15/26–31/36–43：收件箱上下文检查器、任务时间线、项目空间、监控/线程/记忆/信道/设备、回执审计、设置七页、Provider/策略/向量设置，以及设置内的编排器/Watchdog、技能/MCP、团队、运维页；同一 NSH app 在 ≥960pt 切桌面壳。
+- `1043d79` Windows GPUI：`build.rs` cfg 门禁、Windows 依赖、窗口按显示可用区自适应、`asset:/` 图标解析；实测 Windows GPUI 窗口加载 1280×780 布局、图标与实时数据。
+- 端到端实测：`sbotd --tunnel` 的 Quick Tunnel 打开 `/m/?sid=…` → 手机页输入桌面 6 位码 → `pairing.claim` 换取能力令牌 → 远程 `task.list` 成功、`settings.update` 返回 local_only；二维码端点返回 `image/svg+xml`。
+- Windows CI：`desktop.yml` 新增 `windows-latest` job，安装 NSH、构建 bundle 与 `sbot-desktop.exe`，上传 exe/bundle/icons。
+
+**上一轮新增提交（2026-12-03，均已推送到 `main`）**
 
 - 桌面/移动（2026-12-04）：`54bb016` NSH 0.8 移动 web app（7 屏 + `/m/` 服务 + 测试）、`5e0c8ae` 移动文档/CI、`0531251` GPUI 桌面壳嵌入同一 bundle、`38ad009` 桌面 CI；`71f72d6` zip 9/rusqlite 0.41 安全升级与 Windows/macOS cfg、`899e698` cargo-deny 私包策略、`b05c1fb`/`052ddab` 跨平台测试/doctor 修复。
 - 核心可用版（2026-12-04）：`f1e3c32` CLI 自动发现安装器 `~/.local/share/sbot/local.token`；`76bbacd` 真实模型 key-aware 选择（只从有 Key 的 Provider 选 default 与四角色）、`~/.config/sbot/sbot.toml`/`providers.toml` 自动发现、移除 `SBOT_CONFIG` 误解析、启动日志 `model/source`、README/示例配置同步。
@@ -155,7 +164,12 @@ S0 决策冻结
 - [x] **D4 真实模型端到端**：OpenCode Go `deepseek-v4.1-flash` 在移动 UI 创建任务、写文件、查看时间线、撤销回执；R2 `shell.exec` 审批在移动端批准后执行完成。
 - [x] **D5 移动 CI**：`UI` workflow 的 `apps/mobile (NSH v0.8.0)` job 绿（`nsh test` + 构建 dist + 工件上传，`cba36ac`）。
 - [x] **D6 桌面 CI**：`.github/workflows/desktop.yml` 在 `ubuntu-latest` 安装 GPUI 系统库/NSH、跑 4 个单元测试、构建 GPUI 二进制与共享 bundle 并上传工件；首跑成功（`38ad009`）。
-- [ ] **D7 原生移动/推送**：iOS/Android NSH 壳、APNs/FCM、生物识别、离线缓存；属于 M2-C，本轮不做。
+- [x] **D8 设计稿 UI 重构**：`packages/ui-tokens` 对齐 `.pen` 变量；Lucide SVG 图标；`components/design.tsx` 共享原语；手机与桌面共用一份 TSX（`f64e4ef`、`023228f`、`0bf70b3`）。
+- [x] **D9 手机远程端**：五标签 + 审批详情/任务接管/项目/任务/设备/我/每日简报/回执撤销/语音/扫码配对；`nsh test` 7 passed；真实 Quick Tunnel 扫码→claim→远程 RPC 全链路通过（`023228f`）。
+- [x] **D10 桌面驾驶舱**：收件箱、任务时间线、项目、监控、线程、记忆、信道、设备、回执审计、设置七页、Provider/策略/向量设置、编排器/Watchdog、技能/MCP、团队、运维；`nsh build` 通过（`0bf70b3`、`1043d79`）。
+- [x] **D11 扫码配对**：桌面 `pairing.create` + QR（`/api/pairing/{sid}/qr.svg`，不含配对码）；手机 `/m/?sid=` 输入 6 位码调用 `pairing.claim`；Rust QR 测试 + 手机链接单测；本地/公网隧道实测通过（`e31e392`）。
+- [x] **D12 Windows GPUI**：Windows 构建/运行实测，窗口自适应显示可用区域，图标从 `<bundle>/assets` 解析；CI 增加 Windows job（`1043d79`）。
+- [ ] **D13 E2EE 与原生移动**：E2EE、APNs/FCM、生物识别；属于 M2-C，本轮不做。
 
 ---
 
@@ -821,3 +835,4 @@ S0 决策冻结
 | v0.55 | 2026-12-04 | M2 自愈诊断：`sbotd --doctor` 只读 config/data_dir/DB/模型/tunnel/TLS/bind/socket 检查 + action hints（ADR-0064），Health/Welcome 提示；全量 workspace 66 个 test result 绿；勾选项仍 110（N4 模板更新待做）、未勾选 214 |
 | v0.56 | 2026-12-04 | 核心可用版优先：真实模型 key-aware 选择（只从有 Key/keyless Provider 选 default 与 router/worker/utility/judge，`mock/echo` 仅哨兵，显式缺 Key 可操作报错，启动日志 `model/source/offline_mock`）、daemon 配置与 `providers.toml` 自动发现、移除 `SBOT_CONFIG` 误解析、CLI 自动发现安装器 `local.token`、README/示例配置同步（`f1e3c32`、`76bbacd`）；debug/release 安装器实测无 Key mock → CLI 任务 → Web 200；全量 66 个 test result / 1128 passed 绿（首次全量时 `engine_flow` 的 `healthy_long_tool_is_not_killed_by_the_watchdog` 在并发负载下超时，单独重跑 0.49s 通过，复跑全量通过）；新增核心项 C1–C4 勾选、C5 真实 Key 冒烟待做，累计勾选 114、未勾选 215 |
 | v0.57 | 2026-12-04 | 桌面/移动共享 NSH app：NSH 0.8 移动 web `/m/`（7 屏、配对/收件箱/任务/审批/我的、`nsh test` 5、Rust `/m` 服务测试 4）、GPUI 桌面 `apps/desktop` 通过 `AppView` 嵌入同一 bundle（host 注入 daemon_url/token、WSLg 首帧 370ms、4 单测、Desktop workflow 构建成功）；真实 OpenCode Go `deepseek-v4.1-flash` 实测移动端创建任务 → `fs.write` → 回执撤销，R2 `shell.exec` 审批在移动端批准后执行；跨平台 CI：zip 9 / rusqlite 0.41 / libsqlite3-sys 0.39 安全升级、cargo-deny 私包路径与 chrono 窄例外、Windows `UnixStream`/doctor、macOS tunnel 竞态；CI、Security、UI（mobile job）、Desktop 四套 workflow 全绿；新增 C5/C6 与 D1–D6 勾选（D7 原生移动/推送留 M2-C），累计勾选 122、未勾选 215 |
+| v0.58 | 2026-12-04 | 按 `design/SBOT.pen` 重构 NSH UI：令牌/图标/共享原语、手机五标签 11 屏（收件箱/审批详情/任务接管/项目/任务/设备/我/每日简报/回执撤销/语音/扫码配对）、桌面驾驶舱 20+ 屏（收件箱/任务/项目/监控/线程/记忆/信道/设备/回执审计/设置/Provider/策略/向量/编排器/技能/团队/运维）、≥960pt 切桌面/以下手机；桌面 QR `GET /api/pairing/{sid}/qr.svg`（sid-only，6 位码留在桌面）与手机 `pairing.claim` 公网全链路实测；Windows GPUI 构建/运行（1280×780 自适应、SVG 图标、bundle 资源）；`nsh test` 7 passed、Rust `/m` 4 测试、QR 1 测试、Windows 桌面 CI；累计勾选 128、未勾选 214 |

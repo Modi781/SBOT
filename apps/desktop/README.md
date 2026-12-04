@@ -5,6 +5,11 @@ hosts one `nsh_platform_gpui::AppView`; the daemon URL and local token reach
 the app as host launch parameters (`host.params`), so `apps/mobile` needs no
 desktop-specific code.
 
+The shell adapts its window to the display's usable area (the design is
+1440x900; titlebar and DPI are accounted for), loads the bundle's SVG icons
+from `<bundle dir>/assets`, and embeds the same NSH app the phone page runs.
+On Windows the binary is `sbot-desktop.exe`.
+
 This is a **standalone Cargo workspace** (`[workspace]` in its `Cargo.toml`):
 building it does not touch the repository's root `Cargo.toml`, `Cargo.lock`
 or `cargo test --workspace`. Its own `Cargo.lock` is committed.
@@ -12,6 +17,8 @@ or `cargo test --workspace`. Its own `Cargo.lock` is committed.
 ## Prerequisites
 
 - Rust stable (the GPUI stack needs a recent stable; tested with 1.99).
+- Windows 10 1809+ or Windows 11 with a DirectX-capable GPU; the Windows
+  build needs no X11/Wayland/fontconfig packages.
 - `nsh` 0.8.0 on `PATH`, or via `NSH_BIN`, the first script argument, or the
   development install at `/tmp/sbot-nsh/dist/bin/nsh`.
 - Linux X11/Wayland libraries. Linking needs the unversioned linker names
@@ -26,6 +33,15 @@ or `cargo test --workspace`. Its own `Cargo.lock` is committed.
   EGL probe may log a benign error before falling back to Vulkan.
 
 ## Build
+
+Windows (PowerShell or Git Bash):
+
+```sh
+nsh build apps/mobile/App.tsx --release -o apps/desktop/assets
+cargo build --manifest-path apps/desktop/Cargo.toml
+```
+
+Linux (the script also creates the `.syslib` link names):
 
 ```sh
 scripts/build-desktop.sh                 # debug

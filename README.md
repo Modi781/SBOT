@@ -207,15 +207,21 @@ CLI 按 `--token` / `SBOT_TOKEN` → `$SBOT_DATA_DIR/local.token` → `~/.sbot/l
 ```
 
 - 启动日志给出 `https://*.trycloudflare.com` 地址；Quick Tunnel 仅用于演示。
-- 桌面设置页/`pairing.create` 生成 5 分钟有效的 6 位配对码；手机浏览器打开地址输入配对码，
-  获得 15 分钟能力令牌。
+- 桌面「远程控制」调用 `pairing.create`，展示 `GET /api/pairing/{sid}/qr.svg` 二维码与 6 位配对码；
+  二维码只包含 `{endpoint}/m/?sid=…`，配对码留在桌面，扫码后在手机输入，换取 15 分钟能力令牌。
 - 未配对设备访问 `/rpc` 返回 401；远程不能修改策略、设置、设备或配对（返回 40301）。
 - M1 为 TLS 1.3 + 配对令牌，E2EE 与 Named Tunnel 自动管理在 M2；Cloudflare 边缘可见内容。
 
 ### 6. 移动端 Web（`/m/`）
 
-`apps/mobile` 是 NSH（Native Shell 0.8）TSX app：收件箱、任务、审批、我的四个底部标签，
-详情/新建任务用 `NavStack`；移动优先、44pt 触控目标、安全区与加载/错误/空状态齐全。
+`apps/mobile` 是 NSH（Native Shell 0.8）TSX app，按 `design/SBOT.pen` 实现：五个底部标签
+（收件箱 / 项目 / 任务 / 设备 / 我），以及审批详情、任务接管、每日简报、回执撤销、语音助手与
+扫码配对。桌面与手机共用同一份视图，宽度 ≥960pt 自动切换为桌面驾驶舱。
+
+- 扫码配对：桌面二维码指向 `/m/?sid=…`；手机打开后输入桌面显示的 6 位码，调用 `pairing.claim`
+  换取能力令牌；`/api/pairing/{sid}/qr.svg` 只对未领取、未过期的会话存在。
+- 收件箱按「需要你决定 / 需要你补充 / 已静默 / 已完成 / 异常」组织；审批详情固定底部操作栏，
+  R3 动作要求 6 位确认码。
 
 ```bash
 # 需要 nsh 0.8：curl -fsSL https://nsh.dev/install.sh | sh
