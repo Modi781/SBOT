@@ -57,6 +57,14 @@ pub struct CreateTaskRequest {
     /// Per-task memory policy. Absent inherits workspace behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_mode: Option<sbot_domain::MemorySessionMode>,
+    /// Active reviewed skill version whose guidance shaped this task's input.
+    ///
+    /// Lineage only: the engine validates the skill belongs to the same
+    /// workspace and is active, records the id on the task, and does not add
+    /// any policy beyond the plain task path. `project_id` still supplies
+    /// policy defaults; a skill's project is never inherited automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_id: Option<sbot_domain::SkillId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -542,6 +550,24 @@ pub trait EngineApi: Send + Sync {
         let _ = task_id;
         Err(EngineError::Invalid(
             "skill extraction is not supported by this engine".to_owned(),
+        ))
+    }
+    /// Create an ordinary task guided by an active reviewed skill (M2-K3).
+    ///
+    /// The skill's steps are rendered into the task goal as text; nothing is
+    /// replayed deterministically. Normal policy and approvals apply to every
+    /// tool call, and a failed step falls back to ordinary retry. Engines
+    /// without skill support report reuse as unsupported.
+    async fn reuse_skill(
+        &self,
+        skill_id: sbot_domain::SkillId,
+        input: String,
+        project_id: Option<sbot_domain::ProjectId>,
+        device: Option<sbot_domain::DeviceId>,
+    ) -> Result<CreatedTask, EngineError> {
+        let _ = (skill_id, input, project_id, device);
+        Err(EngineError::Invalid(
+            "skill reuse is not supported by this engine".to_owned(),
         ))
     }
     /// Return the active task a thread currently direct-passes to, if any.

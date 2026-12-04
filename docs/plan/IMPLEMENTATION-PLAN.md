@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.51 |
+| 版本 | v0.52 |
 | 日期 | 2026-12-04 |
-| 状态 | 实施中（本轮新增 64+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收/离线命令队列/性能门禁/混沌门禁/属性与覆盖率门禁/M2 健康中心/成本控制台/工作区导出与清除/运维控制台/反馈入口/上下文图谱/订阅管理/Watch 规则与监控台/项目聚合/项目记忆与归属/项目驾驶舱/项目验收/反馈候选/线程中心/设备迁移/技能草案与版本/技能控制台；剩余见快照） |
+| 状态 | 实施中（本轮新增 65+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收/离线命令队列/性能门禁/混沌门禁/属性与覆盖率门禁/M2 健康中心/成本控制台/工作区导出与清除/运维控制台/反馈入口/上下文图谱/订阅管理/Watch 规则与监控台/项目聚合/项目记忆与归属/项目驾驶舱/项目验收/反馈候选/线程中心/设备迁移/技能草案与版本/技能控制台/技能复用；剩余见快照） |
 | 基线 | [PRD v0.7](../product/PRD.md) · [技术架构 v0.6](../tech/ARCHITECTURE.md) · [记忆 v0.7](../tech/MEMORY.md) · [UI 架构 v0.2](../tech/UI-ARCHITECTURE.md) · [路线图 v0.6](ROADMAP.md) · [模型 Provider 规划 v0.1](../product/MODEL-PROVIDERS.md) · `design/preview` 44 张原型板 |
 | 用法 | 按依赖顺序推进；`[ ]` 即工作项，完成后勾选；不含时间估算，以验收门槛而非日期驱动 |
 
@@ -64,7 +64,8 @@
 - M2 反馈候选：`4f3e8ab` `feedback.process`（local+controller）——remember/forget/correction 的 comment 转为 Candidate Memory（项目任务继承 Project scope/project_id，source_ref `feedback:<id>`），up/down 返回不可处理；空/超长 comment 拒绝；已处理反馈幂等返回 `candidate_memory_id`，审计不含 comment；CLI/Web Process 动作；策略/技能候选与 L3 回归评测未实现（ADR-0056）。
 - M2 线程中心：`f4d8b00` `threads.get` 聚合（thread/channel/最近 50 triggers 裁剪/≤100 任务/订阅/direct-pass/项目）与 `#/threads/<id>`/订阅“Open thread”详情（任务表、触发器 untrusted 标签、订阅操作、上下文图谱入口）；新增 `list_tasks_for_thread`/`list_subscriptions_for_thread`/`list_recent_triggers` 有界查询；修复 named-tunnel 启动的 Linux ETXTBSY 瞬时重试（ADR-0057）。
 - M2 设备迁移：`d1a092d` `task.migrate`——仅 Proposed/Paused/WaitingInput/Blocked、目标在线且同工作区/心跳新鲜；取消旧 run/worker、重绑 `tasks.device_id`、创建新 run 并审计；RPC/CLI/Web 任务详情迁移选择；路径以 `path:local`/`path:remote` capability 表达（ADR-0058）。
-- M2 技能草案：`3837024` 迁移 0014 skills、Done 任务轨迹提取（redacted args/risk/approval/permissions、按 source_task 幂等）、draft 编辑、new_version lineage fork、activate 归档旧 active、archive、RPC/CLI 与审计；技能不绕过运行时审批（ADR-0059）。本提交补 `#/skills` 控制台（列表/状态筛选/详情步骤与权限/从 Done 任务提取/编辑名称描述/激活/归档/新版本，ADR-0060）。
+- M2 技能草案：`3837024` 迁移 0014 skills、Done 任务轨迹提取（redacted args/risk/approval/permissions、按 source_task 幂等）、draft 编辑、new_version lineage fork、activate 归档旧 active、archive、RPC/CLI 与审计；技能不绕过运行时审批（ADR-0059）。`d66c8c0` 补 `#/skills` 控制台（列表/状态筛选/详情步骤与权限/从 Done 任务提取/编辑名称描述/激活/归档/新版本，ADR-0060）。
+- M2 技能复用：本提交新增迁移 0015 `tasks.skill_id`、`skills.reuse`（active-only、prompt-guided 步骤摘要/工具名、不重放参数、普通策略/审批、失败可 retry 且继承 skill_id）、RPC/CLI/Web Use skill；审计不含输入文本（ADR-0061）。
 - 运维：`03b33a8` 安装/服务/签名模板 + 安全 CI。
 
 **已落地（已勾选）**
@@ -103,7 +104,7 @@
 **验证基线（本轮结束）**
 
 - `cargo test --workspace` 全绿（64 个 test result，含状态机/幂等/协议 proptest、H5 预算/溢出/续读、H9 记忆验收、K3 tunnel、O2 chaos、O4 red-team）；`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check` clean。
-- `scripts/coverage.sh`（关键六 crate）**PASS 88.80% lines / 81.60% functions**，CI coverage job 强制 ≥70%。
+- `scripts/coverage.sh`（关键六 crate）**PASS 89.72% lines / 83.55% functions**（最新一次），CI coverage job 强制 ≥70%。
 - 前端 `node --test` 39/39；GitHub Actions Ubuntu/macOS/Windows 三平台 fmt/clippy/test + Web node 测试全绿；security workflow（cargo-audit/gitleaks/cargo-deny）已配置。
 - `cargo run -p xtask -- replay-bench --events 100000`：release append p50 0.019ms/p95 0.039ms、100k 事件回放 251ms、投影重建 644ms；`xtask load-bench` release：4 并发 run 10.2ms、1000 inbound 242.8ms（≈247k/min）、审批 E2E 11.3ms（`scripts/perf-smoke.sh`，预算 10s/60s/5s）。
 - 运行时冒烟：mock `sbotd`、CLI 任务、任务导出、上下文包注入、记忆核心晋升/版本/回滚、成员/委托、Outbox 投递/死信、备份/恢复、审计导出/保留、`/metrics`、诊断包导出、未配对 401。
@@ -539,7 +540,7 @@ S0 决策冻结
 
 - [x] **M2-K1 轨迹抽取**：从任务事件生成技能草案（步骤、参数、权限、审批）。实现：迁移 0014 `skills`（id/skill_key/workspace/project/name/description/version/state/steps_json/permissions_json/source_task_id/created_by/timestamps，UNIQUE workspace+skill_key+version）；`SkillStep { tool, risk, approved, arguments(redacted/clipped 2000), summary }`、`SkillPermissions { tools, max_risk, requires_approval }`；引擎从 Done 任务 ToolCallStarted 事件按 seq 提取步骤、registry risk + 执行升级规则、审批匹配、递归脱敏参数（credentials redact + 2000 裁剪）、报告摘要描述与项目继承；按 `source_task_id` 幂等；非 Done/无工具轨迹拒绝；task.purge 清理派生 skills/events，见 [ADR-0059](../adr/0059-skill-drafts.md)。
 - [x] **M2-K2 审核与保存**：用户审核后保存；版本化；敏感步骤仍审批。实现：`skills.extract/list/get/update/activate/archive/new_version`（list/get task.read；extract/update/activate/archive/new_version 本地+controller+task.write）；仅 draft 可编辑，active/archived 通过 `new_version` 复制同 skill_key 的 v+1 draft 后编辑；`activate` 事务内归档同 lineage 旧 active；审计 skill_extracted/updated/activated/archived/version_created 不含参数原文；CLI `sbot skills ...`。技能只是文档化步骤，不绕过运行时风险/审批。
-- [ ] **M2-K3 复用闭环**：录制→审核→复用；失败回退；测试用例。
+- [x] **M2-K3 复用闭环**：录制→审核→复用；失败回退；测试用例。实现：迁移 0015 `tasks.skill_id`（FK SET NULL、索引）；`skills.reuse {skill_id, input, project_id?, device?}` 仅接受 Active 技能，生成 guide 任务（技能名/版本 + 编号工具/摘要步骤 + 用户输入 + 失败适配说明；不包含原始/脱敏参数、不直接执行步骤），经普通 `create_task` 路径执行，策略/风险上限/审批完全保留；任务持久化 skill_id，retry 继承 lineage（技能归档后仍可重试），项目不自动继承；RPC task.write+controller（远程 controller 可复用），审计 `skill_reused` 不含输入；CLI `sbot skills run` 与 Web “Use skill” 弹窗（输入/project/device、非 active 阻止）；测试覆盖成功、空输入、viewer、跨工作区、归档、失败重试继承，见 [ADR-0061](../adr/0061-skill-reuse.md)。
 
 ### 4.12 M2-L 反馈与学习闭环
 
@@ -784,3 +785,4 @@ S0 决策冻结
 | v0.49 | 2026-12-04 | M2 设备迁移：`task.migrate` 重绑在线同工作区设备并新建 Run（旧 run/worker 取消、审计）、RPC/CLI/Web（ADR-0058）；全量 workspace 66 个 test result 绿；勾选项 106、未勾选 218，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-B1/B3/D/E/H/I/K/N/O 等其余 M2/M3 |
 | v0.50 | 2026-12-04 | M2 技能草案与版本：迁移 0014 skills、Done 轨迹提取（脱敏参数/风险/审批/权限）、draft 编辑、new_version fork、activate 归档旧版、archive、RPC/CLI（ADR-0059）；全量 workspace 66 个 test result 绿；勾选项 108、未勾选 216，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-B1/B3/D/E/H/I/K3/N/O 等其余 M2/M3 |
 | v0.51 | 2026-12-04 | 技能控制台：`#/skills` 列表/筛选/详情/从任务提取/编辑/激活/归档/新版本，步骤只读+权限摘要（ADR-0060）；全量 workspace 66 个 test result 绿、Web logic 90 测试；勾选项仍 108，未勾选 216；K3 复用闭环仍待做 |
+| v0.52 | 2026-12-04 | M2 技能复用：迁移 0015 tasks.skill_id、`skills.reuse` prompt-guided guide 任务（active-only、不重放参数、普通策略/审批、retry 继承）、RPC/CLI/Web（ADR-0061）；全量 workspace 66 个 test result 绿、Web logic 91 测试、coverage 89.72% lines；勾选项 109、未勾选 215，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-A/B1/B3-B6/C/D/E/H/I/L3/L4/N/O 等其余 M2/M3 |

@@ -583,6 +583,7 @@ fn bench_request(title: &str, input: &str) -> CreateTaskRequest {
         device: None,
         required_capabilities: Vec::new(),
         memory_mode: None,
+        skill_id: None,
     }
 }
 
@@ -692,6 +693,7 @@ impl SyntheticGroup {
             policy_version: 1,
             device_id: None,
             project_id: None,
+            skill_id: None,
             memory_mode: Default::default(),
             created_at,
             ended_at: None,

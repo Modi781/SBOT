@@ -578,6 +578,7 @@ mod tests {
             policy_version: 1,
             device_id: None,
             project_id: None,
+            skill_id: None,
             memory_mode: Default::default(),
             created_at: base(),
             ended_at: state

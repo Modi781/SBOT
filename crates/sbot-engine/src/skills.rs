@@ -29,6 +29,57 @@ pub const MAX_ARGUMENT_CHARS: usize = 2_000;
 pub const MAX_DESCRIPTION_CHARS: usize = 500;
 /// Actor recorded on engine-created drafts. The RPC audit carries the caller.
 pub const EXTRACTOR_ACTOR: &str = "extractor";
+/// Maximum characters of one step summary rendered into a reuse goal.
+pub const REUSE_STEP_SUMMARY_MAX: usize = 200;
+/// Maximum number of steps rendered into one reuse goal.
+///
+/// Skills may store up to 1000 steps. The goal only needs enough guidance to
+/// steer the model; rendering a thousand steps would exceed the ordinary task
+/// text ceiling and crowd out the input.
+pub const REUSE_MAX_STEPS: usize = 200;
+
+/// Render a reviewed skill as prompt guidance for a new task.
+///
+/// Only tool names and clipped summaries enter the goal. Redacted step
+/// arguments are deliberately excluded so credential-shaped or bulk content
+/// that survived extraction does not flow back into a model prompt. This is
+/// guidance, not a replay script: the task remains ordinary work subject to
+/// policy and approvals.
+pub fn reuse_goal(skill: &Skill, input: &str) -> String {
+    let mut goal = format!(
+        "Use the reviewed skill \"{}\" (v{}) as a guide.\n",
+        skill.name, skill.version
+    );
+    if !skill.steps.is_empty() {
+        goal.push_str("Reviewed steps:\n");
+        for (index, step) in skill.steps.iter().take(REUSE_MAX_STEPS).enumerate() {
+            let summary = step.summary.trim();
+            let summary = if summary.is_empty() {
+                format!("tool {}", step.tool)
+            } else {
+                summary.to_owned()
+            };
+            goal.push_str(&format!(
+                "{}. {} — {}\n",
+                index + 1,
+                step.tool,
+                clip_chars(&summary, REUSE_STEP_SUMMARY_MAX)
+            ));
+        }
+        if skill.steps.len() > REUSE_MAX_STEPS {
+            goal.push_str(&format!(
+                "({} more steps omitted)\n",
+                skill.steps.len() - REUSE_MAX_STEPS
+            ));
+        }
+    }
+    goal.push_str(&format!("Task: {}\n", input.trim()));
+    goal.push_str(
+        "Follow policy and approvals; if a step is unavailable or fails, adapt or report \
+         the failure so the task can be retried.",
+    );
+    goal
+}
 
 /// Build and persist a draft skill from the task's successful trajectory.
 ///

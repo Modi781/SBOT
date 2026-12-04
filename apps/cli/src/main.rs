@@ -3248,6 +3248,38 @@ async fn cmd_skills(ctx: &Ctx, command: SkillCommand) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        SkillCommand::Run {
+            skill_id,
+            input,
+            project,
+            device,
+        } => {
+            let skill_id = parse_skill_id(&skill_id)?;
+            let project_id = project.as_deref().map(parse_project_id).transpose()?;
+            let device = device.as_deref().map(parse_device_id).transpose()?;
+            let result = ctx
+                .client
+                .reuse_skill(SkillReuseParams {
+                    skill_id,
+                    input,
+                    project_id,
+                    device,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Started task {} {} from skill {}",
+                result.task.id,
+                render::state_badge(result.task.state),
+                skill_id
+            );
+            println!("  run:      {}", result.run.id);
+            println!("  title:    {}", result.task.title);
+            Ok(())
+        }
         SkillCommand::Update {
             skill_id,
             name,

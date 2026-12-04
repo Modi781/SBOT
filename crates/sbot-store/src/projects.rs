@@ -20,7 +20,8 @@ const PROJECT_COLUMNS: &str = "id, workspace_id, name, goal, status, policy_json
                                created_by, created_at, updated_at";
 const PROJECT_ITEM_COLUMNS: &str = "id, project_id, workspace_id, kind, item_id, created_at";
 const TASK_COLUMNS: &str = "id, workspace_id, thread_id, title, state, mandate_json, \
-                            policy_version, device_id, project_id, memory_mode, created_at, ended_at";
+                            policy_version, device_id, project_id, skill_id, memory_mode, \
+                            created_at, ended_at";
 
 /// Maximum rows returned by `projects.list`, regardless of the request.
 pub const PROJECT_LIST_MAX: usize = 500;

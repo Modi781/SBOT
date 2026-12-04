@@ -135,6 +135,7 @@ fn request(title: &str, input: &str) -> CreateTaskRequest {
         required_capabilities: Vec::new(),
         project_id: None,
         memory_mode: None,
+        skill_id: None,
     }
 }
 
@@ -206,6 +207,7 @@ async fn core_crash_recovery_cancels_interrupted_work() {
         policy_version: 1,
         device_id: None,
         project_id: None,
+        skill_id: None,
         memory_mode: Default::default(),
         created_at: Utc::now(),
         ended_at: None,

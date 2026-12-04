@@ -14,7 +14,8 @@ use crate::rows;
 use crate::{Store, StoreError, append_event_tx};
 
 const TASK_COLUMNS: &str = "id, workspace_id, thread_id, title, state, mandate_json, \
-                            policy_version, device_id, project_id, memory_mode, created_at, ended_at";
+                            policy_version, device_id, project_id, skill_id, memory_mode, \
+                            created_at, ended_at";
 const RUN_COLUMNS: &str = "id, task_id, state, model, started_at, ended_at, report_json";
 const APPROVAL_COLUMNS: &str = "id, workspace_id, task_id, run_id, action_json, risk,
      policy_rule_id, state, requested_at, expires_at, decided_at, decided_by, delegation_id,
@@ -93,12 +94,24 @@ impl Store {
                     )));
                 }
             }
+            // Skill lineage must stay inside the task workspace. State is not
+            // checked here: a retry of a guided task inherits an archived
+            // skill id because its goal already carries the guidance.
+            if let Some(skill_id) = task.skill_id {
+                let skill = crate::skills::fetch_skill(conn, skill_id)?;
+                if skill.workspace_id != task.workspace_id {
+                    return Err(StoreError::Validation(format!(
+                        "skill {skill_id} belongs to another workspace"
+                    )));
+                }
+            }
             let mandate_json = codec::to_json(&task.mandate, "task.mandate")?;
             conn.execute(
                 "INSERT INTO tasks
                      (id, workspace_id, thread_id, title, state, mandate_json,
-                      policy_version, device_id, project_id, memory_mode, created_at, ended_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                      policy_version, device_id, project_id, skill_id, memory_mode,
+                      created_at, ended_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     task.id.as_str(),
                     task.workspace_id.as_str(),
@@ -109,6 +122,7 @@ impl Store {
                     codec::to_i64(task.policy_version, "task.policy_version")?,
                     task.device_id.map(|id| id.as_str()),
                     task.project_id.map(|id| id.as_str()),
+                    task.skill_id.map(|id| id.as_str()),
                     codec::wire(&task.memory_mode)?,
                     codec::millis(task.created_at),
                     codec::opt_millis(task.ended_at),
@@ -301,6 +315,32 @@ impl Store {
                      ORDER BY created_at DESC, id DESC LIMIT ?2"
                 ),
                 params![thread_id.as_str(), limit],
+                rows::task,
+            )
+        })
+        .await
+    }
+
+    /// List workspace tasks guided by one skill version, newest first.
+    ///
+    /// `skill_id` is lineage only; callers that need a workspace check pass the
+    /// skill fetched with [`Store::get_skill`]. The limit is clamped by
+    /// [`codec::sql_limit`] as with the other task list methods.
+    pub async fn list_tasks_by_skill(
+        &self,
+        skill_id: sbot_domain::SkillId,
+        limit: usize,
+    ) -> Result<Vec<Task>, StoreError> {
+        let limit = codec::sql_limit(limit);
+        self.with_read(|conn| {
+            codec::query_vec(
+                conn,
+                &format!(
+                    "SELECT {TASK_COLUMNS} FROM tasks
+                     WHERE skill_id = ?1
+                     ORDER BY created_at DESC, id DESC LIMIT ?2"
+                ),
+                params![skill_id.as_str(), limit],
                 rows::task,
             )
         })

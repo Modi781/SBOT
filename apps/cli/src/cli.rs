@@ -744,6 +744,17 @@ pub enum SkillCommand {
     },
     /// Show one skill version, its steps and permissions.
     Show { skill_id: String },
+    /// Create a guided task from an active reviewed skill.
+    Run {
+        skill_id: String,
+        input: String,
+        /// Attribute the task to an active project in the same workspace.
+        #[arg(long)]
+        project: Option<String>,
+        /// Bind the task to a registered device.
+        #[arg(long)]
+        device: Option<String>,
+    },
     /// Rename or re-describe a draft skill.
     Update {
         skill_id: String,
@@ -2222,6 +2233,36 @@ mod project_tests {
                 assert_eq!(limit, 5);
             }
             _ => panic!("expected skills list"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "sbot",
+            "skills",
+            "run",
+            "skl_01J8Z9V6R6A0M2N4P6Q8S0T2V0",
+            "ship the release",
+            "--project",
+            "prj_01J8Z9V6R6A0M2N4P6Q8S0T2V0",
+            "--device",
+            "dev_01J8Z9V6R6A0M2N4P6Q8S0T2V0",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Skills {
+                command:
+                    SkillCommand::Run {
+                        skill_id,
+                        input,
+                        project,
+                        device,
+                    },
+            } => {
+                assert_eq!(skill_id, "skl_01J8Z9V6R6A0M2N4P6Q8S0T2V0");
+                assert_eq!(input, "ship the release");
+                assert_eq!(project.as_deref(), Some("prj_01J8Z9V6R6A0M2N4P6Q8S0T2V0"));
+                assert_eq!(device.as_deref(), Some("dev_01J8Z9V6R6A0M2N4P6Q8S0T2V0"));
+            }
+            _ => panic!("expected skills run"),
         }
 
         let cli = Cli::try_parse_from([

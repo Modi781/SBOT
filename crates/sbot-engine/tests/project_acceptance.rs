@@ -133,6 +133,7 @@ fn request(title: &str, input: &str) -> CreateTaskRequest {
         required_capabilities: Vec::new(),
         project_id: None,
         memory_mode: None,
+        skill_id: None,
     }
 }
 

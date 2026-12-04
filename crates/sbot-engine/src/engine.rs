@@ -24,9 +24,9 @@ use sbot_domain::{
     Channel, ChannelId, ChannelKind, ContextPackState, DeviceId, DeviceStatus, EventEnvelope,
     EventKind, Mandate, MemoryState, Notification, NotificationCategory, NotificationId,
     NotificationState, ProjectItemKind, ProjectStatus, Receipt, ReceiptAction, ReceiptId,
-    RiskLevel, Run, RunId, RunState, Task, TaskId, TaskReport, TaskState, Thread, ThreadId,
-    Trigger, TriggerContent, TriggerDisposition, TriggerId, UndoState, Watch, WatchAction,
-    WatchHit, WatchHitId, WatchOutcome, WorkspaceId, now, validate_text,
+    RiskLevel, Run, RunId, RunState, SkillState, Task, TaskId, TaskReport, TaskState, Thread,
+    ThreadId, Trigger, TriggerContent, TriggerDisposition, TriggerId, UndoState, Watch,
+    WatchAction, WatchHit, WatchHitId, WatchOutcome, WorkspaceId, now, validate_text,
 };
 use sbot_memory::MemoryPort;
 use sbot_model::{
@@ -1412,6 +1412,7 @@ impl Engine {
                             device: None,
                             required_capabilities: Vec::new(),
                             memory_mode: None,
+                            skill_id: None,
                         })
                         .await?;
                     evaluations.push(
@@ -1704,6 +1705,33 @@ impl Engine {
             }
             None => None,
         };
+        // A skill is prompt guidance, not an executor. Require an active
+        // version in this workspace; the normal project policy path below is
+        // unchanged and a skill's own project is never inherited implicitly.
+        let skill_id = match request.skill_id {
+            Some(skill_id) => {
+                let skill = self
+                    .deps
+                    .store
+                    .get_skill(skill_id)
+                    .await
+                    .map_err(map_store_error)?
+                    .ok_or_else(|| EngineError::NotFound(format!("skill {skill_id}")))?;
+                if skill.workspace_id != workspace_id {
+                    return Err(EngineError::Validation(format!(
+                        "skill {skill_id} belongs to another workspace"
+                    )));
+                }
+                if skill.state != SkillState::Active {
+                    return Err(EngineError::Validation(format!(
+                        "skill {skill_id} is {} and cannot be reused",
+                        skill.state.as_str()
+                    )));
+                }
+                Some(skill_id)
+            }
+            None => None,
+        };
         let context_pack_id = request.context_pack_id;
         if let Some(pack_id) = context_pack_id {
             let pack = self
@@ -1844,6 +1872,7 @@ impl Engine {
             policy_version: self.deps.policy.version(),
             device_id,
             project_id,
+            skill_id,
             memory_mode: request.memory_mode.unwrap_or_default(),
             created_at,
             ended_at: None,
@@ -1968,6 +1997,7 @@ impl Engine {
                 "device_id": device_id,
                 "device_online": device_online,
                 "project_id": project_id,
+                "skill_id": skill_id,
             }),
         )
         .await;
@@ -4748,6 +4778,55 @@ impl EngineApi for Engine {
             .await
     }
 
+    async fn reuse_skill(
+        &self,
+        skill_id: sbot_domain::SkillId,
+        input: String,
+        project_id: Option<sbot_domain::ProjectId>,
+        device: Option<DeviceId>,
+    ) -> Result<CreatedTask, EngineError> {
+        let skill = self
+            .deps
+            .store
+            .get_skill(skill_id)
+            .await
+            .map_err(map_store_error)?
+            .ok_or_else(|| EngineError::NotFound(format!("skill {skill_id}")))?;
+        if skill.state != SkillState::Active {
+            return Err(EngineError::Validation(format!(
+                "skill {skill_id} is {} and cannot be reused",
+                skill.state.as_str()
+            )));
+        }
+        let input = input.trim();
+        validate_text("skill reuse input", input, MAX_TEXT_CHARS)
+            .map_err(|err| EngineError::Validation(err.to_string()))?;
+        let goal = crate::skills::reuse_goal(&skill, input);
+        // The composed goal shares the ordinary task text ceiling. A skill with
+        // hundreds of steps can exceed it; reject explicitly instead of
+        // silently truncating the user's input.
+        validate_text("skill reuse goal", &goal, MAX_TEXT_CHARS)
+            .map_err(|err| EngineError::Validation(err.to_string()))?;
+        let title = clip_chars(&format!("Skill: {}", skill.name), MAX_RETRY_TITLE_CHARS);
+        self.create_task(CreateTaskRequest {
+            workspace_id: Some(skill.workspace_id),
+            title,
+            input: goal,
+            autonomy: None,
+            risk_ceiling: None,
+            idempotency_key: Some(ulid::Ulid::new().to_string()),
+            thread_id: None,
+            context_pack_id: None,
+            project_id,
+            model: None,
+            device,
+            required_capabilities: Vec::new(),
+            memory_mode: None,
+            skill_id: Some(skill.id),
+        })
+        .await
+    }
+
     async fn resume_device_tasks(&self, device_id: DeviceId) -> Result<Vec<TaskId>, EngineError> {
         Engine::resume_device_tasks(self, device_id).await
     }
@@ -4929,6 +5008,11 @@ impl EngineApi for Engine {
             state: TaskState::Proposed,
             device_id: original.device_id,
             project_id: original.project_id,
+            // Skill lineage is inherited for continuity. A retry does not
+            // require the skill to still be active: the original task's goal
+            // already carries the reviewed guidance, and the retry is ordinary
+            // work that must not be blocked by later skill archival.
+            skill_id: original.skill_id,
             memory_mode: original.memory_mode,
             mandate: Mandate {
                 goal: original.mandate.goal.clone(),
@@ -5292,6 +5376,7 @@ impl EngineApi for Engine {
                 device: None,
                 required_capabilities: Vec::new(),
                 memory_mode: None,
+                skill_id: None,
             })
             .await?;
         Ok(InboundOutcome {
@@ -6045,6 +6130,7 @@ mod recovery_tests {
             policy_version: 1,
             device_id: None,
             project_id: None,
+            skill_id: None,
             memory_mode: Default::default(),
             created_at,
             ended_at: None,
@@ -6235,10 +6321,30 @@ mod watchdog_tests {
 #[cfg(test)]
 mod skill_extraction_tests {
     use super::*;
-    use sbot_domain::{ActionRequest, ApprovalDecision, SkillState};
+    use sbot_domain::{ActionRequest, ApprovalDecision, SkillState, SkillStep};
     use sbot_memory::{MemoryService, MemorySettings, StoreMemoryRepository};
+    use sbot_model::{Capabilities, CompletionEvent, Gateway, MockProvider, ModelSpec};
 
-    async fn build() -> (Arc<Engine>, Arc<Store>, WorkspaceId) {
+    fn mock_spec() -> ModelSpec {
+        ModelSpec {
+            id: "test".to_owned(),
+            display_name: "Test".to_owned(),
+            context_window: 200_000,
+            max_output_tokens: 8_192,
+            capabilities: Capabilities {
+                streaming: true,
+                tool_calls: true,
+                parallel_tool_calls: true,
+                vision: false,
+                reasoning: true,
+                json_mode: true,
+                embeddings: false,
+            },
+            pricing: None,
+        }
+    }
+
+    async fn build_with_gateway(gateway: Gateway) -> (Arc<Engine>, Arc<Store>, WorkspaceId) {
         let store = Arc::new(Store::open_in_memory().expect("store"));
         let workspace = store
             .get_or_create_default_workspace()
@@ -6252,14 +6358,30 @@ mod skill_extraction_tests {
         let engine = Engine::new(
             EngineDeps {
                 store: Arc::clone(&store),
-                gateway: Arc::new(sbot_model::Gateway::empty()),
+                gateway: Arc::new(gateway),
                 tools: Arc::new(ToolRegistry::builtin()),
                 policy: Arc::new(PolicyEngine::from_default_toml().expect("policy")),
                 memory,
             },
-            EngineConfig::default(),
+            EngineConfig {
+                worker_model: Some("mock/test".to_owned()),
+                ..EngineConfig::default()
+            },
         );
         (engine, store, workspace)
+    }
+
+    async fn build() -> (Arc<Engine>, Arc<Store>, WorkspaceId) {
+        build_with_gateway(sbot_model::Gateway::empty()).await
+    }
+
+    async fn build_with_mock(
+        provider: Arc<MockProvider>,
+    ) -> (Arc<Engine>, Arc<Store>, WorkspaceId) {
+        let mut gateway = Gateway::empty();
+        gateway.register_provider(provider);
+        gateway.register_model("mock", mock_spec());
+        build_with_gateway(gateway).await
     }
 
     async fn seed_task(
@@ -6279,6 +6401,7 @@ mod skill_extraction_tests {
             policy_version: 1,
             device_id: None,
             project_id: None,
+            skill_id: None,
             memory_mode: Default::default(),
             created_at,
             ended_at: state.is_terminal().then_some(created_at),
@@ -6488,5 +6611,277 @@ mod skill_extraction_tests {
                 .expect("list")
                 .is_empty()
         );
+    }
+
+    /// Extract a skill from a Done task with two reviewed step summaries and
+    /// activate it.
+    async fn reviewed_skill(
+        engine: &Engine,
+        store: &Store,
+        workspace: WorkspaceId,
+    ) -> sbot_domain::Skill {
+        let (task, run) = seed_task(
+            store,
+            workspace,
+            TaskState::Done,
+            Some(TaskReport {
+                summary: "Released 2.0 after the checks passed.".to_owned(),
+                ..Default::default()
+            }),
+        )
+        .await;
+        append_tool_call(
+            store,
+            &task,
+            &run,
+            "call_1",
+            "shell.exec",
+            json!({"command": "cargo test", "api_key": "sk-super-secret-token"}),
+        )
+        .await;
+        append_tool_call(
+            store,
+            &task,
+            &run,
+            "call_2",
+            "fs.write",
+            json!({"path": "notes.md", "content": "release notes"}),
+        )
+        .await;
+        let skill = engine.extract_skill(task.id).await.expect("extract");
+        let skill = store
+            .update_skill_content(
+                skill.id,
+                None,
+                None,
+                Some(vec![
+                    SkillStep::new(
+                        "shell.exec",
+                        json!({"command": "cargo test"}),
+                        "run the reviewed test suite",
+                    ),
+                    SkillStep::new(
+                        "fs.write",
+                        json!({"path": "notes.md"}),
+                        "write release notes",
+                    ),
+                ]),
+                None,
+            )
+            .await
+            .expect("update steps");
+        store.activate_skill(skill.id).await.expect("activate")
+    }
+
+    async fn wait_done(store: &Store, task_id: TaskId) -> Task {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let task = store
+                .get_task(task_id)
+                .await
+                .expect("get task")
+                .expect("task exists");
+            if task.state == TaskState::Done {
+                return task;
+            }
+            assert!(
+                !task.state.is_terminal(),
+                "task reached {:?} while waiting for Done",
+                task.state
+            );
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for Done; current state {:?}",
+                task.state
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn system_prompt(provider: &MockProvider) -> String {
+        let requests = provider.requests();
+        let request = requests.last().expect("at least one model request");
+        request
+            .messages
+            .iter()
+            .filter(|message| message.role == ChatRole::System)
+            .map(|message| message.content_text().to_owned())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn skill_reuse_creates_guided_task() {
+        let provider = Arc::new(MockProvider::scripted(vec![vec![
+            CompletionEvent::TextDelta("done".to_owned()),
+            CompletionEvent::Done,
+        ]]));
+        let (engine, store, workspace) = build_with_mock(Arc::clone(&provider)).await;
+        let skill = reviewed_skill(&engine, &store, workspace).await;
+
+        // Empty input is a validation error, even for an active skill.
+        assert!(matches!(
+            engine
+                .reuse_skill(skill.id, "   ".to_owned(), None, None)
+                .await
+                .unwrap_err(),
+            EngineError::Validation(_)
+        ));
+
+        let created = engine
+            .reuse_skill(skill.id, "  ship the release  ".to_owned(), None, None)
+            .await
+            .expect("reuse");
+        assert_eq!(created.task.skill_id, Some(skill.id));
+        assert_eq!(created.task.workspace_id, workspace);
+        assert_eq!(created.task.title, "Skill: Publish release notes");
+        let goal = &created.task.mandate.goal;
+        assert!(
+            goal.contains(r#"Use the reviewed skill "Publish release notes" (v1) as a guide."#),
+            "{goal}"
+        );
+        assert!(
+            goal.contains("1. shell.exec — run the reviewed test suite"),
+            "{goal}"
+        );
+        assert!(goal.contains("2. fs.write — write release notes"), "{goal}");
+        assert!(goal.contains("Task: ship the release"), "{goal}");
+        assert!(
+            goal.contains("if a step is unavailable or fails, adapt or report the failure"),
+            "{goal}"
+        );
+        assert!(
+            !goal.contains("cargo test") && !goal.contains("sk-super-secret-token"),
+            "reuse goal must not embed step arguments: {goal}"
+        );
+
+        let done = wait_done(&store, created.task.id).await;
+        assert_eq!(done.skill_id, Some(skill.id));
+        let prompt = system_prompt(&provider);
+        assert!(prompt.contains(r#"Use the reviewed skill "Publish release notes""#));
+        assert!(prompt.contains("run the reviewed test suite"));
+        assert!(prompt.contains("write release notes"));
+        // No deterministic step replay: the guided run only made one model
+        // request and executed no tool from the skill.
+        assert_eq!(provider.requests().len(), 1);
+        let events = store
+            .events_since(workspace, 0, 10_000)
+            .await
+            .expect("events");
+        let guided_task_id = created.task.id.as_str();
+        let guided_tool_calls = events.iter().filter(|event| {
+            event.kind == EventKind::ToolCallStarted
+                && event.payload.get("task_id").and_then(Value::as_str)
+                    == Some(guided_task_id.as_str())
+        });
+        assert_eq!(guided_tool_calls.count(), 0);
+
+        // Archived skills cannot start new guided work.
+        store.archive_skill(skill.id).await.expect("archive");
+        assert!(matches!(
+            engine
+                .reuse_skill(skill.id, "ship it again".to_owned(), None, None)
+                .await
+                .unwrap_err(),
+            EngineError::Validation(_)
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guidance_survives_retry_and_failure_fallback() {
+        let provider = Arc::new(MockProvider::scripted(vec![vec![
+            CompletionEvent::TextDelta("retried".to_owned()),
+            CompletionEvent::Done,
+        ]]));
+        let (engine, store, workspace) = build_with_mock(Arc::clone(&provider)).await;
+        let skill = reviewed_skill(&engine, &store, workspace).await;
+
+        // Block the guided task on an offline device so no worker consumes the
+        // scripted completion before the retry.
+        let device = sbot_domain::Device {
+            id: DeviceId::new(),
+            workspace_id: workspace,
+            name: "offline".to_owned(),
+            platform: "linux".to_owned(),
+            public_key: String::new(),
+            capabilities: Vec::new(),
+            status: DeviceStatus::Offline,
+            last_seen_at: None,
+        };
+        store
+            .register_device(device.clone())
+            .await
+            .expect("register device");
+        let blocked = engine
+            .reuse_skill(
+                skill.id,
+                "ship the release".to_owned(),
+                None,
+                Some(device.id),
+            )
+            .await
+            .expect("reuse");
+        assert_eq!(blocked.task.state, TaskState::Blocked);
+        assert_eq!(blocked.task.skill_id, Some(skill.id));
+        // A guided run that cannot adapt fails like ordinary work; no replay
+        // controller takes over.
+        let failed = store
+            .update_task_state(
+                blocked.task.id,
+                TaskState::Failed,
+                Some("guided step unavailable"),
+            )
+            .await
+            .expect("fail guided task");
+        assert_eq!(failed.state, TaskState::Failed);
+        assert_eq!(failed.skill_id, Some(skill.id));
+
+        // Archival after creation must not break the ordinary retry path: the
+        // retry inherits lineage but does not re-require an active skill.
+        store.archive_skill(skill.id).await.expect("archive");
+        let retried = engine
+            .retry_task(failed.id)
+            .await
+            .expect("retry failed guided task");
+        assert_eq!(retried.task.skill_id, Some(skill.id));
+        assert_eq!(retried.task.mandate.goal, failed.mandate.goal);
+        let done = wait_done(&store, retried.task.id).await;
+        assert_eq!(done.skill_id, Some(skill.id));
+    }
+
+    #[tokio::test]
+    async fn create_task_rejects_a_skill_from_another_workspace() {
+        let (engine, store, workspace) = build().await;
+        let other = store
+            .create_workspace(sbot_domain::Workspace {
+                id: WorkspaceId::new(),
+                name: "Other workspace".to_owned(),
+                settings: json!({}),
+                created_at: now(),
+            })
+            .await
+            .expect("other workspace");
+        let skill = reviewed_skill(&engine, &store, other.id).await;
+
+        let request = CreateTaskRequest {
+            workspace_id: Some(workspace),
+            title: "Cross-workspace".to_owned(),
+            input: "do the work".to_owned(),
+            autonomy: None,
+            risk_ceiling: None,
+            idempotency_key: None,
+            thread_id: None,
+            context_pack_id: None,
+            project_id: None,
+            model: None,
+            device: None,
+            required_capabilities: Vec::new(),
+            memory_mode: None,
+            skill_id: Some(skill.id),
+        };
+        assert!(matches!(
+            engine.create_task(request).await.unwrap_err(),
+            EngineError::Validation(_)
+        ));
     }
 }

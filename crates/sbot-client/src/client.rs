@@ -569,6 +569,15 @@ impl SbotClient {
         self.call(methods::SKILLS_ARCHIVE, &params).await
     }
 
+    /// `skills.reuse` (controller). Creates an ordinary task guided by an
+    /// active reviewed skill; policy and approvals still apply.
+    pub async fn reuse_skill(
+        &self,
+        params: SkillReuseParams,
+    ) -> Result<SkillReuseResult, ClientError> {
+        self.call(methods::SKILLS_REUSE, &params).await
+    }
+
     /// `device.register`.
     pub async fn register_device(
         &self,

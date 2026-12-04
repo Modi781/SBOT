@@ -138,6 +138,11 @@ pub const SKILLS_ACTIVATE: &str = "skills.activate";
 pub const SKILLS_NEW_VERSION: &str = "skills.new_version";
 /// Archive a draft or active skill version (controller, local).
 pub const SKILLS_ARCHIVE: &str = "skills.archive";
+/// Create a guided task from an active reviewed skill (controller).
+///
+/// Prompt-guided reuse only: the skill steps enter the task goal as text and
+/// normal policy/approvals still apply. This is not a deterministic replay.
+pub const SKILLS_REUSE: &str = "skills.reuse";
 
 pub const MEMORY_LIST: &str = "memory.list";
 pub const MEMORY_SEARCH: &str = "memory.search";

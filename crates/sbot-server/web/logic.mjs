@@ -960,6 +960,21 @@ export function skillStateLabel(value) {
   return SKILL_STATE_LABELS[key] || (key || "Unknown");
 }
 
+/**
+ * Why a skill cannot start a guided task, or `null` when it can.
+ *
+ * Only an active reviewed version may be reused. The server enforces the same
+ * rule; this helper keeps the modal's disabled state and message consistent.
+ */
+export function skillReuseBlockReason(skill) {
+  const state = String(skill?.state ?? "").trim().toLowerCase();
+  if (state === "active") return null;
+  if (!state) {
+    return "Only active skill versions can start tasks. This version has no state.";
+  }
+  return `Only active skill versions can start tasks. This version is ${state}.`;
+}
+
 /** Maximum characters shown for one step's arguments in the console. */
 export const SKILL_ARGUMENT_MAX = 2000;
 

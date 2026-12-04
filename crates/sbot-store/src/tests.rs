@@ -57,6 +57,7 @@ fn task(workspace_id: WorkspaceId, thread_id: Option<sbot_domain::ThreadId>) -> 
         policy_version: 1,
         device_id: None,
         project_id: None,
+        skill_id: None,
         memory_mode: Default::default(),
         created_at: now_ms(),
         ended_at: None,
@@ -549,8 +550,8 @@ async fn migration_0010_adds_feedback_table_to_existing_db() {
         })
         .unwrap();
     assert!(
-        version >= 14,
-        "expected migration head >= 14, got {version}"
+        version >= 15,
+        "expected migration head >= 15, got {version}"
     );
     drop(store);
 }
@@ -620,8 +621,8 @@ async fn migration_0011_renames_internal_bindings_and_adds_user_subscriptions() 
         })
         .unwrap();
     assert!(
-        version >= 14,
-        "expected migration head >= 14, got {version}"
+        version >= 15,
+        "expected migration head >= 15, got {version}"
     );
     drop(store);
 }
@@ -691,8 +692,8 @@ async fn migration_0012_adds_watch_tables_to_existing_db() {
         })
         .unwrap();
     assert!(
-        version >= 14,
-        "expected migration head >= 14, got {version}"
+        version >= 15,
+        "expected migration head >= 15, got {version}"
     );
     drop(store);
 }
@@ -772,8 +773,8 @@ async fn migration_0013_adds_projects_and_task_project_id_to_existing_db() {
         })
         .unwrap();
     assert!(
-        version >= 14,
-        "expected migration head >= 14, got {version}"
+        version >= 15,
+        "expected migration head >= 15, got {version}"
     );
     drop(store);
 }
@@ -852,7 +853,75 @@ async fn migration_0014_adds_skills_table_to_existing_db() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 14);
+    assert_eq!(version, 15);
+    drop(store);
+}
+
+#[tokio::test]
+async fn migration_0015_adds_skill_id_to_existing_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy-skill-tasks.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (
+                 version    INTEGER PRIMARY KEY,
+                 applied_at INTEGER NOT NULL
+             );",
+        )
+        .unwrap();
+        for (version, sql) in [
+            (1_i64, crate::MIGRATION_0001),
+            (2, crate::MIGRATION_0002),
+            (3, crate::MIGRATION_0003),
+            (4, crate::MIGRATION_0004),
+            (5, crate::MIGRATION_0005),
+            (6, crate::MIGRATION_0006),
+            (7, crate::MIGRATION_0007),
+            (8, crate::MIGRATION_0008),
+            (9, crate::MIGRATION_0009),
+            (10, crate::MIGRATION_0010),
+            (11, crate::MIGRATION_0011),
+            (12, crate::MIGRATION_0012),
+            (13, crate::MIGRATION_0013),
+            (14, crate::MIGRATION_0014),
+        ] {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, 0)",
+                [version],
+            )
+            .unwrap();
+        }
+    }
+
+    // Reopening applies migration 15: tasks gain a nullable skill reference
+    // and the lookup index for skill lineage/reuse queries.
+    let store = Store::open(&path).unwrap();
+    let conn = Connection::open(&path).unwrap();
+    let columns: Vec<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(tasks)").unwrap();
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1)).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    assert!(
+        columns.iter().any(|name| name == "skill_id"),
+        "migration 0015 must add tasks.skill_id: {columns:?}"
+    );
+    let index: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_tasks_skill'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(index, 1, "migration 0015 must create idx_tasks_skill");
+    let version: i64 = conn
+        .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(version, 15);
     drop(store);
 }
 
@@ -6083,6 +6152,77 @@ async fn skill_create_get_list_versions_and_validation() {
         StoreError::Validation(_)
     ));
     assert!(store.next_skill_version(workspace.id, " ").await.is_err());
+}
+
+#[tokio::test]
+async fn task_skill_lineage_round_trips_lists_and_checks_workspace() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, _thread) = seed(&store).await;
+    let key = SkillId::new().as_str();
+    let skill = store
+        .create_skill(skill(workspace.id, &key, 1, SkillState::Active))
+        .await
+        .unwrap();
+
+    let mut guided = task(workspace.id, None);
+    guided.skill_id = Some(skill.id);
+    let guided_id = guided.id;
+    store
+        .create_task_with_run(guided, run(guided_id))
+        .await
+        .expect("guided task");
+    let loaded = store.get_task(guided_id).await.unwrap().expect("task");
+    assert_eq!(loaded.skill_id, Some(skill.id));
+
+    let unguided = task(workspace.id, None);
+    let unguided_id = unguided.id;
+    store
+        .create_task_with_run(unguided, run(unguided_id))
+        .await
+        .expect("unguided task");
+    assert_eq!(
+        store
+            .list_tasks_by_skill(skill.id, 10)
+            .await
+            .unwrap()
+            .iter()
+            .map(|task| task.id)
+            .collect::<Vec<_>>(),
+        vec![guided_id]
+    );
+
+    // The skill must belong to the task workspace.
+    let other = store
+        .create_workspace(Workspace {
+            id: WorkspaceId::new(),
+            name: "Other workspace".to_owned(),
+            settings: json!({}),
+            created_at: now_ms(),
+        })
+        .await
+        .unwrap();
+    let mut foreign = task(other.id, None);
+    foreign.skill_id = Some(skill.id);
+    let foreign_id = foreign.id;
+    assert!(matches!(
+        store
+            .create_task_with_run(foreign, run(foreign_id))
+            .await
+            .unwrap_err(),
+        StoreError::Validation(_)
+    ));
+
+    // Archiving the skill does not block retry lineage: the store checks the
+    // workspace but deliberately not the skill state.
+    store.archive_skill(skill.id).await.unwrap();
+    let mut retried = task(workspace.id, None);
+    retried.skill_id = Some(skill.id);
+    let retried_id = retried.id;
+    let (stored, _run) = store
+        .create_task_with_run(retried, run(retried_id))
+        .await
+        .expect("retry lineage");
+    assert_eq!(stored.skill_id, Some(skill.id));
 }
 
 #[tokio::test]

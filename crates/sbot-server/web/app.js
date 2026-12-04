@@ -64,6 +64,7 @@ import {
   safeJsonParse,
   SKILL_ARGUMENT_MAX,
   skillPermissionSummary,
+  skillReuseBlockReason,
   skillStateLabel,
   skillStepRows,
   sliceTimeline,
@@ -6958,7 +6959,16 @@ function renderSkillDetail(opened, skill) {
   const foot = opened.modal.querySelector(".modal-foot");
   if (!foot) return;
   const remoteTitle = "Changing skills is available only from the local console.";
-  const actionButtons = [];
+  const actionButtons = [
+    button("Use skill", () => openSkillReuseDialog(skill), {
+      size: "sm",
+      variant: skill.state === "active" ? "primary" : "quiet",
+      title:
+        skill.state === "active"
+          ? "Start a new task guided by this reviewed skill"
+          : "Only active skill versions can start tasks",
+    }),
+  ];
   if (skill.state === "draft") {
     actionButtons.push(
       button("Edit", () => openSkillEditDialog(skill), {
@@ -7035,6 +7045,137 @@ function renderSkillDetail(opened, skill) {
       state.isLocal ? null : localOnlyTag(),
     ].filter(Boolean),
   );
+}
+
+function openSkillReuseDialog(skill) {
+  const blockReason = skillReuseBlockReason(skill);
+  const active = blockReason === null;
+  const formError = el("div", { class: "field-error", role: "alert" });
+  const input = textareaField({
+    placeholder: "What should the new task accomplish?",
+    required: true,
+    name: "skill_reuse_input",
+    rows: 4,
+    maxlength: 100000,
+    ariaLabel: "Task input for the guided task",
+  });
+  const activeProjects = state.projects.filter((project) => project?.status === "active");
+  const projectSelect = el(
+    "select",
+    { class: "select", name: "skill_reuse_project", disabled: !activeProjects.length },
+    [
+      el("option", {
+        value: "",
+        text: activeProjects.length ? "No project" : "No active projects",
+      }),
+      ...activeProjects.map((project) =>
+        el("option", { value: project.id, text: `${project.name || project.id}` }),
+      ),
+    ],
+  );
+  const deviceInput = inputField({
+    placeholder: "dev_… (optional)",
+    name: "skill_reuse_device",
+    ariaLabel: "Optional device id",
+  });
+  const statusNote = active
+    ? el("p", {
+        class: "small-note",
+        text: "The skill's tool names and step summaries guide the new task. Nothing is replayed: policy, approvals and failure fallback behave exactly like a normal task.",
+      })
+    : el("p", {
+        class: "field-error",
+        text: blockReason,
+      });
+  const submit = button("Use skill", () => submitSkillReuse(), {
+    variant: "primary",
+    disabled: !active,
+  });
+  const body = el(
+    "div",
+    { class: "form-grid" },
+    el("div", { class: "span-all" }, statusNote),
+    el(
+      "div",
+      { class: "span-all" },
+      field(
+        "Task input",
+        input,
+        "Required. The skill guides the work, but this input defines the concrete goal.",
+      ),
+    ),
+    el(
+      "div",
+      {},
+      field(
+        "Project",
+        projectSelect,
+        "Optional. Project policy supplies autonomy and risk defaults; the skill's own project is never inherited automatically.",
+      ),
+    ),
+    el(
+      "div",
+      {},
+      field(
+        "Device",
+        deviceInput,
+        "Optional. Bind the task to a registered device id; leave blank for the default routing.",
+      ),
+    ),
+    el("div", { class: "form-actions span-all" }, formError),
+  );
+  openModal({
+    title: "Use skill",
+    subtitle: `${skill?.name || skill?.id || "Skill"} · ${skillVersionLabel(skill)}`,
+    body,
+    foot: [button("Cancel", () => closeModal(), { variant: "quiet" }), submit],
+  });
+
+  async function submitSkillReuse() {
+    formError.textContent = "";
+    if (!active) {
+      formError.textContent = "Only active skill versions can start tasks.";
+      return;
+    }
+    const inputValue = input.value.trim();
+    if (!inputValue) {
+      formError.textContent = "Enter what the guided task should do.";
+      input.focus();
+      return;
+    }
+    const device = deviceInput.value.trim();
+    setBusy(submit, true);
+    try {
+      const result = await client.rpc("skills.reuse", {
+        skill_id: skill.id,
+        input: inputValue,
+        project_id: projectSelect.value || undefined,
+        device: device || undefined,
+      });
+      const task = result?.task || null;
+      if (!task?.id) {
+        throw new ClientError({
+          code: 50001,
+          kind: "internal_error",
+          message: "The server did not return the guided task.",
+          localOnly: false,
+          authRequired: false,
+        });
+      }
+      mergeTask(task);
+      state.eventsByTask[task.id] = [];
+      closeModal();
+      const notice = `Task ${task.id} started from skill “${skill.name || skill.id}” ${skillVersionLabel(skill)}.`;
+      setNotice(notice);
+      announce(notice);
+      navigate(taskHref(task.id));
+    } catch (error) {
+      setBusy(submit, false);
+      const info = extractInfo(error);
+      if (info.authRequired) return;
+      formError.textContent = info.message;
+    }
+  }
 }
 
 async function runDetailSkillAction(opened, skill, error, btn, method, kind) {

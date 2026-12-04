@@ -69,6 +69,7 @@ import {
   safeJsonParse,
   SKILL_ARGUMENT_MAX,
   skillPermissionSummary,
+  skillReuseBlockReason,
   skillStateLabel,
   skillStepRows,
   sliceTimeline,
@@ -1837,6 +1838,23 @@ test("skillStateLabel maps review states and falls back safely", () => {
   assert.equal(skillStateLabel("review"), "review");
   assert.equal(skillStateLabel(""), "Unknown");
   assert.equal(skillStateLabel(null), "Unknown");
+});
+
+test("skillReuseBlockReason allows only active reviewed versions", () => {
+  assert.equal(skillReuseBlockReason({ state: "active" }), null);
+  assert.equal(skillReuseBlockReason({ state: " Active " }), null);
+  assert.equal(
+    skillReuseBlockReason({ state: "archived" }),
+    "Only active skill versions can start tasks. This version is archived.",
+  );
+  assert.equal(
+    skillReuseBlockReason({ state: "draft" }),
+    "Only active skill versions can start tasks. This version is draft.",
+  );
+  assert.equal(
+    skillReuseBlockReason(null),
+    "Only active skill versions can start tasks. This version has no state.",
+  );
 });
 
 test("skillPermissionSummary summarizes tools, risk and approval", () => {

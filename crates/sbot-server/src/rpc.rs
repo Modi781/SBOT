@@ -309,6 +309,7 @@ fn required_capability(method: &str) -> Option<&'static str> {
         | methods::SKILLS_ACTIVATE
         | methods::SKILLS_NEW_VERSION
         | methods::SKILLS_ARCHIVE
+        | methods::SKILLS_REUSE
         | methods::EMAIL_DRAFT_CANCEL => Some("task.write"),
         methods::TASK_STOP | methods::TASK_STOP_ALL => Some("task.stop"),
         methods::APPROVAL_RESPOND | methods::APPROVAL_BATCH_RESPOND => Some("approval.respond"),
@@ -360,6 +361,7 @@ fn requires_controller(method: &str) -> bool {
             | methods::SKILLS_ACTIVATE
             | methods::SKILLS_NEW_VERSION
             | methods::SKILLS_ARCHIVE
+            | methods::SKILLS_REUSE
             | methods::APPROVAL_RESPOND
             | methods::APPROVAL_BATCH_RESPOND
             | methods::APPROVAL_SECOND_CODE
@@ -712,6 +714,7 @@ async fn handle(
                     device,
                     required_capabilities: params.required_capabilities,
                     memory_mode: params.memory_mode,
+                    skill_id: None,
                 })
                 .await
                 .map_err(engine_error)?;
@@ -2470,6 +2473,82 @@ async fn handle(
             }
             audit_skill(state, context, "skill_archived", &skill).await;
             encode(SkillResult { skill })
+        }
+        methods::SKILLS_REUSE => {
+            let mut params: SkillReuseParams = parse_params(request)?;
+            params.input = params.input.trim().to_owned();
+            if params.input.is_empty() {
+                return Err(RpcError::new(app_codes::BAD_PARAMS, "input_required"));
+            }
+            let skill = state
+                .store
+                .get_skill(params.skill_id)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "skill_not_found"))?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, skill.workspace_id)?;
+            }
+            // Mirror `task.create`: project policy fills the omitted risk
+            // ceiling before the capability token is checked. Reuse is normal
+            // work, so a low-ceiling token cannot inherit a higher project
+            // ceiling through the skill.
+            let project = match params.project_id {
+                Some(project_id) => Some(
+                    state
+                        .store
+                        .get_project(project_id)
+                        .await
+                        .map_err(store_error)?
+                        .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "project_not_found"))?,
+                ),
+                None => None,
+            };
+            if let Some(project) = &project
+                && project.workspace_id != skill.workspace_id
+            {
+                return Err(RpcError::new(app_codes::NOT_FOUND, "project_not_found"));
+            }
+            let risk = project
+                .as_ref()
+                .and_then(|project| project.policy.risk_ceiling)
+                .unwrap_or(state.engine.default_risk_ceiling());
+            enforce_risk_ceiling(context, risk)?;
+            let created = state
+                .engine
+                .reuse_skill(
+                    params.skill_id,
+                    params.input,
+                    params.project_id,
+                    params.device,
+                )
+                .await
+                .map_err(engine_error)?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, created.task.workspace_id)?;
+            }
+            if let Err(error) = state
+                .store
+                .append_audit(
+                    created.task.workspace_id,
+                    &context.principal_id,
+                    "skill_reused",
+                    &created.task.id.to_string(),
+                    json!({
+                        "skill_id": skill.id,
+                        "skill_key": skill.skill_key,
+                        "version": skill.version,
+                        "task_id": created.task.id,
+                    }),
+                )
+                .await
+            {
+                tracing::error!(error = %error, "failed to record the skill reuse audit entry");
+            }
+            encode(SkillReuseResult {
+                task: created.task,
+                run: created.run,
+            })
         }
         methods::PROJECTS_TASKS => {
             let params: ProjectTasksParams = parse_params(request)?;
@@ -5364,6 +5443,7 @@ mod tests {
             policy_version: 1,
             device_id: None,
             project_id: None,
+            skill_id: None,
             memory_mode: Default::default(),
             created_at,
             ended_at: Some(created_at),
@@ -5445,6 +5525,7 @@ mod tests {
             policy_version: 1,
             device_id: None,
             project_id: Some(project_id),
+            skill_id: None,
             memory_mode: Default::default(),
             created_at,
             ended_at: Some(created_at),
@@ -6336,6 +6417,7 @@ mod tests {
             policy_version: 1,
             device_id: None,
             project_id: Some(project.id),
+            skill_id: None,
             memory_mode: Default::default(),
             created_at: now,
             ended_at: Some(now),
@@ -6785,6 +6867,7 @@ mod tests {
             policy_version: 1,
             device_id: None,
             project_id: Some(project.id),
+            skill_id: None,
             memory_mode: Default::default(),
             created_at,
             ended_at: Some(created_at),
@@ -6816,6 +6899,7 @@ mod tests {
             policy_version: 1,
             device_id: None,
             project_id: None,
+            skill_id: None,
             memory_mode: Default::default(),
             created_at,
             ended_at: Some(created_at),
@@ -8215,6 +8299,7 @@ mod tests {
             policy_version: 1,
             device_id: None,
             project_id: None,
+            skill_id: None,
             memory_mode: Default::default(),
             created_at,
             ended_at: None,
@@ -9149,5 +9234,225 @@ mod tests {
             !extracted.detail.to_string().contains("cargo test"),
             "audit detail must not embed step arguments"
         );
+    }
+
+    #[tokio::test]
+    async fn skills_reuse_creates_guided_task_scopes_and_audits() {
+        let (state, store, _dir) = engine_state().await;
+        let workspace = state
+            .store
+            .get_or_create_default_workspace()
+            .await
+            .expect("workspace")
+            .id;
+        let task_id = seed_task(&store, workspace, TaskState::Done, "Publish release notes").await;
+        let run = store
+            .list_runs(task_id)
+            .await
+            .expect("runs")
+            .into_iter()
+            .last()
+            .expect("run");
+        for (call_id, tool, arguments) in [
+            (
+                "call_shell",
+                "shell.exec",
+                json!({"command": "cargo test", "api_key": "sk-secret-token"}),
+            ),
+            (
+                "call_write",
+                "fs.write",
+                json!({"path": "notes.md", "content": "release notes"}),
+            ),
+        ] {
+            store
+                .append_event(
+                    workspace,
+                    sbot_domain::EventKind::ToolCallStarted,
+                    call_id,
+                    json!({
+                        "task_id": task_id,
+                        "run_id": run.id,
+                        "call_id": call_id,
+                        "tool": tool,
+                        "arguments": arguments,
+                    }),
+                )
+                .await
+                .expect("tool event");
+        }
+
+        let local = AuthContext::local();
+        let extracted = call(
+            &state,
+            &local,
+            methods::SKILLS_EXTRACT,
+            json!({"task_id": task_id}),
+        )
+        .await;
+        assert!(extracted.error.is_none(), "{:?}", extracted.error);
+        let skill_id = extracted.result.unwrap()["skill"]["id"]
+            .as_str()
+            .expect("skill id")
+            .to_owned();
+        let activated = call(
+            &state,
+            &local,
+            methods::SKILLS_ACTIVATE,
+            json!({"skill_id": skill_id}),
+        )
+        .await;
+        assert!(activated.error.is_none(), "{:?}", activated.error);
+
+        // Empty input is rejected before any task is created.
+        let empty = call(
+            &state,
+            &local,
+            methods::SKILLS_REUSE,
+            json!({"skill_id": skill_id, "input": "   "}),
+        )
+        .await;
+        let error = empty.error.expect("empty input denied");
+        assert_eq!(error.code, app_codes::BAD_PARAMS);
+        assert_eq!(error.message, "input_required");
+
+        // A read-only viewer cannot reuse even with task.read.
+        let viewer = AuthContext {
+            capabilities: vec!["task.read".to_owned()],
+            ..remote_read_context()
+        };
+        let denied = call(
+            &state,
+            &viewer,
+            methods::SKILLS_REUSE,
+            json!({"skill_id": skill_id, "input": "ship it"}),
+        )
+        .await;
+        let error = denied.error.expect("viewer reuse denied");
+        assert_eq!(error.code, app_codes::POLICY_DENIED);
+        assert_eq!(error.message, "capability_denied");
+
+        // A remote controller may create guided work (reuse is not local-only).
+        let remote_controller = remote_task_context();
+        let remote = call(
+            &state,
+            &remote_controller,
+            methods::SKILLS_REUSE,
+            json!({"skill_id": skill_id, "input": "run from the phone"}),
+        )
+        .await;
+        assert!(remote.error.is_none(), "{:?}", remote.error);
+
+        let reused = call(
+            &state,
+            &local,
+            methods::SKILLS_REUSE,
+            json!({"skill_id": skill_id, "input": "  ship the release  "}),
+        )
+        .await;
+        assert!(reused.error.is_none(), "{:?}", reused.error);
+        let result = reused.result.expect("reuse result");
+        assert_eq!(result["task"]["skill_id"], skill_id.as_str());
+        assert_eq!(result["task"]["title"], "Skill: Publish release notes");
+        assert_eq!(result["run"]["task_id"], result["task"]["id"]);
+        let guided_task_id = result["task"]["id"].as_str().expect("task id").to_owned();
+        let goal = result["task"]["mandate"]["goal"]
+            .as_str()
+            .expect("task goal");
+        assert!(
+            goal.contains(r#"Use the reviewed skill "Publish release notes" (v1) as a guide."#),
+            "goal missing skill header: {goal}"
+        );
+        assert!(goal.contains("1. shell.exec — tool shell.exec"), "{goal}");
+        assert!(goal.contains("2. fs.write — tool fs.write"), "{goal}");
+        assert!(goal.contains("Task: ship the release"), "{goal}");
+        assert!(
+            goal.contains(
+                "Follow policy and approvals; if a step is unavailable or fails, adapt or report \
+                 the failure so the task can be retried."
+            ),
+            "goal missing failure fallback: {goal}"
+        );
+        assert!(
+            !goal.contains("cargo test") && !goal.contains("sk-secret-token"),
+            "goal must not embed step arguments: {goal}"
+        );
+
+        let tasks = store
+            .list_tasks_by_skill(skill_id.parse().expect("skill id"), 10)
+            .await
+            .expect("tasks by skill");
+        assert!(
+            tasks
+                .iter()
+                .any(|task| task.id.to_string() == guided_task_id),
+            "task lineage index must find the guided task"
+        );
+
+        let audit = store.list_audit(workspace, 100).await.expect("audit");
+        let reused_audit = audit
+            .iter()
+            .find(|entry| {
+                entry.action == "skill_reused"
+                    && entry.detail["task_id"].as_str() == Some(guided_task_id.as_str())
+            })
+            .expect("skill_reused audit");
+        assert_eq!(reused_audit.detail["skill_id"], skill_id.as_str());
+        assert_eq!(reused_audit.detail["version"], 1);
+        assert!(
+            reused_audit.detail["task_id"]
+                .as_str()
+                .is_some_and(|id| id == guided_task_id.as_str()),
+            "audit must name the guided task"
+        );
+        assert!(
+            !reused_audit.detail.to_string().contains("ship the release"),
+            "audit detail must not embed the task input"
+        );
+
+        // Archiving the active version rejects further reuse.
+        let archived = call(
+            &state,
+            &local,
+            methods::SKILLS_ARCHIVE,
+            json!({"skill_id": skill_id}),
+        )
+        .await;
+        assert!(archived.error.is_none(), "{:?}", archived.error);
+        let archived_reuse = call(
+            &state,
+            &local,
+            methods::SKILLS_REUSE,
+            json!({"skill_id": skill_id, "input": "ship it again"}),
+        )
+        .await;
+        let error = archived_reuse.error.expect("archived reuse denied");
+        assert_eq!(error.code, app_codes::BAD_PARAMS);
+        assert_eq!(error.message, "invalid_params");
+
+        // A token bound to another workspace never reaches the skill.
+        let other = store
+            .create_workspace(Workspace {
+                id: WorkspaceId::new(),
+                name: "Other workspace".to_owned(),
+                settings: json!({}),
+                created_at: Utc::now(),
+            })
+            .await
+            .expect("other workspace");
+        let scoped = AuthContext {
+            workspace_id: Some(other.id),
+            ..remote_task_context()
+        };
+        let denied = call(
+            &state,
+            &scoped,
+            methods::SKILLS_REUSE,
+            json!({"skill_id": skill_id, "input": "cross workspace"}),
+        )
+        .await;
+        let error = denied.error.expect("cross-workspace reuse denied");
+        assert_eq!(error.code, app_codes::POLICY_DENIED);
+        assert_eq!(error.message, "workspace_scope_denied");
     }
 }

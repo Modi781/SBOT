@@ -1138,6 +1138,29 @@ pub struct SkillListResult {
     pub skills: Vec<Skill>,
 }
 
+/// `skills.reuse` params.
+///
+/// Prompt-guided reuse: the selected skill's tool names and summaries are
+/// rendered into an ordinary task goal. `project_id` is explicit only; the
+/// skill's own project is never inherited implicitly. `device` binds the new
+/// task to a device like `task.create`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillReuseParams {
+    pub skill_id: SkillId,
+    pub input: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<sbot_domain::ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<sbot_domain::DeviceId>,
+}
+
+/// `skills.reuse` result: the guided task and its first run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillReuseResult {
+    pub task: Task,
+    pub run: Run,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairedClient {
     pub sid: String,
@@ -3443,5 +3466,57 @@ mod tests {
         let decoded: SkillListResult =
             serde_json::from_value(serde_json::to_value(&list_result).unwrap()).unwrap();
         assert_eq!(decoded.skills.len(), 1);
+
+        // Reuse params default the optional project/device and result carries
+        // the guided task plus its first run.
+        let reuse: SkillReuseParams = serde_json::from_value(serde_json::json!({
+            "skill_id": "skl_01J8Z9V6R6A0M2N4P6Q8S0T2V0",
+            "input": "ship the release",
+        }))
+        .unwrap();
+        assert!(reuse.project_id.is_none());
+        assert!(reuse.device.is_none());
+        let project_id = ProjectId::new();
+        let device = sbot_domain::DeviceId::new();
+        let explicit: SkillReuseParams = serde_json::from_value(serde_json::json!({
+            "skill_id": reuse.skill_id,
+            "input": "ship the release",
+            "project_id": project_id,
+            "device": device,
+        }))
+        .unwrap();
+        assert_eq!(explicit.project_id, Some(project_id));
+        assert_eq!(explicit.device, Some(device));
+
+        let reuse_result = SkillReuseResult {
+            task: Task {
+                id: TaskId::new(),
+                workspace_id: WorkspaceId::new(),
+                thread_id: None,
+                title: "Skill: Reviewed".to_owned(),
+                state: TaskState::Proposed,
+                mandate: sbot_domain::Mandate::for_task("guided goal", "user"),
+                policy_version: 1,
+                device_id: None,
+                project_id: None,
+                skill_id: Some(reuse.skill_id),
+                memory_mode: Default::default(),
+                created_at: now,
+                ended_at: None,
+            },
+            run: Run {
+                id: sbot_domain::RunId::new(),
+                task_id: TaskId::new(),
+                state: RunState::Starting,
+                model: None,
+                started_at: now,
+                ended_at: None,
+                report: None,
+            },
+        };
+        let encoded = serde_json::to_value(&reuse_result).unwrap();
+        assert_eq!(encoded["task"]["skill_id"], reuse.skill_id.to_string());
+        let decoded: SkillReuseResult = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.task.skill_id, Some(reuse.skill_id));
     }
 }
