@@ -67,6 +67,10 @@ import {
   projectPolicySummary,
   projectStatusLabel,
   safeJsonParse,
+  SKILL_ARGUMENT_MAX,
+  skillPermissionSummary,
+  skillStateLabel,
+  skillStepRows,
   sliceTimeline,
   sortInboxByNeed,
   stopAllSummary,
@@ -1825,3 +1829,97 @@ test("projectListSummary counts active, archived, members and policy defaults", 
   });
 });
 
+
+test("skillStateLabel maps review states and falls back safely", () => {
+  assert.equal(skillStateLabel("draft"), "Draft");
+  assert.equal(skillStateLabel(" active "), "Active");
+  assert.equal(skillStateLabel("ARCHIVED"), "Archived");
+  assert.equal(skillStateLabel("review"), "review");
+  assert.equal(skillStateLabel(""), "Unknown");
+  assert.equal(skillStateLabel(null), "Unknown");
+});
+
+test("skillPermissionSummary summarizes tools, risk and approval", () => {
+  assert.equal(
+    skillPermissionSummary({
+      tools: ["shell.exec", "fs.read", "shell.exec", "", 7],
+      max_risk: "r2",
+      requires_approval: true,
+    }),
+    "2 tools · max R2 · approval required",
+  );
+  assert.equal(
+    skillPermissionSummary({ tools: ["fs.read"], requires_approval: false }),
+    "1 tool · no approval required",
+  );
+  assert.equal(
+    skillPermissionSummary({ tools: [], max_risk: "R0" }),
+    "0 tools · max R0 · no approval required",
+  );
+  assert.equal(skillPermissionSummary(null), "0 tools · no approval required");
+  assert.equal(
+    skillPermissionSummary({
+      permissions: { tools: ["fs.write"], max_risk: "R1", requires_approval: true },
+      tools: ["ignored"],
+    }),
+    "1 tool · max R1 · approval required",
+  );
+});
+
+test("skillStepRows validates, normalizes and clips step arguments", () => {
+  const longString = "x".repeat(SKILL_ARGUMENT_MAX + 20);
+  const rows = skillStepRows([
+    null,
+    "bad",
+    { tool: "" },
+    {
+      tool: " shell.exec ",
+      risk: "r2",
+      approved: true,
+      arguments: { command: "cargo test" },
+      summary: "  run tests  ",
+    },
+    {
+      tool: "fs.read",
+      approved: false,
+      arguments: "{\"path\":\"README.md\"}",
+      summary: "",
+    },
+    {
+      tool: "http.post",
+      arguments: longString,
+      summary: "large payload",
+    },
+    {
+      tool: "memory.write",
+      arguments: undefined,
+    },
+  ]);
+  assert.equal(rows.length, 4);
+  assert.deepEqual(
+    rows.map((row) => [row.index, row.tool, row.risk, row.approved]),
+    [
+      [1, "shell.exec", "R2", true],
+      [2, "fs.read", null, false],
+      [3, "http.post", null, null],
+      [4, "memory.write", null, null],
+    ],
+  );
+  assert.equal(rows[0].summary, "run tests");
+  assert.equal(rows[0].clipped, false);
+  assert.equal(
+    rows[0].argumentsText,
+    JSON.stringify({ command: "cargo test" }, null, 2),
+  );
+  assert.equal(rows[1].argumentsText, "{\"path\":\"README.md\"}");
+  assert.equal(rows[2].clipped, true);
+  assert.equal(rows[2].argumentsText.length, SKILL_ARGUMENT_MAX);
+  assert.ok(rows[2].argumentsText.endsWith("…"));
+  assert.equal(rows[3].argumentsText, "null");
+});
+
+test("skillStepRows tolerates missing or malformed step lists", () => {
+  assert.deepEqual(skillStepRows(null), []);
+  assert.deepEqual(skillStepRows("bad"), []);
+  assert.deepEqual(skillStepRows([{}, [], 3]), []);
+});

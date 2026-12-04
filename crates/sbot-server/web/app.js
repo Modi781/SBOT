@@ -62,6 +62,10 @@ import {
   projectPolicySummary,
   projectStatusLabel,
   safeJsonParse,
+  SKILL_ARGUMENT_MAX,
+  skillPermissionSummary,
+  skillStateLabel,
+  skillStepRows,
   sliceTimeline,
   stopAllSummary,
   subscriptionKindLabel,
@@ -99,11 +103,13 @@ const WATCH_TERM_LENGTH_MAX = 200;
 const WATCH_NAME_MAX = 200;
 const PROJECT_LIST_LIMIT = 500;
 const PROJECT_TASKS_LIMIT = 100;
+const SKILL_LIST_LIMIT = 500;
 
 const NAV_ITEMS = [
   { key: "inbox", label: "Inbox", glyph: "In", href: "#/inbox" },
   { key: "tasks", label: "Tasks", glyph: "Tk", href: "#/tasks" },
   { key: "projects", label: "Projects", glyph: "Pj", href: "#/projects" },
+  { key: "skills", label: "Skills", glyph: "Sk", href: "#/skills" },
   { key: "approvals", label: "Approvals", glyph: "Ap", href: "#/approvals" },
   { key: "receipts", label: "Receipts", glyph: "Rc", href: "#/receipts" },
   { key: "context-packs", label: "Context", glyph: "Cp", href: "#/context-packs" },
@@ -209,6 +215,10 @@ let state = {
   projectsError: null,
   projectDetail: null,
   projectFilter: "active",
+
+  skills: [],
+  skillFilter: "all",
+  skillExtractTaskId: "",
 
   diagnosticsPath: "",
   diagnosticsExport: null,
@@ -972,6 +982,7 @@ function parseRoute() {
   if (head === "inbox") return { name: "inbox", id: null, query };
   if (head === "tasks") return id ? { name: "task", id, query } : { name: "tasks", id: null, query };
   if (head === "projects") return id ? { name: "project", id, query } : { name: "projects", id: null, query };
+  if (head === "skills") return { name: "skills", id: null, query };
   if (head === "approvals") return { name: "approvals", id: null, query };
   if (head === "receipts") return id ? { name: "receipt", id, query } : { name: "receipts", id: null, query };
   if (head === "context-packs") {
@@ -1620,6 +1631,9 @@ function renderCurrentScreen() {
       break;
     case "project":
       nodes = renderProjectScreen(route.id);
+      break;
+    case "skills":
+      nodes = renderSkillsScreen();
       break;
     case "approvals":
       nodes = renderApprovalsScreen();
@@ -2508,6 +2522,48 @@ function renderTaskScreen(taskId) {
           }
         },
         { size: "sm", variant: "primary", title: "Create a fresh task from this one" },
+      ),
+    );
+  }
+  if (task.state === "done") {
+    actionRow.append(
+      button(
+        "Extract skill",
+        async (event) => {
+          const btn = event.currentTarget;
+          if (!state.isLocal) return;
+          const confirmed = await confirmDialog({
+            title: "Extract a skill from this task?",
+            body: "SBOT will turn this completed task's tool trajectory into an editable draft skill. Arguments are redacted and clipped before they are stored; nothing is executed and no existing version changes.",
+            confirmLabel: "Extract skill",
+          });
+          if (!confirmed) return;
+          setBusy(btn, true);
+          try {
+            const result = await client.rpc("skills.extract", { task_id: task.id });
+            const skill = result?.skill || null;
+            if (skill) upsertSkill(skill);
+            await refreshSkillsQuietly();
+            const notice = skill
+              ? `Skill draft “${skill.name}” ${skillVersionLabel(skill)} created.`
+              : "Skill draft created.";
+            setNotice(notice);
+            announce(notice);
+            renderAll({ force: true });
+            if (skill?.id) openSkillDetail(skill.id);
+          } catch (error) {
+            setBusy(btn, false);
+            reportError(error);
+          }
+        },
+        {
+          size: "sm",
+          variant: "quiet",
+          disabled: !state.isLocal,
+          title: state.isLocal
+            ? "Turn this Done task's tool trajectory into a reviewable draft"
+            : "Skill extraction is available only from the local console",
+        },
       ),
     );
   }
@@ -6321,6 +6377,816 @@ function openProjectEditor(project = null) {
     subtitle: editing
       ? `Update policy defaults and members for ${project.name || project.id}.`
       : "A project groups tasks under one goal and can supply policy defaults.",
+    body: form,
+    foot: [button("Cancel", () => closeModal(), { variant: "quiet" }), submit],
+  });
+}
+
+/* --------------------------------------------------------------- skills */
+
+const SKILL_FILTERS = Object.freeze([
+  Object.freeze({ value: "all", label: "All" }),
+  Object.freeze({ value: "draft", label: "Draft" }),
+  Object.freeze({ value: "active", label: "Active" }),
+  Object.freeze({ value: "archived", label: "Archived" }),
+]);
+
+function skillVersionLabel(skill) {
+  const version = Number(skill?.version);
+  return Number.isFinite(version) && version > 0 ? `v${Math.trunc(version)}` : "v?";
+}
+
+function skillStateBadge(value) {
+  const key = String(value ?? "").trim().toLowerCase();
+  return badge(skillStateLabel(key), `badge-state state-${key || "unknown"}`);
+}
+
+function skillToolNames(skill) {
+  const tools = Array.isArray(skill?.permissions?.tools) ? skill.permissions.tools : [];
+  const names = [];
+  for (const tool of tools) {
+    if (typeof tool !== "string") continue;
+    const name = tool.trim();
+    if (name && !names.includes(name)) names.push(name);
+  }
+  return names;
+}
+
+function upsertSkill(skill) {
+  if (!skill || typeof skill.id !== "string" || !skill.id.trim()) return;
+  const index = state.skills.findIndex((item) => item?.id === skill.id);
+  if (index >= 0) state.skills[index] = skill;
+  else state.skills.unshift(skill);
+}
+
+async function refreshSkillsQuietly() {
+  try {
+    await loadSkills();
+  } catch (error) {
+    const info = extractInfo(error);
+    if (info.authRequired) handleAuthLost(info);
+  }
+}
+
+function skillRows(filter = "all") {
+  const wanted = String(filter || "all").trim().toLowerCase();
+  return state.skills.filter((skill) => {
+    if (!skill || typeof skill.id !== "string" || !skill.id.trim()) return false;
+    if (wanted === "all") return true;
+    return String(skill.state ?? "").trim().toLowerCase() === wanted;
+  });
+}
+
+function skillProjectLink(skill, options = {}) {
+  const id = typeof skill?.project_id === "string" ? skill.project_id.trim() : "";
+  if (!id) return chip("project", "none");
+  return el(
+    "a",
+    {
+      class: "chip",
+      href: projectHref(id),
+      title: id,
+      onClick: options.closeOnNavigate ? () => closeModal() : undefined,
+    },
+    el("span", { class: "chip-label", text: "project" }),
+    el("span", { text: truncate(projectName(id), 28) }),
+  );
+}
+
+function skillSourceTaskLink(skill, options = {}) {
+  const id = typeof skill?.source_task_id === "string" ? skill.source_task_id.trim() : "";
+  if (!id) return null;
+  return el(
+    "a",
+    {
+      class: "chip",
+      href: taskHref(id),
+      title: id,
+      onClick: options.closeOnNavigate ? () => closeModal() : undefined,
+    },
+    el("span", { class: "chip-label", text: "source task" }),
+    el("span", { text: truncate(id, 22) }),
+  );
+}
+
+function renderSkillCard(skill) {
+  const tools = skillToolNames(skill);
+  const permissions = skill.permissions && typeof skill.permissions === "object" ? skill.permissions : {};
+  const maxRisk = typeof permissions.max_risk === "string" ? permissions.max_risk.trim() : "";
+  const actions = [
+    button("View", () => openSkillDetail(skill.id), { size: "sm", variant: "quiet" }),
+  ];
+  if (skill.state === "draft") {
+    actions.push(
+      button(
+        "Activate",
+        (event) => runSkillListAction(event.currentTarget, skill, "skills.activate", "activate"),
+        {
+          size: "sm",
+          variant: "primary",
+          disabled: !state.isLocal,
+          title: state.isLocal
+            ? "Make this draft the current version for its lineage"
+            : "Activating skills is available only from the local console",
+        },
+      ),
+    );
+  }
+  if (skill.state === "draft" || skill.state === "active") {
+    actions.push(
+      button(
+        "Archive",
+        (event) => runSkillListAction(event.currentTarget, skill, "skills.archive", "archive"),
+        {
+          size: "sm",
+          variant: "quiet",
+          disabled: !state.isLocal,
+          title: state.isLocal
+            ? "Keep the version for history but stop treating it as current"
+            : "Archiving skills is available only from the local console",
+        },
+      ),
+    );
+  }
+  if (skill.state === "active" || skill.state === "archived") {
+    actions.push(
+      button(
+        "New version",
+        (event) => runSkillListAction(event.currentTarget, skill, "skills.new_version", "new-version"),
+        {
+          size: "sm",
+          variant: "quiet",
+          disabled: !state.isLocal,
+          title: state.isLocal
+            ? "Fork the next draft version from this one"
+            : "Creating skill versions is available only from the local console",
+        },
+      ),
+    );
+  }
+  return el(
+    "article",
+    { class: "card skill-card", role: "listitem" },
+    el(
+      "div",
+      { class: "card-head" },
+      el(
+        "div",
+        {},
+        el("div", { class: "card-title", text: skill.name || skill.id }),
+        el("div", {
+          class: "card-sub mono",
+          text: `${skill.skill_key || "—"} · ${skillVersionLabel(skill)}`,
+        }),
+      ),
+      el("span", { class: "spacer" }),
+      skillStateBadge(skill.state),
+    ),
+    el(
+      "div",
+      { class: "task-meta" },
+      badge(skillVersionLabel(skill), "mono"),
+      skillProjectLink(skill),
+      el(
+        "span",
+        { class: "chip", title: tools.length ? tools.join(", ") : "No tools declared" },
+        el("span", { class: "chip-label", text: "tools" }),
+        el("span", { text: tools.length ? truncate(tools.join(", "), 42) : "none" }),
+      ),
+      maxRisk ? riskBadge(maxRisk) : badge("risk —", "mono"),
+      permissions.requires_approval === true
+        ? badge("approval required", "badge-warn")
+        : badge("no approval", "badge-ok"),
+      skillSourceTaskLink(skill),
+      el("span", {
+        class: "chip",
+        title: formatTimestamp(skill.updated_at || skill.created_at),
+        text: `updated ${formatRelativeTime(skill.updated_at || skill.created_at)}`,
+      }),
+    ),
+    el("div", { class: "card-actions mt-3" }, actions, state.isLocal ? null : localOnlyTag()),
+  );
+}
+
+function renderSkillExtractPanel() {
+  const error = el("div", { class: "field-error", role: "alert" });
+  const input = inputField({
+    placeholder: "tsk_…",
+    ariaLabel: "Task id to extract a skill from",
+    name: "skill_task_id",
+    value: state.skillExtractTaskId || "",
+    onInput: (event) => {
+      state.skillExtractTaskId = event.currentTarget.value;
+    },
+  });
+  input.disabled = !state.isLocal;
+  const submit = button("Extract skill", null, {
+    type: "submit",
+    variant: "primary",
+    size: "sm",
+    disabled: !state.isLocal,
+    title: state.isLocal
+      ? "Build a draft skill from a completed task's tool trajectory"
+      : "Skill extraction is available only from the local console",
+  });
+  const form = el("form", { class: "inline-form skill-extract-form" }, input, submit);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    error.textContent = "";
+    if (!state.isLocal) return;
+    const taskId = input.value.trim();
+    if (!taskId) {
+      error.textContent = "Enter the id of a Done task.";
+      input.focus();
+      return;
+    }
+    setBusy(submit, true);
+    try {
+      const result = await client.rpc("skills.extract", { task_id: taskId });
+      const skill = result?.skill || null;
+      if (skill) upsertSkill(skill);
+      await refreshSkillsQuietly();
+      state.skillExtractTaskId = "";
+      setNotice(
+        skill
+          ? `Skill draft “${skill.name}” ${skillVersionLabel(skill)} created from ${taskId}.`
+          : "Skill draft extracted.",
+      );
+      announce("Skill draft extracted.");
+      renderAll({ force: true });
+      if (skill?.id) openSkillDetail(skill.id);
+    } catch (err) {
+      setBusy(submit, false);
+      const info = extractInfo(err);
+      if (info.authRequired) return;
+      error.textContent = info.message;
+      if (info.localOnly) {
+        error.append(
+          el("div", {
+            class: "local-only-note",
+            text: "Skill extraction is available only from the local console.",
+          }),
+        );
+      }
+    }
+  });
+  return el(
+    "details",
+    { class: "card create-panel", open: state.skills.length === 0 },
+    el("summary", { class: "create-summary", text: "Extract from task" }),
+    el(
+      "div",
+      { class: "card-body" },
+      el("p", {
+        class: "small-note",
+        text: "Only Done tasks with a tool trajectory can produce a draft. Arguments are redacted and clipped before they are stored.",
+      }),
+      form,
+      state.isLocal
+        ? null
+        : el("div", {
+            class: "local-only-note",
+            text: "Extraction is available only from the local desktop console.",
+          }),
+      error,
+    ),
+  );
+}
+
+function renderSkillsScreen() {
+  const nodes = [
+    screenHead(
+      "Reuse",
+      "Skills",
+      "Skill versions extracted from completed task trajectories. Drafts can be reviewed and edited; activation only changes which version is current.",
+      [
+        button(
+          "Refresh",
+          async (event) => {
+            const btn = event.currentTarget;
+            setBusy(btn, true);
+            try {
+              await loadRoute({ quiet: true, forceRender: true });
+              setNotice("Skills refreshed.");
+              renderAll({ force: true });
+            } finally {
+              setBusy(btn, false);
+            }
+          },
+          { size: "sm", variant: "quiet" },
+        ),
+      ],
+    ),
+  ];
+  nodes.push(...screenAlerts());
+  if (loadingOrError(nodes, state.skills.length > 0)) return nodes;
+
+  const extractPanel = renderSkillExtractPanel();
+  nodes.push(extractPanel);
+
+  const filter = state.skillFilter || "all";
+  const counts = { all: state.skills.length, draft: 0, active: 0, archived: 0 };
+  for (const skill of state.skills) {
+    const key = String(skill?.state ?? "").trim().toLowerCase();
+    if (key in counts) counts[key] += 1;
+  }
+  nodes.push(
+    el(
+      "div",
+      { class: "memory-filters", role: "tablist", "aria-label": "Filter skills by state" },
+      SKILL_FILTERS.map((option) =>
+        el("button", {
+          type: "button",
+          class: `tab ${filter === option.value ? "is-active" : ""}`,
+          role: "tab",
+          "aria-selected": String(filter === option.value),
+          text: `${option.label} (${counts[option.value] || 0})`,
+          onClick: () => {
+            state.skillFilter = option.value;
+            renderAll({ force: true });
+          },
+        }),
+      ),
+      state.isLocal ? null : localOnlyTag(),
+    ),
+  );
+
+  if (!state.skills.length) {
+    nodes.push(
+      emptyBlock(
+        "No skills yet",
+        "Finish a task, then extract its tool trajectory into a draft. Drafts stay inert until activated and are never executed from this console.",
+        [
+          button(
+            "Extract from task",
+            () => {
+              extractPanel.open = true;
+              const input = extractPanel.querySelector("input");
+              if (input) input.focus();
+            },
+            { size: "sm" },
+          ),
+        ],
+      ),
+    );
+    return nodes;
+  }
+
+  const rows = skillRows(filter);
+  if (!rows.length) {
+    nodes.push(
+      emptyBlock(
+        `No ${filter} skills`,
+        filter === "all"
+          ? "No skill version matches this view."
+          : "Choose another state, or extract a draft from a completed task.",
+      ),
+    );
+    return nodes;
+  }
+  nodes.push(el("div", { class: "skill-list", role: "list" }, rows.map(renderSkillCard)));
+  return nodes;
+}
+
+async function runSkillListAction(btn, skill, method, kind) {
+  if (!state.isLocal) return;
+  setBusy(btn, true);
+  try {
+    const result = await client.rpc(method, { skill_id: skill.id });
+    const updated = result?.skill || null;
+    if (updated) upsertSkill(updated);
+    await refreshSkillsQuietly();
+    let notice = "Skill updated.";
+    if (kind === "activate") {
+      notice = `Skill “${skill.name}” ${skillVersionLabel(updated || skill)} activated. Other active versions in this lineage were archived.`;
+    } else if (kind === "archive") {
+      notice = `Skill “${skill.name}” ${skillVersionLabel(updated || skill)} archived.`;
+    } else if (kind === "new-version") {
+      notice = updated
+        ? `Draft ${skillVersionLabel(updated)} created. Edit and activate it when ready.`
+        : "New skill draft created.";
+    }
+    setNotice(notice);
+    announce(notice);
+    renderAll({ force: true });
+    if (kind === "new-version" && updated?.id) openSkillDetail(updated.id);
+  } catch (error) {
+    setBusy(btn, false);
+    reportError(error);
+  }
+}
+
+async function openSkillDetail(skillId) {
+  if (!skillId) return;
+  const opened = openModal({
+    title: "Skill",
+    subtitle: skillId,
+    body: loadingBlock("Loading skill"),
+    wide: true,
+    foot: [button("Close", () => closeModal(), { variant: "quiet" })],
+  });
+  await renderSkillDetailFromServer(opened, skillId);
+}
+
+async function renderSkillDetailFromServer(opened, skillId) {
+  let skill = null;
+  try {
+    const data = await client.rpc("skills.get", { skill_id: skillId });
+    skill = data?.skill || null;
+    if (!skill) {
+      throw new ClientError({
+        code: 40401,
+        kind: "not_found",
+        message: "Skill not found.",
+        localOnly: false,
+        authRequired: false,
+      });
+    }
+  } catch (error) {
+    if (opened.token !== modalToken) return;
+    const info = extractInfo(error);
+    if (info.authRequired) return;
+    replaceModalBody([
+      errorBlock(info, () => renderSkillDetailFromServer(opened, skillId)),
+    ]);
+    return;
+  }
+  if (opened.token !== modalToken) return;
+  upsertSkill(skill);
+  const title = opened.modal.querySelector(".modal-title");
+  if (title) title.textContent = skill.name || skill.id;
+  const subtitle = opened.modal.querySelector(".modal-sub");
+  if (subtitle) {
+    subtitle.textContent = `${skill.skill_key || "skill"} · ${skillVersionLabel(skill)}`;
+  }
+  renderSkillDetail(opened, skill);
+}
+
+function renderSkillStep(step) {
+  const approval =
+    step.approved === true
+      ? badge("approved", "badge-ok")
+      : step.approved === false
+        ? badge("approval rejected", "badge-danger")
+        : badge("no approval", "mono");
+  return el(
+    "article",
+    { class: "skill-step", role: "listitem" },
+    el(
+      "div",
+      { class: "skill-step-head" },
+      el("span", { class: "skill-step-index mono", text: `#${step.index}` }),
+      el("span", { class: "tool-name", text: step.tool }),
+      el("span", { class: "spacer" }),
+      step.risk ? riskBadge(step.risk) : badge("risk —", "mono"),
+      approval,
+    ),
+    el("div", {
+      class: "skill-step-summary",
+      text: step.summary || "No step summary.",
+    }),
+    el(
+      "details",
+      { class: "tool-card" },
+      el(
+        "summary",
+        {},
+        el("span", { class: "tool-name", text: "Arguments" }),
+        el("span", {
+          class: "tool-status",
+          text: step.clipped ? "redacted · clipped" : "redacted",
+        }),
+      ),
+      el(
+        "div",
+        { class: "tool-body" },
+        el("pre", { class: "code", text: step.argumentsText }),
+        el("div", {
+          class: "small-note mt-2",
+          text: step.clipped
+            ? `Arguments are redacted by the extractor; this preview is clipped to ${SKILL_ARGUMENT_MAX} characters.`
+            : "Arguments are redacted by the extractor; raw values are not stored in the skill.",
+        }),
+      ),
+    ),
+  );
+}
+
+function renderSkillDetail(opened, skill) {
+  const error = el("div", { class: "field-error", role: "alert" });
+  const permissions =
+    skill.permissions && typeof skill.permissions === "object" ? skill.permissions : {};
+  const tools = skillToolNames(skill);
+  const steps = skillStepRows(skill.steps);
+  const description = typeof skill.description === "string" ? skill.description.trim() : "";
+  const maxRisk = typeof permissions.max_risk === "string" ? permissions.max_risk.trim() : "";
+
+  const body = el(
+    "div",
+    { class: "stack skill-detail" },
+    el(
+      "div",
+      { class: "task-meta" },
+      skillStateBadge(skill.state),
+      badge(skillVersionLabel(skill), "mono"),
+      el("span", {
+        class: "chip",
+        title: skill.skill_key || "No lineage",
+        text: `lineage ${truncate(skill.skill_key || "—", 30)}`,
+      }),
+      skillProjectLink(skill, { closeOnNavigate: true }),
+      skillSourceTaskLink(skill, { closeOnNavigate: true }),
+      chip("created by", skill.created_by || "unknown"),
+      el("span", {
+        class: "chip",
+        title: formatTimestamp(skill.updated_at || skill.created_at),
+        text: `updated ${formatRelativeTime(skill.updated_at || skill.created_at)}`,
+      }),
+      el("a", {
+        class: "chip",
+        href: "#/skills",
+        text: "all skills",
+        onClick: () => closeModal(),
+      }),
+    ),
+    el("div", { class: "small-note mono skill-id", text: skill.id }),
+    description
+      ? el("p", { class: "card-sub", text: description })
+      : el("p", { class: "small-note", text: "No description for this version." }),
+    error,
+    el(
+      "section",
+      { class: "skill-detail-section" },
+      el(
+        "div",
+        { class: "row" },
+        el("h3", { class: "section-title", text: "Permissions" }),
+        badge(skillPermissionSummary(permissions), "mono"),
+      ),
+      el(
+        "div",
+        { class: "chips mt-2" },
+        tools.length
+          ? tools.map((tool) => chip("tool", tool))
+          : badge("no tools declared", "mono"),
+        maxRisk ? riskBadge(maxRisk) : badge("risk —", "mono"),
+        permissions.requires_approval === true
+          ? badge("approval required", "badge-warn")
+          : badge("no approval required", "badge-ok"),
+      ),
+      el("div", {
+        class: "small-note mt-2",
+        text: "Declared envelope only. Activation does not pre-approve any step or make a future run bypass policy.",
+      }),
+    ),
+    el(
+      "section",
+      { class: "skill-detail-section" },
+      el(
+        "div",
+        { class: "row" },
+        el("h3", { class: "section-title", text: "Steps" }),
+        badge(String(steps.length), "mono"),
+      ),
+      steps.length
+        ? el("div", { class: "skill-steps", role: "list" }, steps.map(renderSkillStep))
+        : el("p", { class: "small-note mt-2", text: "This version has no steps." }),
+    ),
+  );
+  replaceModalBody([body]);
+
+  const foot = opened.modal.querySelector(".modal-foot");
+  if (!foot) return;
+  const remoteTitle = "Changing skills is available only from the local console.";
+  const actionButtons = [];
+  if (skill.state === "draft") {
+    actionButtons.push(
+      button("Edit", () => openSkillEditDialog(skill), {
+        size: "sm",
+        variant: "quiet",
+        disabled: !state.isLocal,
+        title: state.isLocal
+          ? "Edit this draft's name and description"
+          : remoteTitle,
+      }),
+    );
+    actionButtons.push(
+      button(
+        "Activate",
+        (event) =>
+          runDetailSkillAction(opened, skill, error, event.currentTarget, "skills.activate", "activate"),
+        {
+          size: "sm",
+          variant: "primary",
+          disabled: !state.isLocal,
+          title: state.isLocal
+            ? "Make this draft the current version for its lineage"
+            : remoteTitle,
+        },
+      ),
+    );
+  }
+  if (skill.state === "draft" || skill.state === "active") {
+    actionButtons.push(
+      button(
+        "Archive",
+        (event) =>
+          runDetailSkillAction(opened, skill, error, event.currentTarget, "skills.archive", "archive"),
+        {
+          size: "sm",
+          variant: "quiet",
+          disabled: !state.isLocal,
+          title: state.isLocal
+            ? "Keep this version for history but stop treating it as current"
+            : remoteTitle,
+        },
+      ),
+    );
+  }
+  if (skill.state === "active" || skill.state === "archived") {
+    actionButtons.push(
+      button(
+        "New version",
+        (event) =>
+          runDetailSkillAction(
+            opened,
+            skill,
+            error,
+            event.currentTarget,
+            "skills.new_version",
+            "new-version",
+          ),
+        {
+          size: "sm",
+          variant: "quiet",
+          disabled: !state.isLocal,
+          title: state.isLocal
+            ? "Fork the next draft version from this one"
+            : remoteTitle,
+        },
+      ),
+    );
+  }
+  foot.replaceChildren(
+    ...[
+      button("Close", () => closeModal(), { variant: "quiet" }),
+      el("span", { class: "spacer" }),
+      ...actionButtons,
+      state.isLocal ? null : localOnlyTag(),
+    ].filter(Boolean),
+  );
+}
+
+async function runDetailSkillAction(opened, skill, error, btn, method, kind) {
+  if (!state.isLocal) return;
+  error.textContent = "";
+  setBusy(btn, true);
+  try {
+    const result = await client.rpc(method, { skill_id: skill.id });
+    const updated = result?.skill || null;
+    if (updated) upsertSkill(updated);
+    await refreshSkillsQuietly();
+    let notice = "Skill updated.";
+    if (kind === "activate") {
+      notice = `Skill “${skill.name}” ${skillVersionLabel(updated || skill)} activated. Other active versions in this lineage were archived.`;
+    } else if (kind === "archive") {
+      notice = `Skill “${skill.name}” ${skillVersionLabel(updated || skill)} archived.`;
+    } else if (kind === "new-version") {
+      notice = updated
+        ? `Draft ${skillVersionLabel(updated)} created. Edit and activate it when ready.`
+        : "New skill draft created.";
+    }
+    setNotice(notice);
+    announce(notice);
+    renderAll({ force: true });
+    const nextId =
+      kind === "new-version" && updated?.id ? updated.id : skill.id;
+    if (opened.token === modalToken) {
+      await renderSkillDetailFromServer(opened, nextId);
+    }
+  } catch (err) {
+    setBusy(btn, false);
+    const info = extractInfo(err);
+    if (info.authRequired) return;
+    error.textContent = info.message;
+    if (info.localOnly) {
+      error.append(
+        el("div", {
+          class: "local-only-note",
+          text: "Changing skills is available only from the local console.",
+        }),
+      );
+    }
+  }
+}
+
+function openSkillEditDialog(skill) {
+  if (!state.isLocal) {
+    state.localOnlyNotice = "Editing skills is available only from the local desktop console.";
+    renderAll({ force: true });
+    return;
+  }
+  if (skill.state !== "draft") {
+    setNotice("Only draft skill versions can be edited. Create a new version first.");
+    renderAll({ force: true });
+    return;
+  }
+  const formError = el("div", { class: "field-error", role: "alert" });
+  const stepCount = skillStepRows(skill.steps).length;
+  const name = inputField({
+    placeholder: "Release checklist",
+    required: true,
+    name: "skill_name",
+    maxlength: 200,
+    value: skill.name || "",
+  });
+  const description = textareaField({
+    placeholder: "What this skill does and when to reuse it.",
+    name: "skill_description",
+    rows: 4,
+    maxlength: 8000,
+    value: skill.description || "",
+  });
+  const submit = button("Save changes", () => submitSkillEdit(), { variant: "primary" });
+  const form = el(
+    "form",
+    { class: "form-grid", novalidate: true },
+    el("div", { class: "span-all" }, field("Name", name, "Required. Up to 200 characters.")),
+    el(
+      "div",
+      { class: "span-all" },
+      field(
+        "Description",
+        description,
+        "Optional. Leave blank to clear the description; up to 8000 characters.",
+      ),
+    ),
+    el(
+      "div",
+      { class: "span-all skill-edit-readonly" },
+      el(
+        "div",
+        { class: "row" },
+        el("span", { class: "field-label", text: "Steps" }),
+        badge(`${stepCount} step${stepCount === 1 ? "" : "s"}`, "mono"),
+        badge(`read-only`, "badge-warn"),
+      ),
+      el("p", {
+        class: "small-note mt-2",
+        text: "Step editing is not available in this console. Use the skills.update API to replace steps (or sbot skills update for name/description), then activate a new version when ready.",
+      }),
+    ),
+    el("div", { class: "form-actions span-all" }, submit, formError),
+  );
+  const submitSkillEdit = async () => {
+    formError.textContent = "";
+    const nameValue = name.value.trim();
+    if (!nameValue) {
+      formError.textContent = "Skill name is required.";
+      name.focus();
+      return;
+    }
+    setBusy(submit, true);
+    try {
+      const result = await client.rpc("skills.update", {
+        skill_id: skill.id,
+        name: nameValue,
+        description: description.value.trim(),
+      });
+      const updated = result?.skill || null;
+      if (updated) upsertSkill(updated);
+      await refreshSkillsQuietly();
+      closeModal();
+      const notice = updated
+        ? `Skill draft “${updated.name}” updated.`
+        : "Skill draft updated.";
+      setNotice(notice);
+      announce(notice);
+      renderAll({ force: true });
+      if (updated?.id) openSkillDetail(updated.id);
+      else openSkillDetail(skill.id);
+    } catch (err) {
+      setBusy(submit, false);
+      const info = extractInfo(err);
+      if (info.authRequired) return;
+      formError.textContent = info.message;
+      if (info.localOnly) {
+        formError.append(
+          el("div", {
+            class: "local-only-note",
+            text: "Editing skills is available only from the local console.",
+          }),
+        );
+      }
+    }
+  };
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    submitSkillEdit();
+  });
+  openModal({
+    title: "Edit skill draft",
+    subtitle: `${skill.name || skill.id} · ${skillVersionLabel(skill)}`,
     body: form,
     foot: [button("Cancel", () => closeModal(), { variant: "quiet" }), submit],
   });
@@ -11218,6 +12084,9 @@ function resetSessionData() {
   state.contextPacks = [];
   state.contextPacksError = null;
   state.contextPackDetail = null;
+  state.skills = [];
+  state.skillFilter = "all";
+  state.skillExtractTaskId = "";
   state.threadDetail = null;
   state.watches = [];
   state.diagnosticsPath = "";
@@ -11523,6 +12392,9 @@ async function loadForRoute(route) {
     case "project":
       await loadProjectDetail(route.id);
       break;
+    case "skills":
+      await loadSkills();
+      break;
     case "approvals":
       await loadApprovals();
       break;
@@ -11823,6 +12695,28 @@ async function loadProjects() {
   });
   state.projects = Array.isArray(result?.projects) ? result.projects : [];
   state.projectsError = null;
+}
+
+async function loadSkills() {
+  requireWorkspace();
+  const [skillResult, projectResult] = await Promise.allSettled([
+    client.rpc("skills.list", {
+      workspace_id: state.workspaceId,
+      limit: SKILL_LIST_LIMIT,
+    }),
+    client.rpc("projects.list", {
+      workspace_id: state.workspaceId,
+      limit: PROJECT_LIST_LIMIT,
+    }),
+  ]);
+  if (skillResult.status === "rejected") throw skillResult.reason;
+  state.skills = Array.isArray(skillResult.value?.skills) ? skillResult.value.skills : [];
+  if (projectResult.status === "fulfilled") {
+    state.projects = Array.isArray(projectResult.value?.projects)
+      ? projectResult.value.projects
+      : state.projects;
+    state.projectsError = null;
+  }
 }
 
 async function loadProjectDetail(projectId) {

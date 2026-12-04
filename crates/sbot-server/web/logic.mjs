@@ -946,6 +946,95 @@ export function canMigrateTask(state) {
   return MIGRATABLE_TASK_STATES.has(String(state ?? ""));
 }
 
+/* ----------------------------------------------------------------- skills */
+
+const SKILL_STATE_LABELS = Object.freeze({
+  draft: "Draft",
+  active: "Active",
+  archived: "Archived",
+});
+
+/** Human label for a skill review state; unknown values are shown verbatim. */
+export function skillStateLabel(value) {
+  const key = String(value ?? "").trim().toLowerCase();
+  return SKILL_STATE_LABELS[key] || (key || "Unknown");
+}
+
+/** Maximum characters shown for one step's arguments in the console. */
+export const SKILL_ARGUMENT_MAX = 2000;
+
+function skillToolList(permissions) {
+  const list = Array.isArray(permissions?.tools) ? permissions.tools : [];
+  const tools = [];
+  for (const tool of list) {
+    if (typeof tool !== "string") continue;
+    const name = tool.trim();
+    if (name && !tools.includes(name)) tools.push(name);
+  }
+  return tools;
+}
+
+/**
+ * Compact permission envelope such as
+ * `2 tools · max R2 · approval required`.
+ *
+ * Accepts either a permissions object or a whole skill (the nested
+ * `permissions` object wins). This is declarative review metadata only; it
+ * never means a step or a future skill run is pre-approved.
+ */
+export function skillPermissionSummary(input) {
+  const source = input && typeof input === "object" ? input : {};
+  const permissions =
+    source.permissions && typeof source.permissions === "object"
+      ? source.permissions
+      : source;
+  const tools = skillToolList(permissions);
+  const risk =
+    typeof permissions.max_risk === "string" ? permissions.max_risk.trim().toUpperCase() : "";
+  const parts = [`${tools.length} tool${tools.length === 1 ? "" : "s"}`];
+  if (risk) parts.push(`max ${risk}`);
+  parts.push(permissions.requires_approval === true ? "approval required" : "no approval required");
+  return parts.join(" · ");
+}
+
+/**
+ * Normalize skill steps for display.
+ *
+ * Malformed entries (non-objects or a missing/blank tool name) are dropped.
+ * Arguments are returned as text for a read-only `<pre>`: objects are pretty
+ * printed, string payloads (the extractor stores clipped, unparsable JSON as a
+ * string) are shown as-is. Text longer than `SKILL_ARGUMENT_MAX` is clipped and
+ * flagged so the caller can render a "preview clipped" note. The extractor
+ * already redacted credentials; this helper never recovers raw values.
+ */
+export function skillStepRows(steps) {
+  const list = Array.isArray(steps) ? steps : [];
+  const rows = [];
+  for (const step of list) {
+    if (!step || typeof step !== "object" || Array.isArray(step)) continue;
+    const tool = typeof step.tool === "string" ? step.tool.trim() : "";
+    if (!tool) continue;
+    const risk = typeof step.risk === "string" ? step.risk.trim().toUpperCase() : "";
+    const summary = typeof step.summary === "string" ? step.summary.trim() : "";
+    const rawArguments =
+      typeof step.arguments === "string" ? step.arguments : formatJson(step.arguments);
+    const clipped = rawArguments.length > SKILL_ARGUMENT_MAX;
+    rows.push({
+      index: rows.length + 1,
+      tool,
+      risk: risk || null,
+      approved:
+        step.approved === true ? true : step.approved === false ? false : null,
+      summary,
+      argumentsText: clipped
+        ? `${rawArguments.slice(0, SKILL_ARGUMENT_MAX - 1)}…`
+        : rawArguments,
+      clipped,
+    });
+  }
+  return rows;
+}
+
 /**
  * Feedback capture choices surfaced on the task screen.
  *

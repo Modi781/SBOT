@@ -3138,6 +3138,121 @@ pre.code {
   }
 }
 
+/* ---------------------------------------------------------------- skills */
+
+.skill-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.skill-card .card-sub {
+  font-size: 10px;
+}
+
+.skill-card a.chip,
+.skill-detail a.chip {
+  text-decoration: none;
+}
+
+.skill-card a.chip:hover,
+.skill-detail a.chip:hover {
+  text-decoration: underline;
+}
+
+.skill-extract-form {
+  margin-top: var(--space-2);
+}
+
+.skill-extract-form .input {
+  flex: 1;
+  min-width: 240px;
+  max-width: 420px;
+}
+
+.skill-detail .skill-id {
+  overflow-wrap: anywhere;
+}
+
+.skill-detail-section {
+  margin-top: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--color-line);
+}
+
+.skill-detail-section .section-title {
+  margin: 0;
+}
+
+.skill-steps {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+.skill-step {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-2);
+  background: var(--color-surface-2);
+}
+
+.skill-step-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-wrap: wrap;
+}
+
+.skill-step-index {
+  color: var(--color-text-3);
+  font-size: var(--font-size-1);
+}
+
+.skill-step-summary {
+  margin-top: var(--space-1);
+  color: var(--color-text-2);
+  font-size: var(--font-size-2);
+  overflow-wrap: anywhere;
+}
+
+.skill-step .tool-card {
+  background: var(--color-bg);
+}
+
+.skill-edit-readonly {
+  margin-top: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px dashed var(--color-line);
+  border-radius: var(--radius-2);
+  background: var(--color-surface-2);
+}
+
+.badge-state.state-draft {
+  color: var(--color-text-2);
+}
+
+.badge-state.state-active {
+  color: var(--color-green);
+}
+
+.badge-state.state-archived {
+  color: var(--color-text-3);
+}
+
+@media (max-width: 599.98px) {
+  .skill-extract-form {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .skill-extract-form .input {
+    min-width: 0;
+    max-width: none;
+  }
+}
+
 /* ------------------------------------------------------- memory versions */
 
 .version-list {
