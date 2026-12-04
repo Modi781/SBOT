@@ -439,13 +439,7 @@ impl TunnelManager {
             return executable(path).then(|| path.clone());
         }
         let paths = std::env::var_os("PATH")?;
-        for directory in std::env::split_paths(&paths) {
-            let candidate = directory.join("cloudflared");
-            if executable(&candidate) {
-                return Some(candidate);
-            }
-        }
-        None
+        detect_in_directories(std::env::split_paths(&paths))
     }
 
     /// Resolve `cloudflared`, preferring a per-start explicit path over the
@@ -1280,6 +1274,26 @@ fn executable(path: &Path) -> bool {
     path.is_file()
 }
 
+/// Executable names to try in each `PATH` directory. Windows installers ship
+/// `cloudflared.exe`, and `Path::join` does not append the executable suffix.
+#[cfg(windows)]
+const CLOUDFLARED_BINARIES: &[&str] = &["cloudflared.exe", "cloudflared"];
+#[cfg(not(windows))]
+const CLOUDFLARED_BINARIES: &[&str] = &["cloudflared"];
+
+/// Search pre-split `PATH` directories for a callable `cloudflared`.
+fn detect_in_directories(directories: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    for directory in directories {
+        for name in CLOUDFLARED_BINARIES {
+            let candidate = directory.join(name);
+            if executable(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 fn spawn_reader<R>(reader: R, inner: Arc<Mutex<Inner>>)
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -1367,6 +1381,23 @@ mod tests {
     fn ignores_other_urls_and_empty_lines() {
         assert!(extract_quick_tunnel_url("https://example.com").is_none());
         assert!(extract_quick_tunnel_url("").is_none());
+    }
+
+    #[test]
+    fn detects_cloudflared_with_the_platform_binary_name() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let binary = dir.path().join(CLOUDFLARED_BINARIES[0]);
+        std::fs::write(&binary, b"").expect("write fake cloudflared");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+                .expect("make fake cloudflared executable");
+        }
+        assert_eq!(
+            detect_in_directories([dir.path().to_path_buf()]),
+            Some(binary)
+        );
     }
 
     #[test]
