@@ -4415,6 +4415,86 @@ async fn feedback_create_list_and_update_emit_events() {
 }
 
 #[tokio::test]
+async fn feedback_mark_processed_merges_metadata_and_emits_event() {
+    let store = Store::open_in_memory().unwrap();
+    let workspace = store.get_or_create_default_workspace().await.unwrap();
+    let feedback = Feedback {
+        id: FeedbackId::new(),
+        workspace_id: workspace.id,
+        task_id: None,
+        run_id: None,
+        kind: FeedbackKind::Remember,
+        comment: Some("Prefer concise commit messages".to_owned()),
+        created_by: "alice".to_owned(),
+        created_at: now_ms(),
+        state: FeedbackState::New,
+        processed_at: None,
+        metadata: json!({"source": "web", "keep": 1}),
+    };
+    let created = store.create_feedback(feedback).await.unwrap();
+
+    let processed = store
+        .mark_feedback_processed(
+            created.id,
+            json!({
+                "candidate_memory_id": "mem_candidate_1",
+                "processed_by": "local",
+                "keep": 2,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(processed.state, FeedbackState::Processed);
+    assert!(processed.processed_at.is_some());
+    assert_eq!(processed.comment, created.comment);
+    assert_eq!(processed.metadata["source"], "web");
+    assert_eq!(processed.metadata["keep"], 2);
+    assert_eq!(processed.metadata["candidate_memory_id"], "mem_candidate_1");
+    assert_eq!(processed.metadata["processed_by"], "local");
+
+    let stored = store.get_feedback(created.id).await.unwrap().unwrap();
+    assert_eq!(stored, processed);
+
+    let events = store.events_since(workspace.id, 0, 100).await.unwrap();
+    let updated = events
+        .iter()
+        .rev()
+        .find(|event| event.kind == EventKind::FeedbackUpdated)
+        .expect("feedback_updated event");
+    assert_eq!(updated.aggregate_id, created.id.to_string());
+    assert_eq!(updated.payload["state"], "processed");
+    assert_eq!(
+        updated.payload["metadata"]["candidate_memory_id"],
+        "mem_candidate_1"
+    );
+    assert_eq!(updated.payload["metadata"]["source"], "web");
+
+    // Non-object patches are rejected before the row changes.
+    assert!(matches!(
+        store
+            .mark_feedback_processed(created.id, json!("not-an-object"))
+            .await
+            .unwrap_err(),
+        StoreError::Validation(_)
+    ));
+    assert_eq!(
+        store.get_feedback(created.id).await.unwrap().unwrap(),
+        processed
+    );
+
+    assert!(matches!(
+        store
+            .mark_feedback_processed(FeedbackId::new(), json!({}))
+            .await
+            .unwrap_err(),
+        StoreError::NotFound {
+            kind: "feedback",
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
 async fn feedback_rejects_unknown_or_cross_workspace_links() {
     let store = Store::open_in_memory().unwrap();
     let default_workspace = store.get_or_create_default_workspace().await.unwrap();

@@ -1,12 +1,13 @@
 //! Feedback capture: ratings, corrections and remember/forget signals.
 //!
-//! This module only records user intent. It never changes policy, rules or
-//! long-term memory; L2 candidate generation and L3 regression evaluation read
-//! these rows later.
+//! This module records user intent and the review outcome. Processing feedback
+//! never changes policy, rules or long-term memory; it only transitions the
+//! record and stores provenance for a candidate memory reviewed separately.
 
 use chrono::{DateTime, Utc};
 use rusqlite::params;
 use sbot_domain::{EventKind, Feedback, FeedbackId, FeedbackState, TaskId, WorkspaceId};
+use serde_json::{Map, Value};
 
 use crate::codec;
 use crate::tasks::{fetch_run, fetch_task};
@@ -208,6 +209,59 @@ impl Store {
         .await
     }
 
+    /// Mark feedback processed and merge review metadata.
+    ///
+    /// Existing metadata keys are preserved and keys in `metadata` win on a
+    /// collision. `processed_at` is set to now so the transition and its
+    /// provenance are recorded in one write. A `feedback_updated` event carries
+    /// the full updated record.
+    pub async fn mark_feedback_processed(
+        &self,
+        id: FeedbackId,
+        metadata: Value,
+    ) -> Result<Feedback, StoreError> {
+        let patch = match metadata {
+            Value::Object(map) => map,
+            _ => {
+                return Err(StoreError::Validation(
+                    "feedback metadata must be an object".to_owned(),
+                ));
+            }
+        };
+        let processed_at = codec::truncate(Utc::now());
+        self.with_write(move |conn| {
+            let feedback = fetch(conn, id)?;
+            let merged = merge_metadata(feedback.metadata, patch);
+            let metadata_json = codec::to_json(&merged, "feedback.metadata")?;
+            conn.execute(
+                "UPDATE feedback
+                 SET state = ?2, processed_at = ?3, metadata_json = ?4
+                 WHERE id = ?1",
+                params![
+                    id.as_str(),
+                    codec::wire(&FeedbackState::Processed)?,
+                    codec::millis(processed_at),
+                    metadata_json,
+                ],
+            )?;
+            let updated = Feedback {
+                state: FeedbackState::Processed,
+                processed_at: Some(processed_at),
+                metadata: merged,
+                ..feedback
+            };
+            append_event_tx(
+                conn,
+                updated.workspace_id,
+                EventKind::FeedbackUpdated,
+                updated.id.as_str(),
+                codec::to_value(&updated, "feedback")?,
+            )?;
+            Ok(updated)
+        })
+        .await
+    }
+
     /// Fetch one feedback record.
     pub async fn get_feedback(&self, id: FeedbackId) -> Result<Option<Feedback>, StoreError> {
         self.with_read(|conn| {
@@ -220,6 +274,16 @@ impl Store {
         })
         .await
     }
+}
+
+/// Merge review metadata into an existing record without dropping earlier keys.
+fn merge_metadata(existing: Value, patch: Map<String, Value>) -> Value {
+    let mut merged = match existing {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    merged.extend(patch);
+    Value::Object(merged)
 }
 
 fn ensure_task_in_workspace(

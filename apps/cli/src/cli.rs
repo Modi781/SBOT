@@ -559,6 +559,8 @@ pub enum FeedbackCommand {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+    /// Turn remember/forget/correction feedback into a candidate memory.
+    Process { feedback_id: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1712,6 +1714,20 @@ mod tests {
                 assert_eq!(limit, 5);
             }
             _ => panic!("expected feedback list"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "sbot",
+            "feedback",
+            "process",
+            "fb_01J8Z9V6R6A0M2N4P6Q8S0T2V0",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Feedback {
+                command: FeedbackCommand::Process { feedback_id },
+            } => assert_eq!(feedback_id, "fb_01J8Z9V6R6A0M2N4P6Q8S0T2V0"),
+            _ => panic!("expected feedback process"),
         }
     }
 

@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.46 |
+| 版本 | v0.47 |
 | 日期 | 2026-12-04 |
-| 状态 | 实施中（本轮新增 59+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收/离线命令队列/性能门禁/混沌门禁/属性与覆盖率门禁/M2 健康中心/成本控制台/工作区导出与清除/运维控制台/反馈入口/上下文图谱/订阅管理/Watch 规则与监控台/项目聚合/项目记忆与归属/项目驾驶舱/项目验收；剩余见快照） |
+| 状态 | 实施中（本轮新增 60+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收/离线命令队列/性能门禁/混沌门禁/属性与覆盖率门禁/M2 健康中心/成本控制台/工作区导出与清除/运维控制台/反馈入口/上下文图谱/订阅管理/Watch 规则与监控台/项目聚合/项目记忆与归属/项目驾驶舱/项目验收/反馈候选；剩余见快照） |
 | 基线 | [PRD v0.7](../product/PRD.md) · [技术架构 v0.6](../tech/ARCHITECTURE.md) · [记忆 v0.7](../tech/MEMORY.md) · [UI 架构 v0.2](../tech/UI-ARCHITECTURE.md) · [路线图 v0.6](ROADMAP.md) · [模型 Provider 规划 v0.1](../product/MODEL-PROVIDERS.md) · `design/preview` 44 张原型板 |
 | 用法 | 按依赖顺序推进；`[ ]` 即工作项，完成后勾选；不含时间估算，以验收门槛而非日期驱动 |
 
@@ -60,7 +60,8 @@
 - M2 项目：`c0ced95` 迁移 0013 `projects`/`project_items` 与 `tasks.project_id`；项目目标/状态/成员/策略（自治/风险/记忆 scope 预留）、唯一名、归档只读/恢复、删除解除归属；任务创建继承项目策略默认（显式任务值优先）、同事务写 item、重试继承且拒绝归档项目；RPC/CLI/Web 项目列表/详情/创建/归档/恢复/删除与任务项目选择（ADR-0053）。
 - M2 项目记忆/归属：`2583930` 项目记忆分区（Project scope + project_id/scope_id 一致性校验、workspace recall 排除项目分区、project recall 合并 workspace+project core/relevant 去重、提取按任务项目落 Project scope）；线程/上下文包/artifact/decision 的 project_items 归属与 task.purge 清理；`projects.overview` 聚合任务/items/项目记忆；跨项目/跨工作区隔离测试（ADR-0054）。
 - M2 项目驾驶舱：`7869f96` `#/projects/<id>` overview-first 驾驶舱（统计卡、任务、交付物/决策/线程/上下文包 ID-first、项目记忆、成员、策略、编辑/归档/恢复/删除；`-32601` 回退旧接口）；共享创建/编辑弹窗；项目列表聚合摘要；纯 helpers 与响应式布局（ADR-0055）。
-- M2 项目验收：本提交新增 `project_acceptance` 套件——项目内任务 A 结论被任务 B 召回且 workspace/其他项目不可见；归档后任务/记忆/上下文包归属可读、新任务 Validation，恢复后新任务完成且历史不丢；归档一个项目不影响另一个项目。
+- M2 项目验收：`75a08c8` `project_acceptance` 套件——项目内任务 A 结论被任务 B 召回且 workspace/其他项目不可见；归档后任务/记忆/上下文包归属可读、新任务 Validation，恢复后新任务完成且历史不丢；归档一个项目不影响另一个项目。
+- M2 反馈候选：本提交新增 `feedback.process`（local+controller）——remember/forget/correction 的 comment 转为 Candidate Memory（项目任务继承 Project scope/project_id，source_ref `feedback:<id>`），up/down 返回不可处理；空/超长 comment 拒绝；已处理反馈幂等返回 `candidate_memory_id`，审计不含 comment；CLI/Web Process 动作；策略/技能候选与 L3 回归评测未实现（ADR-0056）。
 - 运维：`03b33a8` 安装/服务/签名模板 + 安全 CI。
 
 **已落地（已勾选）**
@@ -540,7 +541,7 @@ S0 决策冻结
 ### 4.12 M2-L 反馈与学习闭环
 
 - [x] **M2-L1 反馈入口与迁移**：新增 `feedback`；赞/踩、纠正、“记住/别再”；关联任务与 Run。实现：迁移 0010 `feedback`（id/workspace/task/run/kind/comment/created_by/created_at/state/processed_at/metadata，workspace 级联、task 删除 SET NULL，索引 workspace+created_at/task）；`FeedbackKind up/down/correction/remember/forget`、`FeedbackState new/linked/processed/dismissed`、`FeedbackId fb_` 与 `FeedbackRecorded/FeedbackUpdated` 事件；`feedback.create/list/update`（create 为 task.write+controller、list task.read、update 本地+controller），服务端生成 created_by/时间并校验 task/run 归属，审计仅含 id/kind/task_id/state 不含 comment；CLI `sbot feedback add/list`；Web 任务卡 👍/👎/Correct/Remember/Don't do this again + 评论弹窗 + 最近反馈/本地 Processed/Dismiss；L2/L3 未实现，见 [ADR-0048](../adr/0048-feedback-capture.md)。
-- [ ] **M2-L2 候选生成**：转为记忆/策略/技能候选；不静默改硬规则；用户确认后生效。
+- [x] **M2-L2 候选生成**：转为记忆/策略/技能候选；不静默改硬规则；用户确认后生效。实现：`feedback.process`（local-only + controller）将 remember/forget/correction 的 comment 转为 Candidate Memory（remember/correction 推断 Preference/Constraint/Fact，forget 生成 Constraint “Do not repeat: …”），项目任务的反馈继承 Project scope/project_id，source_ref=`feedback:<id>`；up/down 返回 `feedback_not_actionable`，空/超长 comment、非对象 metadata 拒绝；候选经 MemoryService 校验后写入，反馈标记 processed 并合并 `candidate_memory_id`/`processed_by`，重复处理幂等返回同一候选；审计 `feedback_processed` 不含 comment；CLI `feedback process` 与 Web 本地 Process 按钮/候选提示；策略/技能候选与 L3 回归评测留待后续，见 [ADR-0056](../adr/0056-feedback-candidates.md)。
 - [ ] **M2-L3 回归评测**：反馈回归集；变更前后对比；可撤销。
 - [ ] **M2-L4 反馈可追踪**：来源、处理状态、影响范围。
 
@@ -775,3 +776,4 @@ S0 决策冻结
 | v0.44 | 2026-12-04 | M2 项目记忆/归属：Project memory 分区与 workspace/project recall 去重合并、项目任务抽取落项目、thread/context pack/artifact/decision project_items、purge 清理、`projects.overview`（ADR-0054）；全量 workspace 65 个 test result 绿；勾选项 101、未勾选 223，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-G3/G4、M2-H/K 等其余 M2/M3 |
 | v0.45 | 2026-12-04 | M2 项目驾驶舱：overview-first 详情、统计/任务/交付物/决策/线程/上下文包/项目记忆/成员/策略、创建编辑、归档恢复删除、列表摘要（ADR-0055）；全量 workspace 65 个 test result 绿、Web logic 83 测试；勾选项 102、未勾选 222，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-G4、M2-H/K 等其余 M2/M3 |
 | v0.46 | 2026-12-04 | M2 项目验收：项目内跨任务召回 + workspace/跨项目隔离 + 归档恢复数据完整性 + 项目间隔离（`project_acceptance`）；全量 workspace 66 个 test result 绿；勾选项 103、未勾选 221，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-H/K/N 等其余 M2/M3 |
+| v0.47 | 2026-12-04 | M2 反馈候选：`feedback.process` 将 remember/forget/correction 转 Candidate Memory（项目 scope 继承、幂等、审计不含 comment）、up/down 拒绝、CLI/Web Process（ADR-0056）；全量 workspace 66 个 test result 绿、Web logic 84 测试；勾选项 104、未勾选 220，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-H/K/N 等其余 M2/M3 |

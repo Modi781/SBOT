@@ -72,6 +72,8 @@ pub const FEEDBACK_CREATE: &str = "feedback.create";
 pub const FEEDBACK_LIST: &str = "feedback.list";
 /// Local-only: mark feedback processed or dismissed.
 pub const FEEDBACK_UPDATE: &str = "feedback.update";
+/// Local-only: turn actionable feedback into a candidate Memory for review.
+pub const FEEDBACK_PROCESS: &str = "feedback.process";
 
 /// Follow an external thread, PR, mail thread or group topic.
 pub const SUBSCRIPTIONS_CREATE: &str = "subscriptions.create";

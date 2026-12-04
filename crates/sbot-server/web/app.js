@@ -20,6 +20,8 @@ import {
   diagnosticsConfirmOptions,
   enqueueOfflineCommand,
   eventKindToPushMethod,
+  feedbackCandidateNotice,
+  feedbackCreatesCandidate,
   feedbackKindLabel,
   feedbackKindView,
   feedbackStateLabel,
@@ -2676,6 +2678,15 @@ function renderFeedbackRow(item) {
   const kind = feedbackKindView(item.kind);
   const active = item.state === "new" || item.state === "linked";
   const actions = [];
+  if (state.isLocal && active && feedbackCreatesCandidate(item.kind)) {
+    actions.push(
+      button("Process", (event) => processFeedbackCandidate(item, event.currentTarget), {
+        size: "sm",
+        variant: "primary",
+        title: "Create a memory candidate for review; nothing changes until it is approved.",
+      }),
+    );
+  }
   if (state.isLocal && active) {
     actions.push(
       button("Processed", (event) => updateFeedbackState(item, "processed", event.currentTarget), {
@@ -2779,6 +2790,23 @@ function openFeedbackDialog(task, kind) {
     ),
     foot: [button("Cancel", () => closeModal(), { variant: "quiet" }), submit],
   });
+}
+
+async function processFeedbackCandidate(item, btn) {
+  setBusy(btn, true);
+  try {
+    const result = await client.rpc("feedback.process", { feedback_id: item.id });
+    const updated = result?.feedback;
+    if (updated && state.taskDetail && state.taskDetail.task?.id === item.task_id) {
+      const list = Array.isArray(state.taskDetail.feedback) ? state.taskDetail.feedback : [];
+      state.taskDetail.feedback = list.map((entry) => (entry.id === updated.id ? updated : entry));
+    }
+    setNotice(feedbackCandidateNotice(result?.candidate?.id));
+    renderAll({ force: true });
+  } catch (error) {
+    if (btn?.isConnected) setBusy(btn, false);
+    reportError(error);
+  }
 }
 
 async function updateFeedbackState(item, nextState, btn) {

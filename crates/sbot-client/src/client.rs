@@ -340,6 +340,15 @@ impl SbotClient {
         self.call(methods::FEEDBACK_UPDATE, &params).await
     }
 
+    /// `feedback.process` (local-only). Turns remember/forget/correction
+    /// feedback into a candidate memory for explicit review.
+    pub async fn process_feedback(
+        &self,
+        params: FeedbackProcessParams,
+    ) -> Result<FeedbackProcessResult, ClientError> {
+        self.call(methods::FEEDBACK_PROCESS, &params).await
+    }
+
     /// `subscriptions.create`. Follows a thread, PR, mail thread or topic.
     pub async fn create_subscription(
         &self,

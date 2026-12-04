@@ -25,6 +25,8 @@ import {
   enqueueOfflineCommand,
   escapeHtml,
   eventKindToPushMethod,
+  feedbackCandidateNotice,
+  feedbackCreatesCandidate,
   feedbackKindLabel,
   feedbackKindView,
   feedbackStateLabel,
@@ -686,6 +688,23 @@ test("feedback helpers expose labeled kinds and comment requirements", () => {
   assert.equal(feedbackStateLabel("dismissed"), "Dismissed");
   assert.equal(feedbackStateLabel(undefined), "Unknown");
   assert.equal(feedbackStateLabel("custom"), "custom");
+});
+
+test("only actionable feedback kinds produce candidate notices", () => {
+  for (const kind of FEEDBACK_KINDS) {
+    assert.equal(
+      feedbackCreatesCandidate(kind.value),
+      kind.value === "correction" || kind.value === "remember" || kind.value === "forget",
+    );
+  }
+  assert.equal(feedbackCreatesCandidate("up"), false);
+  assert.equal(feedbackCreatesCandidate("down"), false);
+  assert.equal(feedbackCreatesCandidate(undefined), false);
+
+  const notice = feedbackCandidateNotice("mem_01");
+  assert.match(notice, /mem_01/);
+  assert.match(notice, /Review in Memory/);
+  assert.match(feedbackCandidateNotice(undefined), /Review in Memory/);
 });
 
 test("applyPushToState patches an approval decision from a partial push", () => {

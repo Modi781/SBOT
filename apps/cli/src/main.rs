@@ -2398,6 +2398,35 @@ async fn cmd_feedback(ctx: &Ctx, command: FeedbackCommand) -> anyhow::Result<()>
             }
             Ok(())
         }
+        FeedbackCommand::Process { feedback_id } => {
+            let feedback_id = feedback_id
+                .parse()
+                .map_err(|error| anyhow!("invalid feedback id `{feedback_id}`: {error}"))?;
+            let result = ctx
+                .client
+                .process_feedback(FeedbackProcessParams { feedback_id })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            match result.candidate {
+                Some(candidate) => println!(
+                    "Processed feedback {} -> candidate memory {} ({}, scope {}, id {})",
+                    result.feedback.id,
+                    candidate.id,
+                    candidate.state.as_str(),
+                    candidate.scope.as_str(),
+                    candidate.scope_id
+                ),
+                None => println!(
+                    "Processed feedback {}; a candidate already exists or none was created.",
+                    result.feedback.id
+                ),
+            }
+            println!("Review it in the memory console before it takes effect.");
+            Ok(())
+        }
     }
 }
 

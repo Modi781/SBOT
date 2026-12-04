@@ -698,8 +698,21 @@ pub struct FeedbackUpdateParams {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeedbackProcessParams {
+    pub feedback_id: FeedbackId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeedbackResult {
     pub feedback: Feedback,
+}
+
+/// Result of `feedback.process`: the updated feedback and, when the kind is
+/// actionable, the candidate memory created for review.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeedbackProcessResult {
+    pub feedback: Feedback,
+    pub candidate: Option<sbot_domain::Memory>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

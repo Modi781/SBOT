@@ -22,11 +22,11 @@ use sbot_domain::{
     ApprovalDecision, ApprovalDelegation, ApprovalId, ContextPack, ContextPackId, ContextPackState,
     ContextSource, ContextSourceKind, DelegationId, DelegationScope, DelegationState, Device,
     DeviceStatus, DomainError, EmailDraft, EmailDraftId, EmailDraftState, Feedback, FeedbackId,
-    FeedbackState, MemberStatus, Memory, MemoryId, MemoryKind, MemoryScope, MemorySource,
-    MemoryState, MemoryTier, Notification, NotificationCategory, NotificationId, NotificationState,
-    Priority, Project, ProjectId, ProjectStatus, RiskLevel, Sensitivity, Subscription,
-    SubscriptionId, SubscriptionState, TaskId, Watch, WatchId, Workspace, WorkspaceId,
-    WorkspaceMember,
+    FeedbackKind, FeedbackState, MemberStatus, Memory, MemoryId, MemoryKind, MemoryScope,
+    MemorySource, MemoryState, MemoryTier, Notification, NotificationCategory, NotificationId,
+    NotificationState, Priority, Project, ProjectId, ProjectStatus, RiskLevel, Sensitivity,
+    Subscription, SubscriptionId, SubscriptionState, TaskId, Watch, WatchId, Workspace,
+    WorkspaceId, WorkspaceMember,
 };
 use sbot_engine::{
     AttentionGate, CreateTaskRequest, EngineError, TaskDetail, build_brief, group_inbox,
@@ -34,7 +34,7 @@ use sbot_engine::{
 use sbot_memory::archive::{
     ArchiveError, ExportOptions, ImportMode, ImportOptions, MemoryArchiveService,
 };
-use sbot_memory::{MemoryError, MemoryService, MemorySettings, StoreMemoryRepository};
+use sbot_memory::{Candidate, MemoryError, MemoryService, MemorySettings, StoreMemoryRepository};
 use sbot_protocol::params::*;
 use sbot_protocol::{
     INVALID_PARAMS, INVALID_REQUEST, JSONRPC_VERSION, METHOD_NOT_FOUND, Request, Response,
@@ -278,6 +278,7 @@ fn required_capability(method: &str) -> Option<&'static str> {
         | methods::TASK_RETRY
         | methods::FEEDBACK_CREATE
         | methods::FEEDBACK_UPDATE
+        | methods::FEEDBACK_PROCESS
         | methods::SUBSCRIPTIONS_CREATE
         | methods::SUBSCRIPTIONS_UPDATE
         | methods::SUBSCRIPTIONS_DELETE
@@ -322,6 +323,7 @@ fn requires_controller(method: &str) -> bool {
             | methods::TASK_RETRY
             | methods::FEEDBACK_CREATE
             | methods::FEEDBACK_UPDATE
+            | methods::FEEDBACK_PROCESS
             | methods::SUBSCRIPTIONS_CREATE
             | methods::SUBSCRIPTIONS_UPDATE
             | methods::SUBSCRIPTIONS_DELETE
@@ -399,6 +401,7 @@ fn is_local_only(method: &str) -> bool {
             | methods::MEMORY_EXPORT
             | methods::MEMORY_IMPORT
             | methods::FEEDBACK_UPDATE
+            | methods::FEEDBACK_PROCESS
             | methods::SUBSCRIPTIONS_UPDATE
             | methods::SUBSCRIPTIONS_DELETE
             | methods::WATCHES_CREATE
@@ -1603,6 +1606,117 @@ async fn handle(
                 tracing::error!(error = %error, "failed to record the feedback audit entry");
             }
             encode(FeedbackResult { feedback })
+        }
+        methods::FEEDBACK_PROCESS => {
+            let params: FeedbackProcessParams = parse_params(request)?;
+            let feedback = state
+                .store
+                .get_feedback(params.feedback_id)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "not_found"))?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, feedback.workspace_id)?;
+            }
+
+            // Ratings are inert signals; only remember/forget/correction can
+            // become a review candidate.
+            if matches!(feedback.kind, FeedbackKind::Up | FeedbackKind::Down) {
+                return Err(RpcError::new(
+                    app_codes::BAD_PARAMS,
+                    "feedback_not_actionable",
+                ));
+            }
+
+            // Processing is idempotent: a repeat returns the candidate recorded
+            // on the first pass instead of creating a second memory.
+            if feedback.state == FeedbackState::Processed {
+                let existing = feedback
+                    .metadata
+                    .get("candidate_memory_id")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| raw.parse::<MemoryId>().ok());
+                let candidate = match existing {
+                    Some(id) => state.store.get_memory(id).await.map_err(store_error)?,
+                    None => None,
+                };
+                return encode(FeedbackProcessResult {
+                    feedback,
+                    candidate,
+                });
+            }
+
+            let (content, kind) = feedback_candidate_parts(&feedback)?;
+            // Project tasks inherit their project partition; a missing or
+            // cross-workspace task falls back to the workspace scope.
+            let project_id = match feedback.task_id {
+                Some(task_id) => state
+                    .store
+                    .get_task(task_id)
+                    .await
+                    .map_err(store_error)?
+                    .filter(|task| task.workspace_id == feedback.workspace_id)
+                    .and_then(|task| task.project_id),
+                None => None,
+            };
+            let candidate = Candidate {
+                title: feedback_candidate_title(&content),
+                content,
+                kind,
+                scope: MemoryScope::Workspace,
+                confidence: 0.7,
+                source_ref: format!("feedback:{}", feedback.id),
+                sensitivity: Sensitivity::Internal,
+                tier: MemoryTier::Semantic,
+            };
+            // Candidates are never active: review/promotion is a separate
+            // explicit user decision, so no hard rule changes silently.
+            let memory = match project_id {
+                Some(project_id) => candidate.into_project_memory(
+                    feedback.workspace_id,
+                    project_id,
+                    MemoryState::Candidate,
+                ),
+                None => candidate.into_memory(feedback.workspace_id, MemoryState::Candidate),
+            };
+            let memory = memory_service(state)
+                .remember(memory)
+                .await
+                .map_err(memory_error)?;
+            let feedback = state
+                .store
+                .mark_feedback_processed(
+                    feedback.id,
+                    json!({
+                        "candidate_memory_id": memory.id,
+                        "processed_by": context.principal_id,
+                    }),
+                )
+                .await
+                .map_err(store_error)?;
+            // Audit the provenance only: the comment body remains out of the
+            // tamper-evident chain.
+            if let Err(error) = state
+                .store
+                .append_audit(
+                    feedback.workspace_id,
+                    &context.principal_id,
+                    "feedback_processed",
+                    &feedback.id.to_string(),
+                    json!({
+                        "feedback_id": feedback.id,
+                        "candidate_memory_id": memory.id,
+                        "kind": feedback.kind,
+                    }),
+                )
+                .await
+            {
+                tracing::error!(error = %error, "failed to record the feedback audit entry");
+            }
+            encode(FeedbackProcessResult {
+                feedback,
+                candidate: Some(memory),
+            })
         }
         methods::SUBSCRIPTIONS_CREATE => {
             let params: SubscriptionCreateParams = parse_params(request)?;
@@ -4516,6 +4630,68 @@ fn engine_error(error: EngineError) -> RpcError {
     RpcError::new(error.code(), message)
 }
 
+/// Map one actionable feedback record onto memory candidate content and kind.
+///
+/// Ratings are rejected as not actionable. Remember/correction require a
+/// non-empty comment capped at 2000 characters; forget is phrased as a negative
+/// constraint so it reads as an instruction when surfaced.
+fn feedback_candidate_parts(feedback: &Feedback) -> Result<(String, MemoryKind), RpcError> {
+    let comment = feedback.comment.as_deref().unwrap_or("").trim();
+    if matches!(feedback.kind, FeedbackKind::Up | FeedbackKind::Down) {
+        return Err(RpcError::new(
+            app_codes::BAD_PARAMS,
+            "feedback_not_actionable",
+        ));
+    }
+    if comment.is_empty() {
+        return Err(RpcError::new(app_codes::BAD_PARAMS, "comment_required"));
+    }
+    if comment.chars().count() > 2_000 {
+        return Err(RpcError::new(app_codes::BAD_PARAMS, "comment_too_long"));
+    }
+    Ok(match feedback.kind {
+        FeedbackKind::Remember => (comment.to_owned(), infer_feedback_memory_kind(comment)),
+        FeedbackKind::Forget => (format!("Do not repeat: {comment}"), MemoryKind::Constraint),
+        FeedbackKind::Correction => {
+            let inferred = infer_feedback_memory_kind(comment);
+            let kind = if inferred == MemoryKind::Preference {
+                MemoryKind::Preference
+            } else {
+                MemoryKind::Fact
+            };
+            (comment.to_owned(), kind)
+        }
+        FeedbackKind::Up | FeedbackKind::Down => unreachable!("ratings rejected above"),
+    })
+}
+
+/// Deterministic kind inference from the feedback comment wording.
+fn infer_feedback_memory_kind(comment: &str) -> MemoryKind {
+    let lower = comment.to_lowercase();
+    if lower.contains("prefer") || comment.contains("喜欢") || comment.contains("偏好") {
+        MemoryKind::Preference
+    } else if lower.contains("never")
+        || lower.contains("always")
+        || comment.contains("不要")
+        || comment.contains("必须")
+    {
+        MemoryKind::Constraint
+    } else {
+        MemoryKind::Fact
+    }
+}
+
+/// Candidate titles are a short clip of the comment; content keeps the full
+/// text (already trimmed and length-checked).
+fn feedback_candidate_title(content: &str) -> String {
+    content
+        .chars()
+        .take(80)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
 fn memory_service(state: &ServerState) -> MemoryService<StoreMemoryRepository> {
     MemoryService::new(
         Arc::new(StoreMemoryRepository::new(state.store.clone())),
@@ -4735,7 +4911,7 @@ mod tests {
     use async_trait::async_trait;
     use sbot_domain::{
         ActionRequest, Approval, ApprovalId, ApprovalState, Artifact, ArtifactId, AutonomyLevel,
-        Channel, ChannelKind, EventEnvelope, Mandate, ProjectItemKind, ProjectPolicy,
+        Channel, ChannelKind, EventEnvelope, Mandate, Project, ProjectItemKind, ProjectPolicy,
         ProjectStatus, Receipt, ReceiptAction, ReceiptId, RiskLevel, Run as DomainRun, RunId,
         RunState, Task, TaskReport, TaskState, UndoState, Workspace,
     };
@@ -4948,6 +5124,58 @@ mod tests {
         };
         store.upsert_receipt(receipt).await.expect("receipt");
         task_id
+    }
+
+    /// Seed a project and one done task attributed to it.
+    async fn seed_project_task(
+        store: &sbot_store::Store,
+        workspace: WorkspaceId,
+        title: &str,
+    ) -> (ProjectId, TaskId) {
+        let created_at = Utc::now();
+        let project = Project {
+            id: ProjectId::new(),
+            workspace_id: workspace,
+            name: format!("Project {title}"),
+            goal: Some("Seed project goal".to_owned()),
+            status: ProjectStatus::Active,
+            policy: ProjectPolicy::default(),
+            members: vec!["tester".to_owned()],
+            created_by: "tester".to_owned(),
+            created_at,
+            updated_at: created_at,
+        };
+        let project_id = project.id;
+        store.create_project(project).await.expect("project");
+        let task = Task {
+            id: TaskId::new(),
+            workspace_id: workspace,
+            thread_id: None,
+            title: title.to_owned(),
+            state: TaskState::Done,
+            mandate: Mandate::for_task("Seed project goal", "tester"),
+            policy_version: 1,
+            device_id: None,
+            project_id: Some(project_id),
+            memory_mode: Default::default(),
+            created_at,
+            ended_at: Some(created_at),
+        };
+        let task_id = task.id;
+        let run = DomainRun {
+            id: RunId::new(),
+            task_id,
+            state: RunState::Completed,
+            model: Some("mock/test".to_owned()),
+            started_at: created_at,
+            ended_at: Some(created_at),
+            report: None,
+        };
+        store
+            .create_task_with_run(task, run)
+            .await
+            .expect("project task with run");
+        (project_id, task_id)
     }
 
     fn memory_fixture(
@@ -5279,6 +5507,319 @@ mod tests {
                 .iter()
                 .any(|entry| entry.action == "feedback_updated")
         );
+    }
+
+    #[tokio::test]
+    async fn feedback_process_creates_review_candidate_idempotently_and_audits_without_comment() {
+        let state = test_state().await;
+        let workspace = state
+            .store
+            .get_or_create_default_workspace()
+            .await
+            .unwrap()
+            .id;
+        let task_id = seed_task(&state.store, workspace, TaskState::Done, "Remember style").await;
+        let local = AuthContext::local();
+
+        let response = call(
+            &state,
+            &local,
+            methods::FEEDBACK_CREATE,
+            json!({
+                "task_id": task_id,
+                "kind": "remember",
+                "comment": "Prefer concise commit messages",
+                "metadata": {"surface": "web"}
+            }),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let feedback_id = response.result.unwrap()["feedback"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let response = call(
+            &state,
+            &local,
+            methods::FEEDBACK_PROCESS,
+            json!({"feedback_id": feedback_id}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result = response.result.unwrap();
+        let candidate = result["candidate"].clone();
+        let candidate_id = candidate["id"].as_str().unwrap().to_owned();
+        assert_eq!(candidate["state"], "candidate");
+        assert_eq!(candidate["scope"], "workspace");
+        assert_eq!(candidate["scope_id"], workspace.to_string());
+        assert!(candidate["project_id"].is_null());
+        assert_eq!(candidate["kind"], "preference");
+        assert_eq!(candidate["source"], "native");
+        assert_eq!(candidate["source_ref"], format!("feedback:{feedback_id}"));
+        assert_eq!(candidate["tier"], "semantic");
+        assert_eq!(candidate["sensitivity"], "internal");
+        assert_eq!(candidate["content"], "Prefer concise commit messages");
+        let confidence = candidate["confidence"].as_f64().unwrap();
+        assert!((confidence - 0.7).abs() < 1e-6, "{confidence}");
+        assert_eq!(result["feedback"]["state"], "processed");
+        assert_eq!(
+            result["feedback"]["metadata"]["candidate_memory_id"],
+            candidate_id
+        );
+        assert_eq!(result["feedback"]["metadata"]["processed_by"], "local");
+        // Existing metadata keys survive the processing merge.
+        assert_eq!(result["feedback"]["metadata"]["surface"], "web");
+
+        // The candidate is persisted as a Candidate row, never Active.
+        let stored = state
+            .store
+            .get_memory(candidate_id.parse().unwrap())
+            .await
+            .unwrap()
+            .expect("candidate memory");
+        assert_eq!(stored.state, MemoryState::Candidate);
+        assert_eq!(stored.workspace_id, workspace);
+
+        // A repeat returns the same candidate and does not create a second row.
+        let response = call(
+            &state,
+            &local,
+            methods::FEEDBACK_PROCESS,
+            json!({"feedback_id": feedback_id}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let repeated = response.result.unwrap();
+        assert_eq!(repeated["candidate"]["id"], candidate_id);
+        assert_eq!(
+            repeated["feedback"]["metadata"]["candidate_memory_id"],
+            candidate_id
+        );
+        let candidates = state
+            .store
+            .list_memories(workspace, Some(MemoryState::Candidate))
+            .await
+            .unwrap();
+        assert_eq!(candidates.len(), 1);
+
+        // Audit names the record and candidate but never the comment body.
+        let entries = state.store.list_audit(workspace, 50).await.unwrap();
+        let processed = entries
+            .iter()
+            .find(|entry| entry.action == "feedback_processed")
+            .expect("feedback_processed audit");
+        assert_eq!(processed.detail["feedback_id"], feedback_id);
+        assert_eq!(processed.detail["candidate_memory_id"], candidate_id);
+        assert_eq!(processed.detail["kind"], "remember");
+        assert!(!processed.detail.to_string().contains("concise"));
+        assert!(!processed.detail.to_string().contains("commit"));
+    }
+
+    #[tokio::test]
+    async fn feedback_process_inherits_project_scope_from_task() {
+        let state = test_state().await;
+        let workspace = state
+            .store
+            .get_or_create_default_workspace()
+            .await
+            .unwrap()
+            .id;
+        let (project_id, task_id) =
+            seed_project_task(&state.store, workspace, "Project memory").await;
+        let local = AuthContext::local();
+
+        let response = call(
+            &state,
+            &local,
+            methods::FEEDBACK_CREATE,
+            json!({
+                "task_id": task_id,
+                "kind": "remember",
+                "comment": "Always use UTC timestamps"
+            }),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let feedback_id = response.result.unwrap()["feedback"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let response = call(
+            &state,
+            &local,
+            methods::FEEDBACK_PROCESS,
+            json!({"feedback_id": feedback_id}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result = response.result.unwrap();
+        assert_eq!(result["candidate"]["scope"], "project");
+        assert_eq!(result["candidate"]["scope_id"], project_id.to_string());
+        assert_eq!(result["candidate"]["project_id"], project_id.to_string());
+        assert_eq!(result["candidate"]["kind"], "constraint");
+        assert_eq!(result["feedback"]["state"], "processed");
+
+        // The project partition owns the candidate; workspace recall excludes it.
+        let project_candidates = state
+            .store
+            .list_project_memories(workspace, project_id, Some(&[MemoryState::Candidate]))
+            .await
+            .unwrap();
+        assert_eq!(project_candidates.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn feedback_process_maps_kinds_and_rejects_non_actionable_feedback() {
+        let state = test_state().await;
+        let workspace = state
+            .store
+            .get_or_create_default_workspace()
+            .await
+            .unwrap()
+            .id;
+        let task_id = seed_task(&state.store, workspace, TaskState::Done, "Feedback kinds").await;
+        let local = AuthContext::local();
+
+        let create = |kind: &'static str, comment: Option<String>| {
+            let state = Arc::clone(&state);
+            async move {
+                let mut params = json!({"task_id": task_id, "kind": kind});
+                if let Some(comment) = comment {
+                    params["comment"] = json!(comment);
+                }
+                let response = call(
+                    &state,
+                    &AuthContext::local(),
+                    methods::FEEDBACK_CREATE,
+                    params,
+                )
+                .await;
+                assert!(response.error.is_none(), "{:?}", response.error);
+                response.result.unwrap()["feedback"]["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            }
+        };
+
+        // Forget becomes an explicit negative constraint.
+        let forget_id = create("forget", Some("ask before deleting files".to_owned())).await;
+        let response = call(
+            &state,
+            &local,
+            methods::FEEDBACK_PROCESS,
+            json!({"feedback_id": forget_id}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let forget = response.result.unwrap();
+        assert_eq!(forget["candidate"]["kind"], "constraint");
+        assert_eq!(
+            forget["candidate"]["content"],
+            "Do not repeat: ask before deleting files"
+        );
+
+        // Correction stays factual unless preference wording is detected.
+        let correction_id = create("correction", Some("Use the staging bucket".to_owned())).await;
+        let response = call(
+            &state,
+            &local,
+            methods::FEEDBACK_PROCESS,
+            json!({"feedback_id": correction_id}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let correction = response.result.unwrap();
+        assert_eq!(correction["candidate"]["kind"], "fact");
+        assert_eq!(correction["candidate"]["content"], "Use the staging bucket");
+
+        let preferred_id = create("correction", Some("I prefer staging buckets".to_owned())).await;
+        let response = call(
+            &state,
+            &local,
+            methods::FEEDBACK_PROCESS,
+            json!({"feedback_id": preferred_id}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        assert_eq!(response.result.unwrap()["candidate"]["kind"], "preference");
+
+        // Remember requires a comment and caps it at 2000 characters.
+        let empty_id = create("remember", None).await;
+        let response = call(
+            &state,
+            &local,
+            methods::FEEDBACK_PROCESS,
+            json!({"feedback_id": empty_id}),
+        )
+        .await;
+        let error = response.error.unwrap();
+        assert_eq!(error.code, app_codes::BAD_PARAMS);
+        assert_eq!(error.message, "comment_required");
+
+        let long_comment = "x".repeat(2_001);
+        let long_id = create("remember", Some(long_comment.clone())).await;
+        let response = call(
+            &state,
+            &local,
+            methods::FEEDBACK_PROCESS,
+            json!({"feedback_id": long_id}),
+        )
+        .await;
+        let error = response.error.unwrap();
+        assert_eq!(error.code, app_codes::BAD_PARAMS);
+        assert_eq!(error.message, "comment_too_long");
+
+        // Ratings never become candidates.
+        for kind in ["up", "down"] {
+            let rating_id = create(kind, None).await;
+            let response = call(
+                &state,
+                &local,
+                methods::FEEDBACK_PROCESS,
+                json!({"feedback_id": rating_id}),
+            )
+            .await;
+            let error = response.error.unwrap();
+            assert_eq!(error.code, app_codes::BAD_PARAMS);
+            assert_eq!(error.message, "feedback_not_actionable");
+            let stored = state
+                .store
+                .get_feedback(rating_id.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.state, FeedbackState::Linked);
+        }
+
+        // Processing is local-only and controller-only.
+        let response = call(
+            &state,
+            &remote_task_context(),
+            methods::FEEDBACK_PROCESS,
+            json!({"feedback_id": correction_id}),
+        )
+        .await;
+        let error = response.error.unwrap();
+        assert_eq!(error.code, app_codes::POLICY_DENIED);
+        assert_eq!(error.message, "local_only");
+
+        let viewer = AuthContext {
+            capabilities: vec!["task.read".to_owned()],
+            ..remote_read_context()
+        };
+        let response = call(
+            &state,
+            &viewer,
+            methods::FEEDBACK_PROCESS,
+            json!({"feedback_id": correction_id}),
+        )
+        .await;
+        let error = response.error.unwrap();
+        assert_eq!(error.code, app_codes::POLICY_DENIED);
+        assert_eq!(error.message, "capability_denied");
     }
 
     #[tokio::test]

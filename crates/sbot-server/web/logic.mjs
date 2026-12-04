@@ -1016,6 +1016,29 @@ export function feedbackStateLabel(value) {
 }
 
 /**
+ * Kinds that `feedback.process` can turn into a candidate memory. Ratings are
+ * inert signals and are not actionable.
+ */
+export const FEEDBACK_CANDIDATE_KINDS = Object.freeze([
+  "correction",
+  "remember",
+  "forget",
+]);
+
+/** Whether a feedback kind produces a memory candidate for review. */
+export function feedbackCreatesCandidate(value) {
+  return FEEDBACK_CANDIDATE_KINDS.includes(String(value ?? ""));
+}
+
+/** Notice text shown after processing; candidates never take effect silently. */
+export function feedbackCandidateNotice(candidateId) {
+  const id = String(candidateId ?? "").trim();
+  return id
+    ? `Candidate ${id} created. Review in Memory before it takes effect.`
+    : "Candidate created. Review in Memory before it takes effect.";
+}
+
+/**
  * Followable surfaces. Subscriptions never poll these providers; the label is
  * only used to render the kind badge and create form.
  */
