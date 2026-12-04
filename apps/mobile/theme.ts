@@ -8,18 +8,24 @@ export const tokens = {
     "bg": "#0B0C0E",
     "surface": "#121417",
     "surface-2": "#181B20",
-    "surface-3": "#202428",
+    "surface-3": "#20242B",
     "line": "#262A31",
-    "text": "#F2F5F8",
+    "text": "#F2F3F5",
     "text-2": "#9EA5B0",
     "text-3": "#6B7280",
     "accent": "#F5B544",
     "accent-soft": "#2C2312",
-    "green": "#5FD9A8",
+    "green": "#5FD09B",
     "red": "#F2726A",
     "risk-r2": "#F5B544",
     "risk-r3": "#F2726A",
-    "focus": "#F5B544"
+    "focus": "#F5B544",
+    "line-strong": "#353A44",
+    "accent-ink": "#1A1206",
+    "blue": "#8AB4F8",
+    "blue-soft": "#151E2C",
+    "green-soft": "#12251C",
+    "red-soft": "#2A1614"
   },
   "font": {
     "family-sans": "Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif",
@@ -31,7 +37,15 @@ export const tokens = {
     "size-mono": "9.5px",
     "weight-regular": 400,
     "weight-medium": 500,
-    "weight-semibold": 600
+    "weight-semibold": 600,
+    "size-hero": "28px",
+    "size-screen": "26px",
+    "size-wordmark": "15px",
+    "size-card": "14px",
+    "size-subtitle": "12.5px",
+    "size-meta": "10.5px",
+    "size-label": "10px",
+    "size-micro": "8.5px"
   },
   "space": {
     "1": "4px",
@@ -72,10 +86,11 @@ export const tokens = {
   },
   "layout": {
     "touch-target": "44px",
-    "sidebar": "232px",
-    "inspector": "320px",
+    "sidebar": "216px",
+    "inspector": "324px",
     "timeline-page-size": 200,
-    "timeline-max": 1000
+    "timeline-max": 1000,
+    "desktop-min": "960px"
   }
 } as const;
 
@@ -83,14 +98,20 @@ export const palette = {
   bg: "#0B0C0E",
   surface: "#121417",
   surface2: "#181B20",
-  surface3: "#202428",
+  surface3: "#20242B",
   line: "#262A31",
-  text: "#F2F5F8",
+  text: "#F2F3F5",
   text2: "#9EA5B0",
   text3: "#6B7280",
   accent: "#F5B544",
   accentSoft: "#2C2312",
-  green: "#5FD9A8",
+  accentInk: "#1A1206",
+  lineStrong: "#353A44",
+  blue: "#8AB4F8",
+  blueSoft: "#151E2C",
+  green: "#5FD09B",
+  greenSoft: "#12251C",
+  redSoft: "#2A1614",
   red: "#F2726A",
   riskR2: "#F5B544",
   riskR3: "#F2726A",
@@ -101,10 +122,18 @@ export const fontFamily = "Inter, ui-sans-serif, system-ui, -apple-system, Segoe
 export const monoFamily = "JetBrains Mono, ui-monospace, SFMono-Regular, Menlo, monospace";
 
 export const fontSize = {
+  hero: 28,
+  screen: 26,
   display: 28,
   title: 18,
+  wordmark: 15,
+  card: 14,
+  subtitle: 12.5,
   body: 11.5,
+  meta: 10.5,
+  label: 10,
   caption: 9.5,
+  micro: 8.5,
   mono: 9.5,
 } as const;
 

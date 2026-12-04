@@ -68,6 +68,12 @@ function build(tokens) {
     "risk-r2",
     "risk-r3",
     "focus",
+    "line-strong",
+    "accent-ink",
+    "blue",
+    "blue-soft",
+    "green-soft",
+    "red-soft",
   ];
   for (const key of required) {
     if (typeof c?.[key] !== "string") throw new Error(`tokens.color.${key} is missing`);
@@ -158,7 +164,13 @@ export const palette = {
   text3: ${JSON.stringify(c["text-3"])},
   accent: ${JSON.stringify(c.accent)},
   accentSoft: ${JSON.stringify(c["accent-soft"])},
+  accentInk: ${JSON.stringify(c["accent-ink"])},
+  lineStrong: ${JSON.stringify(c["line-strong"])},
+  blue: ${JSON.stringify(c.blue)},
+  blueSoft: ${JSON.stringify(c["blue-soft"])},
   green: ${JSON.stringify(c.green)},
+  greenSoft: ${JSON.stringify(c["green-soft"])},
+  redSoft: ${JSON.stringify(c["red-soft"])},
   red: ${JSON.stringify(c.red)},
   riskR2: ${JSON.stringify(c["risk-r2"])},
   riskR3: ${JSON.stringify(c["risk-r3"])},
@@ -169,10 +181,18 @@ export const fontFamily = ${JSON.stringify(tokens.font["family-sans"])};
 export const monoFamily = ${JSON.stringify(tokens.font["family-mono"])};
 
 export const fontSize = {
+  hero: ${px(tokens.font["size-hero"], "font.size-hero")},
+  screen: ${px(tokens.font["size-screen"], "font.size-screen")},
   display: ${px(tokens.font["size-display"], "font.size-display")},
   title: ${px(tokens.font["size-title"], "font.size-title")},
+  wordmark: ${px(tokens.font["size-wordmark"], "font.size-wordmark")},
+  card: ${px(tokens.font["size-card"], "font.size-card")},
+  subtitle: ${px(tokens.font["size-subtitle"], "font.size-subtitle")},
   body: ${px(tokens.font["size-body"], "font.size-body")},
+  meta: ${px(tokens.font["size-meta"], "font.size-meta")},
+  label: ${px(tokens.font["size-label"], "font.size-label")},
   caption: ${px(tokens.font["size-caption"], "font.size-caption")},
+  micro: ${px(tokens.font["size-micro"], "font.size-micro")},
   mono: ${px(tokens.font["size-mono"], "font.size-mono")},
 } as const;
 
