@@ -176,7 +176,7 @@ Provider 能力目录与四协议说明见 [`docs/product/MODEL-PROVIDERS.md`](d
 ./target/release/sbot status
 ```
 
-CLI 按 `--token` / `SBOT_TOKEN` → `$SBOT_DATA_DIR/local.token` → `~/.sbot/local.token` 顺序取令牌；
+CLI 按 `--token` / `SBOT_TOKEN` → `$SBOT_DATA_DIR/local.token` → `~/.sbot/local.token` → `$XDG_DATA_HOME/sbot/local.token`（默认 `~/.local/share/sbot/local.token`）顺序取令牌；
 所有列表/详情命令支持 `--json`。
 
 ### 5. 远程 Web 与配对
