@@ -120,8 +120,9 @@ ZCode 的远程控制是把桌面窗口临时开放给手机浏览器；SBOT 从
 
 > 当前代码已实现 M1 的 **本地 Core + 浏览器控制台 + CLI** 主链路：事件存储、编排/执行循环、
 > 工具运行时、策略/审批、回执/撤销、记忆召回、注意力预算、Watchdog、配对与远程令牌。
-> 桌面 GPUI 壳与 NSH 原生壳按 [ADR-0002](docs/adr/0002-web-console-first.md) 后移；Web 控制台
-> 同时覆盖桌面宽屏与手机浏览器。
+> 桌面 GPUI 壳按 [ADR-0002](docs/adr/0002-web-console-first.md) 后移；Web 控制台
+> 同时覆盖桌面宽屏与手机浏览器。NSH 移动端壳位于 `apps/mobile`，构建为静态站点后由
+> daemon 以 `/m/` 提供，桌面 GPUI host 通过 `daemon_url` / `token` 参数复用同一份 app。
 
 ### 1. 构建
 
@@ -211,7 +212,30 @@ CLI 按 `--token` / `SBOT_TOKEN` → `$SBOT_DATA_DIR/local.token` → `~/.sbot/l
 - 未配对设备访问 `/rpc` 返回 401；远程不能修改策略、设置、设备或配对（返回 40301）。
 - M1 为 TLS 1.3 + 配对令牌，E2EE 与 Named Tunnel 自动管理在 M2；Cloudflare 边缘可见内容。
 
-### 6. 信道接入
+### 6. 移动端 Web（`/m/`）
+
+`apps/mobile` 是 NSH（Native Shell 0.8）TSX app：收件箱、任务、审批、我的四个底部标签，
+详情/新建任务用 `NavStack`；移动优先、44pt 触控目标、安全区与加载/错误/空状态齐全。
+
+```bash
+# 需要 nsh 0.8：curl -fsSL https://nsh.dev/install.sh | sh
+./scripts/build-mobile-web.sh          # 产物：apps/mobile/dist
+./target/release/sbotd --workspace-root ~/sbot-workspace \
+  --mobile-web-dir "$PWD/apps/mobile/dist"
+```
+
+- 打开 <http://127.0.0.1:8787/m/>；本机浏览器通过 `/api/session` 自动配对，远程访问则粘贴
+  配对码换得的能力令牌（保存在 NSH Storage / localStorage）。
+- `--mobile-web-dir` 也可用环境变量 `SBOT_MOBILE_WEB_DIR`；未指定时默认
+  `<data_dir>/mobile-web`。目录不存在时 `/m/` 返回 503 并提示构建命令。
+- 静态资源使用内容哈希长缓存；`index.html` 与 SPA 回退不缓存。CSP 为 NSH 运行时单独加上
+  `wasm-unsafe-eval`，不影响原 Web 控制台。
+- 桌面 GPUI 嵌入时由 host 注入 `host.params.daemon_url` 与 `host.params.token`；没有 host
+  参数时按页面 origin、再退回 `http://127.0.0.1:8787` 连接 daemon。
+- 修改设计 token 后运行 `node scripts/gen-nsh-theme.mjs`；`--check` 供 CI 校验
+  `apps/mobile/theme.ts` / `theme.json` 是否最新。
+
+### 7. 信道接入
 
 - **飞书（Webhook 入站）**：设置 `SBOT_FEISHU_VERIFICATION_TOKEN`，在飞书开放平台把事件订阅
   指向 `/webhook/feishu`；支持 URL 校验、v2 文本消息、自身消息过滤，3 秒内调用
@@ -222,13 +246,15 @@ CLI 按 `--token` / `SBOT_TOKEN` → `$SBOT_DATA_DIR/local.token` → `~/.sbot/l
   自动启动 IMAP 轮询（默认 INBOX，30s），按 Message-ID/References 归档线程、去重、标记已读。
 - 信道事件统一归一化为 Trigger，经 Router 筛选后创建任务；回复仍走原 Thread。
 
-### 7. 测试与质量门禁
+### 8. 测试与质量门禁
 
 ```bash
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 (cd crates/sbot-server/web && node --test logic.test.mjs)
+(cd apps/mobile && nsh test)
+node scripts/gen-nsh-theme.mjs --check
 ```
 
 ### 已实现 / 后续

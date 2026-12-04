@@ -7,12 +7,18 @@ on:
       - "packages/ui-core/**"
       - "packages/ui-kit/**"
       - "packages/ui-tokens/**"
+      - "apps/mobile/**"
+      - "scripts/gen-nsh-theme.mjs"
+      - "scripts/build-mobile-web.sh"
       - ".github/workflows/ui.yml"
   pull_request:
     paths:
       - "packages/ui-core/**"
       - "packages/ui-kit/**"
       - "packages/ui-tokens/**"
+      - "apps/mobile/**"
+      - "scripts/gen-nsh-theme.mjs"
+      - "scripts/build-mobile-web.sh"
       - ".github/workflows/ui.yml"
 
 jobs:
@@ -28,3 +34,35 @@ jobs:
         run: node --test packages/ui-core/test/*.test.mjs packages/ui-kit/test/*.test.mjs
       - name: Dependency guard
         run: node packages/ui-kit/scripts/check-imports.mjs
+
+  mobile:
+    name: apps/mobile (NSH 0.8.0)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install NSH 0.8.0
+        env:
+          NSH_VERSION: "0.8.0"
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          for dir in "$HOME/.local/bin" "$HOME/.nsh/bin"; do
+            if [ -d "$dir" ]; then echo "$dir" >> "$GITHUB_PATH"; fi
+          done
+      - name: Check generated NSH theme
+        run: node scripts/gen-nsh-theme.mjs --check
+      - name: Test mobile app
+        working-directory: apps/mobile
+        run: nsh test
+      - name: Build mobile web bundle
+        run: ./scripts/build-mobile-web.sh
+      - name: Assert bundle
+        run: test -s apps/mobile/dist/index.html
+      - name: Upload mobile web bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbot-mobile-web
+          path: apps/mobile/dist
+          if-no-files-found: error

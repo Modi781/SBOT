@@ -7,6 +7,9 @@
 bind = "127.0.0.1:8787"
 data_dir = "~/.sbot"
 workspace_root = "~/sbot-workspace"
+# Built NSH mobile web app served at /m/. Defaults to <data_dir>/mobile-web.
+# Build it with ./scripts/build-mobile-web.sh.
+# mobile_web_dir = "~/.sbot/mobile-web"
 # Disk cleanup runs at startup and every 24h, removing spilled context, undo
 # backups and logs older than 30 days (temporary files after 1 day). Override
 # with SBOT_CLEANUP_DAYS=<days>; 0 disables scheduled cleanup. Run it once with
