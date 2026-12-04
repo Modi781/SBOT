@@ -5947,8 +5947,10 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Free space below this percentage of the filesystem counts as low.
+#[cfg(unix)]
 const DISK_LOW_PERCENT: u128 = 5;
 /// Available memory below this percentage of total counts as high pressure.
+#[cfg(target_os = "linux")]
 const MEMORY_HIGH_PERCENT: u128 = 10;
 
 #[cfg(unix)]

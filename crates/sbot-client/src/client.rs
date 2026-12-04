@@ -142,6 +142,7 @@ impl SbotClient {
     }
 
     /// Request/response RPC over the daemon's Unix socket.
+    #[cfg(unix)]
     async fn rpc_unix(
         &self,
         path: &std::path::Path,
@@ -185,6 +186,19 @@ impl SbotClient {
             ))
         })?;
         decode_response(&request.method, response)
+    }
+
+    /// Unix sockets do not exist on this platform; configuring one is an
+    /// explicit error rather than a silent fallback to HTTP.
+    #[cfg(not(unix))]
+    async fn rpc_unix(
+        &self,
+        _path: &std::path::Path,
+        _request: &Request,
+    ) -> Result<Value, ClientError> {
+        Err(ClientError::Protocol(
+            "Unix socket transport is not supported on this platform".to_owned(),
+        ))
     }
 
     async fn call<P, R>(&self, method: &str, params: &P) -> Result<R, ClientError>
@@ -1188,6 +1202,7 @@ impl SbotClient {
     }
 }
 
+#[cfg(unix)]
 fn unix_error(error: std::io::Error) -> ClientError {
     ClientError::Http {
         status: None,

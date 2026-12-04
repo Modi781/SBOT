@@ -145,7 +145,7 @@ fn write_archive(path: &Path, manifest: &serde_json::Value, files: &[(&str, &[u8
 fn rewrite_archive(source: &Path, target: &Path, entry: &str, replacement: &[u8]) {
     let mut archive = ZipArchive::new(File::open(source).unwrap()).unwrap();
     let names: Vec<String> = (0..archive.len())
-        .map(|index| archive.by_index(index).unwrap().name().to_owned())
+        .map(|index| archive.by_index(index).unwrap().name().unwrap().to_string())
         .collect();
     let mut entries = Vec::new();
     for name in names {

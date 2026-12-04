@@ -189,9 +189,10 @@ fn slide_parts(
         let mut numbered: Vec<(u32, String)> = zip
             .file_names()
             .filter_map(|name| {
+                let name = name.ok()?;
                 let rest = name.strip_prefix("ppt/slides/slide")?;
                 let number = rest.strip_suffix(".xml")?.parse::<u32>().ok()?;
-                Some((number, name.to_owned()))
+                Some((number, name.into_owned()))
             })
             .collect();
         numbered.sort_by_key(|(number, _)| *number);

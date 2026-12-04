@@ -11,6 +11,7 @@ pub mod rpc;
 pub mod server;
 pub mod tunnel;
 pub mod tunnel_token;
+#[cfg(unix)]
 pub mod unix;
 mod webhooks;
 

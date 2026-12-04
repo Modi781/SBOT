@@ -1,5 +1,7 @@
 //! Unix-socket transport tests for the local CLI path.
 
+#![cfg(unix)]
+
 use sbot_client::{ClientConfig, ClientError, SbotClient};
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

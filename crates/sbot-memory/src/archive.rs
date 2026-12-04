@@ -456,7 +456,7 @@ fn read_archive(path: &Path) -> Result<VerifiedArchive, ArchiveError> {
 
     let mut names = Vec::with_capacity(zip.len());
     for index in 0..zip.len() {
-        let name = zip.by_index(index)?.name().to_owned();
+        let name = zip.by_index(index)?.name()?.to_string();
         if name.is_empty() || name.contains('/') || name.contains('\\') || name == ".." {
             return Err(ArchiveError::Invalid(format!(
                 "unsafe archive entry name: {name}"

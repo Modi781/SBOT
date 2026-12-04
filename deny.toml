@@ -18,7 +18,12 @@
 [advisories]
 yanked = "deny"
 unmaintained = "workspace"
-ignore = []
+# `chrono` is unmaintained (RUSTSEC-2026-0543) but has no known
+# vulnerability. It is a direct dependency across several crates; migrating is
+# tracked separately. This is the only advisory ignored by policy.
+ignore = [
+    "RUSTSEC-2026-0543",
+]
 
 [licenses]
 # Deny unlicensed/unknown licenses by default; allow only permissive licenses.

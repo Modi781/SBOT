@@ -116,7 +116,12 @@ async fn get(harness: &Harness, uri: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
         .uri(uri)
         .body(Body::empty())
         .expect("build request");
-    let response = harness.app.clone().oneshot(request).await.expect("router call");
+    let response = harness
+        .app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("router call");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = to_bytes(response.into_body(), 16 * 1024 * 1024)
