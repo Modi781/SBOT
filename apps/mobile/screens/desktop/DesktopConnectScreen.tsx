@@ -85,7 +85,7 @@ export function DesktopConnectScreen(props: { onPaired: (token: string) => void 
             ["02", "选择预设与信道", "在桌面驾驶舱里接入飞书、邮件与 CLI"],
             ["03", "配对手机", "打开远程控制，扫码即可接管"],
           ].map(([index, title, detail]) => (
-            <View key={index} style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
               <View
                 style={{
                   width: 26,

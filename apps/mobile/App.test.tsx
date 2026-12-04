@@ -60,6 +60,14 @@ function resultFor(method: string, state: MockState): unknown {
       return { devices: [], paired_clients: [] };
     case "approval.respond":
       return { approval: state.approvals[0], task: state.tasks[0] };
+    case "pairing.claim":
+      return {
+        token: "paired-token",
+        workspace_id: "ws_test",
+        max_risk: "R2",
+        expires_at: now(),
+        capabilities: ["task.read", "approval.respond"],
+      };
     case "task.create":
       return {
         task: { id: "task_new", title: "新任务", state: "proposed", created_at: now() },
@@ -222,3 +230,4 @@ test("new task input updates the character count", async () => {
   await app.type("id:new-task-prompt", "你好 SBOT");
   expect(app.texts()).toContain("7 / 4000");
 });
+

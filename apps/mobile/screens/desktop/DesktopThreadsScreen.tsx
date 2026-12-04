@@ -365,7 +365,6 @@ function NewSubscriptionPanel(props: {
       <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
         {kinds.map((item) => (
           <Chip
-            key={item.key}
             label={item.label}
             active={props.kind === item.key}
             onPress={() => props.onKind(item.key)}
@@ -940,7 +939,6 @@ export function DesktopThreadsScreen(props: {
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
           {FILTERS.map((item) => (
             <Chip
-              key={item.key}
               label={item.label}
               count={countFor(item.key)}
               active={filter() === item.key}
@@ -996,7 +994,6 @@ export function DesktopThreadsScreen(props: {
 
             {visibleRows().map((row) => (
               <ThreadCard
-                key={row.key}
                 row={row}
                 selected={selectedKey() === row.key}
                 onPress={() => selectRow(row)}
@@ -1112,7 +1109,7 @@ export function DesktopThreadsScreen(props: {
             <Scroll style={{ flex: 1 }}>
               <View style={{ gap: 5, paddingBottom: 8 }}>
                 {hops().map((hop, index) => (
-                  <View key={hop.label} style={{ gap: 5 }}>
+                  <View style={{ gap: 5 }}>
                     <HopCard
                       index={index + 1}
                       label={hop.label}

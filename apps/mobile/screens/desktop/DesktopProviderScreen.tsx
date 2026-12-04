@@ -878,7 +878,7 @@ export function DesktopProviderScreen(props: {
                 <T style={{ width: 42, fontSize: 7, color: palette.text3, textAlign: "right" }}>上下文</T>
                 <T style={{ width: 46, fontSize: 7, color: palette.text3, textAlign: "right" }}>最大输出</T>
                 {["工具", "视觉", "推理", "JSON", "嵌入"].map((label) => (
-                  <T key={label} style={{ width: 26, fontSize: 7, color: palette.text3, textAlign: "center" }}>
+                  <T style={{ width: 26, fontSize: 7, color: palette.text3, textAlign: "center" }}>
                     {label}
                   </T>
                 ))}
@@ -887,7 +887,6 @@ export function DesktopProviderScreen(props: {
               {draft().models.length ? (
                 draft().models.map((model, index) => (
                   <View
-                    key={`${model.id}-${index}`}
                     style={{
                       flexDirection: "row",
                       alignItems: "center",
@@ -955,7 +954,6 @@ export function DesktopProviderScreen(props: {
                   { key: "judge" as const, title: "评估 · Judge" },
                 ].map((role) => (
                   <View
-                    key={role.key}
                     style={{
                       flex: 1,
                       minWidth: 0,

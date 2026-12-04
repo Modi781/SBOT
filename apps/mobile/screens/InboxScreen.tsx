@@ -242,7 +242,6 @@ export function InboxScreen(props: {
                 .slice(0, 2)
                 .map((task) => (
                   <Pressable
-                    key={task.id}
                     label={`回答 ${task.title}`}
                     onPress={() => props.onOpenTask(task.id)}
                     style={{
@@ -281,7 +280,6 @@ export function InboxScreen(props: {
                 .slice(0, 4)
                 .map((task) => (
                   <Pressable
-                    key={task.id}
                     label={`查看 ${task.title}`}
                     onPress={() => props.onOpenTask(task.id)}
                     style={{
@@ -312,7 +310,6 @@ export function InboxScreen(props: {
                 .slice(0, 2)
                 .map((task) => (
                   <Pressable
-                    key={task.id}
                     label={`查看回执 ${task.title}`}
                     onPress={() => props.onOpenReceipt(task.id)}
                     style={{

@@ -475,7 +475,6 @@ export function DesktopMemoryScreen(props: {
                   const percent = confidencePct(memory.confidence);
                   return (
                     <Pressable
-                      key={memory.id}
                       label={`选择记忆 ${memory.title}`}
                       onPress={() => {
                         selected.set(memory.id);
@@ -685,7 +684,6 @@ export function DesktopMemoryScreen(props: {
                   const connected = Boolean(channel?.enabled);
                   return (
                     <View
-                      key={source.kind}
                       style={{ flexDirection: "row", alignItems: "center", gap: 9, paddingVertical: 5 }}
                     >
                       <Icon name={source.icon} size={12} color={connected ? palette.text2 : palette.text3} />
@@ -714,7 +712,6 @@ export function DesktopMemoryScreen(props: {
                 </View>
                 {(health()?.devices.devices ?? []).slice(0, 3).map((device) => (
                   <View
-                    key={device.id}
                     style={{ flexDirection: "row", alignItems: "center", gap: 9, paddingVertical: 5 }}
                   >
                     <Icon name="monitor" size={12} color={palette.text3} />

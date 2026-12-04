@@ -452,7 +452,6 @@ export function DesktopDevicesScreen(props: {
                 const active = selected() === device.id;
                 return (
                   <Pressable
-                    key={device.id}
                     label={`查看设备 ${device.name}`}
                     onPress={() => {
                       selected.set(device.id);
@@ -517,7 +516,6 @@ export function DesktopDevicesScreen(props: {
                       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
                         {(device.capabilities ?? []).slice(0, 6).map((capability) => (
                           <Badge
-                            key={capability}
                             label={capability}
                             background={palette.surface3}
                             color={palette.text2}
@@ -581,7 +579,7 @@ export function DesktopDevicesScreen(props: {
                 credentialRows()
                   .slice(0, 4)
                   .map((row) => (
-                    <View key={row.handle} style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                       <Icon name="key-round" size={11} color={palette.accent} />
                       <Mono style={{ flex: 1, fontSize: fontSize.meta, color: palette.text, numberOfLines: 1 }}>
                         {row.handle}
@@ -626,7 +624,7 @@ export function DesktopDevicesScreen(props: {
                 </View>
                 {deviceEvents().length ? (
                   deviceEvents().map((entry) => (
-                    <View key={entry.id} style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                       <StatusDot color={palette.text3} size={4} />
                       <T style={{ flex: 1, fontSize: fontSize.meta, color: palette.text2, numberOfLines: 1 }}>
                         {eventText(entry)}
@@ -663,7 +661,7 @@ export function DesktopDevicesScreen(props: {
                   <T style={{ fontSize: fontSize.caption, color: palette.text3 }}>沙箱配置</T>
                 </View>
                 {sandboxRows.map((row) => (
-                  <View key={row.label} style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+                  <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
                     <T style={{ width: 34, fontSize: fontSize.micro, color: palette.text3 }}>
                       {row.label}
                     </T>
@@ -830,7 +828,7 @@ export function DesktopDevicesScreen(props: {
                     deviceTasks(selectedDevice()!.id)
                       .slice(0, 5)
                       .map((task) => (
-                        <View key={task.id} style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
                           <StatusDot
                             color={task.state === "running" ? palette.green : palette.accent}
                             size={4}
@@ -861,7 +859,7 @@ export function DesktopDevicesScreen(props: {
                     deviceCredentials()
                       .slice(0, 4)
                       .map((row) => (
-                        <View key={row.handle} style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
                           <Icon name="key-round" size={10} color={palette.accent} />
                           <Mono style={{ flex: 1, fontSize: fontSize.micro, color: palette.text, numberOfLines: 1 }}>
                             {row.handle}

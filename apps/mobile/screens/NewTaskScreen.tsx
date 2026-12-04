@@ -157,7 +157,6 @@ export function NewTaskScreen(props: {
             <T style={{ fontSize: fontSize.caption, color: palette.text3 }}>试试这些</T>
             {SUGGESTIONS.map((text) => (
               <Pressable
-                key={text}
                 label={text}
                 onPress={() => prompt.set(text)}
                 style={{

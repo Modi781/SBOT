@@ -815,7 +815,6 @@ export function DesktopProjectsScreen(props: {
               >
                 {projects().map((item, index) => (
                   <Pressable
-                    key={item.id}
                     label={`切换到项目 ${item.name}`}
                     onPress={() => {
                       selectedId.set(item.id);
@@ -1024,7 +1023,6 @@ export function DesktopProjectsScreen(props: {
                             .slice(0, 6)
                             .map((task, index) => (
                               <View
-                                key={task.id}
                                 style={{
                                   borderBottomWidth: index < Math.min(tasks().length, 6) - 1 ? 1 : 0,
                                   borderBottomColor: palette.line,
@@ -1055,7 +1053,6 @@ export function DesktopProjectsScreen(props: {
                                   : artifact.name || fileName(artifact.uri);
                               return (
                                 <Pressable
-                                  key={artifact.id}
                                   label={`打开交付物 ${name}`}
                                   onPress={() => {
                                     if (artifact.task_id) props.onOpenTask(artifact.task_id);
@@ -1104,7 +1101,6 @@ export function DesktopProjectsScreen(props: {
                         {sortedMilestones().length ? (
                           sortedMilestones().map((task, index) => (
                             <View
-                              key={task.id}
                               style={{
                                 height: 30,
                                 flexDirection: "row",
@@ -1142,7 +1138,6 @@ export function DesktopProjectsScreen(props: {
                       {tasks().length ? (
                         tasks().map((task, index) => (
                           <View
-                            key={task.id}
                             style={{
                               borderBottomWidth: index < tasks().length - 1 ? 1 : 0,
                               borderBottomColor: palette.line,
@@ -1171,7 +1166,6 @@ export function DesktopProjectsScreen(props: {
                             const subscription = threadBy(id);
                             return (
                               <ThreadRow
-                                key={id}
                                 name={threadName(id)}
                                 detail={`${subscription?.target ?? shortId(id)} · ${formatAgo(subscription?.last_activity_at)}`}
                                 unread={unreadForThread(id)}
@@ -1207,7 +1201,6 @@ export function DesktopProjectsScreen(props: {
                               : artifact.name || fileName(artifact.uri);
                           return (
                             <Pressable
-                              key={artifact.id}
                               label={`打开交付物 ${name}`}
                               onPress={() => {
                                 if (artifact.task_id) props.onOpenTask(artifact.task_id);
@@ -1278,7 +1271,6 @@ export function DesktopProjectsScreen(props: {
                         {projectApprovals().length ? (
                           projectApprovals().map((approval, index) => (
                             <View
-                              key={approval.id}
                               style={{
                                 paddingHorizontal: 11,
                                 paddingVertical: 9,
@@ -1329,7 +1321,6 @@ export function DesktopProjectsScreen(props: {
                           </View>
                           {decisionIds().slice(0, 6).map((id, index) => (
                             <View
-                              key={id}
                               style={{
                                 height: 28,
                                 flexDirection: "row",
@@ -1364,7 +1355,6 @@ export function DesktopProjectsScreen(props: {
                         const subscription = threadBy(id);
                         return (
                           <ThreadRow
-                            key={id}
                             name={threadName(id)}
                             detail={`${subscription?.target ?? shortId(id)} · ${formatAgo(subscription?.last_activity_at)}`}
                             unread={unreadForThread(id)}
@@ -1385,7 +1375,6 @@ export function DesktopProjectsScreen(props: {
                     {(overview()?.members ?? []).length ? (
                       (overview()?.members ?? []).slice(0, 4).map((member) => (
                         <MemberRow
-                          key={member}
                           name={member}
                           role={member === project()!.created_by ? "创建者 · 全部权限" : "成员 · 项目访问"}
                         />
@@ -1519,7 +1508,6 @@ export function DesktopProjectsScreen(props: {
                 <View style={{ flexDirection: "row", gap: 3 }}>
                   {[0, 1, 2, 3, 4].map((index) => (
                     <View
-                      key={index}
                       style={{
                         flex: 1,
                         height: 4,
@@ -1546,7 +1534,6 @@ export function DesktopProjectsScreen(props: {
                 {(overview()?.memories ?? []).length ? (
                   (overview()?.memories ?? []).slice(0, 3).map((memory, index) => (
                     <View
-                      key={memory.id}
                       style={{
                         paddingHorizontal: 11,
                         paddingVertical: 7,
@@ -1606,7 +1593,6 @@ export function DesktopProjectsScreen(props: {
                 {projectPacks().length ? (
                   projectPacks().slice(0, 3).map((pack, index) => (
                     <View
-                      key={pack.id}
                       style={{
                         paddingHorizontal: 11,
                         paddingVertical: 7,

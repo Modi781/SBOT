@@ -371,7 +371,6 @@ export function DesktopMemorySettingsScreen(props: {
                   const active = source() === option.id;
                   return (
                     <Pressable
-                      key={option.id}
                       label={`嵌入来源 ${option.name}`}
                       onPress={() => {
                         source.set(option.id);

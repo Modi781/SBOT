@@ -327,14 +327,13 @@ export function DesktopChannelsScreen(props: {
           <View style={{ gap: 10, paddingBottom: 16 }}>
             <View style={{ gap: 10 }}>
               {[0, 3].map((start) => (
-                <View key={String(start)} style={{ flexDirection: "row", gap: 10 }}>
+                <View style={{ flexDirection: "row", gap: 10 }}>
                   {channelCards.slice(start, start + 3).map((card) => {
                     const channel = channelFor(card.kind);
                     const active = selectedKind() === card.kind;
                     const enabled = Boolean(channel?.enabled);
                     return (
                       <Pressable
-                        key={card.kind}
                         label={`查看 ${card.label} 信道`}
                         onPress={() => {
                           selectedKind.set(card.kind);
@@ -428,7 +427,7 @@ export function DesktopChannelsScreen(props: {
                   const detail = entryDetail(entry);
                   const channel = textOf(detail.channel);
                   return (
-                    <View key={entry.id} style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                       <StatusDot color={palette.text3} size={4} />
                       <T style={{ flex: 1, fontSize: fontSize.meta, color: palette.text2, numberOfLines: 1 }}>
                         {`${channel ? channelName(channel) : "Watch"} · ${eventText(entry)}`}
@@ -559,7 +558,7 @@ export function DesktopChannelsScreen(props: {
                   接入规则
                 </T>
                 {selectedCard().ruleRows.map((rule) => (
-                  <View key={rule} style={{ flexDirection: "row", alignItems: "flex-start", gap: 7 }}>
+                  <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 7 }}>
                     <Icon name="check" size={11} color={palette.green} />
                     <T style={{ flex: 1, fontSize: fontSize.caption, color: palette.text2 }}>{rule}</T>
                   </View>

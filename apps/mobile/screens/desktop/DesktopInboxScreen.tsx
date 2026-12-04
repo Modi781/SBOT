@@ -335,7 +335,7 @@ export function DesktopInboxScreen(props: {
               <View style={{ gap: 7, marginTop: 4 }}>
                 <SectionHeader label="已静默 / 待批准" count={waitingApproval().length} />
                 {waitingApproval().map((task) => (
-                  <SilentRow key={task.id} task={task} onSelect={() => props.onOpenTask(task.id)} />
+                  <SilentRow task={task} onSelect={() => props.onOpenTask(task.id)} />
                 ))}
               </View>
             ) : null}
@@ -347,7 +347,6 @@ export function DesktopInboxScreen(props: {
                   .slice(0, 4)
                   .map((task) => (
                     <DoneRow
-                      key={task.id}
                       task={task}
                       onOpenReceipt={() => props.onOpenReceipt(task.id)}
                     />

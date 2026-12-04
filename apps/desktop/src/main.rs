@@ -9,14 +9,17 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use nsh_platform_gpui::gpui::{
-    AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+    AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px, size,
 };
-use nsh_platform_gpui::{App, AppOptions, AppView, Bundle};
+use nsh_platform_gpui::{App, AppOptions, AppView, AssetBase, Bundle};
 
 const APP_ID: &str = "dev.sbot.desktop";
 const WINDOW_TITLE: &str = "SBOT";
-const WINDOW_WIDTH: f32 = 1440.0;
-const WINDOW_HEIGHT: f32 = 900.0;
+// The design's 1440x900 cockpit is capped by the display's usable area. On a
+// 1440x900 display at 150% DPI a 1280x800-point window still fits while the
+// three-column layout (216 + main + 324) stays intact.
+const WINDOW_WIDTH: f32 = 1280.0;
+const WINDOW_HEIGHT: f32 = 800.0;
 const DEFAULT_DAEMON_URL: &str = "http://127.0.0.1:8787";
 const TOKEN_FILE: &str = "local.token";
 
@@ -232,9 +235,32 @@ fn main() -> ExitCode {
     let bundle = Bundle::source(source).with_app_id(Some(APP_ID));
     let view_daemon_url = daemon_url.clone();
     let view_token = token.clone();
+    // `asset:/...` URLs in the bundle resolve next to it: `nsh build`
+    // emits a sibling `assets/` tree for icons and other bundled files.
+    // `nsh build` writes the imported `assets/...` tree under an `assets/`
+    // directory next to the bundle, so `asset:/assets/icons/x.svg` resolves
+    // from `<bundle dir>/assets`.
+    let view_asset_base = bundle_path
+        .parent()
+        .map(|dir| AssetBase::Directory(dir.join("assets")));
 
     gpui_platform::application().run(move |cx| {
-        let bounds = Bounds::centered(None, size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), cx);
+        // Fit the design window to the display's usable area in points: DPI
+        // scaling can make a 1440x900-point window larger than the screen.
+        let display = cx
+            .primary_display()
+            .map(|display| display.visible_bounds())
+            .unwrap_or_else(|| Bounds::new(point(px(0.0), px(0.0)), size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT))));
+        // Leave room for the titlebar and window borders so the client area
+        // still shows the full layout on a 1440x900 display.
+        let window_width = (display.size.width.as_f32() - 48.0)
+            .min(WINDOW_WIDTH)
+            .max(960.0);
+        let window_height = (display.size.height.as_f32() - 72.0)
+            .min(WINDOW_HEIGHT)
+            .max(600.0);
+        log::info!("window: {window_width}x{window_height} pt (display {:?})", display.size);
+        let bounds = Bounds::centered(None, size(px(window_width), px(window_height)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
@@ -246,12 +272,19 @@ fn main() -> ExitCode {
         };
 
         let window_handle = match cx.open_window(options, move |window, cx| {
+            log::debug!(
+                "window scale factor: {} bounds: {:?} viewport: {:?}",
+                window.scale_factor(),
+                window.bounds(),
+                window.viewport_size()
+            );
             cx.new(|cx| {
                 let options = AppOptions {
                     app_id: APP_ID.to_owned(),
                     title: WINDOW_TITLE.to_owned(),
-                    size: (WINDOW_WIDTH as i32, WINDOW_HEIGHT as i32),
+                    size: (window_width as i32, window_height as i32),
                     inline_root: true,
+                    asset_base: view_asset_base.clone(),
                     ..AppOptions::default()
                 };
                 let view = AppView::new(options, window, cx);

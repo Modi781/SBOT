@@ -536,7 +536,6 @@ export function DesktopReceiptsScreen(props: {
                   const high = risk === "R3";
                   return (
                     <Pressable
-                      key={entry.id}
                       label={`查看审计 ${auditTitle(entry)}`}
                       onPress={() => {
                         selected.set(entry.id);
@@ -776,7 +775,7 @@ export function DesktopReceiptsScreen(props: {
                   </View>
                   {receipt() && (receipt()!.actions ?? []).length ? (
                     (receipt()!.actions ?? []).slice(0, 4).map((action, index) => (
-                      <View key={`${action.tool}-${index}`} style={{ flexDirection: "row", alignItems: "flex-start", gap: 7 }}>
+                      <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 7 }}>
                         <Icon
                           name={action.compensated ? "undo-2" : "check"}
                           size={11}
@@ -850,7 +849,7 @@ export function DesktopReceiptsScreen(props: {
                       .filter((action) => action.reversible && !action.compensated)
                       .slice(0, 4)
                       .map((action, index) => (
-                        <T key={`comp-${index}`} style={{ fontSize: fontSize.micro, color: "#F3B0AA" }}>
+                        <T style={{ fontSize: fontSize.micro, color: "#F3B0AA" }}>
                           {`· ${action.summary || action.tool || "动作"}${action.affected ? `（${action.affected}）` : ""}`}
                         </T>
                       ))}

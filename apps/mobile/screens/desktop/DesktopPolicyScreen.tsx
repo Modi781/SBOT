@@ -413,7 +413,6 @@ export function DesktopPolicyScreen(props: {
                   const active = autonomy() === level.code;
                   return (
                     <Pressable
-                      key={level.code}
                       label={`自治等级 ${level.name}`}
                       onPress={() => {
                         autonomy.set(level.code);
@@ -547,7 +546,6 @@ export function DesktopPolicyScreen(props: {
                   const enabled = isEnabled(rule.id);
                   return (
                     <View
-                      key={rule.id}
                       style={{
                         flexDirection: "row",
                         alignItems: "center",

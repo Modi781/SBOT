@@ -307,7 +307,6 @@ function PlanCard(props: { goal: string; steps: TraceStep[] }) {
         <View style={{ gap: 6 }}>
           {visible.map((step, index) => (
             <View
-              key={`${step.at}-${step.kind}-${index}`}
               style={{ flexDirection: "row", alignItems: "center", gap: 8 }}
             >
               <View
@@ -366,7 +365,6 @@ function ToolGroup(props: { tools: TraceStep[]; cost: number }) {
       </View>
       {props.tools.map((step, index) => (
         <View
-          key={`${step.at}-${step.tool ?? "tool"}-${index}`}
           style={{
             height: 29,
             flexDirection: "row",
@@ -886,7 +884,6 @@ export function DesktopTasksScreen(props: {
 
                 {(detail()?.artifacts ?? []).slice(0, 4).map((artifact, index) => (
                   <TimelineRow
-                    key={artifact.id}
                     color={palette.green}
                     last={index === Math.min((detail()?.artifacts ?? []).length, 4) - 1}
                   >
@@ -1053,7 +1050,6 @@ export function DesktopTasksScreen(props: {
                         const risk = riskForTool(String(action.tool ?? ""));
                         return (
                           <View
-                            key={`${action.at ?? index}-${action.tool ?? "action"}`}
                             style={{ flexDirection: "row", alignItems: "flex-start", gap: 7 }}
                           >
                             <Mono style={{ width: 24, fontSize: 8.5, color: risk ? palette.accent : palette.text3 }}>
@@ -1149,7 +1145,6 @@ export function DesktopTasksScreen(props: {
                     {contextPack() ? (
                       (contextPack()!.sources ?? []).slice(0, 6).map((source, index) => (
                         <View
-                          key={`${source.uri}-${index}`}
                           style={{ flexDirection: "row", alignItems: "center", gap: 7 }}
                         >
                           <Icon

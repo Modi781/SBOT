@@ -677,7 +677,6 @@ export function DesktopMonitoringScreen(props: {
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
           {FILTERS.map((item) => (
             <Chip
-              key={item.key}
               label={item.label}
               count={filterCount(item.key)}
               active={filter() === item.key}
@@ -724,7 +723,6 @@ export function DesktopMonitoringScreen(props: {
                 const watch = watches().find((item) => item.id === hit.watch_id);
                 return (
                   <View
-                    key={hit.id}
                     style={{
                       height: 28,
                       flexDirection: "row",
@@ -857,7 +855,6 @@ export function DesktopMonitoringScreen(props: {
 
             {visible().map((watch) => (
               <WatchRow
-                key={watch.id}
                 watch={watch}
                 quiet={isQuiet(watch)}
                 hitsToday={hitsToday(watch.id)}

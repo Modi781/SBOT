@@ -23,6 +23,10 @@ import { fontSize, palette } from "../../theme";
 import { DesktopProviderScreen } from "./DesktopProviderScreen";
 import { DesktopPolicyScreen } from "./DesktopPolicyScreen";
 import { DesktopMemorySettingsScreen } from "./DesktopMemorySettingsScreen";
+import { DesktopOrchestratorScreen } from "./DesktopOrchestratorScreen";
+import { DesktopSkillsScreen } from "./DesktopSkillsScreen";
+import { DesktopTeamScreen } from "./DesktopTeamScreen";
+import { DesktopOpsScreen } from "./DesktopOpsScreen";
 
 type SettingsTab =
   | "general"
@@ -33,7 +37,7 @@ type SettingsTab =
   | "privacy"
   | "advanced";
 
-type Subpage = "provider" | "policy" | "memory" | null;
+type Subpage = "provider" | "policy" | "memory" | "orchestrator" | "skills" | "team" | "ops" | null;
 
 interface HealthModelRole {
   role: string;
@@ -515,7 +519,6 @@ function Segmented(props: {
         const active = option === props.value;
         return (
           <Pressable
-            key={option}
             label={option}
             onPress={() => props.onSelect(option)}
             style={{
@@ -805,6 +808,35 @@ function CheckLine(props: { text: string; tone?: "green" | "muted" }) {
       />
       <T style={{ flex: 1, fontSize: fontSize.caption, color: palette.text2 }}>{props.text}</T>
     </View>
+  );
+}
+
+function SettingsLink(props: {
+  icon: IconName;
+  title: string;
+  detail: string;
+  onPress: () => void;
+}) {
+  return (
+    <Pressable
+      label={props.title}
+      onPress={props.onPress}
+      style={{
+        minHeight: 0,
+        minWidth: 0,
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 9,
+        paddingVertical: 5,
+      }}
+    >
+      <Icon name={props.icon} size={13} color={palette.text2} />
+      <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+        <T style={{ fontSize: 9, fontWeight: 500 }}>{props.title}</T>
+        <T style={{ fontSize: 7.5, color: palette.text3, numberOfLines: 1 }}>{props.detail}</T>
+      </View>
+      <Icon name="chevron-right" size={11} color={palette.text3} />
+    </Pressable>
   );
 }
 
@@ -1147,7 +1179,6 @@ export function DesktopSettingsScreen(props: {
             <View style={{ flexDirection: "row", gap: 4, alignItems: "center" }}>
               {accentOptions.map((option) => (
                 <AccentDot
-                  key={option.value}
                   color={option.value}
                   label={option.label}
                   active={appearance().accent === option.value}
@@ -1327,7 +1358,7 @@ export function DesktopSettingsScreen(props: {
         >
           {providers().length ? (
             providers().map((provider, index) => (
-              <View key={`${provider.id}-${index}`} style={{ gap: 0 }}>
+              <View style={{ gap: 0 }}>
                 {index > 0 ? (
                   <View style={{ height: 1, backgroundColor: palette.line }} />
                 ) : null}
@@ -1439,7 +1470,6 @@ export function DesktopSettingsScreen(props: {
           {catalog().length ? (
             catalog().map((row) => (
               <View
-                key={row.model}
                 style={{ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 22 }}
               >
                 <T style={{ flex: 1, fontSize: 8.5, color: palette.text, numberOfLines: 1 }}>
@@ -1524,7 +1554,7 @@ export function DesktopSettingsScreen(props: {
               : row.fallback;
             const active = selectedChannel() === row.kind;
             return (
-              <View key={row.kind} style={{ gap: 0 }}>
+              <View style={{ gap: 0 }}>
                 {index > 0 ? <View style={{ height: 1, backgroundColor: palette.line }} /> : null}
                 <View
                   style={{
@@ -1668,7 +1698,6 @@ export function DesktopSettingsScreen(props: {
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             {["文件系统", "浏览器", "通知", "辅助功能"].map((capability, index) => (
               <Badge
-                key={capability}
                 label={index < 3 ? `${capability} · 已授权` : `${capability} · 未授权`}
                 color={index < 3 ? palette.green : palette.accent}
                 background={index < 3 ? palette.greenSoft : palette.accentSoft}
@@ -1693,7 +1722,7 @@ export function DesktopSettingsScreen(props: {
         >
           {activeClients().length ? (
             activeClients().map((client, index) => (
-              <View key={client.sid} style={{ gap: 0 }}>
+              <View style={{ gap: 0 }}>
                 {index > 0 ? <View style={{ height: 1, backgroundColor: palette.line }} /> : null}
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 9, height: 38 }}>
                   <Icon name="monitor-smartphone" size={13} color={palette.text2} />
@@ -1810,7 +1839,6 @@ export function DesktopSettingsScreen(props: {
             <T style={{ flex: 1, fontSize: 7.5, color: palette.text3 }}>类型</T>
             {["桌面", "手机", "邮件", "飞书"].map((label) => (
               <T
-                key={label}
                 style={{ width: 44, fontSize: 7.5, color: palette.text3, textAlign: "center" }}
               >
                 {label}
@@ -1819,7 +1847,6 @@ export function DesktopSettingsScreen(props: {
           </View>
           {notificationRows.map((row, index) => (
             <View
-              key={row.key}
               style={{
                 flexDirection: "row",
                 alignItems: "center",
@@ -1831,7 +1858,7 @@ export function DesktopSettingsScreen(props: {
             >
               <T style={{ flex: 1, fontSize: 9, color: palette.text }}>{row.label}</T>
               {[0, 1, 2, 3].map((channel) => (
-                <View key={channel} style={{ width: 44, alignItems: "center" }}>
+                <View style={{ width: 44, alignItems: "center" }}>
                   <MatrixCheck
                     value={(notifications().matrix[row.key] ?? [false, false, false, false])[channel]}
                     label={`${row.label} ${channel}`}
@@ -2164,6 +2191,34 @@ export function DesktopSettingsScreen(props: {
             </View>
             <Icon name="chevron-right" size={11} color={palette.text3} />
           </Pressable>
+          <View style={{ height: 1, backgroundColor: palette.line }} />
+          <SettingsLink
+            icon="network"
+            title="编排器与 Watchdog"
+            detail="运行拓扑、事件与 Worker 检查"
+            onPress={() => openSubpage("orchestrator")}
+          />
+          <View style={{ height: 1, backgroundColor: palette.line }} />
+          <SettingsLink
+            icon="layers"
+            title="技能与 MCP"
+            detail="已安装能力包与服务器"
+            onPress={() => openSubpage("skills")}
+          />
+          <View style={{ height: 1, backgroundColor: palette.line }} />
+          <SettingsLink
+            icon="users"
+            title="团队与成员"
+            detail="角色、权限与审批委托"
+            onPress={() => openSubpage("team")}
+          />
+          <View style={{ height: 1, backgroundColor: palette.line }} />
+          <SettingsLink
+            icon="gauge"
+            title="运维与成本"
+            detail="健康、预算、备份与诊断"
+            onPress={() => openSubpage("ops")}
+          />
           <T style={{ fontSize: 7, color: palette.text3, numberOfLines: 1 }}>
             {dataDir ? `数据目录 ${dataDir}` : "数据目录由 daemon 提供"}
           </T>
@@ -2338,7 +2393,7 @@ export function DesktopSettingsScreen(props: {
           <InspectorCard>
             <T style={{ fontSize: fontSize.caption, fontWeight: 600, color: palette.text2 }}>模型能力目录</T>
             {rows.slice(0, 4).map((row) => (
-              <View key={row.model} style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                 <T style={{ flex: 1, fontSize: 8, color: palette.text, numberOfLines: 1 }}>
                   {row.model}
                 </T>
@@ -2760,6 +2815,50 @@ export function DesktopSettingsScreen(props: {
       </View>
     );
   }
+  if (subpage() === "orchestrator") {
+    return (
+      <View style={{ flex: 1, minHeight: 0 }}>
+        <DesktopOrchestratorScreen
+          rpc={props.rpc}
+          onBack={() => subpage.set(null)}
+          onAuthRequired={props.onAuthRequired}
+        />
+      </View>
+    );
+  }
+  if (subpage() === "skills") {
+    return (
+      <View style={{ flex: 1, minHeight: 0 }}>
+        <DesktopSkillsScreen
+          rpc={props.rpc}
+          onBack={() => subpage.set(null)}
+          onAuthRequired={props.onAuthRequired}
+        />
+      </View>
+    );
+  }
+  if (subpage() === "team") {
+    return (
+      <View style={{ flex: 1, minHeight: 0 }}>
+        <DesktopTeamScreen
+          rpc={props.rpc}
+          onBack={() => subpage.set(null)}
+          onAuthRequired={props.onAuthRequired}
+        />
+      </View>
+    );
+  }
+  if (subpage() === "ops") {
+    return (
+      <View style={{ flex: 1, minHeight: 0 }}>
+        <DesktopOpsScreen
+          rpc={props.rpc}
+          onBack={() => subpage.set(null)}
+          onAuthRequired={props.onAuthRequired}
+        />
+      </View>
+    );
+  }
 
   return (
     <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
@@ -2810,7 +2909,6 @@ export function DesktopSettingsScreen(props: {
             const active = item.id === tab();
             return (
               <Pressable
-                key={item.id}
                 role="tab"
                 label={item.label}
                 selected={active}
