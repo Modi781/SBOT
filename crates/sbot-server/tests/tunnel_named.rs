@@ -349,7 +349,17 @@ async fn exited_named_child_is_restarted_with_backoff() {
         "supervisor did not restart the exited cloudflared child"
     );
 
-    let recorded = std::fs::read_to_string(&runs).expect("read run log");
+    // `restarts` is recorded before the replacement child is spawned, so poll
+    // the run log instead of assuming the second process has already started.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut recorded = String::new();
+    while Instant::now() < deadline {
+        recorded = std::fs::read_to_string(&runs).unwrap_or_default();
+        if recorded.lines().count() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(
         recorded.lines().count() >= 2,
         "fake cloudflared should run at least twice, got {recorded:?}"

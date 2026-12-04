@@ -660,7 +660,9 @@ fn check_named_tunnel(config: &DaemonConfig) -> DoctorCheck {
         }
     };
 
-    let mut permission_warning = None;
+    // The tuple is only assigned on Unix; the explicit type keeps the
+    // Windows build (where the cfg block is removed) inference-free.
+    let mut permission_warning: Option<(String, u32)> = None;
     #[cfg(unix)]
     if token_source.is_some()
         && let Some(path) = &token_file
