@@ -15,11 +15,11 @@ use nsh_platform_gpui::{App, AppOptions, AppView, AssetBase, Bundle};
 
 const APP_ID: &str = "dev.sbot.desktop";
 const WINDOW_TITLE: &str = "SBOT";
-// The design's 1440x900 cockpit is capped by the display's usable area. On a
-// 1440x900 display at 150% DPI a 1280x800-point window still fits while the
-// three-column layout (216 + main + 324) stays intact.
-const WINDOW_WIDTH: f32 = 1280.0;
-const WINDOW_HEIGHT: f32 = 800.0;
+// The design's 1440x900 cockpit is capped by the display's usable area minus
+// the titlebar/borders, so a 1440x900 display still shows the three-column
+// layout (216 + main + 324).
+const WINDOW_WIDTH: f32 = 1440.0;
+const WINDOW_HEIGHT: f32 = 900.0;
 const DEFAULT_DAEMON_URL: &str = "http://127.0.0.1:8787";
 const TOKEN_FILE: &str = "local.token";
 
