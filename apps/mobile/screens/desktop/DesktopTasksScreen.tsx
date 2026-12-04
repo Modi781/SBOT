@@ -493,7 +493,7 @@ function DeliverableCard(props: {
   const title =
     typeof props.artifact.metadata?.name === "string"
       ? String(props.artifact.metadata.name)
-      : props.artifact.name || fileName(props.artifact.uri);
+      : props.artifact.name || fileName(props.artifact.uri ?? "");
   return (
     <View
       style={{
@@ -649,7 +649,7 @@ export function DesktopTasksScreen(props: {
     }
   }
 
-  usePolling(load);
+  usePolling(load, 15_000, { streaming: true });
 
   const task = () => detail()?.task ?? tasks().find((item) => item.id === selectedId()) ?? null;
   const totals = () => trace()?.totals ?? { cost_micros: 0, tokens: 0, tool_calls: 0, approvals: 0, approval_wait_ms: 0 };
@@ -668,14 +668,29 @@ export function DesktopTasksScreen(props: {
   const model = () => detail()?.runs?.[0]?.model ?? "auto";
 
   const latestStream = () => {
+    // `task.get` returns every run delta. Showing only the last one loses the
+    // model's actual answer, so keep the latest run and concatenate its text
+    // chunks in sequence order.
     const deltas = (detail()?.events ?? [])
-      .filter((event) => event.kind === "run_delta")
+      .filter(
+        (event) =>
+          event.kind === "run_delta" &&
+          event.payload?.kind === "text" &&
+          typeof event.payload?.text === "string",
+      )
       .slice()
       .sort((left, right) => (left.seq ?? 0) - (right.seq ?? 0));
     const last = deltas[deltas.length - 1];
-    const text = last?.payload?.text;
-    return { text: typeof text === "string" ? text : "", at: last?.ts };
+    const runId = last?.payload?.run_id;
+    const text = deltas
+      .filter((event) => event.payload?.run_id === runId)
+      .map((event) => String(event.payload?.text ?? ""))
+      .join("");
+    return { text, at: last?.ts };
   };
+
+  const canResume = () =>
+    ["paused", "blocked", "waiting_input"].includes(task()?.state ?? "");
 
   const riskForTool = (tool: string): string | undefined => {
     const approval = (detail()?.approvals ?? []).find((item) => item.action?.tool === tool);
@@ -694,6 +709,25 @@ export function DesktopTasksScreen(props: {
     try {
       await props.rpc.call("task.stop", { task_id: selected.id });
       stopArmed.set(false);
+      await load();
+    } catch (caught) {
+      if (caught instanceof RpcError && caught.authRequired) {
+        props.onAuthRequired();
+        return;
+      }
+      actionError.set(errorText(caught));
+    } finally {
+      busy.set(false);
+    }
+  }
+
+  async function resumeTask() {
+    const selected = task();
+    if (!selected || busy()) return;
+    busy.set(true);
+    actionError.set(null);
+    try {
+      await props.rpc.call("task.resume", { task_id: selected.id });
       await load();
     } catch (caught) {
       if (caught instanceof RpcError && caught.authRequired) {
@@ -777,9 +811,18 @@ export function DesktopTasksScreen(props: {
         {task() ? (
           <View style={{ flex: 1, minHeight: 0, gap: 12 }}>
             <View style={{ gap: 4 }}>
-              <T style={{ fontSize: 10.5, color: palette.text3 }} numberOfLines={1}>
-                {`任务 › ${projectName()} / ${task()!.title}`}
-              </T>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <T style={{ flex: 1, fontSize: 10.5, color: palette.text3 }} numberOfLines={1}>
+                  {`任务 › ${projectName()} / ${task()!.title}`}
+                </T>
+                <Button
+                  label="新建任务"
+                  kind="secondary"
+                  size="sm"
+                  onPress={props.onNewTask}
+                  style={{ height: 23, minHeight: 23 }}
+                />
+              </View>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                 <T
                   style={{ flex: 1, fontSize: 21, fontWeight: 600, letterSpacing: -0.3 }}
@@ -802,16 +845,19 @@ export function DesktopTasksScreen(props: {
                 >
                   <StatusDot color={stateColor(task()!.state)} size={5} />
                   <T style={{ fontSize: 10, fontWeight: 600, color: stateColor(task()!.state) }} numberOfLines={1}>
-                    {`${stateLabel(task()!.state)} · ${steps().length} 步`}
+                    {`${stateLabel(task()!.state)} · ${steps().length} 条事件`}
                   </T>
                 </View>
-                <Button
-                  label="接管"
-                  kind="secondary"
-                  size="sm"
-                  onPress={() => props.onOpenTask(task()!.id)}
-                  style={{ width: 59, height: 23, minHeight: 23, paddingHorizontal: 0 }}
-                />
+                {canResume() ? (
+                  <Button
+                    label="继续"
+                    kind="primary"
+                    size="sm"
+                    disabled={busy()}
+                    onPress={() => void resumeTask()}
+                    style={{ width: 59, height: 23, minHeight: 23, paddingHorizontal: 0 }}
+                  />
+                ) : null}
                 <Button
                   label={stopArmed() ? "确认" : "停止"}
                   kind="danger"

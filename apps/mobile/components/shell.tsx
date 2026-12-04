@@ -40,6 +40,7 @@ export function isDesktopLayout() {
 function TopBar(props: {
   onRemote: () => void;
   onSettings: () => void;
+  onNewTask: () => void;
   running: number;
   needsYou: number;
 }) {
@@ -105,7 +106,11 @@ function TopBar(props: {
         </T>
       </View>
       <View style={{ flex: 1 }} />
-      <View
+      <Pressable
+        role="button"
+        label="快速指令"
+        testID="top-quick"
+        onPress={props.onNewTask}
         style={{
           width: 330,
           height: 32,
@@ -133,7 +138,7 @@ function TopBar(props: {
         >
           <Mono style={{ fontSize: fontSize.micro, color: palette.text3 }}>⌘K</Mono>
         </View>
-      </View>
+      </Pressable>
       <Pressable
         role="button"
         label="打开远程控制配对"
@@ -317,6 +322,7 @@ export function DesktopShell(props: {
       <TopBar
         onRemote={props.onRemote}
         onSettings={() => props.onSelect("settings")}
+        onNewTask={() => props.onSelect("new")}
         running={props.running}
         needsYou={props.needsYou}
       />

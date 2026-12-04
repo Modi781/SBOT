@@ -32,6 +32,7 @@ import { DesktopSettingsScreen } from "./screens/desktop/DesktopSettingsScreen";
 import { clearToken, loadInitialToken, saveToken } from "./lib/auth";
 import { RpcClient, RpcError, resolveDaemonBase } from "./lib/rpc";
 import { usePolling } from "./lib/poll";
+import { startSync, stopSync } from "./lib/sync";
 import type {
   ApprovalListResult,
   DeviceListResult,
@@ -39,7 +40,7 @@ import type {
   ServerInfo,
   TaskListResult,
 } from "./lib/types";
-import { fontSize, palette } from "./theme";
+import { fontSize, palette, setThemeMode } from "./theme";
 
 type MobileOverlay =
   | { name: "approval"; approvalId: string }
@@ -150,13 +151,25 @@ function openReceipt(taskId: string) {
   }
 }
 
+/** The narrowed overlay ids: `overlay()` re-reads the signal, so TypeScript
+ * cannot keep the `name` check's narrowing across calls. */
+function overlayApprovalId(): string {
+  const current = overlay();
+  return current?.name === "approval" ? current.approvalId : "";
+}
+
+function overlayTaskId(): string {
+  const current = overlay();
+  return current?.name === "task" || current?.name === "receipt" ? current.taskId : "";
+}
+
 function MobileDetail() {
   return (
     <View style={{ flex: 1, backgroundColor: palette.bg }}>
       <If when={overlay()?.name === "approval"}>
         <ApprovalScreen
           rpc={rpc}
-          approvalId={overlay()?.name === "approval" ? overlay()!.approvalId : ""}
+          approvalId={overlayApprovalId()}
           onBack={() => overlay.set(null)}
           onAuthRequired={handleAuthRequired}
         />
@@ -164,7 +177,7 @@ function MobileDetail() {
       <If when={overlay()?.name === "task"}>
         <TaskTakeoverScreen
           rpc={rpc}
-          taskId={overlay()?.name === "task" ? overlay()!.taskId : ""}
+          taskId={overlayTaskId()}
           onBack={() => overlay.set(null)}
           onOpenReceipt={openReceipt}
           onAuthRequired={handleAuthRequired}
@@ -181,7 +194,7 @@ function MobileDetail() {
       <If when={overlay()?.name === "receipt"}>
         <ReceiptScreen
           rpc={rpc}
-          taskId={overlay()?.name === "receipt" ? overlay()!.taskId : ""}
+          taskId={overlayTaskId()}
           onBack={() => overlay.set(null)}
           onAuthRequired={handleAuthRequired}
         />
@@ -389,6 +402,41 @@ function DesktopMain() {
 
 function App() {
   usePolling(loadStats);
+
+  // The event stream follows authentication: pairing has no token, and a
+  // logout must close the socket before the pairing screen appears. The
+  // desktop host owns the stream; web/mobile opens its own WebSocket.
+  effect(() => {
+    if (auth() === "ready" && token()) {
+      startSync(token());
+    } else {
+      stopSync();
+    }
+  });
+
+  // The settings screen owns editing the preference, but it is not mounted at
+  // launch. Read the saved appearance once after auth so a "浅色" choice
+  // applies to the first screen too.
+  effect(() => {
+    if (auth() !== "ready" || !token()) return;
+    let stopped = false;
+    rpc
+      .call<{ settings?: Record<string, unknown> }>("settings.get", {})
+      .then((result) => {
+        if (stopped) return;
+        const settings = result.settings ?? {};
+        const prefs = (settings.ui_preferences ?? {}) as Record<string, unknown>;
+        const appearance = (prefs.appearance ?? {}) as Record<string, unknown>;
+        const theme = typeof appearance.theme === "string" ? appearance.theme : "";
+        setThemeMode(theme === "浅色" ? "light" : "dark");
+      })
+      .catch(() => {
+        // A failed preference read keeps the dark default.
+      });
+    return () => {
+      stopped = true;
+    };
+  });
 
   effect(() => {
     let stopped = false;

@@ -35,8 +35,16 @@ interface BatchRespondResult {
   errors?: string[];
 }
 
+interface CostBudgetStatus {
+  daily_micros?: number | null;
+  today_micros?: number | null;
+}
+
+interface CostBudgetResult {
+  status?: CostBudgetStatus | null;
+}
+
 const WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
-const DAILY_BUDGET_MICROS = 5_000_000;
 
 function briefDate(timestamp: string | undefined): string {
   if (!timestamp) return "今天";
@@ -123,6 +131,7 @@ export function BriefScreen(props: {
   const approvals = signal<Approval[]>([]);
   const tasks = signal<Task[]>([]);
   const summary = signal<InboxSummary | null>(null);
+  const budget = signal<CostBudgetStatus | null>(null);
   const loading = signal(true);
   const loaded = signal(false);
   const error = signal<string | null>(null);
@@ -136,16 +145,19 @@ export function BriefScreen(props: {
     inFlight = true;
     if (!loaded()) loading.set(true);
     try {
-      const [briefResult, approvalResult, taskResult, summaryResult] = await Promise.all([
-        props.rpc.call<Brief>("brief.get", {}),
-        props.rpc.call<ApprovalListResult>("approval.list", { state: "pending", limit: 80 }),
-        props.rpc.call<TaskListResult>("task.list", { limit: 80 }),
-        props.rpc.call<InboxSummary>("inbox.summary", {}).catch(() => null),
-      ]);
+      const [briefResult, approvalResult, taskResult, summaryResult, budgetResult] =
+        await Promise.all([
+          props.rpc.call<Brief>("brief.get", {}),
+          props.rpc.call<ApprovalListResult>("approval.list", { state: "pending", limit: 80 }),
+          props.rpc.call<TaskListResult>("task.list", { limit: 80 }),
+          props.rpc.call<InboxSummary>("inbox.summary", {}).catch(() => null),
+          props.rpc.call<CostBudgetResult>("cost.budget.get", {}).catch(() => null),
+        ]);
       brief.set(briefResult);
       approvals.set(approvalResult.approvals ?? []);
       tasks.set(taskResult.tasks ?? []);
       summary.set(summaryResult);
+      budget.set(budgetResult?.status ?? null);
       error.set(null);
       loaded.set(true);
     } catch (caught) {
@@ -183,6 +195,7 @@ export function BriefScreen(props: {
   const silentCount = () => groupCount("silenced");
   const pendingApprovalCount = () => groupCount("pending_approval") || pending().length;
   const cost = () => brief()?.cost_micros ?? 0;
+  const dailyBudget = () => budget()?.daily_micros ?? 0;
 
   async function batchApprove() {
     const eligible = batchable();
@@ -322,12 +335,18 @@ export function BriefScreen(props: {
                 今日成本
               </T>
               <Mono style={{ fontSize: 10, color: palette.text }}>
-                {`${formatCost(cost())} / $5.00`}
+                {`${formatCost(cost())} / ${dailyBudget() > 0 ? formatCost(dailyBudget()) : "未配置"}`}
               </Mono>
             </View>
-            <ProgressBar value={cost()} max={DAILY_BUDGET_MICROS} color={palette.accent} />
+            <ProgressBar
+              value={cost()}
+              max={dailyBudget() > 0 ? dailyBudget() : 1}
+              color={palette.accent}
+            />
             <T style={{ fontSize: 8.5, color: palette.text3 }}>
-              {`${completedCount()} 件已完成 · 每日预算 $5.00 · 剩余 ${formatCost(Math.max(0, DAILY_BUDGET_MICROS - cost()))}`}
+              {dailyBudget() > 0
+                ? `${completedCount()} 件已完成 · 每日预算 ${formatCost(dailyBudget())} · 剩余 ${formatCost(Math.max(0, dailyBudget() - cost()))}`
+                : `${completedCount()} 件已完成 · 未配置每日预算`}
             </T>
           </View>
 

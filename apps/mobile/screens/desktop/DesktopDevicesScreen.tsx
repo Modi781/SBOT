@@ -213,7 +213,7 @@ export function DesktopDevicesScreen(props: {
     }
   }
 
-  usePolling(load, 5_000);
+  usePolling(load, 30_000);
 
   const usageFor = (deviceId: string) =>
     usage().find((item) => item.device_id === deviceId) ?? {

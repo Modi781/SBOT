@@ -2370,7 +2370,7 @@ function renderTaskScreen(taskId) {
               renderAll({ force: true });
               return;
             }
-            setNotice("Task paused.");
+            setNotice("Pause requested; it takes effect after the current step.");
             await loadRoute({ quiet: true });
           } catch (error) {
             setBusy(btn, false);
@@ -2488,7 +2488,7 @@ function renderTaskScreen(taskId) {
               renderAll({ force: true });
               return;
             }
-            setNotice("Task stopped.");
+            setNotice("Stop requested; the run may finish before cancellation.");
             await loadRoute({ quiet: true });
           } catch (error) {
             setBusy(btn, false);
@@ -9060,7 +9060,13 @@ function renderPairingPanel(session) {
   const panel = el("section", { class: "pairing-panel mt-3" });
   const expires = session.expires_at;
   const urgency = countdownUrgency(expires);
-  const link = safeExternalUrl(session.endpoint);
+  const base = typeof session.endpoint === "string" ? session.endpoint.replace(/\/+$/, "") : "";
+  const sid = typeof session.sid === "string" ? session.sid : "";
+  const pairingHref =
+    base && sid
+      ? `${base}/m/?sid=${encodeURIComponent(sid)}&v=${encodeURIComponent(String(session.protocol_version || 1))}`
+      : "";
+  const link = safeExternalUrl(pairingHref);
   const info = el("div", {});
   info.append(
     el("div", { class: "eyebrow", text: `Pairing session ${session.sid || ""}` }),
@@ -9082,7 +9088,7 @@ function renderPairingPanel(session) {
       { class: "mt-2" },
       el("span", { class: "small-note", text: "Open on the phone: " }),
       link
-        ? el("a", { href: link, target: "_blank", rel: "noreferrer noopener", text: session.endpoint })
+        ? el("a", { href: link, target: "_blank", rel: "noreferrer noopener", text: pairingHref })
         : el("span", { class: "mono", text: session.endpoint || "endpoint unavailable" }),
     ),
     state.pairingStatus?.claimed || state.pairingClaimed
@@ -9136,8 +9142,13 @@ function renderPairingPanel(session) {
   );
 
   const qrWrap = el("div", { class: "qr-wrap" });
+  const qrUrl = sid ? `/api/pairing/${encodeURIComponent(sid)}/qr.svg` : "";
   const svg = session.qr_svg || session.qrSvg;
-  if (typeof svg === "string" && svg.length > 0 && svg.length < 500_000) {
+  if (qrUrl) {
+    qrWrap.append(
+      el("img", { src: qrUrl, alt: "Pairing QR code", width: "148", height: "148" }),
+    );
+  } else if (typeof svg === "string" && svg.length > 0 && svg.length < 500_000) {
     const dataUrl = svgToDataUrl(svg);
     if (dataUrl) {
       qrWrap.append(el("img", { src: dataUrl, alt: "Pairing QR code", width: "148", height: "148" }));

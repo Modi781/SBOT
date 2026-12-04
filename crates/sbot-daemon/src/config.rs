@@ -110,7 +110,7 @@ impl DaemonConfig {
             self.engine.concurrency = 4;
         }
         if self.engine.max_steps == 0 {
-            self.engine.max_steps = 24;
+            self.engine.max_steps = 64;
         }
     }
 
@@ -297,7 +297,7 @@ impl Default for EngineConfig {
     fn default() -> Self {
         Self {
             concurrency: 4,
-            max_steps: 24,
+            max_steps: 64,
             task_timeout_secs: 30 * 60,
             run_timeout_secs: 10 * 60,
             approval_ttl_r2_secs: 30 * 60,

@@ -77,7 +77,7 @@ mock_if_missing = true
 
 [engine]
 concurrency = 4
-max_steps = 24
+max_steps = 64
 task_timeout_secs = 1800
 run_timeout_secs = 600
 approval_ttl_r2_secs = 1800

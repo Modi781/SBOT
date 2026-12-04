@@ -316,6 +316,17 @@ export function TasksScreen(props: {
         meta={`${running().length} 运行中 · ${pending().length} 待审批 · 今日完成 ${todayDone().length}`}
         metaTone="green"
       />
+      {loaded() && visible().length > 0 ? (
+        <View style={{ paddingHorizontal: 20, paddingTop: 8, flexDirection: "row", justifyContent: "flex-end" }}>
+          <Button
+            label="新建任务"
+            kind="secondary"
+            size="sm"
+            onPress={props.onNewTask}
+            testID="tasks-new"
+          />
+        </View>
+      ) : null}
       <Scroll style={{ flex: 1 }}>
         <View style={{ paddingHorizontal: 20, paddingTop: 14, paddingBottom: 12, gap: 10 }}>
           {loading() && !loaded() ? <LoadingState /> : null}

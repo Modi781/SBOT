@@ -125,7 +125,9 @@ impl Default for EngineConfig {
         Self {
             workspace_root: PathBuf::from("."),
             concurrency: 4,
-            max_steps: 24,
+            // Coding/demo tasks routinely need more than two dozen turns:
+            // each turn can batch several tool calls before the task reports.
+            max_steps: 64,
             run_timeout: Duration::from_secs(10 * 60),
             approval_ttl_r2: Duration::from_secs(30 * 60),
             approval_ttl_r3: Duration::from_secs(10 * 60),
@@ -2999,6 +3001,10 @@ impl Engine {
             });
 
             for call in batch.calls {
+                // A pause can arrive while the model stream is still running.
+                // Honor it before each side effect so the completed batch does
+                // not keep writing files or calling tools after the pause.
+                self.wait_while_paused(&control).await;
                 if control.cancel.is_cancelled() {
                     self.finish_cancelled(&task, &run, &control).await;
                     return Ok(());

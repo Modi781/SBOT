@@ -213,7 +213,7 @@ export function DesktopChannelsScreen(props: {
     }
   }
 
-  usePolling(load, 5_000);
+  usePolling(load, 30_000);
 
   const channelFor = (kind: string) =>
     channels().find((channel) => channel.kind === kind) ?? null;

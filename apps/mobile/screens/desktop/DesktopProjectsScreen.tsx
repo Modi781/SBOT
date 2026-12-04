@@ -437,6 +437,11 @@ export function DesktopProjectsScreen(props: {
   const newGoal = signal("");
   const createError = signal<string | null>(null);
   const creating = signal(false);
+  const projectFormOpen = signal(false);
+  const projectName = signal("");
+  const projectGoal = signal("");
+  const projectFormError = signal<string | null>(null);
+  const projectCreating = signal(false);
   let inFlight = false;
   let lastAuxAt = 0;
   let lastArtifactsAt = 0;
@@ -683,6 +688,36 @@ export function DesktopProjectsScreen(props: {
     }
   }
 
+  async function createProject() {
+    const name = projectName().trim();
+    if (!name) {
+      projectFormError.set("请填写项目名称。");
+      return;
+    }
+    if (projectCreating()) return;
+    projectCreating.set(true);
+    projectFormError.set(null);
+    try {
+      const result = await props.rpc.call<{ project: ProjectRecord }>("projects.create", {
+        name,
+        ...(projectGoal().trim() ? { goal: projectGoal().trim() } : {}),
+      });
+      projectName.set("");
+      projectGoal.set("");
+      projectFormOpen.set(false);
+      selectedId.set(result.project.id);
+      await load();
+    } catch (caught) {
+      if (caught instanceof RpcError && caught.authRequired) {
+        props.onAuthRequired();
+        return;
+      }
+      projectFormError.set(errorText(caught));
+    } finally {
+      projectCreating.set(false);
+    }
+  }
+
   async function createTask() {
     const target = project();
     const title = newTitle().trim();
@@ -729,11 +764,86 @@ export function DesktopProjectsScreen(props: {
         {loading() && !loaded() ? <LoadingState label="正在读取项目概览…" /> : null}
         {error() && !project() ? <ErrorBanner message={error()!} onRetry={() => void load()} /> : null}
 
+        {projectFormOpen() ? (
+          <View
+            style={{
+              backgroundColor: palette.surface,
+              borderWidth: 1,
+              borderColor: palette.line,
+              borderRadius: 12,
+              padding: 14,
+              gap: 10,
+            }}
+          >
+            <T style={{ fontSize: 13, fontWeight: 600 }}>新建项目</T>
+            <Input
+              value={projectName()}
+              onChange={(event) => projectName.set(event.value)}
+              placeholder="项目名称"
+              accessibilityLabel="项目名称"
+              style={{
+                height: 34,
+                backgroundColor: palette.bg,
+                borderWidth: 1,
+                borderColor: palette.line,
+                borderRadius: 7,
+                color: palette.text,
+                fontSize: 12,
+                paddingHorizontal: 9,
+                placeholderColor: palette.text3,
+                caretColor: palette.accent,
+              }}
+            />
+            <Input
+              value={projectGoal()}
+              onChange={(event) => projectGoal.set(event.value)}
+              placeholder="目标（可选）"
+              accessibilityLabel="项目目标"
+              style={{
+                height: 34,
+                backgroundColor: palette.bg,
+                borderWidth: 1,
+                borderColor: palette.line,
+                borderRadius: 7,
+                color: palette.text,
+                fontSize: 12,
+                paddingHorizontal: 9,
+                placeholderColor: palette.text3,
+                caretColor: palette.accent,
+              }}
+            />
+            {projectFormError() ? <ErrorBanner message={projectFormError()!} /> : null}
+            <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
+              <Button
+                label="取消"
+                kind="secondary"
+                size="sm"
+                onPress={() => projectFormOpen.set(false)}
+              />
+              <Button
+                label="创建项目"
+                kind="primary"
+                size="sm"
+                disabled={projectCreating()}
+                onPress={() => void createProject()}
+              />
+            </View>
+          </View>
+        ) : null}
+
         {!loading() && loaded() && !project() ? (
           <EmptyState
             icon="folder"
             title="还没有项目"
             detail="项目把任务、线程、交付物和决策收在同一个目标下。"
+            action={
+              <Button
+                label="新建项目"
+                kind="primary"
+                size="sm"
+                onPress={() => projectFormOpen.set(true)}
+              />
+            }
           />
         ) : null}
 
@@ -758,6 +868,13 @@ export function DesktopProjectsScreen(props: {
                 <Mono style={{ fontSize: 9, color: palette.text3 }} numberOfLines={1}>
                   {`更新于 ${formatAgo(overview()?.generated_at)}`}
                 </Mono>
+                <Button
+                  label="新建项目"
+                  kind="secondary"
+                  size="sm"
+                  onPress={() => projectFormOpen.set(true)}
+                  style={{ height: 23, minHeight: 23 }}
+                />
               </View>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                 <T style={{ flex: 1, fontSize: 25, fontWeight: 600, letterSpacing: -0.5 }} numberOfLines={1}>
@@ -1050,7 +1167,7 @@ export function DesktopProjectsScreen(props: {
                               const name =
                                 typeof artifact.metadata?.name === "string"
                                   ? String(artifact.metadata.name)
-                                  : artifact.name || fileName(artifact.uri);
+                                  : artifact.name || fileName(artifact.uri ?? "");
                               return (
                                 <Pressable
                                   label={`打开交付物 ${name}`}
@@ -1198,7 +1315,7 @@ export function DesktopProjectsScreen(props: {
                           const name =
                             typeof artifact.metadata?.name === "string"
                               ? String(artifact.metadata.name)
-                              : artifact.name || fileName(artifact.uri);
+                              : artifact.name || fileName(artifact.uri ?? "");
                           return (
                             <Pressable
                               label={`打开交付物 ${name}`}

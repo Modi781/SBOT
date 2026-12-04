@@ -426,6 +426,7 @@ export function DesktopThreadsScreen(props: {
   const error = signal<string | null>(null);
   const actionError = signal<string | null>(null);
   const rows = signal<ThreadRowModel[]>([]);
+  const subscriptions = signal<SubscriptionRecord[]>([]);
   const selectedKey = signal<string | null>(null);
   const detail = signal<ThreadDetail | null>(null);
   const artifact = signal<ArtifactRecord | null>(null);
@@ -615,6 +616,7 @@ export function DesktopThreadsScreen(props: {
         projectResult?.projects ?? [],
       );
       rows.set(built);
+      subscriptions.set(subscriptionResult.subscriptions ?? []);
       if (!built.some((row) => row.key === selectedKey())) {
         selectedKey.set(built[0]?.key ?? null);
         unsubscribeArmed.set(false);
@@ -824,14 +826,14 @@ export function DesktopThreadsScreen(props: {
         title: file
           ? typeof file.metadata?.name === "string"
             ? String(file.metadata.name)
-            : file.name || fileName(file.uri)
+            : file.name || fileName(file.uri ?? "")
           : "暂无产物",
         meta: file ? `${file.kind} · ${formatAgo(file.created_at)}` : "任务尚未生成产物",
       },
       {
         label: "项目归属",
         title: project?.name || "未归属项目",
-        meta: `${data?.subscriptions?.length ?? 0} 个订阅 · ${data?.tasks?.length ?? 0} 个任务`,
+        meta: `${subscriptions().length} 个订阅 · ${data?.tasks?.length ?? 0} 个任务`,
       },
     ];
   };

@@ -1,6 +1,7 @@
 // 16 · 手机 · 项目 — project list with the aggregate fields returned by
 // `projects.list`; no per-project fetch, so the list stays a single RPC.
 
+import { Input } from "nsh/base";
 import { Scroll, View, signal } from "nsh";
 import {
   Button,
@@ -303,6 +304,12 @@ export function ProjectsScreen(props: {
   const loading = signal(true);
   const loaded = signal(false);
   const error = signal<string | null>(null);
+  const formOpen = signal(false);
+  const formName = signal("");
+  const formGoal = signal("");
+  const formError = signal<string | null>(null);
+  const formSaving = signal(false);
+  const selected = signal<ProjectItem | null>(null);
   let inFlight = false;
 
   async function load() {
@@ -328,18 +335,51 @@ export function ProjectsScreen(props: {
 
   usePolling(load);
 
+  async function createProject() {
+    const name = formName().trim();
+    if (!name) {
+      formError.set("请填写项目名称。");
+      return;
+    }
+    if (formSaving()) return;
+    formSaving.set(true);
+    formError.set(null);
+    try {
+      const result = await props.rpc.call<{ project: ProjectItem }>("projects.create", {
+        name,
+        ...(formGoal().trim() ? { goal: formGoal().trim() } : {}),
+      });
+      formName.set("");
+      formGoal.set("");
+      formOpen.set(false);
+      selected.set(result.project);
+      await load();
+    } catch (caught) {
+      if (caught instanceof RpcError && caught.authRequired) {
+        props.onAuthRequired();
+        return;
+      }
+      formError.set(caught instanceof Error ? caught.message : String(caught));
+    } finally {
+      formSaving.set(false);
+    }
+  }
+
   const active = () => projects().filter((project) => !isArchived(project));
   const pending = () => projects().filter(isPendingDecision);
   const archived = () => projects().filter(isArchived);
 
-  const newProjectAction = props.onNewProject ? (
+  const newProjectAction = (
     <Button
       label="新建项目"
       kind="secondary"
-      onPress={props.onNewProject}
+      onPress={() => {
+        formError.set(null);
+        formOpen.set(true);
+      }}
       testID="projects-empty-new"
     />
-  ) : undefined;
+  );
 
   return (
     <View testID="projects-screen" style={{ flex: 1, backgroundColor: palette.bg }}>
@@ -367,7 +407,7 @@ export function ProjectsScreen(props: {
               {projects().map((project) => (
                 <ProjectCard
                   project={project}
-                  onPress={() => props.onOpenProject(project.id)}
+                  onPress={() => selected.set(project)}
                 />
               ))}
             </View>
@@ -386,8 +426,10 @@ export function ProjectsScreen(props: {
             <Pressable
               testID="projects-new"
               label="新建项目"
-              onPress={() => props.onNewProject?.()}
-              disabled={!props.onNewProject}
+              onPress={() => {
+                formError.set(null);
+                formOpen.set(true);
+              }}
               style={{
                 minHeight: 0,
                 minWidth: 0,
@@ -408,6 +450,128 @@ export function ProjectsScreen(props: {
           ) : null}
         </View>
       </Scroll>
+
+      {formOpen() ? (
+        <View
+          style={{
+            position: "absolute",
+            left: 0,
+            right: 0,
+            top: 0,
+            bottom: 0,
+            backgroundColor: "#000000AA",
+            padding: 20,
+            justifyContent: "center",
+          }}
+        >
+          <View
+            style={{
+              backgroundColor: palette.surface,
+              borderWidth: 1,
+              borderColor: palette.lineStrong,
+              borderRadius: 14,
+              padding: 16,
+              gap: 10,
+            }}
+          >
+            <T style={{ fontSize: 15, fontWeight: 600 }}>新建项目</T>
+            <Input
+              value={formName()}
+              onChange={(event) => formName.set(event.value)}
+              placeholder="项目名称"
+              accessibilityLabel="项目名称"
+              style={{
+                height: 40,
+                backgroundColor: palette.bg,
+                borderWidth: 1,
+                borderColor: palette.line,
+                borderRadius: 8,
+                color: palette.text,
+                fontSize: 12,
+                paddingHorizontal: 10,
+                placeholderColor: palette.text3,
+                caretColor: palette.accent,
+              }}
+            />
+            <Input
+              value={formGoal()}
+              onChange={(event) => formGoal.set(event.value)}
+              placeholder="目标（可选）"
+              accessibilityLabel="项目目标"
+              style={{
+                height: 40,
+                backgroundColor: palette.bg,
+                borderWidth: 1,
+                borderColor: palette.line,
+                borderRadius: 8,
+                color: palette.text,
+                fontSize: 12,
+                paddingHorizontal: 10,
+                placeholderColor: palette.text3,
+                caretColor: palette.accent,
+              }}
+            />
+            {formError() ? <ErrorBanner message={formError()!} /> : null}
+            <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
+              <Button label="取消" kind="secondary" onPress={() => formOpen.set(false)} />
+              <Button
+                label="创建"
+                kind="primary"
+                disabled={formSaving()}
+                onPress={() => void createProject()}
+              />
+            </View>
+          </View>
+        </View>
+      ) : null}
+
+      {selected() && !formOpen() ? (
+        <View
+          style={{
+            position: "absolute",
+            left: 0,
+            right: 0,
+            top: 0,
+            bottom: 0,
+            backgroundColor: "#000000AA",
+            padding: 20,
+            justifyContent: "center",
+          }}
+        >
+          <View
+            style={{
+              backgroundColor: palette.surface,
+              borderWidth: 1,
+              borderColor: palette.lineStrong,
+              borderRadius: 14,
+              padding: 16,
+              gap: 10,
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <T style={{ flex: 1, fontSize: 16, fontWeight: 600 }} numberOfLines={2}>
+                {selected()!.name}
+              </T>
+              <Mono style={{ fontSize: 9, color: palette.text3 }}>
+                {stateLabel(selected()!.status ?? selected()!.state ?? "active")}
+              </Mono>
+            </View>
+            <T style={{ fontSize: 11, color: palette.text2 }}>
+              {selected()!.goal || selected()!.description || "暂无项目目标"}
+            </T>
+            <View style={{ flexDirection: "row", gap: 6 }}>
+              <StatCard value={selected()!.task_count ?? 0} label="任务" color={palette.green} />
+              <StatCard
+                value={selected()!.pending_decisions ?? 0}
+                label="待决策"
+                color={palette.accent}
+              />
+              <StatCard value={selected()!.members?.length ?? 0} label="成员" color={palette.text2} />
+            </View>
+            <Button label="关闭" kind="secondary" onPress={() => selected.set(null)} />
+          </View>
+        </View>
+      ) : null}
     </View>
   );
 }

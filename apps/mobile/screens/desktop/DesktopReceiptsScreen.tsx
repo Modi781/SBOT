@@ -269,7 +269,7 @@ export function DesktopReceiptsScreen(props: {
     }
   }
 
-  usePolling(load, 5_000);
+  usePolling(load, 30_000);
 
   // Receipts are per task; follow the selected audit row without blocking the
   // audit poll on a missing receipt.

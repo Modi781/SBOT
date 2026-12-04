@@ -521,18 +521,18 @@ fn remote_addr(port: u16) -> SocketAddr {
 #[tokio::test]
 async fn rpc_rate_limit_returns_429() {
     let harness = harness().await;
-    // Key the limiter on one stable token; the 120/min budget is shared by
+    // Key the limiter on one stable token; the 600/min budget is shared by
     // RPC and WS and is enforced before authentication.
     let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 5099)));
 
-    for index in 0..120 {
+    for index in 0..600 {
         let mut body = rpc_body("server.info", json!({}));
         body["id"] = json!(format!("rate-limit-{index}"));
         let (status, _, response) = rpc_call(&harness, body, Some("test-token"), loopback).await;
         assert_eq!(
             status,
             StatusCode::OK,
-            "request {index} should be within the 120/min budget"
+            "request {index} should be within the 600/min budget"
         );
         assert!(
             response["error"].is_null(),

@@ -2,7 +2,7 @@
 // 读取走 settings.get / health.status / server.info / device.list；写入只在
 // 本机桌面通过 settings.update 合并保存，模型、策略与记忆设置各有子页。
 
-import { Scroll, View, signal, windowSize, type JSX } from "nsh";
+import { Scroll, View, effect, signal, windowSize, type JSX } from "nsh";
 import { Icon, type IconName } from "../../components/icons";
 import {
   Badge,
@@ -19,7 +19,7 @@ import {
 import { RpcClient, RpcError } from "../../lib/rpc";
 import { usePolling } from "../../lib/poll";
 import { formatAgo, formatCost, shortId } from "../../lib/labels";
-import { fontSize, palette } from "../../theme";
+import { fontSize, palette, setThemeMode } from "../../theme";
 import { DesktopProviderScreen } from "./DesktopProviderScreen";
 import { DesktopPolicyScreen } from "./DesktopPolicyScreen";
 import { DesktopMemorySettingsScreen } from "./DesktopMemorySettingsScreen";
@@ -94,6 +94,15 @@ interface ServerInfo {
   tls: boolean;
   tunnel_mode?: string | null;
   protocol_version?: number;
+}
+
+interface CostBudgetStatus {
+  daily_micros?: number | null;
+  today_micros?: number | null;
+}
+
+interface CostBudgetResult {
+  status?: CostBudgetStatus | null;
 }
 
 interface DeviceRecord {
@@ -855,6 +864,7 @@ export function DesktopSettingsScreen(props: {
   const settings = signal<Record<string, unknown> | null>(null);
   const server = signal<ServerInfo | null>(null);
   const health = signal<HealthStatus | null>(null);
+  const budget = signal<CostBudgetStatus | null>(null);
   const devices = signal<DeviceRecord[]>([]);
   const paired = signal<PairedClient[]>([]);
   const memoryCount = signal(0);
@@ -866,6 +876,30 @@ export function DesktopSettingsScreen(props: {
     density: "紧凑",
     accent: "#F5B544",
     motion: "完整",
+  });
+
+  const systemPrefersLight = () => {
+    try {
+      const media = (
+        globalThis as {
+          matchMedia?: (query: string) => { matches: boolean };
+        }
+      ).matchMedia;
+      return media?.("(prefers-color-scheme: light)")?.matches === true;
+    } catch {
+      return false;
+    }
+  };
+
+  // The palette is read by every screen; switching the runtime mode here makes
+  // the "浅色" choice apply to the whole cockpit, not just the preview card.
+  effect(() => {
+    const theme = appearance().theme;
+    setThemeMode(
+      theme === "浅色" || (theme === "跟随系统" && systemPrefersLight())
+        ? "light"
+        : "dark",
+    );
   });
   const locale = signal<LocalePrefs>({
     language: "简体中文",
@@ -1006,20 +1040,30 @@ export function DesktopSettingsScreen(props: {
     inFlight = true;
     if (!loaded()) loading.set(true);
     try {
-      const [settingsResult, serverResult, healthResult, deviceResult, memoryResult, privacyResult, policyResult] =
-        await Promise.all([
-          props.rpc.call<{ settings: Record<string, unknown> }>("settings.get", {}),
-          props.rpc.call<ServerInfo>("server.info", {}).catch(() => null),
-          props.rpc.call<HealthStatus>("health.status", {}).catch(() => null),
-          props.rpc.call<DeviceListResult>("device.list", {}).catch(() => null),
-          props.rpc.call<MemoryListResult>("memory.list", { limit: 200 }).catch(() => null),
-          props.rpc.call<PrivacyStatus>("privacy.status", {}).catch(() => null),
-          props.rpc.call<PolicyGetResult>("policy.get", {}).catch(() => null),
-        ]);
+      const [
+        settingsResult,
+        serverResult,
+        healthResult,
+        deviceResult,
+        memoryResult,
+        privacyResult,
+        policyResult,
+        budgetResult,
+      ] = await Promise.all([
+        props.rpc.call<{ settings: Record<string, unknown> }>("settings.get", {}),
+        props.rpc.call<ServerInfo>("server.info", {}).catch(() => null),
+        props.rpc.call<HealthStatus>("health.status", {}).catch(() => null),
+        props.rpc.call<DeviceListResult>("device.list", {}).catch(() => null),
+        props.rpc.call<MemoryListResult>("memory.list", { limit: 200 }).catch(() => null),
+        props.rpc.call<PrivacyStatus>("privacy.status", {}).catch(() => null),
+        props.rpc.call<PolicyGetResult>("policy.get", {}).catch(() => null),
+        props.rpc.call<CostBudgetResult>("cost.budget.get", {}).catch(() => null),
+      ]);
       settings.set(settingsResult.settings ?? {});
       if (!loaded()) hydratePreferences(settingsResult.settings ?? {});
       server.set(serverResult);
       health.set(healthResult);
+      budget.set(budgetResult?.status ?? null);
       devices.set(deviceResult?.devices ?? []);
       paired.set(deviceResult?.paired_clients ?? []);
       memoryCount.set(
@@ -1107,7 +1151,9 @@ export function DesktopSettingsScreen(props: {
   }
 
   const showInspector = () => windowSize().width >= 1240;
-  const version = () => server()?.version ?? "0.4.0";
+  // The desktop crate follows the daemon version; 0.4.0 was the design
+  // document version and made a rate-limited health fetch look like a release.
+  const version = () => server()?.version ?? "0.1.0";
   const providers = () => buildProviders(settings(), health(), server());
   const defaultModel = () =>
     server()?.model ?? health()?.server?.model_name ?? health()?.providers?.find((role) => role.model)?.model ?? "";
@@ -1115,7 +1161,9 @@ export function DesktopSettingsScreen(props: {
     const value = Number(health()?.metrics?.cost_micros ?? 0);
     return Number.isFinite(value) ? value : 0;
   };
-  const costRatio = () => Math.min(1, costMicros() / 5_000_000);
+  const dailyBudget = () => budget()?.daily_micros ?? 0;
+  const costRatio = () =>
+    dailyBudget() > 0 ? Math.min(1, costMicros() / dailyBudget()) : 0;
   const roleModel = (roles: string[]) => {
     for (const role of health()?.providers ?? []) {
       if (role.model && roles.includes(role.role.toLowerCase())) return role.model;
@@ -1442,7 +1490,7 @@ export function DesktopSettingsScreen(props: {
           <View style={{ flexDirection: "row", alignItems: "center", gap: 14 }}>
             <View style={{ gap: 2 }}>
               <T style={{ fontSize: 10.5, fontWeight: 600 }}>
-                {`今日 ${formatCost(costMicros())} / $5.00`}
+                {`今日 ${formatCost(costMicros())} / ${dailyBudget() > 0 ? formatCost(dailyBudget()) : "未配置"}`}
               </T>
               <T style={{ fontSize: 7.5, color: palette.text3 }}>本月与任务级数据由成本页提供</T>
             </View>

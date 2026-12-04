@@ -96,6 +96,27 @@ interface RpcEnvelope {
   error?: RpcErrorShape;
 }
 
+/** The desktop host's answer to `sbot.invoke`, as `sbot-desktop` builds it. */
+interface HostInvokeReply {
+  ok?: boolean;
+  result?: unknown;
+  error?: {
+    code?: number | string;
+    message?: string;
+    data?: unknown;
+    status?: number;
+  };
+}
+
+/** Whether the desktop host owns the daemon connection for this run. */
+function hostBridge(): boolean {
+  try {
+    return host.available() && String(host.params["transport"] ?? "") === "ipc";
+  } catch {
+    return false;
+  }
+}
+
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
@@ -131,6 +152,12 @@ export class RpcClient {
   }
 
   async call<T = unknown>(method: string, params: unknown = {}): Promise<T> {
+    // Desktop builds reach the daemon through the host's IPC bridge, the
+    // Electron-style path: the token and the HTTP client stay in the shell.
+    if (hostBridge()) {
+      return this.callHost<T>(method, params);
+    }
+
     const id = this.nextId++;
     const token = this.getToken();
     const headers: Record<string, string> = {
@@ -196,6 +223,37 @@ export class RpcClient {
       });
     }
     return envelope.result as T;
+  }
+
+  /** One command through `host.call("sbot.invoke")`. The host answers with a
+   * structured failure instead of rejecting so JSON-RPC codes survive. */
+  private async callHost<T>(method: string, params: unknown): Promise<T> {
+    let reply: HostInvokeReply;
+    try {
+      reply = await host.call<HostInvokeReply>("sbot.invoke", {
+        method,
+        params: params ?? {},
+        token: this.getToken() ?? undefined,
+      });
+    } catch (error) {
+      throw new RpcError(
+        "host",
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+    if (!reply || reply.ok !== true) {
+      const failure = reply?.error ?? {};
+      const code = failure.code ?? "host_error";
+      const message =
+        typeof failure.message === "string" && failure.message
+          ? failure.message
+          : "daemon 处理请求失败。";
+      throw new RpcError(code, chineseRpcMessage(code, message), {
+        data: failure.data,
+        status: failure.status,
+      });
+    }
+    return reply.result as T;
   }
 }
 

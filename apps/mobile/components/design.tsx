@@ -12,7 +12,7 @@ type Textish = TextStyle & { children?: JSX.Element | string };
 export function T(props: {
   children?: JSX.Element | string | number;
   style?: Textish;
-  role?: "header" | "text" | "label" | "none";
+  role?: "header" | "text" | "none";
   testID?: string;
   numberOfLines?: number;
 }) {

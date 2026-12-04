@@ -49,7 +49,11 @@ const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; st
 const MOBILE_CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob: 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; frame-ancestors 'none'";
 const MOBILE_BUILD_HINT: &str = "移动端 Web 包未构建：运行 scripts/build-mobile-web.sh，或用 --mobile-web-dir / SBOT_MOBILE_WEB_DIR 指定目录。";
 const MAX_BODY_BYTES: usize = 1024 * 1024;
-const REQUEST_LIMIT_PER_MINUTE: usize = 120;
+// The desktop/mobile clients poll several read-only RPCs per screen, so a
+// limit sized for a single request stream rejects normal cockpit use. Keep a
+// hard ceiling but leave enough headroom for a 5s dashboard poll plus one
+// active task screen.
+const REQUEST_LIMIT_PER_MINUTE: usize = 600;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
 

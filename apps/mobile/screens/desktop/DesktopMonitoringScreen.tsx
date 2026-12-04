@@ -429,7 +429,7 @@ export function DesktopMonitoringScreen(props: {
     }
   }
 
-  usePolling(load);
+  usePolling(load, 15_000);
 
   const latestHit = (watchId: string): WatchHit | null => {
     const list = hits().filter((hit) => hit.watch_id === watchId);

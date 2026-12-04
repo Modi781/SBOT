@@ -13,6 +13,8 @@ use nsh_platform_gpui::gpui::{
 };
 use nsh_platform_gpui::{App, AppOptions, AppView, AssetBase, Bundle};
 
+mod bridge;
+
 const APP_ID: &str = "dev.sbot.desktop";
 const WINDOW_TITLE: &str = "SBOT";
 // The design's 1440x900 cockpit is capped by the display's usable area minus
@@ -204,8 +206,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let source = match std::fs::read_to_string(&bundle_path) {
-        Ok(source) => source,
+    // `Bundle::read` also loads the sibling capabilities.json/app.json that
+    // `nsh build` emits, so `capabilities.host` grants the bridge functions.
+    let bundle = match Bundle::read(&bundle_path) {
+        Ok(bundle) => bundle,
         Err(error) => {
             eprintln!(
                 "error: cannot read the NSH bundle {}: {error}",
@@ -232,7 +236,7 @@ fn main() -> ExitCode {
 
     nsh_platform_gpui::set_ui_sets(vec![nsh_base::registry()]);
 
-    let bundle = Bundle::source(source).with_app_id(Some(APP_ID));
+    let bundle = bundle.with_app_id(Some(APP_ID));
     let view_daemon_url = daemon_url.clone();
     let view_token = token.clone();
     // `asset:/...` URLs in the bundle resolve next to it: `nsh build`
@@ -294,10 +298,19 @@ fn main() -> ExitCode {
                 let view = AppView::new(options, window, cx);
                 view.on_error(|message| log::error!("nsh app error: {message}"));
 
+                // Electron-style bridge: the shell owns the daemon token and
+                // the event stream; the app calls `sbot.invoke` / `sbot.subscribe`
+                // and hears `sbot.event` pushes.
+                bridge::install(view.host(), view_daemon_url.clone(), view_token.clone());
+
                 let mut params = serde_json::Map::new();
                 params.insert(
                     "daemon_url".to_owned(),
                     serde_json::Value::String(view_daemon_url.clone()),
+                );
+                params.insert(
+                    "transport".to_owned(),
+                    serde_json::Value::String("ipc".to_owned()),
                 );
                 if let Some(token) = &view_token {
                     params.insert("token".to_owned(), serde_json::Value::String(token.clone()));

@@ -69,13 +69,6 @@ interface TimelineStep {
   tone: StepTone;
 }
 
-const PLAN_ITEMS = [
-  "检索与筛选 5 家竞品",
-  "体验远程控制流程",
-  "撰写第 3 节：多端接管体验",
-  "核对引用并交付",
-];
-
 function isTerminal(state: string | undefined): boolean {
   return (
     state === "done" ||
@@ -187,7 +180,7 @@ export function TaskTakeoverScreen(props: {
     }
   }
 
-  usePolling(load);
+  usePolling(load, 15_000, { streaming: true });
 
   function reportFailure(caught: unknown) {
     if (caught instanceof RpcError && caught.authRequired) {
@@ -259,34 +252,20 @@ export function TaskTakeoverScreen(props: {
       }));
     }
     return [
-      { name: "拆解子任务", meta: "完成", tone: "done" },
-      { name: "检索资料", meta: "完成", tone: "done" },
       {
-        name: "撰写文档",
-        meta: terminal() ? "完成" : "进行中",
-        tone: terminal() ? "done" : "active",
-      },
-      {
-        name: "交付",
-        meta: terminal() ? "完成" : "等待交还",
+        name: String(task()?.mandate?.goal ?? "等待 Agent 拆解任务"),
+        meta: "等待执行事件",
         tone: terminal() ? "done" : "waiting",
       },
     ];
   };
 
-  const planDoneCount = () => {
-    const state = task()?.state;
-    if (state === "done") return PLAN_ITEMS.length;
-    if (
-      state === "failed" ||
-      state === "cancelled" ||
-      state === "rejected"
-    ) {
-      return 0;
-    }
-    return 2;
-  };
-  const editingIndex = () => (terminal() ? -1 : Math.min(planDoneCount(), PLAN_ITEMS.length - 1));
+  // The plan is the real trace we have, not a canned demo. When the trace is
+  // still empty the single fallback item is the task's own goal.
+  const planItems = () => timeline().map((step) => step.name);
+  const planDoneCount = () => timeline().filter((step) => step.tone === "done").length;
+  const editingIndex = () =>
+    terminal() ? -1 : Math.min(planDoneCount(), Math.max(0, planItems().length - 1));
   const checkpointTime = () => {
     const latest = runs().slice(-1)[0];
     return latest?.started_at ?? task()?.created_at;
@@ -377,11 +356,23 @@ export function TaskTakeoverScreen(props: {
                 paddingHorizontal: 7,
                 paddingVertical: 3,
                 borderRadius: radius.xs + 1,
-                backgroundColor: palette.accentSoft,
+                backgroundColor: terminal() ? palette.surface3 : palette.accentSoft,
               }}
             >
-              <Icon name="hand" size={10} color={palette.accent} />
-              <T style={{ fontSize: 9, fontWeight: 600, color: palette.accent }}>接管中</T>
+              <Icon
+                name={terminal() ? "circle-check" : "hand"}
+                size={10}
+                color={terminal() ? palette.text2 : palette.accent}
+              />
+              <T
+                style={{
+                  fontSize: 9,
+                  fontWeight: 600,
+                  color: terminal() ? palette.text2 : palette.accent,
+                }}
+              >
+                {terminal() ? "已结束" : task()?.state === "running" ? "接管中" : "等待接管"}
+              </T>
             </View>
             <View
               style={{
@@ -454,7 +445,9 @@ export function TaskTakeoverScreen(props: {
               >
                 <Icon name="pause" size={12} color="#E8C98A" />
                 <T style={{ flex: 1, fontSize: 10, color: "#E8C98A", lineHeight: 15 }}>
-                  你已接管运行。可以直接修改计划、给 Worker 留言，随时交还。
+                  {terminal()
+                    ? "任务已结束。执行记录与回执仍然保留，可查看轨迹。"
+                    : "你已接管运行。可以直接修改计划、给 Worker 留言，随时交还。"}
                 </T>
               </View>
 
@@ -503,7 +496,7 @@ export function TaskTakeoverScreen(props: {
                     <T style={{ fontSize: 8.5, fontWeight: 600, color: palette.accent }}>编辑</T>
                   </Pressable>
                 </View>
-                {PLAN_ITEMS.map((item, index) => {
+                {planItems().map((item, index) => {
                   const done = index < planDoneCount();
                   const editing = index === editingIndex();
                   return (
@@ -595,7 +588,7 @@ export function TaskTakeoverScreen(props: {
                   <Text
                     style={{ fontSize: 9.5, color: palette.text2, numberOfLines: 1 }}
                   >
-                    {`检查点 ${formatClock(checkpointTime()).slice(0, 5)} · 可恢复到第 ${Math.max(1, planDoneCount())} 节`}
+                    {`检查点 ${formatClock(checkpointTime()).slice(0, 5)} · ${planDoneCount()} / ${planItems().length} 个执行事件`}
                   </Text>
                   <Mono style={{ fontSize: 8, color: palette.text3 }}>{checkpointMeta()}</Mono>
                 </View>
@@ -700,7 +693,7 @@ export function TaskTakeoverScreen(props: {
             size="md"
             icon="hand"
             onPress={() => void handBack()}
-            disabled={busy() || !task()}
+            disabled={busy() || !task() || terminal()}
             style={{ flex: 1, height: 42, minHeight: 42 }}
           />
         </View>

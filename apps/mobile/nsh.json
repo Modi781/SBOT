@@ -5,6 +5,11 @@
   "build": 1,
   "entry": "App.tsx",
   "theme": "theme.json",
+  "capabilities": {
+    "application": true,
+    "host": ["sbot.*"],
+    "network": { "hosts": ["*"] }
+  },
   "web": {
     "base": "/m/"
   }

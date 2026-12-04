@@ -1,6 +1,7 @@
 // 03 · 桌面 · 记忆 — what the agent remembers, where it came from and when it
 // stops being used. Reads go through `memory.*`; writes stay on this machine.
 
+import { Input } from "nsh/base";
 import { Scroll, View, effect, signal, windowSize } from "nsh";
 import { Icon, type IconName } from "../../components/icons";
 import {
@@ -189,6 +190,11 @@ export function DesktopMemoryScreen(props: {
   const detailLoading = signal(false);
   const deleteArmed = signal<string | null>(null);
   const busy = signal(false);
+  const formOpen = signal(false);
+  const formTitle = signal("");
+  const formContent = signal("");
+  const formError = signal<string | null>(null);
+  const formSaving = signal(false);
   let inFlight = false;
 
   async function load() {
@@ -222,7 +228,7 @@ export function DesktopMemoryScreen(props: {
     }
   }
 
-  usePolling(load, 8_000);
+  usePolling(load, 30_000);
 
   // Versions and conflicts are per-memory reads; reload when the selection moves.
   effect(() => {
@@ -272,6 +278,34 @@ export function DesktopMemoryScreen(props: {
   const selectedVersionCount = () => (selectedMemory() ? versions().length : 0);
   const selectedConflictCount = () => (selectedMemory() ? conflicts().length : 0);
 
+  async function createMemory() {
+    const title = formTitle().trim();
+    const content = formContent().trim();
+    if (!title || !content) {
+      formError.set("请填写标题和记忆内容。");
+      return;
+    }
+    if (formSaving()) return;
+    formSaving.set(true);
+    formError.set(null);
+    try {
+      await props.rpc.call("memory.create", { title, content });
+      formTitle.set("");
+      formContent.set("");
+      formOpen.set(false);
+      notice.set("记忆已创建。");
+      await load();
+    } catch (caught) {
+      if (caught instanceof RpcError && caught.authRequired) {
+        props.onAuthRequired();
+        return;
+      }
+      formError.set(caught instanceof Error ? caught.message : String(caught));
+    } finally {
+      formSaving.set(false);
+    }
+  }
+
   async function removeMemory(memory: MemoryRecord) {
     if (deleteArmed() !== memory.id) {
       deleteArmed.set(memory.id);
@@ -319,10 +353,81 @@ export function DesktopMemoryScreen(props: {
               kind="secondary"
               size="sm"
               icon="plus"
-              onPress={() => notice.set("记忆写入只在本机开放；本页暂未提供新建表单。")}
+              onPress={() => {
+                formError.set(null);
+                formOpen.set(true);
+              }}
             />
           </View>
         </View>
+
+        {formOpen() ? (
+          <View
+            style={{
+              backgroundColor: palette.surface,
+              borderWidth: 1,
+              borderColor: palette.line,
+              borderRadius: 12,
+              padding: 14,
+              gap: 10,
+            }}
+          >
+            <T style={{ fontSize: 13, fontWeight: 600 }}>新增记忆</T>
+            <Input
+              value={formTitle()}
+              onChange={(event) => formTitle.set(event.value)}
+              placeholder="标题，例如：部署目标"
+              accessibilityLabel="记忆标题"
+              style={{
+                height: 34,
+                backgroundColor: palette.bg,
+                borderWidth: 1,
+                borderColor: palette.line,
+                borderRadius: 7,
+                color: palette.text,
+                fontSize: 12,
+                paddingHorizontal: 9,
+                placeholderColor: palette.text3,
+                caretColor: palette.accent,
+              }}
+            />
+            <Input
+              value={formContent()}
+              onChange={(event) => formContent.set(event.value)}
+              placeholder="内容，例如：预发布检查统一使用 staging 集群。"
+              accessibilityLabel="记忆内容"
+              style={{
+                height: 58,
+                backgroundColor: palette.bg,
+                borderWidth: 1,
+                borderColor: palette.line,
+                borderRadius: 7,
+                color: palette.text,
+                fontSize: 12,
+                paddingHorizontal: 9,
+                paddingVertical: 8,
+                placeholderColor: palette.text3,
+                caretColor: palette.accent,
+              }}
+            />
+            {formError() ? <ErrorBanner message={formError()!} /> : null}
+            <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
+              <Button
+                label="取消"
+                kind="secondary"
+                size="sm"
+                onPress={() => formOpen.set(false)}
+              />
+              <Button
+                label="保存记忆"
+                kind="primary"
+                size="sm"
+                disabled={formSaving()}
+                onPress={() => void createMemory()}
+              />
+            </View>
+          </View>
+        ) : null}
 
         <View style={{ flexDirection: "row", gap: 8 }}>
           <View
