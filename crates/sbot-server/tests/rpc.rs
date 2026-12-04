@@ -590,6 +590,62 @@ async fn local_token_lists_workspaces() {
 }
 
 #[tokio::test]
+async fn pairing_qr_is_public_until_the_session_is_claimed() {
+    let harness = harness().await;
+
+    let (status, _, created) = rpc_call(
+        &harness,
+        rpc_body("pairing.create", json!({"connection_mode": "quick"})),
+        Some("test-token"),
+        Some(SocketAddr::from(([127, 0, 0, 1], 5002))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let sid = created["result"]["sid"].as_str().unwrap().to_owned();
+    let code = created["result"]["code"].as_str().unwrap().to_owned();
+
+    // The desktop renders the QR through an <Image>, which cannot attach the
+    // local token; the endpoint is public but only exists for live sessions.
+    let (status, headers, body) = get_call(
+        &harness,
+        &format!("/api/pairing/{sid}/qr.svg"),
+        Some(remote_addr(5003)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("image/svg+xml; charset=utf-8")
+    );
+    assert!(body.contains("<svg"));
+
+    let (status, _, _) = rpc_call(
+        &harness,
+        rpc_body(
+            "pairing.claim",
+            json!({
+                "sid": sid,
+                "code": code,
+                "device_name": "QR test phone",
+                "platform": "web",
+            }),
+        ),
+        None,
+        Some(remote_addr(5004)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, _) = get_call(
+        &harness,
+        &format!("/api/pairing/{sid}/qr.svg"),
+        Some(remote_addr(5005)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn pairing_grants_remote_read_but_not_local_only_methods() {
     let harness = harness().await;
 

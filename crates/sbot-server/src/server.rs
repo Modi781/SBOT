@@ -19,6 +19,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
@@ -394,6 +395,7 @@ impl Server {
             .route("/m/", get(mobile_index))
             .route("/m/{*path}", get(mobile_asset))
             .route("/api/session", get(api_session))
+            .route("/api/pairing/{sid}/qr.svg", get(pairing_qr))
             .route("/rpc", post(rpc_handler))
             .route("/webhook/feishu", post(webhooks::feishu_webhook))
             .route("/webhook/generic", post(webhooks::generic_webhook))
@@ -644,6 +646,48 @@ fn mobile_content_type(path: &std::path::Path) -> &'static str {
         Some("txt") => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
+}
+
+/// Pairing QR code for the desktop cockpit. The QR carries the phone URL
+/// with the session id; the 6-digit code stays on the desktop and is typed on
+/// the phone, so a leaked screenshot of the QR alone is not enough.
+///
+/// Unauthenticated on purpose: the desktop renders it through an `<Image>`
+/// request that cannot attach the local token. The sid is an unguessable
+/// ULID, the URL reveals nothing beyond the already-public endpoint, and the
+/// response stops existing once the session is claimed or expires.
+async fn pairing_qr(State(state): State<AppState>, AxumPath(sid): AxumPath<String>) -> Response {
+    let session = match state.authorizer.pairing().session(&sid) {
+        Ok(session) => session,
+        Err(_) => return not_found().await,
+    };
+    if session.claimed || session.revoked || session.expires_at <= Utc::now() {
+        return not_found().await;
+    }
+    let base = session.endpoint.trim_end_matches('/');
+    let uri = format!("{base}/m/?sid={}&v={}", session.sid, session.protocol_version);
+    let code = match qrcode::QrCode::new(uri.as_bytes()) {
+        Ok(code) => code,
+        Err(error) => {
+            tracing::error!(%error, "cannot encode pairing QR");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "qr error").into_response();
+        }
+    };
+    let svg = code
+        .render::<qrcode::render::svg::Color>()
+        .min_dimensions(220, 220)
+        .dark_color(qrcode::render::svg::Color("#0B0C0E"))
+        .light_color(qrcode::render::svg::Color("#FFFFFF"))
+        .build();
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "image/svg+xml; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        svg,
+    )
+        .into_response()
 }
 
 async fn api_session(State(state): State<AppState>, request: Request) -> Response {
