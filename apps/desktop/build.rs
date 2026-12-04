@@ -51,6 +51,7 @@ fn main() {
             );
             continue;
         }
+        #[cfg(unix)]
         if let Err(error) = std::os::unix::fs::symlink(target, &link) {
             println!(
                 "cargo:warning=cannot link {} -> {target}: {error}",

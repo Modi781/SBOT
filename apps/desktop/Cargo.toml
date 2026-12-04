@@ -15,12 +15,19 @@ path = "src/main.rs"
 # developed against. `zed-font-kit` makes GPUI load system fonts through
 # fontconfig; the platform features select the Linux windowing backends.
 [dependencies]
-nsh-platform-gpui = { version = "=0.8.0", default-features = false, features = ["js"] }
+nsh-platform-gpui = { version = "=0.8.0", default-features = false, features = ["js", "net", "svg"] }
 nsh-base = { version = "=0.8.0", default-features = false }
-gpui-fast-platform = { version = "=0.1.19", default-features = false, features = ["font-kit", "wayland", "x11"] }
 log = "0.4"
-zed-font-kit = { version = "=0.14.1-zed", default-features = false, features = ["source-fontconfig-dlopen"] }
 serde_json = "1"
+
+# GPUI's Linux backend needs the X11/Wayland feature set and a fontconfig
+# loader; macOS and Windows select their own backends automatically.
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui-fast-platform = { version = "=0.1.19", default-features = false, features = ["font-kit", "wayland", "x11"] }
+zed-font-kit = { version = "=0.14.1-zed", default-features = false, features = ["source-fontconfig-dlopen"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+gpui-fast-platform = { version = "=0.1.19", default-features = false }
 # gpui-fast 0.1.19's dependency range also admits the 0.1.20 proc-macro crate,
 # which uses the unstable `trim_prefix_suffix` feature. Pin the version the
 # rest of the GPUI stack was proven with.
