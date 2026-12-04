@@ -9,6 +9,7 @@ pub mod diagnosis;
 pub mod engine;
 pub mod latency;
 pub mod memory_extract;
+pub mod skills;
 pub mod trace;
 
 pub use api::{
@@ -30,4 +31,5 @@ pub use credentials::{
 pub use diagnosis::{Diagnosis, diagnose_task};
 pub use engine::{Engine, EngineConfig, EngineDeps, RecoveryReport};
 pub use latency::{LATENCY_BUCKETS_MS, LatencyBucket, LatencyRecorder, LatencySnapshot};
+pub use skills::{MAX_ARGUMENT_CHARS, MAX_DESCRIPTION_CHARS, MAX_SCAN_EVENTS, extract_skill};
 pub use trace::{TaskTrace, TraceRun, TraceStep, TraceTotals, build_task_trace};

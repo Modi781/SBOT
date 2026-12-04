@@ -10,10 +10,11 @@ use sbot_domain::{
     FeedbackState, Mandate, MemberRole, MemberStatus, Memory, MemoryKind, MemoryScope,
     MemorySource, MemoryState, MemoryTier, Notification, NotificationCategory, NotificationState,
     OutboxEntry, OutboxState, Project, ProjectId, ProjectItem, ProjectItemKind, ProjectPolicy,
-    ProjectStatus, Receipt, RiskLevel, Run, RunState, Sensitivity, Subscription, SubscriptionId,
-    SubscriptionKind, SubscriptionState, Task, TaskReport, TaskState, Thread, Trigger,
-    TriggerContent, TriggerDisposition, UndoState, Watch, WatchAction, WatchCondition, WatchHit,
-    WatchHitId, WatchId, WatchOutcome, Workspace, WorkspaceId, WorkspaceMember,
+    ProjectStatus, Receipt, RiskLevel, Run, RunState, Sensitivity, Skill, SkillId,
+    SkillPermissions, SkillState, SkillStep, Subscription, SubscriptionId, SubscriptionKind,
+    SubscriptionState, Task, TaskReport, TaskState, Thread, Trigger, TriggerContent,
+    TriggerDisposition, UndoState, Watch, WatchAction, WatchCondition, WatchHit, WatchHitId,
+    WatchId, WatchOutcome, Workspace, WorkspaceId, WorkspaceMember,
 };
 use serde_json::json;
 
@@ -76,6 +77,35 @@ fn project(workspace_id: WorkspaceId, name: &str) -> Project {
         },
         members: vec!["alice".to_owned(), "bob".to_owned()],
         created_by: "alice".to_owned(),
+        created_at: now_ms(),
+        updated_at: now_ms(),
+    }
+}
+
+fn skill(workspace_id: WorkspaceId, skill_key: &str, version: u32, state: SkillState) -> Skill {
+    Skill {
+        id: SkillId::new(),
+        skill_key: skill_key.to_owned(),
+        workspace_id,
+        project_id: None,
+        name: "Release checklist".to_owned(),
+        description: Some("Verified release steps".to_owned()),
+        version,
+        state,
+        steps: vec![SkillStep {
+            tool: "shell.exec".to_owned(),
+            risk: Some(RiskLevel::R2),
+            approved: Some(true),
+            arguments: json!({"command": "cargo test"}),
+            summary: "tool shell.exec".to_owned(),
+        }],
+        permissions: SkillPermissions {
+            tools: vec!["shell.exec".to_owned()],
+            max_risk: Some(RiskLevel::R2),
+            requires_approval: true,
+        },
+        source_task_id: Some(sbot_domain::TaskId::new()),
+        created_by: "extractor".to_owned(),
         created_at: now_ms(),
         updated_at: now_ms(),
     }
@@ -518,7 +548,10 @@ async fn migration_0010_adds_feedback_table_to_existing_db() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 13);
+    assert!(
+        version >= 14,
+        "expected migration head >= 14, got {version}"
+    );
     drop(store);
 }
 
@@ -586,7 +619,10 @@ async fn migration_0011_renames_internal_bindings_and_adds_user_subscriptions() 
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 13);
+    assert!(
+        version >= 14,
+        "expected migration head >= 14, got {version}"
+    );
     drop(store);
 }
 
@@ -654,7 +690,10 @@ async fn migration_0012_adds_watch_tables_to_existing_db() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 13);
+    assert!(
+        version >= 14,
+        "expected migration head >= 14, got {version}"
+    );
     drop(store);
 }
 
@@ -732,7 +771,88 @@ async fn migration_0013_adds_projects_and_task_project_id_to_existing_db() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 13);
+    assert!(
+        version >= 14,
+        "expected migration head >= 14, got {version}"
+    );
+    drop(store);
+}
+
+#[tokio::test]
+async fn migration_0014_adds_skills_table_to_existing_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy-skills.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (
+                 version    INTEGER PRIMARY KEY,
+                 applied_at INTEGER NOT NULL
+             );",
+        )
+        .unwrap();
+        for (version, sql) in [
+            (1_i64, crate::MIGRATION_0001),
+            (2, crate::MIGRATION_0002),
+            (3, crate::MIGRATION_0003),
+            (4, crate::MIGRATION_0004),
+            (5, crate::MIGRATION_0005),
+            (6, crate::MIGRATION_0006),
+            (7, crate::MIGRATION_0007),
+            (8, crate::MIGRATION_0008),
+            (9, crate::MIGRATION_0009),
+            (10, crate::MIGRATION_0010),
+            (11, crate::MIGRATION_0011),
+            (12, crate::MIGRATION_0012),
+            (13, crate::MIGRATION_0013),
+        ] {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, 0)",
+                [version],
+            )
+            .unwrap();
+        }
+    }
+
+    // Reopening applies migration 14 and creates the skill projection.
+    let store = Store::open(&path).unwrap();
+    let conn = Connection::open(&path).unwrap();
+    let found: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'skills'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(found, 1, "migration 0014 must create the skills table");
+    let columns: Vec<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(skills)").unwrap();
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1)).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    for expected in [
+        "id",
+        "skill_key",
+        "workspace_id",
+        "project_id",
+        "version",
+        "state",
+        "steps_json",
+        "permissions_json",
+        "source_task_id",
+    ] {
+        assert!(
+            columns.iter().any(|name| name == expected),
+            "missing column {expected}: {columns:?}"
+        );
+    }
+    let version: i64 = conn
+        .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(version, 14);
     drop(store);
 }
 
@@ -5896,4 +6016,400 @@ async fn project_task_attribution_rows_and_purge_cleanup() {
             .filter(|event| event.kind == EventKind::ProjectItemAdded)
             .all(|event| event.payload["item_id"] != json!(approval.id.as_str()))
     );
+}
+
+#[tokio::test]
+async fn skill_create_get_list_versions_and_validation() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, _thread) = seed(&store).await;
+    let key = SkillId::new().as_str();
+    let first = store
+        .create_skill(skill(workspace.id, &key, 1, SkillState::Draft))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store.get_skill(first.id).await.unwrap(),
+        Some(first.clone())
+    );
+    assert_eq!(
+        store
+            .list_skills(workspace.id, Some(SkillState::Draft), 10)
+            .await
+            .unwrap(),
+        vec![first.clone()]
+    );
+    assert!(store.next_skill_version(workspace.id, &key).await.unwrap() == 2);
+
+    // The same lineage/version pair is unique per workspace.
+    assert!(matches!(
+        store
+            .create_skill(skill(workspace.id, &key, 1, SkillState::Draft))
+            .await
+            .unwrap_err(),
+        StoreError::Conflict(_)
+    ));
+    let second = store
+        .create_skill(skill(workspace.id, &key, 2, SkillState::Draft))
+        .await
+        .unwrap();
+    assert_eq!(second.version, 2);
+    assert_eq!(
+        store
+            .list_skills(workspace.id, None, 10)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        store
+            .list_skills(workspace.id, Some(SkillState::Active), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let mut invalid = skill(workspace.id, &key, 3, SkillState::Draft);
+    invalid.name = "   ".to_owned();
+    assert!(matches!(
+        store.create_skill(invalid).await.unwrap_err(),
+        StoreError::Validation(_)
+    ));
+    let mut invalid = skill(workspace.id, &key, 0, SkillState::Draft);
+    invalid.created_by = "extractor".to_owned();
+    assert!(matches!(
+        store.create_skill(invalid).await.unwrap_err(),
+        StoreError::Validation(_)
+    ));
+    assert!(store.next_skill_version(workspace.id, " ").await.is_err());
+}
+
+#[tokio::test]
+async fn skill_update_only_drafts_and_activation_archives_previous_version() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, _thread) = seed(&store).await;
+    let key = SkillId::new().as_str();
+    let first = store
+        .create_skill(skill(workspace.id, &key, 1, SkillState::Draft))
+        .await
+        .unwrap();
+
+    let updated = store
+        .update_skill_content(
+            first.id,
+            Some("  Reviewed skill  ".to_owned()),
+            Some("reviewed description".to_owned()),
+            Some(vec![SkillStep {
+                tool: " fs.read ".to_owned(),
+                risk: Some(RiskLevel::R0),
+                approved: None,
+                arguments: json!({"path": "README.md"}),
+                summary: String::new(),
+            }]),
+            Some(SkillPermissions {
+                tools: vec![" fs.read ".to_owned(), "fs.read".to_owned()],
+                max_risk: Some(RiskLevel::R0),
+                requires_approval: false,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.name, "Reviewed skill");
+    assert_eq!(updated.description.as_deref(), Some("reviewed description"));
+    assert_eq!(updated.steps[0].summary, "tool fs.read");
+    assert_eq!(updated.permissions.tools, vec!["fs.read"]);
+    assert!(!updated.permissions.requires_approval);
+
+    let active = store.activate_skill(updated.id).await.unwrap();
+    assert_eq!(active.state, SkillState::Active);
+    assert!(matches!(
+        store
+            .update_skill_content(active.id, Some("blocked".to_owned()), None, None, None)
+            .await
+            .unwrap_err(),
+        StoreError::Validation(_)
+    ));
+
+    let second = store
+        .create_skill(skill(workspace.id, &key, 2, SkillState::Draft))
+        .await
+        .unwrap();
+    let second_active = store.activate_skill(second.id).await.unwrap();
+    assert_eq!(second_active.state, SkillState::Active);
+    let first_now = store.get_skill(first.id).await.unwrap().unwrap();
+    assert_eq!(first_now.state, SkillState::Archived);
+    assert_eq!(
+        store
+            .list_skills(workspace.id, Some(SkillState::Active), 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .list_skills(workspace.id, Some(SkillState::Archived), 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Archived rows neither reactivate nor archive twice.
+    assert!(matches!(
+        store.activate_skill(first.id).await.unwrap_err(),
+        StoreError::InvalidTransition { .. }
+    ));
+    let archived = store.archive_skill(second.id).await.unwrap();
+    assert_eq!(archived.state, SkillState::Archived);
+    assert!(matches!(
+        store.archive_skill(second.id).await.unwrap_err(),
+        StoreError::InvalidTransition { .. }
+    ));
+
+    let events = store.events_since(workspace.id, 0, 100).await.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == EventKind::SkillCreated)
+            .count(),
+        2
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == EventKind::SkillUpdated)
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == EventKind::SkillActivated)
+            .count(),
+        2
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == EventKind::SkillArchived)
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn skills_are_workspace_isolated_and_project_delete_detaches() {
+    let store = Store::open_in_memory().unwrap();
+    let (first_workspace, _channel, _thread) = seed(&store).await;
+    let second_workspace = store
+        .create_workspace(crate::tests::workspace())
+        .await
+        .unwrap();
+    let key = SkillId::new().as_str();
+
+    let first = store
+        .create_skill(skill(first_workspace.id, &key, 1, SkillState::Draft))
+        .await
+        .unwrap();
+    let second = store
+        .create_skill(skill(second_workspace.id, &key, 1, SkillState::Draft))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .list_skills(first_workspace.id, None, 10)
+            .await
+            .unwrap(),
+        vec![first.clone()]
+    );
+    assert_eq!(
+        store
+            .list_skills(second_workspace.id, None, 10)
+            .await
+            .unwrap(),
+        vec![second.clone()]
+    );
+    // The same key starts again at version 1 in another workspace.
+    assert_eq!(
+        store
+            .next_skill_version(second_workspace.id, &key)
+            .await
+            .unwrap(),
+        2
+    );
+
+    let project = store
+        .create_project(project(first_workspace.id, "Skill project"))
+        .await
+        .unwrap();
+    let mut attached = skill(
+        first_workspace.id,
+        &SkillId::new().as_str(),
+        1,
+        SkillState::Draft,
+    );
+    attached.project_id = Some(project.id);
+    let attached = store.create_skill(attached).await.unwrap();
+    assert_eq!(attached.project_id, Some(project.id));
+
+    // A project in another workspace cannot own the skill.
+    let mut cross = skill(
+        second_workspace.id,
+        &SkillId::new().as_str(),
+        1,
+        SkillState::Draft,
+    );
+    cross.project_id = Some(project.id);
+    assert!(matches!(
+        store.create_skill(cross).await.unwrap_err(),
+        StoreError::Validation(_)
+    ));
+
+    store.delete_project(project.id).await.unwrap();
+    let detached = store.get_skill(attached.id).await.unwrap().unwrap();
+    assert!(detached.project_id.is_none());
+}
+
+#[tokio::test]
+async fn skill_rows_are_removed_with_their_source_task_and_workspace() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, _thread) = seed(&store).await;
+
+    let target = terminal_task(workspace.id);
+    let target_id = target.id;
+    let run = run(target_id);
+    store.create_task_with_run(target, run).await.unwrap();
+
+    let key = SkillId::new().as_str();
+    let mut derived = skill(workspace.id, &key, 1, SkillState::Draft);
+    derived.source_task_id = Some(target_id);
+    let derived_id = derived.id;
+    let derived = store.create_skill(derived).await.unwrap();
+    assert_eq!(
+        store.draft_skill_for_task(target_id).await.unwrap(),
+        Some(derived.clone())
+    );
+
+    store.purge_task(target_id).await.unwrap();
+    assert!(store.get_skill(derived_id).await.unwrap().is_none());
+    let events = store.events_since(workspace.id, 0, 1_000).await.unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.aggregate_id == derived_id.as_str()),
+        "skill events must not outlive the purged task"
+    );
+
+    // Deleting the workspace cascades every remaining skill row.
+    let survivor = store
+        .create_skill(skill(
+            workspace.id,
+            &SkillId::new().as_str(),
+            1,
+            SkillState::Active,
+        ))
+        .await
+        .unwrap();
+    let report = store.purge_workspace(workspace.id).await.unwrap();
+    assert_eq!(report.workspace_id, workspace.id);
+    assert!(store.get_skill(survivor.id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn skill_new_version_forks_lineage_and_keeps_content_independent() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, _thread) = seed(&store).await;
+    let key = SkillId::new().as_str();
+    let first = store
+        .create_skill(skill(workspace.id, &key, 1, SkillState::Draft))
+        .await
+        .unwrap();
+    let first = store.activate_skill(first.id).await.unwrap();
+    assert_eq!(first.state, SkillState::Active);
+
+    let second = store
+        .new_skill_version(first.id, "  reviewer  ")
+        .await
+        .unwrap();
+    assert_ne!(second.id, first.id);
+    assert_eq!(second.version, 2);
+    assert_eq!(second.state, SkillState::Draft);
+    assert_eq!(second.skill_key, first.skill_key);
+    assert_eq!(second.workspace_id, first.workspace_id);
+    assert_eq!(second.project_id, first.project_id);
+    assert_eq!(second.source_task_id, first.source_task_id);
+    assert_eq!(second.name, first.name);
+    assert_eq!(second.description, first.description);
+    assert_eq!(second.steps, first.steps);
+    assert_eq!(second.permissions, first.permissions);
+    assert_eq!(second.created_by, "reviewer");
+
+    // Forking does not change the source version; it stays active until the
+    // new draft is activated.
+    let source_before = store.get_skill(first.id).await.unwrap().unwrap();
+    assert_eq!(source_before.state, SkillState::Active);
+
+    let edited = store
+        .update_skill_content(
+            second.id,
+            Some("Release v2".to_owned()),
+            Some("second revision".to_owned()),
+            Some(vec![SkillStep {
+                tool: "fs.read".to_owned(),
+                risk: Some(RiskLevel::R0),
+                approved: None,
+                arguments: json!({"path": "CHANGELOG.md"}),
+                summary: "read the changelog".to_owned(),
+            }]),
+            Some(SkillPermissions {
+                tools: vec!["fs.read".to_owned()],
+                max_risk: Some(RiskLevel::R0),
+                requires_approval: false,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(edited.id, second.id);
+    assert_eq!(edited.name, "Release v2");
+    assert_eq!(edited.steps.len(), 1);
+    assert_eq!(edited.steps[0].tool, "fs.read");
+
+    let source_after = store.get_skill(first.id).await.unwrap().unwrap();
+    assert_eq!(source_after.name, source_before.name);
+    assert_eq!(source_after.description, source_before.description);
+    assert_eq!(source_after.steps, source_before.steps);
+    assert_eq!(source_after.permissions, source_before.permissions);
+    assert_eq!(source_after.state, SkillState::Active);
+
+    let activated = store.activate_skill(second.id).await.unwrap();
+    assert_eq!(activated.state, SkillState::Active);
+    assert_eq!(activated.name, "Release v2");
+    let first_now = store.get_skill(first.id).await.unwrap().unwrap();
+    assert_eq!(first_now.state, SkillState::Archived);
+
+    let listed = store.list_skills(workspace.id, None, 10).await.unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().any(|skill| skill.id == first.id
+        && skill.version == 1
+        && skill.state == SkillState::Archived));
+    assert!(listed.iter().any(|skill| skill.id == second.id
+        && skill.version == 2
+        && skill.state == SkillState::Active));
+
+    // Archived versions remain forkable; the lineage continues at version 3.
+    let third = store.new_skill_version(first.id, "reviewer").await.unwrap();
+    assert_eq!(third.version, 3);
+    assert_eq!(third.state, SkillState::Draft);
+    assert_eq!(third.skill_key, key);
+    assert_eq!(third.source_task_id, first.source_task_id);
+    assert_eq!(
+        store.next_skill_version(workspace.id, &key).await.unwrap(),
+        4
+    );
+    assert!(matches!(
+        store.new_skill_version(first.id, "   ").await.unwrap_err(),
+        StoreError::Validation(_)
+    ));
 }

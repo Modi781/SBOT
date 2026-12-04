@@ -25,7 +25,7 @@ use sbot_domain::{
     FeedbackKind, FeedbackState, MemberStatus, Memory, MemoryId, MemoryKind, MemoryScope,
     MemorySource, MemoryState, MemoryTier, Notification, NotificationCategory, NotificationId,
     NotificationState, Priority, Project, ProjectId, ProjectStatus, RiskLevel, Sensitivity,
-    Subscription, SubscriptionId, SubscriptionState, TaskId, Watch, WatchId, Workspace,
+    SkillId, Subscription, SubscriptionId, SubscriptionState, TaskId, Watch, WatchId, Workspace,
     WorkspaceId, WorkspaceMember,
 };
 use sbot_engine::{
@@ -221,6 +221,11 @@ async fn enforce_id_scope(
     {
         ensure_workspace_scope(bound, thread.workspace_id)?;
     }
+    if let Some(id) = id_param::<SkillId>(map, "skill_id")
+        && let Some(skill) = state.store.get_skill(id).await.map_err(store_error)?
+    {
+        ensure_workspace_scope(bound, skill.workspace_id)?;
+    }
     Ok(())
 }
 
@@ -276,7 +281,9 @@ fn required_capability(method: &str) -> Option<&'static str> {
         | methods::PROJECTS_GET
         | methods::PROJECTS_TASKS
         | methods::PROJECTS_ITEMS
-        | methods::PROJECTS_OVERVIEW => Some("task.read"),
+        | methods::PROJECTS_OVERVIEW
+        | methods::SKILLS_LIST
+        | methods::SKILLS_GET => Some("task.read"),
         methods::TASK_CREATE
         | methods::TASK_SEND
         | methods::TASK_PAUSE
@@ -297,6 +304,11 @@ fn required_capability(method: &str) -> Option<&'static str> {
         | methods::PROJECTS_ARCHIVE
         | methods::PROJECTS_RESTORE
         | methods::PROJECTS_DELETE
+        | methods::SKILLS_EXTRACT
+        | methods::SKILLS_UPDATE
+        | methods::SKILLS_ACTIVATE
+        | methods::SKILLS_NEW_VERSION
+        | methods::SKILLS_ARCHIVE
         | methods::EMAIL_DRAFT_CANCEL => Some("task.write"),
         methods::TASK_STOP | methods::TASK_STOP_ALL => Some("task.stop"),
         methods::APPROVAL_RESPOND | methods::APPROVAL_BATCH_RESPOND => Some("approval.respond"),
@@ -343,6 +355,11 @@ fn requires_controller(method: &str) -> bool {
             | methods::PROJECTS_ARCHIVE
             | methods::PROJECTS_RESTORE
             | methods::PROJECTS_DELETE
+            | methods::SKILLS_EXTRACT
+            | methods::SKILLS_UPDATE
+            | methods::SKILLS_ACTIVATE
+            | methods::SKILLS_NEW_VERSION
+            | methods::SKILLS_ARCHIVE
             | methods::APPROVAL_RESPOND
             | methods::APPROVAL_BATCH_RESPOND
             | methods::APPROVAL_SECOND_CODE
@@ -416,6 +433,11 @@ fn is_local_only(method: &str) -> bool {
             | methods::WATCHES_UPDATE
             | methods::WATCHES_DELETE
             | methods::PROJECTS_DELETE
+            | methods::SKILLS_EXTRACT
+            | methods::SKILLS_UPDATE
+            | methods::SKILLS_ACTIVATE
+            | methods::SKILLS_NEW_VERSION
+            | methods::SKILLS_ARCHIVE
             | methods::CONTEXT_PACK_CREATE
             | methods::CONTEXT_PACK_UPDATE
             | methods::CONTEXT_PACK_DELETE
@@ -2354,6 +2376,100 @@ async fn handle(
                 tracing::error!(error = %error, "failed to record the project audit entry");
             }
             encode(ProjectResult { project })
+        }
+        methods::SKILLS_EXTRACT => {
+            let params: SkillExtractParams = parse_params(request)?;
+            let skill = state
+                .engine
+                .extract_skill(params.task_id)
+                .await
+                .map_err(engine_error)?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, skill.workspace_id)?;
+            }
+            audit_skill(state, context, "skill_extracted", &skill).await;
+            encode(SkillResult { skill })
+        }
+        methods::SKILLS_LIST => {
+            let params: SkillListParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let skills = state
+                .store
+                .list_skills(workspace_id, params.state, params.limit)
+                .await
+                .map_err(store_error)?;
+            encode(SkillListResult { skills })
+        }
+        methods::SKILLS_GET => {
+            let params: SkillIdParams = parse_params(request)?;
+            let skill = state
+                .store
+                .get_skill(params.skill_id)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "skill_not_found"))?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, skill.workspace_id)?;
+            }
+            encode(SkillResult { skill })
+        }
+        methods::SKILLS_UPDATE => {
+            let params: SkillUpdateParams = parse_params(request)?;
+            let skill = state
+                .store
+                .update_skill_content(
+                    params.skill_id,
+                    params.name,
+                    params.description,
+                    params.steps,
+                    params.permissions,
+                )
+                .await
+                .map_err(store_error)?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, skill.workspace_id)?;
+            }
+            audit_skill(state, context, "skill_updated", &skill).await;
+            encode(SkillResult { skill })
+        }
+        methods::SKILLS_ACTIVATE => {
+            let params: SkillIdParams = parse_params(request)?;
+            let skill = state
+                .store
+                .activate_skill(params.skill_id)
+                .await
+                .map_err(store_error)?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, skill.workspace_id)?;
+            }
+            audit_skill(state, context, "skill_activated", &skill).await;
+            encode(SkillResult { skill })
+        }
+        methods::SKILLS_NEW_VERSION => {
+            let params: SkillIdParams = parse_params(request)?;
+            let skill = state
+                .store
+                .new_skill_version(params.skill_id, &context.principal_id)
+                .await
+                .map_err(store_error)?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, skill.workspace_id)?;
+            }
+            audit_skill(state, context, "skill_version_created", &skill).await;
+            encode(SkillResult { skill })
+        }
+        methods::SKILLS_ARCHIVE => {
+            let params: SkillIdParams = parse_params(request)?;
+            let skill = state
+                .store
+                .archive_skill(params.skill_id)
+                .await
+                .map_err(store_error)?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, skill.workspace_id)?;
+            }
+            audit_skill(state, context, "skill_archived", &skill).await;
+            encode(SkillResult { skill })
         }
         methods::PROJECTS_TASKS => {
             let params: ProjectTasksParams = parse_params(request)?;
@@ -4687,6 +4803,39 @@ async fn record_control_change(
 
 fn encode<T: serde::Serialize>(value: T) -> Result<Value, RpcError> {
     serde_json::to_value(value).map_err(|_| RpcError::new(app_codes::INTERNAL, "internal_error"))
+}
+
+/// Append one skill lifecycle audit entry.
+///
+/// The detail names the skill, its lineage/version and the declared tool names
+/// only; step arguments never enter the audit chain.
+async fn audit_skill(
+    state: &ServerState,
+    context: &AuthContext,
+    action: &str,
+    skill: &sbot_domain::Skill,
+) {
+    if let Err(error) = state
+        .store
+        .append_audit(
+            skill.workspace_id,
+            &context.principal_id,
+            action,
+            &skill.id.to_string(),
+            json!({
+                "skill_id": skill.id,
+                "skill_key": skill.skill_key,
+                "name": skill.name,
+                "version": skill.version,
+                "state": skill.state.as_str(),
+                "tools": skill.permissions.tools,
+                "source_task_id": skill.source_task_id,
+            }),
+        )
+        .await
+    {
+        tracing::error!(error = %error, "failed to record the skill audit entry");
+    }
 }
 
 fn audit_entry_view(entry: sbot_store::AuditEntry) -> AuditEntryView {
@@ -8721,5 +8870,284 @@ mod tests {
             onboarding_status(call(&state, &local, methods::ONBOARDING_COMPLETE, json!({})).await);
         assert!(recompleted.completed);
         assert_eq!(recompleted.completed_at, completed.completed_at);
+    }
+
+    #[tokio::test]
+    async fn skills_extract_review_activate_archive_and_scope() {
+        let (state, store, _dir) = engine_state().await;
+        let workspace = state
+            .store
+            .get_or_create_default_workspace()
+            .await
+            .expect("workspace")
+            .id;
+        let task_id = seed_task(&store, workspace, TaskState::Done, "Publish release notes").await;
+        let run = store
+            .list_runs(task_id)
+            .await
+            .expect("runs")
+            .into_iter()
+            .last()
+            .expect("run");
+        for (call_id, tool, arguments) in [
+            (
+                "call_shell",
+                "shell.exec",
+                json!({"command": "cargo test", "api_key": "sk-secret-token"}),
+            ),
+            (
+                "call_write",
+                "fs.write",
+                json!({"path": "notes.md", "content": "release notes"}),
+            ),
+        ] {
+            store
+                .append_event(
+                    workspace,
+                    sbot_domain::EventKind::ToolCallStarted,
+                    call_id,
+                    json!({
+                        "task_id": task_id,
+                        "run_id": run.id,
+                        "call_id": call_id,
+                        "tool": tool,
+                        "arguments": arguments,
+                    }),
+                )
+                .await
+                .expect("tool event");
+        }
+
+        let local = AuthContext::local();
+        let response = call(
+            &state,
+            &local,
+            methods::SKILLS_EXTRACT,
+            json!({"task_id": task_id}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result = response.result.expect("result");
+        let skill = result["skill"].clone();
+        let skill_id = skill["id"].as_str().expect("skill id").to_owned();
+        let skill_key = skill["skill_key"].as_str().expect("skill key").to_owned();
+        assert_eq!(skill["state"], "draft");
+        assert_eq!(skill["version"], 1);
+        assert_eq!(skill["steps"][0]["approved"], Value::Null);
+        assert!(
+            !skill["steps"][0]["arguments"]
+                .to_string()
+                .contains("sk-secret-token"),
+            "extracted arguments must be redacted"
+        );
+
+        // Extraction is idempotent through the RPC surface too.
+        let again = call(
+            &state,
+            &local,
+            methods::SKILLS_EXTRACT,
+            json!({"task_id": task_id}),
+        )
+        .await;
+        assert!(again.error.is_none(), "{:?}", again.error);
+        assert_eq!(again.result.unwrap()["skill"]["id"], skill_id.as_str());
+
+        // A read-only viewer may list and get, but not extract or mutate.
+        let viewer = AuthContext {
+            capabilities: vec!["task.read".to_owned()],
+            ..remote_read_context()
+        };
+        let response = call(&state, &viewer, methods::SKILLS_LIST, json!({})).await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        assert_eq!(
+            response.result.unwrap()["skills"][0]["id"],
+            skill_id.as_str()
+        );
+        let response = call(
+            &state,
+            &viewer,
+            methods::SKILLS_GET,
+            json!({"skill_id": skill_id}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+
+        let denied = call(
+            &state,
+            &viewer,
+            methods::SKILLS_EXTRACT,
+            json!({"task_id": task_id}),
+        )
+        .await;
+        let error = denied.error.expect("viewer extraction denied");
+        assert_eq!(error.code, app_codes::POLICY_DENIED);
+        assert_eq!(error.message, "capability_denied");
+
+        // A remote controller still fails the local-only gate.
+        let remote_controller = remote_task_context();
+        let denied = call(
+            &state,
+            &remote_controller,
+            methods::SKILLS_EXTRACT,
+            json!({"task_id": task_id}),
+        )
+        .await;
+        let error = denied.error.expect("remote extraction denied");
+        assert_eq!(error.code, app_codes::POLICY_DENIED);
+        assert_eq!(error.message, "local_only");
+
+        // Drafts are editable; active versions are not.
+        let response = call(
+            &state,
+            &local,
+            methods::SKILLS_UPDATE,
+            json!({
+                "skill_id": skill_id,
+                "name": "Reviewed release",
+                "description": "Reviewed release steps",
+            }),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        assert_eq!(
+            response.result.unwrap()["skill"]["name"],
+            "Reviewed release"
+        );
+
+        let response = call(
+            &state,
+            &local,
+            methods::SKILLS_ACTIVATE,
+            json!({"skill_id": skill_id}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        assert_eq!(response.result.unwrap()["skill"]["state"], "active");
+
+        let response = call(
+            &state,
+            &local,
+            methods::SKILLS_UPDATE,
+            json!({"skill_id": skill_id, "name": "Too late"}),
+        )
+        .await;
+        let error = response.error.expect("active edit rejected");
+        assert_eq!(error.code, app_codes::BAD_PARAMS);
+
+        // Revising an active version always goes through a new draft.
+        let response = call(
+            &state,
+            &local,
+            methods::SKILLS_NEW_VERSION,
+            json!({"skill_id": skill_id}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let version = response.result.expect("version result");
+        let version_two = version["skill"]["id"]
+            .as_str()
+            .expect("version id")
+            .to_owned();
+        assert_eq!(version["skill"]["version"], 2);
+        assert_eq!(version["skill"]["state"], "draft");
+        assert_eq!(version["skill"]["skill_key"], skill_key.as_str());
+        assert_ne!(version_two, skill_id);
+
+        // The fork is local-only and controller-only.
+        let denied = call(
+            &state,
+            &remote_controller,
+            methods::SKILLS_NEW_VERSION,
+            json!({"skill_id": skill_id}),
+        )
+        .await;
+        let error = denied.error.expect("remote new-version denied");
+        assert_eq!(error.code, app_codes::POLICY_DENIED);
+        assert_eq!(error.message, "local_only");
+        let denied = call(
+            &state,
+            &viewer,
+            methods::SKILLS_NEW_VERSION,
+            json!({"skill_id": skill_id}),
+        )
+        .await;
+        let error = denied.error.expect("viewer new-version denied");
+        assert_eq!(error.code, app_codes::POLICY_DENIED);
+        assert_eq!(error.message, "capability_denied");
+
+        let response = call(
+            &state,
+            &local,
+            methods::SKILLS_UPDATE,
+            json!({"skill_id": version_two, "name": "Release v2"}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let response = call(
+            &state,
+            &local,
+            methods::SKILLS_ACTIVATE,
+            json!({"skill_id": version_two}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        assert_eq!(response.result.unwrap()["skill"]["state"], "active");
+
+        let v1 = store
+            .get_skill(skill_id.parse().expect("skill id"))
+            .await
+            .expect("v1 lookup")
+            .expect("v1 exists");
+        assert_eq!(v1.state, sbot_domain::SkillState::Archived);
+        let skills = store
+            .list_skills(workspace, None, 10)
+            .await
+            .expect("skills");
+        assert_eq!(skills.len(), 2);
+        assert!(
+            skills
+                .iter()
+                .any(|skill| skill.state == sbot_domain::SkillState::Archived)
+        );
+        assert!(
+            skills
+                .iter()
+                .any(|skill| skill.state == sbot_domain::SkillState::Active)
+        );
+
+        let response = call(
+            &state,
+            &local,
+            methods::SKILLS_ARCHIVE,
+            json!({"skill_id": version_two}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        assert_eq!(response.result.unwrap()["skill"]["state"], "archived");
+
+        // Audit records lifecycle actions without step arguments.
+        let audit = store.list_audit(workspace, 100).await.expect("audit");
+        for action in [
+            "skill_extracted",
+            "skill_updated",
+            "skill_activated",
+            "skill_version_created",
+            "skill_archived",
+        ] {
+            assert!(
+                audit.iter().any(|entry| entry.action == action),
+                "missing audit action {action}"
+            );
+        }
+        let extracted = audit
+            .iter()
+            .find(|entry| entry.action == "skill_extracted")
+            .expect("extracted audit");
+        assert_eq!(extracted.detail["name"], "Publish release notes");
+        assert_eq!(extracted.detail["tools"][0], "shell.exec");
+        assert!(
+            !extracted.detail.to_string().contains("cargo test"),
+            "audit detail must not embed step arguments"
+        );
     }
 }

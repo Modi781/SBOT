@@ -13,7 +13,7 @@ use tokio::sync::broadcast;
 
 use sbot_domain::{
     Approval, ApprovalDecision, ApprovalId, Artifact, AutonomyLevel, ChannelKind, ContextPackId,
-    EventEnvelope, Receipt, RiskLevel, Run, Task, TaskId, ThreadId, WatchAction, WatchId,
+    EventEnvelope, Receipt, RiskLevel, Run, Skill, Task, TaskId, ThreadId, WatchAction, WatchId,
     WatchOutcome, WorkspaceId,
 };
 
@@ -532,6 +532,18 @@ pub trait EngineApi: Send + Sync {
         approval_id: ApprovalId,
     ) -> Result<SecondCode, EngineError>;
     async fn task_detail(&self, task_id: TaskId) -> Result<TaskDetail, EngineError>;
+    /// Extract a reviewable draft skill from a `Done` task's tool trajectory.
+    ///
+    /// The implementation persists a new draft (or returns the existing draft
+    /// derived from the same task) and never executes or replays the steps.
+    /// Engines without durable event access report that extraction is
+    /// unsupported.
+    async fn extract_skill(&self, task_id: TaskId) -> Result<Skill, EngineError> {
+        let _ = task_id;
+        Err(EngineError::Invalid(
+            "skill extraction is not supported by this engine".to_owned(),
+        ))
+    }
     /// Return the active task a thread currently direct-passes to, if any.
     ///
     /// Subscriptions call this at read time to compute their direct-pass badge;

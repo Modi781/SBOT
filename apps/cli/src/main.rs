@@ -23,8 +23,8 @@ use sbot_domain::{
     ChannelKind, ContextPack, ContextPackId, ContextSource, ContextSourceKind, DelegationScope,
     FeedbackKind, MemberRole, Memory, MemoryId, MemoryKind, MemoryState, MemoryTier, Notification,
     NotificationId, NotificationState, ProjectId, ProjectPolicy, ProjectStatus, Receipt, RiskLevel,
-    SubscriptionKind, SubscriptionState, TaskId, TaskReport, TaskState, WatchAction,
-    WatchCondition, WatchId, WorkspaceId, WorkspaceMember,
+    SkillId, SkillState, SubscriptionKind, SubscriptionState, TaskId, TaskReport, TaskState,
+    WatchAction, WatchCondition, WatchId, WorkspaceId, WorkspaceMember,
 };
 use sbot_protocol::methods;
 use sbot_protocol::params::*;
@@ -34,8 +34,8 @@ use serde_json::{Value, json};
 use crate::cli::{
     AuditCommand, Cli, Command, ContextCommand, DelegationCommand, DeviceCommand,
     DiagnosticsCommand, EmailCommand, FeedbackCommand, InboxCommand, MemberCommand, MemoryCommand,
-    ProjectCommand, ReceiptCommand, SubscriptionCommand, TaskCommand, ThreadCommand, WatchCommand,
-    WatchdogCommand, WorkspaceCommand,
+    ProjectCommand, ReceiptCommand, SkillCommand, SubscriptionCommand, TaskCommand, ThreadCommand,
+    WatchCommand, WatchdogCommand, WorkspaceCommand,
 };
 use crate::render::RenderedEvent;
 
@@ -231,6 +231,7 @@ async fn dispatch(ctx: Ctx, command: Command) -> anyhow::Result<()> {
         Command::Threads { command } => cmd_threads(&ctx, command).await,
         Command::Watches { command } => cmd_watches(&ctx, command).await,
         Command::Projects { command } => cmd_projects(&ctx, command).await,
+        Command::Skills { command } => cmd_skills(&ctx, command).await,
         Command::StopAll => cmd_stop_all(&ctx).await,
         Command::Approve {
             approval_id,
@@ -3085,6 +3086,253 @@ async fn set_project_status(ctx: &Ctx, raw_id: &str, archive: bool) -> anyhow::R
         result.project.status.as_str()
     );
     Ok(())
+}
+
+async fn cmd_skills(ctx: &Ctx, command: SkillCommand) -> anyhow::Result<()> {
+    match command {
+        SkillCommand::Extract { task_id } => {
+            let task_id = parse_task_id(&task_id)?;
+            let result = ctx
+                .client
+                .extract_skill(SkillExtractParams { task_id })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            let skill = &result.skill;
+            println!(
+                "Extracted skill {} v{} ({})",
+                skill.id,
+                skill.version,
+                skill.state.as_str()
+            );
+            println!("  name:  {}", skill.name);
+            if let Some(description) = &skill.description {
+                println!("  about: {}", render::truncate(description, 80));
+            }
+            println!(
+                "  tools: {}",
+                if skill.permissions.tools.is_empty() {
+                    "-".to_owned()
+                } else {
+                    skill.permissions.tools.join(", ")
+                }
+            );
+            println!("  steps: {}", skill.steps.len());
+            Ok(())
+        }
+        SkillCommand::List { state, limit } => {
+            let state = state.as_deref().map(parse_skill_state).transpose()?;
+            let result = ctx
+                .client
+                .list_skills(SkillListParams {
+                    workspace_id: ctx.workspace,
+                    state,
+                    limit,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            if result.skills.is_empty() {
+                println!("No skills.");
+                return Ok(());
+            }
+            let now = Utc::now();
+            println!(
+                "{:<28} {:>7} {:<9} {:<4} {:>5} {:<30} NAME",
+                "ID", "VERSION", "STATE", "RISK", "STEPS", "UPDATED"
+            );
+            for skill in result.skills {
+                println!(
+                    "{:<28} {:>7} {:<9} {:<4} {:>5} {:<30} {}",
+                    skill.id,
+                    skill.version,
+                    skill.state.as_str(),
+                    skill
+                        .permissions
+                        .max_risk
+                        .map(|risk| risk.to_string())
+                        .unwrap_or_else(|| "-".to_owned()),
+                    skill.steps.len(),
+                    render::format_relative(skill.updated_at, now),
+                    render::truncate(&skill.name, 48)
+                );
+            }
+            Ok(())
+        }
+        SkillCommand::Show { skill_id } => {
+            let skill_id = parse_skill_id(&skill_id)?;
+            let result = ctx
+                .client
+                .get_skill(SkillIdParams { skill_id })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            let skill = &result.skill;
+            println!(
+                "Skill {} v{} [{}]",
+                skill.id,
+                skill.version,
+                skill.state.as_str()
+            );
+            println!("  key:      {}", skill.skill_key);
+            println!("  name:     {}", skill.name);
+            if let Some(description) = &skill.description {
+                println!("  about:    {description}");
+            }
+            println!("  created:  {} by {}", skill.created_by, skill.created_at);
+            println!(
+                "  source:   {}",
+                skill
+                    .source_task_id
+                    .map(|task_id| task_id.to_string())
+                    .unwrap_or_else(|| "-".to_owned())
+            );
+            println!(
+                "  project:  {}",
+                skill
+                    .project_id
+                    .map(|project_id| project_id.to_string())
+                    .unwrap_or_else(|| "-".to_owned())
+            );
+            println!(
+                "  tools:    {}",
+                if skill.permissions.tools.is_empty() {
+                    "-".to_owned()
+                } else {
+                    skill.permissions.tools.join(", ")
+                }
+            );
+            println!(
+                "  risk:     {} (approval required: {})",
+                skill
+                    .permissions
+                    .max_risk
+                    .map(|risk| risk.to_string())
+                    .unwrap_or_else(|| "-".to_owned()),
+                if skill.permissions.requires_approval {
+                    "yes"
+                } else {
+                    "no"
+                }
+            );
+            if skill.steps.is_empty() {
+                println!("  steps:    none");
+            } else {
+                println!("  steps:");
+                for (index, step) in skill.steps.iter().enumerate() {
+                    println!(
+                        "    {}. {:<16} risk={:<4} approved={:<5} {}",
+                        index + 1,
+                        step.tool,
+                        step.risk
+                            .map(|risk| risk.to_string())
+                            .unwrap_or_else(|| "-".to_owned()),
+                        match step.approved {
+                            Some(true) => "yes",
+                            Some(false) => "no",
+                            None => "-",
+                        },
+                        step.summary
+                    );
+                    println!(
+                        "       {}",
+                        render::truncate(&step.arguments.to_string(), 120)
+                    );
+                }
+            }
+            Ok(())
+        }
+        SkillCommand::Update {
+            skill_id,
+            name,
+            description,
+        } => {
+            if name.is_none() && description.is_none() {
+                bail!("provide --name and/or --description");
+            }
+            let skill_id = parse_skill_id(&skill_id)?;
+            let result = ctx
+                .client
+                .update_skill(SkillUpdateParams {
+                    skill_id,
+                    name,
+                    description,
+                    steps: None,
+                    permissions: None,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Updated skill {} ({} · {})",
+                result.skill.id,
+                result.skill.name,
+                result.skill.state.as_str()
+            );
+            Ok(())
+        }
+        SkillCommand::Activate { skill_id } => set_skill_state(ctx, &skill_id, true).await,
+        SkillCommand::NewVersion { skill_id } => {
+            let skill_id = parse_skill_id(&skill_id)?;
+            let result = ctx
+                .client
+                .new_skill_version(SkillIdParams { skill_id })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            let skill = &result.skill;
+            println!(
+                "Created skill {} v{} ({}) from lineage {}",
+                skill.id,
+                skill.version,
+                skill.state.as_str(),
+                skill.skill_key
+            );
+            Ok(())
+        }
+        SkillCommand::Archive { skill_id } => set_skill_state(ctx, &skill_id, false).await,
+    }
+}
+
+async fn set_skill_state(ctx: &Ctx, raw_id: &str, activate: bool) -> anyhow::Result<()> {
+    let skill_id = parse_skill_id(raw_id)?;
+    let params = SkillIdParams { skill_id };
+    let result = if activate {
+        ctx.client.activate_skill(params).await
+    } else {
+        ctx.client.archive_skill(params).await
+    }
+    .ctx(&ctx.server)?;
+    if ctx.out.json {
+        return ctx.out.result(&result);
+    }
+    println!(
+        "Skill {} v{} is now {}",
+        result.skill.id,
+        result.skill.version,
+        result.skill.state.as_str()
+    );
+    Ok(())
+}
+
+fn parse_skill_id(raw: &str) -> anyhow::Result<SkillId> {
+    raw.parse()
+        .map_err(|error| anyhow!("invalid skill id `{raw}`: {error}"))
+}
+
+fn parse_skill_state(value: &str) -> anyhow::Result<SkillState> {
+    SkillState::from_wire(&value.trim().to_ascii_lowercase())
+        .ok_or_else(|| anyhow!("invalid skill state `{value}` (draft, active, archived)"))
 }
 
 fn parse_project_id(raw: &str) -> anyhow::Result<ProjectId> {

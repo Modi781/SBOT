@@ -118,6 +118,12 @@ pub enum Command {
         command: ProjectCommand,
     },
 
+    /// Skills: reviewable trajectories extracted from successful tasks.
+    Skills {
+        #[command(subcommand)]
+        command: SkillCommand,
+    },
+
     /// Stop every non-terminal task in the workspace.
     StopAll,
 
@@ -722,6 +728,36 @@ pub enum ProjectCommand {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SkillCommand {
+    /// Extract a draft skill from a Done task's tool trajectory.
+    Extract { task_id: String },
+    /// List skill versions, most recently updated first.
+    List {
+        /// Only draft, active or archived versions.
+        #[arg(long)]
+        state: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Show one skill version, its steps and permissions.
+    Show { skill_id: String },
+    /// Rename or re-describe a draft skill.
+    Update {
+        skill_id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Activate a draft; the previous active version is archived.
+    Activate { skill_id: String },
+    /// Fork the next draft version of a skill lineage.
+    NewVersion { skill_id: String },
+    /// Archive a draft or active skill version.
+    Archive { skill_id: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -2157,5 +2193,102 @@ mod project_tests {
         }
 
         assert!(Cli::try_parse_from(["sbot", "projects", "create"]).is_err());
+    }
+
+    #[test]
+    fn skill_commands_parse() {
+        let cli = Cli::try_parse_from([
+            "sbot",
+            "skills",
+            "extract",
+            "task_01J8Z9V6R6A0M2N4P6Q8S0T2V0",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Skills {
+                command: SkillCommand::Extract { task_id },
+            } => assert_eq!(task_id, "task_01J8Z9V6R6A0M2N4P6Q8S0T2V0"),
+            _ => panic!("expected skills extract"),
+        }
+
+        let cli =
+            Cli::try_parse_from(["sbot", "skills", "list", "--state", "draft", "--limit", "5"])
+                .unwrap();
+        match cli.command {
+            Command::Skills {
+                command: SkillCommand::List { state, limit },
+            } => {
+                assert_eq!(state.as_deref(), Some("draft"));
+                assert_eq!(limit, 5);
+            }
+            _ => panic!("expected skills list"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "sbot",
+            "skills",
+            "update",
+            "skl_01J8Z9V6R6A0M2N4P6Q8S0T2V0",
+            "--name",
+            "Reviewed",
+            "--description",
+            "Reviewed steps",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Skills {
+                command:
+                    SkillCommand::Update {
+                        skill_id,
+                        name,
+                        description,
+                    },
+            } => {
+                assert_eq!(skill_id, "skl_01J8Z9V6R6A0M2N4P6Q8S0T2V0");
+                assert_eq!(name.as_deref(), Some("Reviewed"));
+                assert_eq!(description.as_deref(), Some("Reviewed steps"));
+            }
+            _ => panic!("expected skills update"),
+        }
+
+        for (action, expected) in [
+            ("show", "show"),
+            ("activate", "activate"),
+            ("new-version", "new-version"),
+            ("archive", "archive"),
+        ] {
+            let cli =
+                Cli::try_parse_from(["sbot", "skills", action, "skl_01J8Z9V6R6A0M2N4P6Q8S0T2V0"])
+                    .unwrap();
+            match (cli.command, expected) {
+                (
+                    Command::Skills {
+                        command: SkillCommand::Show { skill_id },
+                    },
+                    "show",
+                )
+                | (
+                    Command::Skills {
+                        command: SkillCommand::Activate { skill_id },
+                    },
+                    "activate",
+                )
+                | (
+                    Command::Skills {
+                        command: SkillCommand::NewVersion { skill_id },
+                    },
+                    "new-version",
+                )
+                | (
+                    Command::Skills {
+                        command: SkillCommand::Archive { skill_id },
+                    },
+                    "archive",
+                ) => assert_eq!(skill_id, "skl_01J8Z9V6R6A0M2N4P6Q8S0T2V0"),
+                _ => panic!("expected skills {expected}"),
+            }
+        }
+
+        assert!(Cli::try_parse_from(["sbot", "skills", "extract"]).is_err());
     }
 }

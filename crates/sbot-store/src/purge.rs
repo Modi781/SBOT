@@ -136,6 +136,13 @@ fn purge_task_tx(conn: &Connection, task_id: TaskId) -> Result<TaskPurgeReport, 
          ORDER BY id",
         params![task_id.as_str(), workspace_id.as_str()],
     )?;
+    // Skills reference their source task without a foreign key; purge them
+    // explicitly so derived arguments do not outlive the task they came from.
+    let skill_ids = id_column(
+        conn,
+        "SELECT id FROM skills WHERE workspace_id = ?2 AND source_task_id = ?1 ORDER BY id",
+        params![task_id.as_str(), workspace_id.as_str()],
+    )?;
     let artifacts = count(
         conn,
         "SELECT COUNT(*) FROM artifacts WHERE task_id = ?1",
@@ -153,6 +160,7 @@ fn purge_task_tx(conn: &Connection, task_id: TaskId) -> Result<TaskPurgeReport, 
     // Notification events are removed too: their payload embeds the
     // notification title/body, which must not outlive the task data.
     let notification_ids_json = serde_json::to_string(&notification_ids)?;
+    let skill_ids_json = serde_json::to_string(&skill_ids)?;
     // Project-item events for the task, its artifacts and its decisions carry
     // only the attributed item id, so they are removed through one combined
     // list.
@@ -170,6 +178,7 @@ fn purge_task_tx(conn: &Connection, task_id: TaskId) -> Result<TaskPurgeReport, 
                OR aggregate_id IN (SELECT value FROM json_each(?3))
                OR aggregate_id IN (SELECT value FROM json_each(?4))
                OR aggregate_id IN (SELECT value FROM json_each(?5))
+               OR aggregate_id IN (SELECT value FROM json_each(?7))
                OR json_extract(payload_json, '$.task_id') = ?2
                OR (kind = 'project_item_added'
                    AND json_extract(payload_json, '$.item_id')
@@ -182,9 +191,15 @@ fn purge_task_tx(conn: &Connection, task_id: TaskId) -> Result<TaskPurgeReport, 
             approval_ids_json,
             notification_ids_json,
             attributed_item_ids_json,
+            skill_ids_json,
         ],
     )?;
     conn.execute_batch(EVENTS_IMMUTABLE_DELETE)?;
+
+    conn.execute(
+        "DELETE FROM skills WHERE workspace_id = ?2 AND source_task_id = ?1",
+        params![task_id.as_str(), workspace_id.as_str()],
+    )?;
 
     conn.execute(
         "DELETE FROM notifications

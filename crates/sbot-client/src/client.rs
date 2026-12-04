@@ -519,6 +519,56 @@ impl SbotClient {
         self.call(methods::PROJECTS_OVERVIEW, &params).await
     }
 
+    /// `skills.extract` (local controller). Persists a reviewable draft from a
+    /// Done task's trajectory; repeated calls return the same draft.
+    pub async fn extract_skill(
+        &self,
+        params: SkillExtractParams,
+    ) -> Result<SkillResult, ClientError> {
+        self.call(methods::SKILLS_EXTRACT, &params).await
+    }
+
+    /// `skills.list`. Newest update first, optionally filtered by state.
+    pub async fn list_skills(
+        &self,
+        params: SkillListParams,
+    ) -> Result<SkillListResult, ClientError> {
+        self.call(methods::SKILLS_LIST, &params).await
+    }
+
+    /// `skills.get`. One skill version with steps and permissions.
+    pub async fn get_skill(&self, params: SkillIdParams) -> Result<SkillResult, ClientError> {
+        self.call(methods::SKILLS_GET, &params).await
+    }
+
+    /// `skills.update` (local controller, drafts only). Replaces supplied
+    /// fields; absent fields keep their current value.
+    pub async fn update_skill(
+        &self,
+        params: SkillUpdateParams,
+    ) -> Result<SkillResult, ClientError> {
+        self.call(methods::SKILLS_UPDATE, &params).await
+    }
+
+    /// `skills.activate` (local controller). Archives the prior active version.
+    pub async fn activate_skill(&self, params: SkillIdParams) -> Result<SkillResult, ClientError> {
+        self.call(methods::SKILLS_ACTIVATE, &params).await
+    }
+
+    /// `skills.new_version` (local controller). Forks the next draft version of
+    /// the same lineage, copying the source content.
+    pub async fn new_skill_version(
+        &self,
+        params: SkillIdParams,
+    ) -> Result<SkillResult, ClientError> {
+        self.call(methods::SKILLS_NEW_VERSION, &params).await
+    }
+
+    /// `skills.archive` (local controller). Keeps the row for history.
+    pub async fn archive_skill(&self, params: SkillIdParams) -> Result<SkillResult, ClientError> {
+        self.call(methods::SKILLS_ARCHIVE, &params).await
+    }
+
     /// `device.register`.
     pub async fn register_device(
         &self,

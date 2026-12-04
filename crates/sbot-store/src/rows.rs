@@ -3,8 +3,8 @@
 use rusqlite::Row;
 use sbot_domain::{
     Approval, ApprovalDelegation, Artifact, Channel, ContextPack, Device, EventEnvelope, EventKind,
-    Memory, Notification, OutboxEntry, Project, ProjectItem, Receipt, Run, Task, Thread, Trigger,
-    Workspace, WorkspaceMember,
+    Memory, Notification, OutboxEntry, Project, ProjectItem, Receipt, Run, Skill, Task, Thread,
+    Trigger, Workspace, WorkspaceMember,
 };
 
 use crate::codec;
@@ -131,6 +131,33 @@ pub(crate) fn project_item(row: &Row<'_>) -> Result<ProjectItem, StoreError> {
         kind: codec::decode_wire(&kind, "project_item.kind")?,
         item_id: row.get("item_id")?,
         created_at: codec::time(row.get("created_at")?),
+    })
+}
+
+pub(crate) fn skill(row: &Row<'_>) -> Result<Skill, StoreError> {
+    let id: String = row.get("id")?;
+    let workspace_id: String = row.get("workspace_id")?;
+    let project_id: Option<String> = row.get("project_id")?;
+    let version: i64 = row.get("version")?;
+    let state: String = row.get("state")?;
+    let steps_json: String = row.get("steps_json")?;
+    let permissions_json: String = row.get("permissions_json")?;
+    let source_task_id: Option<String> = row.get("source_task_id")?;
+    Ok(Skill {
+        id: codec::parse_id(&id, "skill")?,
+        skill_key: row.get("skill_key")?,
+        workspace_id: codec::parse_id(&workspace_id, "workspace")?,
+        project_id: codec::parse_opt_id(project_id, "project")?,
+        name: row.get("name")?,
+        description: row.get("description")?,
+        version: codec::to_u32(version, "skill.version")?,
+        state: codec::decode_wire(&state, "skill.state")?,
+        steps: codec::from_json(&steps_json, "skill.steps")?,
+        permissions: codec::from_json(&permissions_json, "skill.permissions")?,
+        source_task_id: codec::parse_opt_id(source_task_id, "task")?,
+        created_by: row.get("created_by")?,
+        created_at: codec::time(row.get("created_at")?),
+        updated_at: codec::time(row.get("updated_at")?),
     })
 }
 

@@ -96,6 +96,7 @@ id_type!(ArtifactId, "art_");
 id_type!(DeviceId, "dev_");
 id_type!(MemoryId, "mem_");
 id_type!(ProjectId, "prj_");
+id_type!(SkillId, "skl_");
 id_type!(NotificationId, "ntf_");
 id_type!(ReceiptId, "rcp_");
 id_type!(ContextPackId, "ctx_");

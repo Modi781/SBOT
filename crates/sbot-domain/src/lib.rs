@@ -8,6 +8,7 @@ pub mod events;
 pub mod ids;
 pub mod projects;
 pub mod risk;
+pub mod skills;
 pub mod state;
 pub mod watches;
 
@@ -17,6 +18,7 @@ pub use events::{EVENT_SCHEMA_VERSION, EventEnvelope, EventKind};
 pub use ids::*;
 pub use projects::*;
 pub use risk::*;
+pub use skills::*;
 pub use state::*;
 pub use watches::*;
 

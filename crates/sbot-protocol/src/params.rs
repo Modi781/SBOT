@@ -9,9 +9,10 @@ use sbot_domain::{
     ChannelKind, ContextPack, ContextPackId, ContextSource, DelegationId, DelegationScope,
     EventEnvelope, Feedback, FeedbackId, FeedbackKind, FeedbackState, MemberRole, Memory,
     Notification, Project, ProjectId, ProjectItem, ProjectItemKind, ProjectPolicy, ProjectStatus,
-    Receipt, RiskLevel, Run, RunState, Subscription, SubscriptionId, SubscriptionKind,
-    SubscriptionState, Task, TaskId, TaskState, Thread, ThreadId, Trigger, TriggerId, Watch,
-    WatchAction, WatchCondition, WatchId, Workspace, WorkspaceId, WorkspaceMember,
+    Receipt, RiskLevel, Run, RunState, Skill, SkillId, SkillPermissions, SkillState, SkillStep,
+    Subscription, SubscriptionId, SubscriptionKind, SubscriptionState, Task, TaskId, TaskState,
+    Thread, ThreadId, Trigger, TriggerId, Watch, WatchAction, WatchCondition, WatchId, Workspace,
+    WorkspaceId, WorkspaceMember,
 };
 
 fn default_limit() -> usize {
@@ -1086,6 +1087,55 @@ pub struct ProjectOverviewResult {
     pub memories: Vec<Memory>,
     pub counts: ProjectOverviewCounts,
     pub generated_at: DateTime<Utc>,
+}
+
+/// `skills.extract` params. The task must be `Done` and have tool events.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillExtractParams {
+    pub task_id: TaskId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillListParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<SkillState>,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillIdParams {
+    pub skill_id: SkillId,
+}
+
+/// Replace selected fields of a draft skill.
+///
+/// Only drafts are editable. Absent fields keep their current value; an empty
+/// `description` clears it. `steps` and `permissions` are replaced wholesale
+/// when supplied. Activating never auto-approves a sensitive step.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillUpdateParams {
+    pub skill_id: SkillId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Vec<SkillStep>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<SkillPermissions>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillResult {
+    pub skill: Skill,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillListResult {
+    pub skills: Vec<Skill>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3315,5 +3365,83 @@ mod tests {
         let decoded: WatchListResult =
             serde_json::from_value(serde_json::to_value(&list).unwrap()).unwrap();
         assert_eq!(decoded.watches.len(), 1);
+    }
+
+    #[test]
+    fn skill_params_and_results_round_trip() {
+        let extract: SkillExtractParams =
+            serde_json::from_str(r#"{"task_id": "task_01J8Z9V6R6A0M2N4P6Q8S0T2V0"}"#).unwrap();
+        assert_eq!(
+            extract.task_id.to_string(),
+            "task_01J8Z9V6R6A0M2N4P6Q8S0T2V0"
+        );
+
+        let list: SkillListParams = serde_json::from_str(r#"{"state": "draft"}"#).unwrap();
+        assert_eq!(list.state, Some(SkillState::Draft));
+        assert_eq!(list.limit, 100);
+        assert!(list.workspace_id.is_none());
+
+        let update: SkillUpdateParams = serde_json::from_value(serde_json::json!({
+            "skill_id": "skl_01J8Z9V6R6A0M2N4P6Q8S0T2V0",
+            "name": "Reviewed",
+            "description": "Reviewed description",
+            "steps": [
+                {
+                    "tool": "shell.exec",
+                    "risk": "R2",
+                    "approved": true,
+                    "arguments": {"command": "cargo test"},
+                    "summary": "tool shell.exec"
+                }
+            ],
+            "permissions": {
+                "tools": ["shell.exec"],
+                "max_risk": "R2",
+                "requires_approval": true
+            }
+        }))
+        .unwrap();
+        assert_eq!(update.name.as_deref(), Some("Reviewed"));
+        assert!(update.steps.as_ref().is_some_and(|steps| steps.len() == 1));
+        assert!(
+            update
+                .permissions
+                .as_ref()
+                .is_some_and(|permissions| permissions.requires_approval)
+        );
+
+        let now = Utc::now();
+        let skill = Skill {
+            id: SkillId::new(),
+            skill_key: "skl_01J8Z9V6R6A0M2N4P6Q8S0T2V0".to_owned(),
+            workspace_id: WorkspaceId::new(),
+            project_id: None,
+            name: "Reviewed".to_owned(),
+            description: Some("Reviewed description".to_owned()),
+            version: 1,
+            state: SkillState::Draft,
+            steps: update.steps.clone().unwrap_or_default(),
+            permissions: update.permissions.clone().unwrap_or_default(),
+            source_task_id: Some(extract.task_id),
+            created_by: "extractor".to_owned(),
+            created_at: now,
+            updated_at: now,
+        };
+        let result = SkillResult {
+            skill: skill.clone(),
+        };
+        let encoded = serde_json::to_value(&result).unwrap();
+        assert_eq!(encoded["skill"]["state"], "draft");
+        assert_eq!(encoded["skill"]["steps"][0]["risk"], "R2");
+        assert_eq!(encoded["skill"]["permissions"]["max_risk"], "R2");
+        let decoded: SkillResult = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.skill, skill);
+
+        let list_result = SkillListResult {
+            skills: vec![skill],
+        };
+        let decoded: SkillListResult =
+            serde_json::from_value(serde_json::to_value(&list_result).unwrap()).unwrap();
+        assert_eq!(decoded.skills.len(), 1);
     }
 }

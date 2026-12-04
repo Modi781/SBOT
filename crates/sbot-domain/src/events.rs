@@ -132,6 +132,10 @@ event_kinds! {
     ProjectDeleted => "project_deleted",
     ProjectItemAdded => "project_item_added",
     ProjectItemRemoved => "project_item_removed",
+    SkillCreated => "skill_created",
+    SkillUpdated => "skill_updated",
+    SkillActivated => "skill_activated",
+    SkillArchived => "skill_archived",
     WatchdogAlert => "watchdog_alert",
     AuditRecorded => "audit_recorded",
 }

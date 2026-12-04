@@ -34,6 +34,7 @@ mod ops;
 mod projects;
 mod purge;
 mod rows;
+mod skills;
 mod subscriptions;
 mod tasks;
 mod triggers;
@@ -59,6 +60,7 @@ const MIGRATION_0010: &str = include_str!("../../../migrations/sqlite/0010_feedb
 const MIGRATION_0011: &str = include_str!("../../../migrations/sqlite/0011_subscriptions.sql");
 const MIGRATION_0012: &str = include_str!("../../../migrations/sqlite/0012_watches.sql");
 const MIGRATION_0013: &str = include_str!("../../../migrations/sqlite/0013_projects.sql");
+const MIGRATION_0014: &str = include_str!("../../../migrations/sqlite/0014_skills.sql");
 
 /// Upper bound for embedding dimensions accepted by the store.
 ///
@@ -386,6 +388,7 @@ fn migrate(conn: &Connection) -> Result<(), StoreError> {
         (11, MIGRATION_0011),
         (12, MIGRATION_0012),
         (13, MIGRATION_0013),
+        (14, MIGRATION_0014),
     ] {
         let applied = conn
             .query_row(

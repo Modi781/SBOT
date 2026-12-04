@@ -124,6 +124,21 @@ pub const PROJECTS_ITEMS: &str = "projects.items";
 /// One project overview: aggregate, tasks, attributed items, memories, counts.
 pub const PROJECTS_OVERVIEW: &str = "projects.overview";
 
+/// Extract a reviewable skill draft from a Done task (controller, local).
+pub const SKILLS_EXTRACT: &str = "skills.extract";
+/// List skill versions in a workspace, optionally filtered by state.
+pub const SKILLS_LIST: &str = "skills.list";
+/// Read one skill version.
+pub const SKILLS_GET: &str = "skills.get";
+/// Replace draft skill content (controller, local).
+pub const SKILLS_UPDATE: &str = "skills.update";
+/// Activate a draft, archiving the prior active version (controller, local).
+pub const SKILLS_ACTIVATE: &str = "skills.activate";
+/// Fork the next draft version of a skill lineage (controller, local).
+pub const SKILLS_NEW_VERSION: &str = "skills.new_version";
+/// Archive a draft or active skill version (controller, local).
+pub const SKILLS_ARCHIVE: &str = "skills.archive";
+
 pub const MEMORY_LIST: &str = "memory.list";
 pub const MEMORY_SEARCH: &str = "memory.search";
 /// Search task history or return a one-hop episode chain.

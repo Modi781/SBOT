@@ -4743,6 +4743,11 @@ impl EngineApi for Engine {
         ))
     }
 
+    async fn extract_skill(&self, task_id: TaskId) -> Result<sbot_domain::Skill, EngineError> {
+        crate::skills::extract_skill(self.deps.store.as_ref(), self.deps.tools.as_ref(), task_id)
+            .await
+    }
+
     async fn resume_device_tasks(&self, device_id: DeviceId) -> Result<Vec<TaskId>, EngineError> {
         Engine::resume_device_tasks(self, device_id).await
     }
@@ -6223,6 +6228,265 @@ mod watchdog_tests {
         assert_eq!(
             snapshot.config.long_task_tools,
             vec!["browser.navigate".to_owned(), "pty.exec".to_owned()]
+        );
+    }
+}
+
+#[cfg(test)]
+mod skill_extraction_tests {
+    use super::*;
+    use sbot_domain::{ActionRequest, ApprovalDecision, SkillState};
+    use sbot_memory::{MemoryService, MemorySettings, StoreMemoryRepository};
+
+    async fn build() -> (Arc<Engine>, Arc<Store>, WorkspaceId) {
+        let store = Arc::new(Store::open_in_memory().expect("store"));
+        let workspace = store
+            .get_or_create_default_workspace()
+            .await
+            .expect("workspace")
+            .id;
+        let memory: Arc<dyn MemoryPort> = Arc::new(MemoryService::new(
+            Arc::new(StoreMemoryRepository::new(Arc::clone(&store))),
+            MemorySettings::default(),
+        ));
+        let engine = Engine::new(
+            EngineDeps {
+                store: Arc::clone(&store),
+                gateway: Arc::new(sbot_model::Gateway::empty()),
+                tools: Arc::new(ToolRegistry::builtin()),
+                policy: Arc::new(PolicyEngine::from_default_toml().expect("policy")),
+                memory,
+            },
+            EngineConfig::default(),
+        );
+        (engine, store, workspace)
+    }
+
+    async fn seed_task(
+        store: &Store,
+        workspace: WorkspaceId,
+        state: TaskState,
+        report: Option<TaskReport>,
+    ) -> (Task, Run) {
+        let created_at = now();
+        let task = Task {
+            id: TaskId::new(),
+            workspace_id: workspace,
+            thread_id: None,
+            title: "Publish release notes".to_owned(),
+            state,
+            mandate: Mandate::for_task("publish release notes", "tester"),
+            policy_version: 1,
+            device_id: None,
+            project_id: None,
+            memory_mode: Default::default(),
+            created_at,
+            ended_at: state.is_terminal().then_some(created_at),
+        };
+        let run = Run {
+            id: RunId::new(),
+            task_id: task.id,
+            state: if state == TaskState::Done {
+                RunState::Completed
+            } else {
+                RunState::Running
+            },
+            model: Some("mock/test".to_owned()),
+            started_at: created_at,
+            ended_at: (state == TaskState::Done).then_some(created_at),
+            report,
+        };
+        store
+            .create_task_with_run(task, run)
+            .await
+            .expect("task and run")
+    }
+
+    async fn append_tool_call(
+        store: &Store,
+        task: &Task,
+        run: &Run,
+        call_id: &str,
+        tool: &str,
+        arguments: Value,
+    ) {
+        store
+            .append_event(
+                task.workspace_id,
+                EventKind::ToolCallStarted,
+                call_id,
+                json!({
+                    "task_id": task.id,
+                    "run_id": run.id,
+                    "call_id": call_id,
+                    "tool": tool,
+                    "arguments": arguments,
+                }),
+            )
+            .await
+            .expect("tool call event");
+    }
+
+    #[tokio::test]
+    async fn extracts_redacted_draft_with_risk_and_approvals() {
+        let (engine, store, workspace) = build().await;
+        let (task, run) = seed_task(
+            &store,
+            workspace,
+            TaskState::Done,
+            Some(TaskReport {
+                summary: "Released 2.0 after the checks passed.".to_owned(),
+                ..Default::default()
+            }),
+        )
+        .await;
+
+        let requested_at = now();
+        store
+            .create_approval(Approval {
+                id: ApprovalId::new(),
+                workspace_id: workspace,
+                task_id: task.id,
+                run_id: run.id,
+                action: ActionRequest {
+                    tool: "shell.exec".to_owned(),
+                    arguments: json!({"command": "cargo test"}),
+                    summary: "run the test suite".to_owned(),
+                    impact: "tests only".to_owned(),
+                    preview: None,
+                    reversible: false,
+                    compensator: None,
+                    idempotency_key: "approval-skill-test".to_owned(),
+                },
+                risk: RiskLevel::R2,
+                policy_rule_id: Some("default".to_owned()),
+                // The projected task is already Done, so record the approval
+                // as already decided instead of running the task transition.
+                state: ApprovalState::Approved,
+                requested_at,
+                expires_at: requested_at + chrono::Duration::minutes(5),
+                decided_at: Some(requested_at),
+                decided_by: Some("tester".to_owned()),
+                delegation_id: None,
+                decision: Some(ApprovalDecision::Approve),
+                second_confirmed: false,
+            })
+            .await
+            .expect("approval");
+
+        append_tool_call(
+            &store,
+            &task,
+            &run,
+            "call_1",
+            "shell.exec",
+            json!({"command": "cargo test", "api_key": "sk-super-secret-token"}),
+        )
+        .await;
+        append_tool_call(
+            &store,
+            &task,
+            &run,
+            "call_2",
+            "fs.write",
+            json!({"path": "notes.md", "content": "release notes"}),
+        )
+        .await;
+        // Events belonging to another task must not leak into this draft.
+        let other_task = TaskId::new();
+        store
+            .append_event(
+                workspace,
+                EventKind::ToolCallStarted,
+                "call_other",
+                json!({
+                    "task_id": other_task,
+                    "run_id": RunId::new(),
+                    "call_id": "call_other",
+                    "tool": "shell.exec",
+                    "arguments": {"command": "echo other"},
+                }),
+            )
+            .await
+            .expect("unrelated event");
+
+        let skill = engine.extract_skill(task.id).await.expect("extract");
+        assert_eq!(skill.state, SkillState::Draft);
+        assert_eq!(skill.version, 1);
+        assert_eq!(skill.name, "Publish release notes");
+        assert_eq!(
+            skill.description.as_deref(),
+            Some("Released 2.0 after the checks passed.")
+        );
+        assert_eq!(skill.source_task_id, Some(task.id));
+        assert_eq!(skill.created_by, "extractor");
+        assert!(skill.skill_key.starts_with("skl_"));
+
+        assert_eq!(skill.steps.len(), 2);
+        assert_eq!(skill.steps[0].tool, "shell.exec");
+        assert_eq!(skill.steps[0].risk, Some(RiskLevel::R2));
+        assert_eq!(skill.steps[0].approved, Some(true));
+        assert_eq!(skill.steps[0].summary, "tool shell.exec");
+        let rendered = skill.steps[0].arguments.to_string();
+        assert!(rendered.contains("cargo test"));
+        assert!(
+            !rendered.contains("sk-super-secret-token"),
+            "arguments must be redacted: {rendered}"
+        );
+        assert_eq!(skill.steps[1].tool, "fs.write");
+        assert_eq!(skill.steps[1].risk, Some(RiskLevel::R1));
+        assert_eq!(skill.steps[1].approved, None);
+        assert_eq!(skill.steps[1].arguments["path"], "notes.md");
+
+        assert_eq!(
+            skill.permissions.tools,
+            vec!["shell.exec".to_owned(), "fs.write".to_owned()]
+        );
+        assert_eq!(skill.permissions.max_risk, Some(RiskLevel::R2));
+        assert!(skill.permissions.requires_approval);
+
+        // A second extraction returns the same draft without another row.
+        let again = engine.extract_skill(task.id).await.expect("extract again");
+        assert_eq!(again.id, skill.id);
+        assert_eq!(
+            store
+                .list_skills(workspace, Some(SkillState::Draft), 10)
+                .await
+                .expect("list")
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_non_done_tasks_and_tasks_without_tool_calls() {
+        let (engine, store, workspace) = build().await;
+        let (running, _run) = seed_task(&store, workspace, TaskState::Running, None).await;
+        assert!(matches!(
+            engine.extract_skill(running.id).await.unwrap_err(),
+            EngineError::InvalidState(_)
+        ));
+
+        let (done, _run) = seed_task(
+            &store,
+            workspace,
+            TaskState::Done,
+            Some(TaskReport {
+                summary: "nothing to do".to_owned(),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(matches!(
+            engine.extract_skill(done.id).await.unwrap_err(),
+            EngineError::Validation(_)
+        ));
+        assert!(
+            store
+                .list_skills(workspace, None, 10)
+                .await
+                .expect("list")
+                .is_empty()
         );
     }
 }
