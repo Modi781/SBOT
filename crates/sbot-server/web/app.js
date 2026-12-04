@@ -110,21 +110,21 @@ const PROJECT_TASKS_LIMIT = 100;
 const SKILL_LIST_LIMIT = 500;
 
 const NAV_ITEMS = [
-  { key: "inbox", label: "Inbox", glyph: "In", href: "#/inbox" },
-  { key: "tasks", label: "Tasks", glyph: "Tk", href: "#/tasks" },
+  { key: "inbox", label: "Inbox", glyph: "In", href: "#/inbox", mobile: true },
+  { key: "tasks", label: "Tasks", glyph: "Tk", href: "#/tasks", mobile: true },
   { key: "projects", label: "Projects", glyph: "Pj", href: "#/projects" },
   { key: "skills", label: "Skills", glyph: "Sk", href: "#/skills" },
-  { key: "approvals", label: "Approvals", glyph: "Ap", href: "#/approvals" },
+  { key: "approvals", label: "Approvals", glyph: "Ap", href: "#/approvals", mobile: true },
   { key: "receipts", label: "Receipts", glyph: "Rc", href: "#/receipts" },
   { key: "context-packs", label: "Context", glyph: "Cp", href: "#/context-packs" },
   { key: "memory", label: "Memory", glyph: "Mm", href: "#/memory" },
   { key: "subscriptions", label: "Subscriptions", glyph: "Sb", href: "#/subscriptions" },
   { key: "watches", label: "Watches", glyph: "Wt", href: "#/watches" },
-  { key: "devices", label: "Devices", glyph: "Dv", href: "#/devices" },
+  { key: "devices", label: "Devices", glyph: "Dv", href: "#/devices", mobile: true },
   { key: "watchdog", label: "Watchdog", glyph: "Wd", href: "#/watchdog" },
   { key: "health", label: "Health", glyph: "Hl", href: "#/health" },
   { key: "ops", label: "Ops", glyph: "Op", href: "#/ops" },
-  { key: "settings", label: "Settings", glyph: "St", href: "#/settings" },
+  { key: "settings", label: "Settings", glyph: "St", href: "#/settings", mobile: true },
 ];
 
 const dom = {
@@ -1460,15 +1460,17 @@ function setupNavigation() {
       el("span", { class: "nav-label", text: item.label }),
       count,
     );
-    const bottomLink = el(
-      "a",
-      { class: "bottom-link", href: item.href, "aria-label": item.label, dataset: { navKey: item.key } },
-      el("span", { class: "bottom-glyph", text: item.glyph, "aria-hidden": "true" }),
-      el("span", { text: item.label }),
-    );
+    const bottomLink = item.mobile
+      ? el(
+          "a",
+          { class: "bottom-link", href: item.href, "aria-label": item.label, dataset: { navKey: item.key } },
+          el("span", { class: "bottom-glyph", text: item.glyph, "aria-hidden": "true" }),
+          el("span", { text: item.label }),
+        )
+      : null;
     const li = el("li", {}, link);
     dom.navList.append(li);
-    dom.bottomNav.append(bottomLink);
+    if (bottomLink) dom.bottomNav.append(bottomLink);
     navEls.set(item.key, { link, bottomLink, count });
   }
 }
@@ -1492,13 +1494,13 @@ function updateNavigation() {
   for (const [key, nodes] of navEls) {
     const isActive = key === active;
     nodes.link.classList.toggle("is-active", isActive);
-    nodes.bottomLink.classList.toggle("is-active", isActive);
+    if (nodes.bottomLink) nodes.bottomLink.classList.toggle("is-active", isActive);
     if (isActive) {
       nodes.link.setAttribute("aria-current", "page");
-      nodes.bottomLink.setAttribute("aria-current", "page");
+      if (nodes.bottomLink) nodes.bottomLink.setAttribute("aria-current", "page");
     } else {
       nodes.link.removeAttribute("aria-current");
-      nodes.bottomLink.removeAttribute("aria-current");
+      if (nodes.bottomLink) nodes.bottomLink.removeAttribute("aria-current");
     }
     const value = key === "inbox" ? counts.inbox : key === "approvals" ? counts.approvals : 0;
     nodes.count.textContent = value > 0 ? String(value) : "";
