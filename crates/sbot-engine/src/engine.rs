@@ -83,6 +83,9 @@ const WATCH_EVAL_LIMIT: usize = 500;
 const FALLBACK_TITLE_CHARS: usize = 60;
 /// Reason recorded on runs/tasks cancelled by startup recovery.
 const RECOVERY_REASON: &str = "daemon restarted before completion";
+/// A migration target must have sent a heartbeat within this window. The
+/// watchdog marks devices offline on the same threshold.
+const DEVICE_HEARTBEAT_FRESHNESS: Duration = Duration::from_secs(90);
 const ROUTER_SYSTEM_PROMPT: &str =
     "You are SBOT's router. Decide whether this inbound event needs a task. Reply with only JSON.";
 
@@ -4464,6 +4467,165 @@ impl Engine {
         }
         Ok(resumed)
     }
+
+    /// Move a non-running task to another online device in the same workspace.
+    ///
+    /// Migration cancels the current non-terminal run (and its worker token),
+    /// rebinds the task, and starts a fresh run on the target device. Running
+    /// tasks must be paused or stopped first; approval-bound tasks cannot move
+    /// because the approval belongs to the original run.
+    pub async fn migrate_task(
+        &self,
+        task_id: TaskId,
+        target_device_id: DeviceId,
+    ) -> Result<Task, EngineError> {
+        let task = self.get_task(task_id).await?;
+        let target = self
+            .deps
+            .store
+            .get_device(target_device_id)
+            .await
+            .map_err(map_store_error)?
+            .ok_or_else(|| EngineError::NotFound(format!("device {target_device_id}")))?;
+        if target.workspace_id != task.workspace_id {
+            return Err(EngineError::Validation(format!(
+                "device {target_device_id} belongs to another workspace"
+            )));
+        }
+        match target.status {
+            DeviceStatus::Online => {}
+            DeviceStatus::Offline => {
+                return Err(EngineError::Validation(format!(
+                    "device {target_device_id} is offline"
+                )));
+            }
+            DeviceStatus::Revoked => {
+                return Err(EngineError::Validation(format!(
+                    "device {target_device_id} is revoked"
+                )));
+            }
+        }
+        // A recorded heartbeat must be recent. Devices that were marked
+        // online without a timestamp (for example an explicit status update)
+        // remain eligible; the online status is authoritative for them.
+        let heartbeat_fresh = target.last_seen_at.is_none_or(|seen| {
+            Utc::now().signed_duration_since(seen)
+                <= chrono::Duration::from_std(DEVICE_HEARTBEAT_FRESHNESS)
+                    .unwrap_or_else(|_| chrono::Duration::seconds(90))
+        });
+        if !heartbeat_fresh {
+            return Err(EngineError::Validation(format!(
+                "device {target_device_id} has no recent heartbeat"
+            )));
+        }
+
+        // Repeating a migration that already landed on the target is a no-op.
+        if task.device_id == Some(target_device_id) && task.state == TaskState::Running {
+            return Ok(task);
+        }
+        if !matches!(
+            task.state,
+            TaskState::Proposed | TaskState::Paused | TaskState::WaitingInput | TaskState::Blocked
+        ) {
+            let hint = match task.state {
+                TaskState::Running => "pause or stop it before migrating",
+                TaskState::WaitingApproval => {
+                    "the pending approval is bound to the current run; resolve it first"
+                }
+                _ => "terminal tasks cannot be migrated",
+            };
+            return Err(EngineError::InvalidState(format!(
+                "task {task_id} is {:?}; {hint}",
+                task.state
+            )));
+        }
+
+        let runs = self
+            .deps
+            .store
+            .list_runs(task_id)
+            .await
+            .map_err(map_store_error)?;
+        let previous_run_id = runs.last().map(|run| run.id);
+        let run_model = runs
+            .last()
+            .and_then(|run| run.model.clone())
+            .or_else(|| self.default_run_model());
+
+        // Stop the old worker before its unwind can write the new task state.
+        // `watchdog_handled` keeps `finish_cancelled` from touching the task;
+        // cancelling the run in the store makes the outer failure path a no-op.
+        if let Some(control) = self.controls.lock().await.remove(&task_id) {
+            control.watchdog_handled.store(true, Ordering::SeqCst);
+            control.cancel.cancel();
+        }
+        for run in &runs {
+            if run.state.is_terminal() {
+                continue;
+            }
+            match self
+                .deps
+                .store
+                .update_run_state(run.id, RunState::Cancelled, Some("device migrated"))
+                .await
+            {
+                Ok(_) => {}
+                // A concurrent stop/heartbeat already made the run terminal.
+                Err(StoreError::InvalidTransition { .. }) => {}
+                Err(err) => return Err(map_store_error(err)),
+            }
+        }
+
+        let previous_device_id = task.device_id;
+        let task = self
+            .deps
+            .store
+            .set_task_device(task_id, target_device_id)
+            .await
+            .map_err(map_store_error)?;
+        let task = self
+            .deps
+            .store
+            .update_task_state(task.id, TaskState::Running, Some("device migrated"))
+            .await
+            .map_err(map_store_error)?;
+        let run = self
+            .deps
+            .store
+            .create_run(Run {
+                id: RunId::new(),
+                task_id: task.id,
+                state: RunState::Starting,
+                model: run_model,
+                started_at: now(),
+                ended_at: None,
+                report: None,
+            })
+            .await
+            .map_err(map_store_error)?;
+        let run = self
+            .deps
+            .store
+            .update_run_state(run.id, RunState::Running, Some("device migrated"))
+            .await
+            .map_err(map_store_error)?;
+        self.audit(
+            task.workspace_id,
+            "task_migrated",
+            task.id.to_string(),
+            json!({
+                "task_id": task.id,
+                "from_device_id": previous_device_id,
+                "to_device_id": target_device_id,
+                "previous_run_id": previous_run_id,
+                "run_id": run.id,
+            }),
+        )
+        .await;
+        self.register_thread_task(&task).await;
+        self.spawn_worker(task.id, run.id, None).await;
+        Ok(task)
+    }
 }
 
 #[async_trait]
@@ -4583,6 +4745,14 @@ impl EngineApi for Engine {
 
     async fn resume_device_tasks(&self, device_id: DeviceId) -> Result<Vec<TaskId>, EngineError> {
         Engine::resume_device_tasks(self, device_id).await
+    }
+
+    async fn migrate_task(
+        &self,
+        task_id: TaskId,
+        device_id: DeviceId,
+    ) -> Result<Task, EngineError> {
+        Engine::migrate_task(self, task_id, device_id).await
     }
 
     async fn diagnose_task(

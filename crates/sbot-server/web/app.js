@@ -14,6 +14,7 @@ import {
   budgetStatus,
   canBatchApprove,
   costRows,
+  canMigrateTask,
   canRetryTask,
   contextPackSourceCounts,
   countdownUrgency,
@@ -2384,6 +2385,65 @@ function renderTaskScreen(taskId) {
         { size: "sm", variant: "primary" },
       ),
     );
+  }
+  if (canMigrateTask(task.state)) {
+    const targets = (Array.isArray(state.devices) ? state.devices : []).filter(
+      (device) => device && device.status === "online" && device.id !== task.device_id,
+    );
+    if (targets.length) {
+      const target = el(
+        "select",
+        { class: "select", "aria-label": "Target device for migration" },
+        targets.map((device) =>
+          el("option", {
+            value: device.id,
+            text: device.name ? `${device.name} (${device.id})` : device.id,
+          }),
+        ),
+      );
+      actionRow.append(
+        el(
+          "div",
+          { class: "task-migrate" },
+          target,
+          button(
+            "Migrate to device",
+            async (event) => {
+              const btn = event.currentTarget;
+              const confirmed = await confirmDialog({
+                title: "Migrate this task?",
+                body: "The current run will be cancelled and the task restarted on the selected device.",
+                confirmLabel: "Migrate task",
+              });
+              if (!confirmed) return;
+              setBusy(btn, true);
+              try {
+                const result = await client.rpc("task.migrate", {
+                  task_id: task.id,
+                  device_id: target.value,
+                });
+                if (isQueuedResult(result)) {
+                  setBusy(btn, false);
+                  queuedNotice("Migrate");
+                  renderAll({ force: true });
+                  return;
+                }
+                setNotice("Task migrated.");
+                await loadRoute({ quiet: true });
+              } catch (error) {
+                setBusy(btn, false);
+                reportError(error);
+              }
+            },
+            {
+              size: "sm",
+              variant: "quiet",
+              title: "Restart this task on another online device",
+            },
+          ),
+        ),
+      );
+    }
   }
   if (actions.canStop) {
     actionRow.append(
@@ -11565,6 +11625,15 @@ async function loadTaskDetail(taskId) {
     cap: MAX_TIMELINE,
   });
   state.eventsByTask[taskId] = merged;
+  // Device migration targets are decorative until the operator asks for them;
+  // a token without device.read still renders the task screen.
+  try {
+    const result = await client.rpc("device.list", { workspace_id: state.workspaceId });
+    state.devices = Array.isArray(result?.devices) ? result.devices : state.devices;
+  } catch (error) {
+    const info = extractInfo(error);
+    if (info.authRequired) throw error;
+  }
   let feedback = [];
   try {
     const result = await client.rpc("feedback.list", {

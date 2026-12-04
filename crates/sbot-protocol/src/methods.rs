@@ -14,6 +14,8 @@ pub const TASK_STOP: &str = "task.stop";
 pub const TASK_STOP_ALL: &str = "task.stop_all";
 pub const TASK_PAUSE: &str = "task.pause";
 pub const TASK_RESUME: &str = "task.resume";
+/// Move a non-running task to another online device in the same workspace.
+pub const TASK_MIGRATE: &str = "task.migrate";
 pub const TASK_LIST: &str = "task.list";
 pub const TASK_GET: &str = "task.get";
 /// Explain what a task did from its durable event trace.

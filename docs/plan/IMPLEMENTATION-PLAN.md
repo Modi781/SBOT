@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.48 |
+| 版本 | v0.49 |
 | 日期 | 2026-12-04 |
-| 状态 | 实施中（本轮新增 61+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收/离线命令队列/性能门禁/混沌门禁/属性与覆盖率门禁/M2 健康中心/成本控制台/工作区导出与清除/运维控制台/反馈入口/上下文图谱/订阅管理/Watch 规则与监控台/项目聚合/项目记忆与归属/项目驾驶舱/项目验收/反馈候选/线程中心；剩余见快照） |
+| 状态 | 实施中（本轮新增 62+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收/离线命令队列/性能门禁/混沌门禁/属性与覆盖率门禁/M2 健康中心/成本控制台/工作区导出与清除/运维控制台/反馈入口/上下文图谱/订阅管理/Watch 规则与监控台/项目聚合/项目记忆与归属/项目驾驶舱/项目验收/反馈候选/线程中心/设备迁移；剩余见快照） |
 | 基线 | [PRD v0.7](../product/PRD.md) · [技术架构 v0.6](../tech/ARCHITECTURE.md) · [记忆 v0.7](../tech/MEMORY.md) · [UI 架构 v0.2](../tech/UI-ARCHITECTURE.md) · [路线图 v0.6](ROADMAP.md) · [模型 Provider 规划 v0.1](../product/MODEL-PROVIDERS.md) · `design/preview` 44 张原型板 |
 | 用法 | 按依赖顺序推进；`[ ]` 即工作项，完成后勾选；不含时间估算，以验收门槛而非日期驱动 |
 
@@ -62,7 +62,8 @@
 - M2 项目驾驶舱：`7869f96` `#/projects/<id>` overview-first 驾驶舱（统计卡、任务、交付物/决策/线程/上下文包 ID-first、项目记忆、成员、策略、编辑/归档/恢复/删除；`-32601` 回退旧接口）；共享创建/编辑弹窗；项目列表聚合摘要；纯 helpers 与响应式布局（ADR-0055）。
 - M2 项目验收：`75a08c8` `project_acceptance` 套件——项目内任务 A 结论被任务 B 召回且 workspace/其他项目不可见；归档后任务/记忆/上下文包归属可读、新任务 Validation，恢复后新任务完成且历史不丢；归档一个项目不影响另一个项目。
 - M2 反馈候选：`4f3e8ab` `feedback.process`（local+controller）——remember/forget/correction 的 comment 转为 Candidate Memory（项目任务继承 Project scope/project_id，source_ref `feedback:<id>`），up/down 返回不可处理；空/超长 comment 拒绝；已处理反馈幂等返回 `candidate_memory_id`，审计不含 comment；CLI/Web Process 动作；策略/技能候选与 L3 回归评测未实现（ADR-0056）。
-- M2 线程中心：本提交新增 `threads.get` 聚合（thread/channel/最近 50 triggers 裁剪/≤100 任务/订阅/direct-pass/项目）与 `#/threads/<id>`/订阅“Open thread”详情（任务表、触发器 untrusted 标签、订阅操作、上下文图谱入口）；新增 `list_tasks_for_thread`/`list_subscriptions_for_thread`/`list_recent_triggers` 有界查询；修复 named-tunnel 启动的 Linux ETXTBSY 瞬时重试（ADR-0057）。
+- M2 线程中心：`f4d8b00` `threads.get` 聚合（thread/channel/最近 50 triggers 裁剪/≤100 任务/订阅/direct-pass/项目）与 `#/threads/<id>`/订阅“Open thread”详情（任务表、触发器 untrusted 标签、订阅操作、上下文图谱入口）；新增 `list_tasks_for_thread`/`list_subscriptions_for_thread`/`list_recent_triggers` 有界查询；修复 named-tunnel 启动的 Linux ETXTBSY 瞬时重试（ADR-0057）。
+- M2 设备迁移：本提交新增 `task.migrate`——仅 Proposed/Paused/WaitingInput/Blocked、目标在线且同工作区/心跳新鲜；取消旧 run/worker、重绑 `tasks.device_id`、创建新 run 并审计；RPC/CLI/Web 任务详情迁移选择；路径以 `path:local`/`path:remote` capability 表达（ADR-0058）。
 - 运维：`03b33a8` 安装/服务/签名模板 + 安全 CI。
 
 **已落地（已勾选）**
@@ -472,7 +473,7 @@ S0 决策冻结
 ### 4.2 M2-B 多设备与接入
 
 - [ ] **M2-B1 设备出站 mTLS**：`sbotd` 注册、证书轮换、能力上报、健康状态；无需公网 IP。
-- [ ] **M2-B2 多设备路由**：按能力/路径/在线状态选择设备；任务迁移；设备离线排队与恢复。
+- [x] **M2-B2 多设备路由**：按能力/路径/在线状态选择设备；任务迁移；设备离线排队与恢复。实现：既有 capability+online 路由、离线 Blocked 排队、心跳恢复新 Run；新增 `task.migrate`（task.write+controller）——目标设备必须同工作区、Online 且心跳新鲜（≤90s），允许 Proposed/Paused/WaitingInput/Blocked（Running 需先暂停、WaitingApproval/终态拒绝），取消旧 worker/非终态 run、`set_task_device` 重绑、启动新 Run（继承旧模型）并审计 `task_migrated`；RPC/CLI `sbot task migrate`/Web 任务详情在线设备选择+确认；`path:local`/`path:remote` 作为 required capability 标签参与路由（不新增独立路径维度），设备级并发配额留待 B3，见 [ADR-0058](../adr/0058-device-migration.md)。
 - [ ] **M2-B3 多设备并发与配额**：设备级并发、带宽、任务上限；冲突与抢占策略。
 - [ ] **M2-B4 Cloudflare Access**：Web 邮箱 OTP/SSO；原生 Service Token；访问策略与审计。
 - [ ] **M2-B5 自托管 Relay**：企业部署；只转发密文；健康检查、回退与切换提示。
@@ -779,3 +780,4 @@ S0 决策冻结
 | v0.46 | 2026-12-04 | M2 项目验收：项目内跨任务召回 + workspace/跨项目隔离 + 归档恢复数据完整性 + 项目间隔离（`project_acceptance`）；全量 workspace 66 个 test result 绿；勾选项 103、未勾选 221，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-H/K/N 等其余 M2/M3 |
 | v0.47 | 2026-12-04 | M2 反馈候选：`feedback.process` 将 remember/forget/correction 转 Candidate Memory（项目 scope 继承、幂等、审计不含 comment）、up/down 拒绝、CLI/Web Process（ADR-0056）；全量 workspace 66 个 test result 绿、Web logic 84 测试；勾选项 104、未勾选 220，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-H/K/N 等其余 M2/M3 |
 | v0.48 | 2026-12-04 | M2 线程中心：`threads.get` 聚合 + `#/threads/<id>`/订阅详情（任务/触发器/订阅/direct-pass/项目/图谱）、有界查询、ETXTBSY 重试（ADR-0057）；全量 workspace 66 个 test result 绿、Web logic 86 测试；勾选项 105、未勾选 219，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-B/D/E/H/I/K/N/O 等其余 M2/M3 |
+| v0.49 | 2026-12-04 | M2 设备迁移：`task.migrate` 重绑在线同工作区设备并新建 Run（旧 run/worker 取消、审计）、RPC/CLI/Web（ADR-0058）；全量 workspace 66 个 test result 绿；勾选项 106、未勾选 218，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-B1/B3/D/E/H/I/K/N/O 等其余 M2/M3 |

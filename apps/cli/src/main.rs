@@ -513,6 +513,26 @@ async fn cmd_task(ctx: &Ctx, command: TaskCommand) -> anyhow::Result<()> {
             println!("Follow with: sbot task attach {}", created.task.id);
             Ok(())
         }
+        TaskCommand::Migrate { task_id, device } => {
+            let task_id = parse_task_id(&task_id)?;
+            let device_id = parse_device_id(&device)?;
+            let migrated = ctx
+                .client
+                .migrate_task(TaskMigrateParams { task_id, device_id })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&migrated);
+            }
+            println!(
+                "Migrated task {} to device {}; new run {} started (task is {}).",
+                migrated.task.id,
+                device_id,
+                migrated.run.id,
+                render::state_badge(migrated.task.state)
+            );
+            Ok(())
+        }
         TaskCommand::Export {
             task_id,
             path,
@@ -3942,6 +3962,11 @@ fn parse_workspace(raw: &str) -> anyhow::Result<WorkspaceId> {
 fn parse_task_id(raw: &str) -> anyhow::Result<TaskId> {
     raw.parse()
         .map_err(|error| anyhow!("invalid task id `{raw}`: {error}"))
+}
+
+fn parse_device_id(raw: &str) -> anyhow::Result<sbot_domain::DeviceId> {
+    raw.parse()
+        .map_err(|error| anyhow!("invalid device id `{raw}`: {error}"))
 }
 
 fn parse_context_pack_id(raw: &str) -> anyhow::Result<ContextPackId> {

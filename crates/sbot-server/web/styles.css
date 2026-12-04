@@ -1404,6 +1404,17 @@ a:hover {
   margin-top: var(--space-3);
 }
 
+.task-migrate {
+  display: flex;
+  gap: var(--space-1);
+  align-items: center;
+}
+
+.task-migrate .select {
+  width: auto;
+  max-width: 22rem;
+}
+
 .feedback-actions {
   display: flex;
   gap: var(--space-1);

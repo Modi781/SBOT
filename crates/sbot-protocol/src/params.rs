@@ -183,6 +183,14 @@ pub struct TaskIdParams {
     pub task_id: sbot_domain::TaskId,
 }
 
+/// `task.migrate` params. The target device must be online, in the task's
+/// workspace, and must not carry a stale heartbeat timestamp.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskMigrateParams {
+    pub task_id: sbot_domain::TaskId,
+    pub device_id: sbot_domain::DeviceId,
+}
+
 /// `task.stop_all` params. `workspace_id: None` means the default workspace;
 /// tasks in other workspaces are never stopped.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2173,6 +2181,17 @@ mod tests {
         }"#;
         let params: TaskCreateParams = serde_json::from_str(raw).unwrap();
         assert_eq!(params.autonomy, Some(AutonomyLevel::L2));
+    }
+
+    #[test]
+    fn task_migrate_params_round_trip() {
+        let task_id = sbot_domain::TaskId::new();
+        let device_id = sbot_domain::DeviceId::new();
+        let params = TaskMigrateParams { task_id, device_id };
+        let decoded: TaskMigrateParams =
+            serde_json::from_str(&serde_json::to_string(&params).unwrap()).unwrap();
+        assert_eq!(decoded.task_id, task_id);
+        assert_eq!(decoded.device_id, device_id);
     }
 
     #[test]

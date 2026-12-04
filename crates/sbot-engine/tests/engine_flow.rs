@@ -183,6 +183,67 @@ async fn wait_task_state(store: &Store, task_id: TaskId, target: TaskState) -> T
     }
 }
 
+async fn register_device(
+    store: &Store,
+    workspace: WorkspaceId,
+    name: &str,
+    status: DeviceStatus,
+) -> Device {
+    let device = Device {
+        id: DeviceId::new(),
+        workspace_id: workspace,
+        name: name.to_owned(),
+        platform: "linux".to_owned(),
+        public_key: String::new(),
+        capabilities: vec!["shell".to_owned()],
+        status,
+        last_seen_at: Some(Utc::now()),
+    };
+    store
+        .register_device(device.clone())
+        .await
+        .expect("register device");
+    device
+}
+
+/// Insert a task and run in an exact lifecycle state without spawning a worker.
+async fn seed_task_with_run(
+    store: &Store,
+    workspace: WorkspaceId,
+    state: TaskState,
+    run_state: RunState,
+    device: Option<DeviceId>,
+) -> (Task, Run) {
+    let created_at = Utc::now();
+    let task = Task {
+        id: TaskId::new(),
+        workspace_id: workspace,
+        thread_id: None,
+        title: "Seeded task".to_owned(),
+        state,
+        mandate: Mandate::for_task("seeded goal", "tester"),
+        policy_version: 1,
+        device_id: device,
+        project_id: None,
+        memory_mode: Default::default(),
+        created_at,
+        ended_at: None,
+    };
+    let run = Run {
+        id: RunId::new(),
+        task_id: task.id,
+        state: run_state,
+        model: Some("mock/test".to_owned()),
+        started_at: created_at,
+        ended_at: None,
+        report: None,
+    };
+    store
+        .create_task_with_run(task, run)
+        .await
+        .expect("seed task with run")
+}
+
 /// Extraction may be asynchronous, so poll for the candidate it persists.
 async fn wait_memory_candidate(store: &Store, workspace: WorkspaceId, needle: &str) -> Memory {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -1032,6 +1093,282 @@ async fn capability_routing_selects_an_online_device_and_rejects_missing_capabil
         harness.engine.create_task(unsupported).await,
         Err(sbot_engine::EngineError::Invalid(_))
     ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn migrate_blocked_task_to_online_device_creates_a_new_run_and_audits() {
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::TextDelta("migrated run".to_owned()),
+        CompletionEvent::Done,
+    ]]));
+    let harness = build_harness(provider, "mock").await;
+    let origin = register_device(
+        &harness.store,
+        harness.workspace,
+        "offline-origin",
+        DeviceStatus::Offline,
+    )
+    .await;
+    let target = register_device(
+        &harness.store,
+        harness.workspace,
+        "online-target",
+        DeviceStatus::Online,
+    )
+    .await;
+
+    let mut create = request("Move me", "Move me");
+    create.device = Some(origin.id);
+    let created = harness.engine.create_task(create).await.expect("create");
+    assert_eq!(created.task.state, TaskState::Blocked);
+    assert_eq!(created.task.device_id, Some(origin.id));
+
+    let migrated = harness
+        .engine
+        .migrate_task(created.task.id, target.id)
+        .await
+        .expect("migrate");
+    assert_eq!(migrated.state, TaskState::Running);
+    assert_eq!(migrated.device_id, Some(target.id));
+
+    let done = wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+    assert_eq!(done.device_id, Some(target.id));
+
+    let runs = harness
+        .store
+        .list_runs(created.task.id)
+        .await
+        .expect("runs");
+    assert_eq!(runs.len(), 2, "migration must append a fresh run");
+    assert_eq!(runs[0].id, created.run.id);
+    assert_eq!(runs[0].state, RunState::Cancelled);
+    assert_eq!(runs[1].state, RunState::Completed);
+    assert_ne!(runs[1].id, created.run.id);
+
+    let entries = harness
+        .store
+        .list_audit(harness.workspace, 100)
+        .await
+        .expect("audit");
+    let migrated_entry = entries
+        .iter()
+        .find(|entry| {
+            entry.action == "task_migrated" && entry.target == created.task.id.to_string()
+        })
+        .expect("task_migrated audit entry");
+    assert_eq!(
+        migrated_entry.detail["task_id"],
+        created.task.id.to_string()
+    );
+    assert_eq!(
+        migrated_entry.detail["from_device_id"],
+        origin.id.to_string()
+    );
+    assert_eq!(migrated_entry.detail["to_device_id"], target.id.to_string());
+    assert_eq!(migrated_entry.detail["run_id"], runs[1].id.to_string());
+    assert_eq!(
+        migrated_entry.detail["previous_run_id"],
+        created.run.id.to_string()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn migrate_task_validates_target_and_task_state() {
+    let provider = Arc::new(MockProvider::scripted(Vec::new()));
+    let harness = build_harness(provider, "mock").await;
+    let origin = register_device(
+        &harness.store,
+        harness.workspace,
+        "origin",
+        DeviceStatus::Online,
+    )
+    .await;
+    let target = register_device(
+        &harness.store,
+        harness.workspace,
+        "target",
+        DeviceStatus::Online,
+    )
+    .await;
+    let offline = register_device(
+        &harness.store,
+        harness.workspace,
+        "offline",
+        DeviceStatus::Offline,
+    )
+    .await;
+    let revoked = register_device(
+        &harness.store,
+        harness.workspace,
+        "revoked",
+        DeviceStatus::Revoked,
+    )
+    .await;
+    let stale = Device {
+        id: DeviceId::new(),
+        workspace_id: harness.workspace,
+        name: "stale".to_owned(),
+        platform: "linux".to_owned(),
+        public_key: String::new(),
+        capabilities: Vec::new(),
+        status: DeviceStatus::Online,
+        last_seen_at: Some(Utc::now() - chrono::Duration::seconds(120)),
+    };
+    harness
+        .store
+        .register_device(stale.clone())
+        .await
+        .expect("register stale device");
+    let foreign_workspace = harness
+        .store
+        .create_workspace(Workspace {
+            id: WorkspaceId::new(),
+            name: "Other workspace".to_owned(),
+            settings: json!({}),
+            created_at: Utc::now(),
+        })
+        .await
+        .expect("second workspace");
+    let foreign = register_device(
+        &harness.store,
+        foreign_workspace.id,
+        "foreign",
+        DeviceStatus::Online,
+    )
+    .await;
+
+    let (blocked, _) = seed_task_with_run(
+        &harness.store,
+        harness.workspace,
+        TaskState::Blocked,
+        RunState::Starting,
+        Some(origin.id),
+    )
+    .await;
+    for (device, label) in [
+        (offline.id, "offline"),
+        (revoked.id, "revoked"),
+        (stale.id, "stale heartbeat"),
+        (foreign.id, "foreign workspace"),
+    ] {
+        let error = harness
+            .engine
+            .migrate_task(blocked.id, device)
+            .await
+            .expect_err(label);
+        assert!(
+            matches!(error, sbot_engine::EngineError::Validation(_)),
+            "{label}: {error}"
+        );
+    }
+    assert!(matches!(
+        harness
+            .engine
+            .migrate_task(blocked.id, DeviceId::new())
+            .await,
+        Err(sbot_engine::EngineError::NotFound(_))
+    ));
+
+    let (running, _) = seed_task_with_run(
+        &harness.store,
+        harness.workspace,
+        TaskState::Running,
+        RunState::Running,
+        Some(origin.id),
+    )
+    .await;
+    assert!(matches!(
+        harness.engine.migrate_task(running.id, target.id).await,
+        Err(sbot_engine::EngineError::InvalidState(_))
+    ));
+
+    let (done, _) = seed_task_with_run(
+        &harness.store,
+        harness.workspace,
+        TaskState::Done,
+        RunState::Completed,
+        Some(origin.id),
+    )
+    .await;
+    assert!(matches!(
+        harness.engine.migrate_task(done.id, target.id).await,
+        Err(sbot_engine::EngineError::InvalidState(_))
+    ));
+
+    // Repeating the migration for a task already running on the target is a
+    // no-op and does not create a second run.
+    let (already_there, _) = seed_task_with_run(
+        &harness.store,
+        harness.workspace,
+        TaskState::Running,
+        RunState::Running,
+        Some(target.id),
+    )
+    .await;
+    let unchanged = harness
+        .engine
+        .migrate_task(already_there.id, target.id)
+        .await
+        .expect("idempotent migration");
+    assert_eq!(unchanged.id, already_there.id);
+    assert_eq!(unchanged.device_id, Some(target.id));
+    assert_eq!(
+        harness
+            .store
+            .list_runs(already_there.id)
+            .await
+            .expect("runs")
+            .len(),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paused_task_migration_cancels_the_old_run_and_starts_a_new_one() {
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::TextDelta("paused run migrated".to_owned()),
+        CompletionEvent::Done,
+    ]]));
+    let harness = build_harness(provider, "mock").await;
+    let origin = register_device(
+        &harness.store,
+        harness.workspace,
+        "origin",
+        DeviceStatus::Online,
+    )
+    .await;
+    let target = register_device(
+        &harness.store,
+        harness.workspace,
+        "target",
+        DeviceStatus::Online,
+    )
+    .await;
+    let (task, old_run) = seed_task_with_run(
+        &harness.store,
+        harness.workspace,
+        TaskState::Paused,
+        RunState::Paused,
+        Some(origin.id),
+    )
+    .await;
+
+    let migrated = harness
+        .engine
+        .migrate_task(task.id, target.id)
+        .await
+        .expect("migrate paused task");
+    assert_eq!(migrated.state, TaskState::Running);
+    assert_eq!(migrated.device_id, Some(target.id));
+
+    let done = wait_task_state(&harness.store, task.id, TaskState::Done).await;
+    assert_eq!(done.device_id, Some(target.id));
+    let runs = harness.store.list_runs(task.id).await.expect("runs");
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].id, old_run.id);
+    assert_eq!(runs[0].state, RunState::Cancelled);
+    assert_eq!(runs[1].state, RunState::Completed);
+    assert_ne!(runs[1].id, old_run.id);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

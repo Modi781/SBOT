@@ -457,6 +457,17 @@ pub trait EngineApi: Send + Sync {
             "device resume is not supported by this engine".to_owned(),
         ))
     }
+    /// Move a non-running task to another online device in the same workspace.
+    async fn migrate_task(
+        &self,
+        task_id: TaskId,
+        device_id: sbot_domain::DeviceId,
+    ) -> Result<Task, EngineError> {
+        let _ = (task_id, device_id);
+        Err(EngineError::Invalid(
+            "device migration is not supported by this engine".to_owned(),
+        ))
+    }
     /// Effective policy rules and their in-process hit counts.
     async fn policy_overview(&self) -> PolicyOverview {
         PolicyOverview {

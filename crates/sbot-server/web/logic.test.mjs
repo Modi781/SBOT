@@ -17,6 +17,7 @@ import {
   budgetStatus,
   canBatchApprove,
   costRows,
+  canMigrateTask,
   canRetryTask,
   contextPackSourceCounts,
   countdownText,
@@ -660,6 +661,13 @@ test("taskActions mirrors allowed task transitions", () => {
   assert.equal(taskActions("done").canSend, false);
   assert.equal(isTerminalTaskState("failed"), true);
   assert.equal(isTerminalTaskState("running"), false);
+  assert.equal(canMigrateTask("blocked"), true);
+  assert.equal(canMigrateTask("paused"), true);
+  assert.equal(canMigrateTask("proposed"), true);
+  assert.equal(canMigrateTask("waiting_input"), true);
+  assert.equal(canMigrateTask("running"), false);
+  assert.equal(canMigrateTask("waiting_approval"), false);
+  assert.equal(canMigrateTask("done"), false);
 });
 
 test("feedback helpers expose labeled kinds and comment requirements", () => {

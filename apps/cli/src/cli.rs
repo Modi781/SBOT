@@ -251,6 +251,13 @@ pub enum TaskCommand {
     Resume { task_id: String },
     /// Retry a failed, cancelled, rejected or blocked task as a new task.
     Retry { task_id: String },
+    /// Move a non-running task to another online device.
+    Migrate {
+        task_id: String,
+        /// Target device id (must be online in the same workspace).
+        #[arg(long)]
+        device: String,
+    },
     /// Export a task record to a markdown or JSON file (local only).
     Export {
         task_id: String,
@@ -1502,6 +1509,26 @@ mod tests {
             } => assert_eq!(format, "json"),
             _ => panic!("expected task export"),
         }
+    }
+
+    #[test]
+    fn task_migrate_parses_device_flag() {
+        let cli =
+            Cli::try_parse_from(["sbot", "task", "migrate", "tsk_1", "--device", "dev_1"]).unwrap();
+        match cli.command {
+            Command::Task {
+                command: TaskCommand::Migrate { task_id, device },
+            } => {
+                assert_eq!(task_id, "tsk_1");
+                assert_eq!(device, "dev_1");
+            }
+            _ => panic!("expected task migrate"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["sbot", "task", "migrate", "tsk_1"]).is_err(),
+            "the target device is required"
+        );
     }
 
     #[test]

@@ -935,6 +935,17 @@ export function canRetryTask(state) {
   return RETRYABLE_TASK_STATES.has(String(state ?? ""));
 }
 
+const MIGRATABLE_TASK_STATES = new Set(["proposed", "paused", "waiting_input", "blocked"]);
+
+/**
+ * Device migration is allowed only when no worker is actively running.
+ * Running tasks must be paused or stopped first; approvals stay bound to the
+ * run that requested them.
+ */
+export function canMigrateTask(state) {
+  return MIGRATABLE_TASK_STATES.has(String(state ?? ""));
+}
+
 /**
  * Feedback capture choices surfaced on the task screen.
  *

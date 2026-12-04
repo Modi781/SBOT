@@ -571,6 +571,14 @@ impl SbotClient {
         self.call(methods::TASK_RETRY, &params).await
     }
 
+    /// `task.migrate`.
+    pub async fn migrate_task(
+        &self,
+        params: TaskMigrateParams,
+    ) -> Result<TaskCreateResult, ClientError> {
+        self.call(methods::TASK_MIGRATE, &params).await
+    }
+
     /// `task.export` (local-only).
     pub async fn export_task(
         &self,

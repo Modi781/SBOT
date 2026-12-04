@@ -932,6 +932,75 @@ async fn task_and_run_transitions_are_validated() {
 }
 
 #[tokio::test]
+async fn set_task_device_preserves_state_and_emits_binding_event() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, thread) = seed(&store).await;
+    let task = task(workspace.id, Some(thread.id));
+    let run = run(task.id);
+    let (task, _run) = store.create_task_with_run(task, run).await.unwrap();
+    store
+        .update_task_state(task.id, TaskState::Running, None)
+        .await
+        .unwrap();
+    let device = Device {
+        id: sbot_domain::DeviceId::new(),
+        workspace_id: workspace.id,
+        name: "target".to_owned(),
+        platform: "linux".to_owned(),
+        public_key: "pk".to_owned(),
+        capabilities: Vec::new(),
+        status: DeviceStatus::Online,
+        last_seen_at: Some(now_ms()),
+    };
+    store.register_device(device.clone()).await.unwrap();
+    let device_id = device.id;
+
+    let bound = store.set_task_device(task.id, device_id).await.unwrap();
+    assert_eq!(bound.device_id, Some(device_id));
+    assert_eq!(
+        bound.state,
+        TaskState::Running,
+        "device rebinding must preserve the task state"
+    );
+    let stored = store.get_task(task.id).await.unwrap().expect("task");
+    assert_eq!(stored.device_id, Some(device_id));
+    assert_eq!(stored.state, TaskState::Running);
+
+    let events = store.events_since(workspace.id, 0, 100).await.unwrap();
+    let event = events
+        .iter()
+        .rev()
+        .find(|event| {
+            event.kind == EventKind::TaskStateChanged
+                && event.aggregate_id == task.id.as_str()
+                && event.payload["transition"] == "device_updated"
+        })
+        .expect("device update event");
+    assert_eq!(event.payload["device_id"], device_id.to_string());
+    assert_eq!(event.payload["state"], "running");
+
+    // Re-binding to the same device is a no-op and does not append a second
+    // event.
+    let before = events.len();
+    let unchanged = store.set_task_device(task.id, device_id).await.unwrap();
+    assert_eq!(unchanged.device_id, Some(device_id));
+    assert_eq!(
+        store
+            .events_since(workspace.id, 0, 100)
+            .await
+            .unwrap()
+            .len(),
+        before
+    );
+
+    let err = store
+        .set_task_device(sbot_domain::TaskId::new(), sbot_domain::DeviceId::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::NotFound { kind: "task", .. }));
+}
+
+#[tokio::test]
 async fn rejected_approval_moves_task_to_waiting_input() {
     let store = Store::open_in_memory().unwrap();
     let (workspace, _channel, thread) = seed(&store).await;

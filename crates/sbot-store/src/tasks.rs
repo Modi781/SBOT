@@ -354,6 +354,46 @@ impl Store {
         .await
     }
 
+    /// Rebind a task to another device without changing its lifecycle state.
+    ///
+    /// A `TaskStateChanged` event with `transition: "device_updated"` records
+    /// the binding change. When the task is already bound to `device_id` the
+    /// row is left untouched and no event is appended.
+    pub async fn set_task_device(
+        &self,
+        id: TaskId,
+        device_id: sbot_domain::DeviceId,
+    ) -> Result<Task, StoreError> {
+        self.with_write(|conn| {
+            let task = fetch_task(conn, id)?;
+            if task.device_id == Some(device_id) {
+                return Ok(task);
+            }
+            conn.execute(
+                "UPDATE tasks SET device_id = ?2 WHERE id = ?1",
+                params![id.as_str(), device_id.as_str()],
+            )?;
+            append_event_tx(
+                conn,
+                task.workspace_id,
+                EventKind::TaskStateChanged,
+                id.as_str(),
+                json!({
+                    "task_id": id,
+                    "transition": "device_updated",
+                    "from_device_id": task.device_id,
+                    "device_id": device_id,
+                    "state": task.state,
+                }),
+            )?;
+            Ok(Task {
+                device_id: Some(device_id),
+                ..task
+            })
+        })
+        .await
+    }
+
     /// Fetch a run by id.
     pub async fn get_run(&self, id: RunId) -> Result<Option<Run>, StoreError> {
         self.with_read(|conn| {

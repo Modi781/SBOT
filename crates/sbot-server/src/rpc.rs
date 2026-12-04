@@ -281,6 +281,7 @@ fn required_capability(method: &str) -> Option<&'static str> {
         | methods::TASK_SEND
         | methods::TASK_PAUSE
         | methods::TASK_RESUME
+        | methods::TASK_MIGRATE
         | methods::TASK_RETRY
         | methods::FEEDBACK_CREATE
         | methods::FEEDBACK_UPDATE
@@ -326,6 +327,7 @@ fn requires_controller(method: &str) -> bool {
             | methods::TASK_STOP_ALL
             | methods::TASK_PAUSE
             | methods::TASK_RESUME
+            | methods::TASK_MIGRATE
             | methods::TASK_RETRY
             | methods::FEEDBACK_CREATE
             | methods::FEEDBACK_UPDATE
@@ -750,6 +752,25 @@ async fn handle(
                 .await
                 .map_err(engine_error)?;
             Ok(json!({ "task": task }))
+        }
+        methods::TASK_MIGRATE => {
+            let params: TaskMigrateParams = parse_params(request)?;
+            let task = state
+                .engine
+                .migrate_task(params.task_id, params.device_id)
+                .await
+                .map_err(engine_error)?;
+            // The engine returns the task; the newest run is the migrated run
+            // (or the task's existing run for the idempotent same-device path).
+            let run = state
+                .store
+                .list_runs(task.id)
+                .await
+                .map_err(store_error)?
+                .into_iter()
+                .next_back()
+                .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "not_found"))?;
+            encode(TaskCreateResult { task, run })
         }
         methods::TASK_RETRY => {
             let params: TaskIdParams = parse_params(request)?;
@@ -7874,6 +7895,64 @@ mod tests {
 
         // Exports never contain the local token.
         assert!(!document.contains("test-token"));
+    }
+
+    #[tokio::test]
+    async fn task_migrate_requires_task_write_and_returns_the_new_run() {
+        let (state, store, _dir) = engine_state().await;
+        let workspace = store.get_or_create_default_workspace().await.unwrap().id;
+        let device = Device {
+            id: sbot_domain::DeviceId::new(),
+            workspace_id: workspace,
+            name: "target".to_owned(),
+            platform: "linux".to_owned(),
+            public_key: String::new(),
+            capabilities: vec!["shell".to_owned()],
+            status: DeviceStatus::Online,
+            last_seen_at: Some(Utc::now()),
+        };
+        store
+            .register_device(device.clone())
+            .await
+            .expect("register device");
+        let task_id = seed_task(&store, workspace, TaskState::Blocked, "Move me").await;
+
+        let response = call(
+            &state,
+            &remote_task_context(),
+            methods::TASK_MIGRATE,
+            json!({"task_id": task_id, "device_id": device.id}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result = response.result.unwrap();
+        assert_eq!(result["task"]["id"], task_id.to_string());
+        assert_eq!(result["task"]["device_id"], device.id.to_string());
+        assert_eq!(result["task"]["state"], "running");
+        assert_eq!(result["run"]["task_id"], task_id.to_string());
+        let runs = store.list_runs(task_id).await.expect("runs");
+        assert_eq!(runs.len(), 2, "migration appends a run");
+        assert_eq!(result["run"]["id"], runs[1].id.to_string());
+
+        let denied = call(
+            &state,
+            &remote_read_context(),
+            methods::TASK_MIGRATE,
+            json!({"task_id": task_id, "device_id": device.id}),
+        )
+        .await;
+        let error = denied.error.expect("task.write is required");
+        assert_eq!(error.code, app_codes::POLICY_DENIED);
+
+        let missing = call(
+            &state,
+            &remote_task_context(),
+            methods::TASK_MIGRATE,
+            json!({"task_id": task_id, "device_id": sbot_domain::DeviceId::new()}),
+        )
+        .await;
+        let error = missing.error.expect("unknown target device");
+        assert_eq!(error.code, app_codes::NOT_FOUND);
     }
 
     #[tokio::test]
