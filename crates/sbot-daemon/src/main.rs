@@ -137,6 +137,13 @@ async fn main() -> Result<()> {
         } else {
             Some(model.model.clone())
         },
+        // The main agent plans on the same configured model as workers. A bot
+        // can still override this per bot.
+        bot_model: if model.mock {
+            None
+        } else {
+            Some(model.model.clone())
+        },
         memory_extraction_model: std::env::var("SBOT_MEMORY_EXTRACTION_MODEL")
             .ok()
             .map(|value| value.trim().to_owned())

@@ -51,8 +51,8 @@ pub struct ProjectionRebuildReport {
 }
 
 const TASK_COLUMNS: &str = "id, workspace_id, thread_id, title, state, mandate_json, \
-                            policy_version, device_id, project_id, skill_id, memory_mode, \
-                            created_at, ended_at";
+                            policy_version, device_id, project_id, skill_id, bot_id, \
+                            memory_mode, created_at, ended_at";
 const RUN_COLUMNS: &str = "id, task_id, state, model, started_at, ended_at, report_json";
 
 #[derive(Debug, Deserialize)]
@@ -494,9 +494,9 @@ fn repair_task(conn: &Connection, projected: &ProjectedTask) -> Result<bool, Sto
             conn.execute(
                 "INSERT INTO tasks
                      (id, workspace_id, thread_id, title, state, mandate_json,
-                      policy_version, device_id, project_id, skill_id, memory_mode,
+                      policy_version, device_id, project_id, skill_id, bot_id, memory_mode,
                       created_at, ended_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     expected.id.as_str(),
                     expected.workspace_id.as_str(),
@@ -508,6 +508,7 @@ fn repair_task(conn: &Connection, projected: &ProjectedTask) -> Result<bool, Sto
                     expected.device_id.map(|id| id.as_str()),
                     project_id.map(|id| id.as_str()),
                     skill_id.map(|id| id.as_str()),
+                    expected.bot_id.map(|id| id.as_str()),
                     codec::wire(&expected.memory_mode)?,
                     codec::millis(expected.created_at),
                     codec::opt_millis(ended_at),

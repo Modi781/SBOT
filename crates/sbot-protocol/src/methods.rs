@@ -7,6 +7,14 @@ pub const WORKSPACE_EXPORT: &str = "workspace.export";
 /// Local-only: permanently delete one workspace and all of its data.
 pub const WORKSPACE_PURGE: &str = "workspace.purge";
 
+/// Create a user-facing main agent that dispatches worker tasks.
+pub const BOT_CREATE: &str = "bot.create";
+pub const BOT_LIST: &str = "bot.list";
+/// Read one bot conversation with its workers and thinking state.
+pub const BOT_GET: &str = "bot.get";
+/// Append a user message and start one planning turn.
+pub const BOT_MESSAGE: &str = "bot.message";
+
 pub const TASK_CREATE: &str = "task.create";
 pub const TASK_SEND: &str = "task.send";
 pub const TASK_STOP: &str = "task.stop";
@@ -240,6 +248,7 @@ pub const HEARTBEAT: &str = "heartbeat";
 pub fn push_method(kind: sbot_domain::EventKind) -> &'static str {
     use sbot_domain::EventKind::*;
     match kind {
+        BotCreated | BotMessageCreated | BotUpdated => "bot.updated",
         TaskCreated | TaskStateChanged | TaskReported => "task.updated",
         RunStarted | RunStateChanged | RunDelta => "run.delta",
         ToolCallStarted | ToolCallFinished => "run.tool_call",

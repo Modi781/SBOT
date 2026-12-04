@@ -953,6 +953,7 @@ mod tests {
             device_id: None,
             project_id: None,
             skill_id: None,
+            bot_id: None,
             memory_mode: Default::default(),
             created_at: chrono::Utc::now(),
             ended_at: None,

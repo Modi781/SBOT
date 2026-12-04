@@ -132,6 +132,7 @@ fn request(title: &str, input: &str) -> CreateTaskRequest {
         project_id: None,
         memory_mode: None,
         skill_id: None,
+        bot_id: None,
     }
 }
 

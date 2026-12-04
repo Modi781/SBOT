@@ -2,9 +2,9 @@
 
 use rusqlite::Row;
 use sbot_domain::{
-    Approval, ApprovalDelegation, Artifact, Channel, ContextPack, Device, EventEnvelope, EventKind,
-    Memory, Notification, OutboxEntry, Project, ProjectItem, Receipt, Run, Skill, Task, Thread,
-    Trigger, Workspace, WorkspaceMember,
+    Approval, ApprovalDelegation, Artifact, Bot, BotMessage, Channel, ContextPack, Device,
+    EventEnvelope, EventKind, Memory, Notification, OutboxEntry, Project, ProjectItem, Receipt,
+    Run, Skill, Task, Thread, Trigger, Workspace, WorkspaceMember,
 };
 
 use crate::codec;
@@ -74,6 +74,43 @@ pub(crate) fn trigger(row: &Row<'_>) -> Result<Trigger, StoreError> {
     })
 }
 
+pub(crate) fn bot(row: &Row<'_>) -> Result<Bot, StoreError> {
+    let id: String = row.get("id")?;
+    let workspace_id: String = row.get("workspace_id")?;
+    Ok(Bot {
+        id: codec::parse_id(&id, "bot")?,
+        workspace_id: codec::parse_id(&workspace_id, "workspace")?,
+        name: row.get("name")?,
+        instructions: row.get("instructions")?,
+        model: row.get("model")?,
+        created_at: codec::time(row.get("created_at")?),
+        updated_at: codec::time(row.get("updated_at")?),
+    })
+}
+
+pub(crate) fn bot_message(row: &Row<'_>) -> Result<BotMessage, StoreError> {
+    let id: String = row.get("id")?;
+    let bot_id: String = row.get("bot_id")?;
+    let workspace_id: String = row.get("workspace_id")?;
+    let role: String = row.get("role")?;
+    let task_id: Option<String> = row.get("task_id")?;
+    let task_state: Option<String> = row.get("task_state")?;
+    let metadata_json: String = row.get("metadata_json")?;
+    Ok(BotMessage {
+        id: codec::parse_id(&id, "bot_message")?,
+        bot_id: codec::parse_id(&bot_id, "bot")?,
+        workspace_id: codec::parse_id(&workspace_id, "workspace")?,
+        role: codec::decode_wire(&role, "bot_message.role")?,
+        content: row.get("content")?,
+        task_id: codec::parse_opt_id(task_id, "task")?,
+        task_state: task_state
+            .map(|value| codec::decode_wire(&value, "bot_message.task_state"))
+            .transpose()?,
+        metadata: codec::from_json(&metadata_json, "bot_message.metadata")?,
+        created_at: codec::time(row.get("created_at")?),
+    })
+}
+
 pub(crate) fn task(row: &Row<'_>) -> Result<Task, StoreError> {
     let id: String = row.get("id")?;
     let workspace_id: String = row.get("workspace_id")?;
@@ -96,6 +133,7 @@ pub(crate) fn task(row: &Row<'_>) -> Result<Task, StoreError> {
         device_id: codec::parse_opt_id(device_id, "device")?,
         project_id: codec::parse_opt_id(project_id, "project")?,
         skill_id: codec::parse_opt_id(skill_id, "skill")?,
+        bot_id: codec::parse_opt_id(row.get("bot_id")?, "bot")?,
         memory_mode: codec::decode_wire(&memory_mode, "task.memory_mode")?,
         created_at: codec::time(row.get("created_at")?),
         ended_at: codec::opt_time(row.get("ended_at")?),

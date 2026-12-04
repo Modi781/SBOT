@@ -86,6 +86,9 @@ macro_rules! event_kinds {
 
 event_kinds! {
     WorkspaceCreated => "workspace_created",
+    BotCreated => "bot_created",
+    BotUpdated => "bot_updated",
+    BotMessageCreated => "bot_message_created",
     ChannelCreated => "channel_created",
     ThreadCreated => "thread_created",
     TriggerReceived => "trigger_received",

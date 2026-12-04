@@ -672,6 +672,7 @@ async fn explicit_create_task_does_not_call_router() {
             project_id: None,
             memory_mode: None,
             skill_id: None,
+            bot_id: None,
         })
         .await
         .expect("create");

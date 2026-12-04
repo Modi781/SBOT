@@ -58,6 +58,7 @@ fn task(workspace_id: WorkspaceId, thread_id: Option<sbot_domain::ThreadId>) -> 
         device_id: None,
         project_id: None,
         skill_id: None,
+        bot_id: None,
         memory_mode: Default::default(),
         created_at: now_ms(),
         ended_at: None,
@@ -861,7 +862,7 @@ async fn migration_0014_adds_skills_table_to_existing_db() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 17);
+    assert_eq!(version, 18);
     drop(store);
 }
 
@@ -929,7 +930,7 @@ async fn migration_0015_adds_skill_id_to_existing_tasks() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 17);
+    assert_eq!(version, 18);
     drop(store);
 }
 
@@ -1015,7 +1016,7 @@ async fn migration_0016_adds_device_quota_columns_with_defaults() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 17);
+    assert_eq!(version, 18);
     drop(store);
 }
 
@@ -1142,7 +1143,7 @@ async fn migration_0017_adds_watch_suppression_defaults() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 17);
+    assert_eq!(version, 18);
     drop(store);
 }
 

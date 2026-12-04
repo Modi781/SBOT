@@ -12,9 +12,9 @@ use thiserror::Error;
 use tokio::sync::broadcast;
 
 use sbot_domain::{
-    Approval, ApprovalDecision, ApprovalId, Artifact, AutonomyLevel, ChannelKind, ContextPackId,
-    EventEnvelope, Receipt, RiskLevel, Run, Skill, Task, TaskId, ThreadId, WatchAction, WatchId,
-    WatchOutcome, WorkspaceId,
+    Approval, ApprovalDecision, ApprovalId, Artifact, AutonomyLevel, Bot, BotId, BotMessage,
+    ChannelKind, ContextPackId, EventEnvelope, Receipt, RiskLevel, Run, Skill, Task, TaskId,
+    ThreadId, WatchAction, WatchId, WatchOutcome, WorkspaceId,
 };
 
 use crate::latency::LatencySnapshot;
@@ -65,6 +65,10 @@ pub struct CreateTaskRequest {
     /// policy defaults; a skill's project is never inherited automatically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill_id: Option<sbot_domain::SkillId>,
+    /// Main agent that dispatched this worker task. Only the engine's bot
+    /// runner sets this; user-created tasks leave it empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<BotId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -326,6 +330,30 @@ pub fn default_trust_for_source(source: &str, metadata: &Value) -> SourceTrust {
     }
 }
 
+/// Parameters for creating a user-facing main agent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateBotRequest {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    pub name: String,
+    #[serde(default)]
+    pub instructions: String,
+    /// Optional model override (role or `provider/model`). `None` uses the
+    /// engine's configured bot role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// One bot conversation snapshot: the bot, its transcript and its workers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotView {
+    pub bot: Bot,
+    pub messages: Vec<BotMessage>,
+    pub tasks: Vec<Task>,
+    /// True while a model turn is running for this bot.
+    pub thinking: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InboundEvent {
     #[serde(default)]
@@ -403,6 +431,39 @@ impl EngineError {
 #[async_trait]
 pub trait EngineApi: Send + Sync {
     async fn create_task(&self, request: CreateTaskRequest) -> Result<CreatedTask, EngineError>;
+    /// Create a user-facing main agent. The default reports that the engine
+    /// does not implement bot orchestration.
+    async fn create_bot(&self, request: CreateBotRequest) -> Result<Bot, EngineError> {
+        let _ = request;
+        Err(EngineError::Invalid(
+            "bots are not supported by this engine".to_owned(),
+        ))
+    }
+    /// List a workspace's bots.
+    async fn list_bots(&self, workspace_id: Option<WorkspaceId>) -> Result<Vec<Bot>, EngineError> {
+        let _ = workspace_id;
+        Err(EngineError::Invalid(
+            "bots are not supported by this engine".to_owned(),
+        ))
+    }
+    /// Read one bot conversation with its workers.
+    async fn get_bot(&self, bot_id: BotId) -> Result<BotView, EngineError> {
+        let _ = bot_id;
+        Err(EngineError::Invalid(
+            "bots are not supported by this engine".to_owned(),
+        ))
+    }
+    /// Append a user message and start one bot planning turn.
+    async fn send_bot_message(
+        &self,
+        bot_id: BotId,
+        content: String,
+    ) -> Result<BotMessage, EngineError> {
+        let _ = (bot_id, content);
+        Err(EngineError::Invalid(
+            "bots are not supported by this engine".to_owned(),
+        ))
+    }
     async fn send_task(&self, task_id: TaskId, message: String) -> Result<(), EngineError>;
     async fn stop_task(&self, task_id: TaskId) -> Result<Task, EngineError>;
     /// Stop every non-terminal task in one workspace. `workspace_id: None`

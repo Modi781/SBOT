@@ -6,9 +6,9 @@ use serde_json::Value;
 
 use crate::error::DomainError;
 use crate::ids::{
-    ApprovalId, ArtifactId, ChannelId, ContextPackId, DelegationId, DeviceId, EmailDraftId,
-    FeedbackId, MemoryId, NotificationId, OutboxId, ProjectId, ReceiptId, RunId, SubscriptionId,
-    TaskId, ThreadId, TriggerId, WorkspaceId,
+    ApprovalId, ArtifactId, BotId, BotMessageId, ChannelId, ContextPackId, DelegationId, DeviceId,
+    EmailDraftId, FeedbackId, MemoryId, NotificationId, OutboxId, ProjectId, ReceiptId, RunId,
+    SubscriptionId, TaskId, ThreadId, TriggerId, WorkspaceId,
 };
 use crate::risk::{AutonomyLevel, NotificationCategory, Priority, RiskLevel};
 use crate::state::{ApprovalState, ChannelState, RunState, TaskState, ThreadState};
@@ -234,6 +234,79 @@ impl MemorySessionMode {
     }
 }
 
+/// A user-created main agent.
+///
+/// A bot owns the conversation with the user and dispatches work to isolated
+/// [`Task`] workers. It never executes tools itself: its only tools create,
+/// inspect, message and stop worker tasks, plus read/write long-term memory.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Bot {
+    pub id: BotId,
+    pub workspace_id: WorkspaceId,
+    pub name: String,
+    /// User-authored operating instructions appended to the bot's system prompt.
+    #[serde(default)]
+    pub instructions: String,
+    /// Optional model override (role name or `provider/model`). `None` uses the
+    /// engine's configured bot role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotMessageRole {
+    User,
+    Assistant,
+    /// Internal worker lifecycle report injected into the bot context.
+    Report,
+    /// Local operational notice (for example a failed bot turn).
+    System,
+}
+
+impl BotMessageRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::Report => "report",
+            Self::System => "system",
+        }
+    }
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Some(match value {
+            "user" => Self::User,
+            "assistant" => Self::Assistant,
+            "report" => Self::Report,
+            "system" => Self::System,
+            _ => return None,
+        })
+    }
+}
+
+/// One durable message in a bot conversation.
+///
+/// Worker reports carry the worker task id and the state that triggered the
+/// report, so the event listener can deduplicate replayed events.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BotMessage {
+    pub id: BotMessageId,
+    pub bot_id: BotId,
+    pub workspace_id: WorkspaceId,
+    pub role: BotMessageRole,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<TaskId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_state: Option<TaskState>,
+    #[serde(default = "default_metadata")]
+    pub metadata: Value,
+    pub created_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Task {
     pub id: TaskId,
@@ -255,6 +328,10 @@ pub struct Task {
     /// deterministic replay or a pre-approval of any tool call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill_id: Option<crate::ids::SkillId>,
+    /// Main agent that dispatched this worker task. `None` means a user or
+    /// channel created the task directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<BotId>,
     /// Per-task memory policy (H11).
     #[serde(default)]
     pub memory_mode: MemorySessionMode,
@@ -1148,6 +1225,7 @@ mod tests {
             device_id: None,
             project_id: None,
             skill_id: None,
+            bot_id: None,
             memory_mode: Default::default(),
             created_at: crate::now(),
             ended_at: None,
@@ -1175,6 +1253,7 @@ mod tests {
             device_id: None,
             project_id: Some(project_id),
             skill_id: Some(crate::SkillId::new()),
+            bot_id: None,
             memory_mode: Default::default(),
             created_at: crate::now(),
             ended_at: None,

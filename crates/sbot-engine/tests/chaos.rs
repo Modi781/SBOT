@@ -136,6 +136,7 @@ fn request(title: &str, input: &str) -> CreateTaskRequest {
         project_id: None,
         memory_mode: None,
         skill_id: None,
+        bot_id: None,
     }
 }
 
@@ -208,6 +209,7 @@ async fn core_crash_recovery_cancels_interrupted_work() {
         device_id: None,
         project_id: None,
         skill_id: None,
+        bot_id: None,
         memory_mode: Default::default(),
         created_at: Utc::now(),
         ended_at: None,

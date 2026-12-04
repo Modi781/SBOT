@@ -21,12 +21,14 @@ use tracing::Instrument;
 
 use sbot_domain::{
     Approval, ApprovalDecision, ApprovalId, ApprovalState, Artifact, ArtifactId, AutonomyLevel,
-    Channel, ChannelId, ChannelKind, ContextPackState, Device, DeviceId, DeviceStatus,
-    EventEnvelope, EventKind, Mandate, MemoryState, Notification, NotificationCategory,
-    NotificationId, NotificationState, ProjectItemKind, ProjectStatus, Receipt, ReceiptAction,
-    ReceiptId, RiskLevel, Run, RunId, RunState, SkillState, Task, TaskId, TaskReport, TaskState,
-    Thread, ThreadId, Trigger, TriggerContent, TriggerDisposition, TriggerId, UndoState, Watch,
-    WatchAction, WatchHit, WatchHitId, WatchOutcome, WorkspaceId, now, validate_text,
+    Bot, BotId, BotMessage, BotMessageId, BotMessageRole, Channel, ChannelId, ChannelKind,
+    ContextPackState, Device, DeviceId, DeviceStatus, EventEnvelope, EventKind, Mandate, Memory,
+    MemoryId, MemoryKind, MemoryScope, MemorySource, MemoryState, MemoryTier, Notification,
+    NotificationCategory, NotificationId, NotificationState, ProjectItemKind, ProjectStatus,
+    Receipt, ReceiptAction, ReceiptId, RiskLevel, Run, RunId, RunState, Sensitivity, SkillState,
+    Task, TaskId, TaskReport, TaskState, Thread, ThreadId, Trigger, TriggerContent,
+    TriggerDisposition, TriggerId, UndoState, Watch, WatchAction, WatchHit, WatchHitId,
+    WatchOutcome, WorkspaceId, now, validate_text,
 };
 use sbot_memory::MemoryPort;
 use sbot_model::{
@@ -41,10 +43,10 @@ use sbot_tools::{ToolContext, ToolRegistry};
 use sbot_watchdog::{RunObservation, Watchdog, WatchdogAction, WatchdogConfig};
 
 use crate::api::{
-    ApprovalOutcome, CreateTaskRequest, CreatedTask, EngineApi, EngineError, EngineMetricsSnapshot,
-    InboundEvent, InboundOutcome, ModelProbe, ModelRoleView, SecondCode, SourceTrust,
-    StopAllFailure, TaskDetail, TaskStopAllOutcome, UndoOutcome, WatchEvaluation, WatchdogSnapshot,
-    default_trust_for_source,
+    ApprovalOutcome, BotView, CreateBotRequest, CreateTaskRequest, CreatedTask, EngineApi,
+    EngineError, EngineMetricsSnapshot, InboundEvent, InboundOutcome, ModelProbe, ModelRoleView,
+    SecondCode, SourceTrust, StopAllFailure, TaskDetail, TaskStopAllOutcome, UndoOutcome,
+    WatchEvaluation, WatchdogSnapshot, default_trust_for_source,
 };
 use crate::attention::{AttentionConfig, AttentionGate, DeliveryDecision, InterruptionRequest};
 use crate::credentials::{
@@ -98,6 +100,9 @@ pub struct EngineConfig {
     pub approval_ttl_r2: Duration,
     pub approval_ttl_r3: Duration,
     pub worker_model: Option<String>,
+    /// Model (role or `provider/model`) used by bot planning turns. `None`
+    /// resolves the gateway's `router` role.
+    pub bot_model: Option<String>,
     /// Opt-in model (role or `provider/model`) for background semantic-memory
     /// extraction at task completion. `None` keeps the deterministic rules.
     pub memory_extraction_model: Option<String>,
@@ -132,6 +137,7 @@ impl Default for EngineConfig {
             approval_ttl_r2: Duration::from_secs(30 * 60),
             approval_ttl_r3: Duration::from_secs(10 * 60),
             worker_model: None,
+            bot_model: None,
             memory_extraction_model: None,
             diagnosis_model: None,
             autonomy: AutonomyLevel::L2,
@@ -375,6 +381,12 @@ pub struct Engine {
     router_locks: Mutex<HashMap<ThreadId, Arc<Mutex<()>>>>,
     /// Active (non-terminal) task bound to each thread, for direct-pass routing.
     thread_tasks: Mutex<HashMap<ThreadId, TaskId>>,
+    /// Serializes bot turns per bot so repeated messages/reports cannot race.
+    bot_locks: Mutex<HashMap<BotId, Arc<Mutex<()>>>>,
+    /// Bots with a model turn currently running (for the UI thinking state).
+    bot_busy: Mutex<HashSet<BotId>>,
+    /// The worker-report listener is spawned once per engine process.
+    bot_listener_started: AtomicBool,
     limiter: Arc<Semaphore>,
     events: broadcast::Sender<EventEnvelope>,
     last_seq: Mutex<HashMap<WorkspaceId, u64>>,
@@ -474,6 +486,9 @@ impl Engine {
             second_codes: Mutex::new(HashMap::new()),
             router_locks: Mutex::new(HashMap::new()),
             thread_tasks: Mutex::new(HashMap::new()),
+            bot_locks: Mutex::new(HashMap::new()),
+            bot_busy: Mutex::new(HashSet::new()),
+            bot_listener_started: AtomicBool::new(false),
             limiter,
             events,
             last_seq: Mutex::new(HashMap::new()),
@@ -527,6 +542,7 @@ impl Engine {
         self.watchdog_state.lock().await.running = true;
         self.spawn_poller();
         self.spawn_watchdog_loop();
+        self.spawn_bot_listener();
         Ok(())
     }
 
@@ -1517,6 +1533,7 @@ impl Engine {
                             required_capabilities: Vec::new(),
                             memory_mode: None,
                             skill_id: None,
+                            bot_id: None,
                         })
                         .await?;
                     evaluations.push(
@@ -1869,6 +1886,27 @@ impl Engine {
             }
             None => None,
         };
+        // A worker dispatched by a main agent records its owner. The bot must
+        // belong to the same workspace; its name only feeds the mandate's
+        // human-readable provenance.
+        let bot = match request.bot_id {
+            Some(bot_id) => {
+                let bot = self
+                    .deps
+                    .store
+                    .get_bot(bot_id)
+                    .await
+                    .map_err(map_store_error)?
+                    .ok_or_else(|| EngineError::NotFound(format!("bot {bot_id}")))?;
+                if bot.workspace_id != workspace_id {
+                    return Err(EngineError::Validation(format!(
+                        "bot {bot_id} belongs to another workspace"
+                    )));
+                }
+                Some(bot)
+            }
+            None => None,
+        };
         let context_pack_id = request.context_pack_id;
         if let Some(pack_id) = context_pack_id {
             let pack = self
@@ -2022,14 +2060,18 @@ impl Engine {
                 scope: Vec::new(),
                 risk_ceiling,
                 autonomy,
-                created_by: "user".to_owned(),
-                source: "web".to_owned(),
-                notes: None,
+                created_by: bot
+                    .as_ref()
+                    .map(|bot| format!("bot:{}", bot.name))
+                    .unwrap_or_else(|| "user".to_owned()),
+                source: if bot.is_some() { "bot" } else { "web" }.to_owned(),
+                notes: bot.as_ref().map(|bot| format!("dispatched by {}", bot.id)),
             },
             policy_version: self.deps.policy.version(),
             device_id,
             project_id,
             skill_id,
+            bot_id: bot.map(|bot| bot.id),
             memory_mode: request.memory_mode.unwrap_or_default(),
             created_at,
             ended_at: None,
@@ -4928,10 +4970,698 @@ impl Engine {
     }
 }
 
+// ---------------------------------------------------------------------
+// Main agents (bots)
+// ---------------------------------------------------------------------
+
+impl Engine {
+    /// Watch worker lifecycle events and append one report per task state to
+    /// the owning bot's conversation. The listener is process-wide.
+    fn spawn_bot_listener(&self) {
+        if self.bot_listener_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let engine = self.this();
+        tokio::spawn(async move {
+            let mut events = engine.events.subscribe();
+            loop {
+                match events.recv().await {
+                    Ok(event) => {
+                        if event.kind == EventKind::TaskStateChanged {
+                            engine.handle_bot_task_event(event).await;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "bot listener lagged behind the event stream");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
+
+    async fn handle_bot_task_event(&self, event: EventEnvelope) {
+        let Some(task_id) = event
+            .payload
+            .get("task_id")
+            .and_then(Value::as_str)
+            .and_then(|value| value.parse::<TaskId>().ok())
+        else {
+            return;
+        };
+        let Some(state) = event
+            .payload
+            .get("to")
+            .and_then(Value::as_str)
+            .and_then(|value| {
+                serde_json::from_value::<TaskState>(Value::String(value.to_owned())).ok()
+            })
+        else {
+            return;
+        };
+        // Only meaningful checkpoints reach the bot; ordinary Running/Paused
+        // transitions would produce noise.
+        if !matches!(
+            state,
+            TaskState::Done
+                | TaskState::Failed
+                | TaskState::Cancelled
+                | TaskState::Rejected
+                | TaskState::WaitingApproval
+                | TaskState::WaitingInput
+                | TaskState::Blocked
+        ) {
+            return;
+        }
+        let task = match self.deps.store.get_task(task_id).await {
+            Ok(Some(task)) => task,
+            Ok(None) => return,
+            Err(err) => {
+                tracing::warn!(error = %err, %task_id, "bot listener could not load task");
+                return;
+            }
+        };
+        let Some(bot_id) = task.bot_id else {
+            return;
+        };
+        match self
+            .deps
+            .store
+            .has_bot_worker_report(bot_id, task_id, state)
+            .await
+        {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, %task_id, "bot report dedup check failed");
+                return;
+            }
+        }
+        let reason = event
+            .payload
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let report = self.latest_run_report(task_id).await;
+        let message = BotMessage {
+            id: BotMessageId::new(),
+            bot_id,
+            workspace_id: task.workspace_id,
+            role: BotMessageRole::Report,
+            content: crate::bot::report_content(&task, state, reason.as_deref(), report.as_ref()),
+            task_id: Some(task_id),
+            task_state: Some(state),
+            metadata: json!({
+                "event_seq": event.seq,
+                "reason": reason,
+            }),
+            created_at: now(),
+        };
+        if let Err(err) = self.deps.store.insert_bot_message(message).await {
+            tracing::warn!(error = %err, %task_id, "failed to append a worker report");
+            return;
+        }
+        self.spawn_bot_turn(bot_id);
+    }
+
+    async fn latest_run_report(&self, task_id: TaskId) -> Option<TaskReport> {
+        self.deps
+            .store
+            .list_runs(task_id)
+            .await
+            .ok()?
+            .into_iter()
+            .next_back()?
+            .report
+    }
+
+    /// Return the per-bot turn lock, creating it on first use.
+    async fn bot_turn_lock(&self, bot_id: BotId) -> Arc<Mutex<()>> {
+        self.bot_locks
+            .lock()
+            .await
+            .entry(bot_id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    fn spawn_bot_turn(&self, bot_id: BotId) {
+        let engine = self.this();
+        tokio::spawn(async move {
+            engine.run_bot_turn(bot_id).await;
+        });
+    }
+
+    async fn run_bot_turn(self: Arc<Self>, bot_id: BotId) {
+        let lock = self.bot_turn_lock(bot_id).await;
+        let _guard = lock.lock().await;
+        self.bot_busy.lock().await.insert(bot_id);
+        let result = self.run_bot_turn_inner(bot_id).await;
+        self.bot_busy.lock().await.remove(&bot_id);
+        if let Err(err) = result {
+            tracing::warn!(error = %err, %bot_id, "bot turn failed");
+            let bot = self.deps.store.get_bot(bot_id).await.ok().flatten();
+            if let Some(bot) = bot {
+                let _ = self
+                    .deps
+                    .store
+                    .insert_bot_message(BotMessage {
+                        id: BotMessageId::new(),
+                        bot_id,
+                        workspace_id: bot.workspace_id,
+                        role: BotMessageRole::System,
+                        content:
+                            "本轮规划未能完成：模型暂时不可用。请重试，或在设置中检查模型配置。"
+                                .to_owned(),
+                        task_id: None,
+                        task_state: None,
+                        metadata: json!({ "error": err.to_string() }),
+                        created_at: now(),
+                    })
+                    .await;
+            }
+        }
+    }
+
+    async fn run_bot_turn_inner(&self, bot_id: BotId) -> Result<(), EngineError> {
+        let bot = self
+            .deps
+            .store
+            .get_bot(bot_id)
+            .await
+            .map_err(map_store_error)?
+            .ok_or_else(|| EngineError::NotFound(format!("bot {bot_id}")))?;
+        let messages = self
+            .deps
+            .store
+            .list_bot_messages(bot_id, crate::bot::BOT_HISTORY_LIMIT)
+            .await
+            .map_err(map_store_error)?;
+        // A queued turn with nothing new to answer (for example two worker
+        // reports handled by one turn) exits without a duplicate reply.
+        match messages.last().map(|message| message.role) {
+            Some(BotMessageRole::User | BotMessageRole::Report | BotMessageRole::System) => {}
+            _ => return Ok(()),
+        }
+
+        let workers = self
+            .deps
+            .store
+            .list_bot_tasks(bot_id, 20)
+            .await
+            .map_err(map_store_error)?;
+        let last_user = messages
+            .iter()
+            .rev()
+            .find(|message| message.role == BotMessageRole::User)
+            .map(|message| message.content.as_str())
+            .unwrap_or_default();
+        let recall_query = format!("{} {}", bot.name, last_user);
+        let recalled = tokio::time::timeout(
+            RECALL_TIMEOUT,
+            self.deps.memory.recall(
+                bot.workspace_id,
+                &recall_query,
+                self.config.memory_budget_tokens,
+            ),
+        )
+        .await
+        .ok();
+        let memory_block = recalled
+            .as_ref()
+            .and_then(|result| result.injection_block());
+        let mut chat = vec![ChatMessage::system(crate::bot::system_prompt(
+            &bot,
+            memory_block.as_deref(),
+            &workers,
+        ))];
+        chat.extend(crate::bot::history(&messages));
+
+        let model = bot
+            .model
+            .clone()
+            .or_else(|| self.config.bot_model.clone())
+            .unwrap_or_else(|| "router".to_owned());
+        let tools = crate::bot::tools();
+        let mut answer = None;
+        for _ in 0..crate::bot::BOT_MAX_STEPS {
+            let request = CompletionRequest::new(chat.clone())
+                .with_tools(tools.clone())
+                .with_temperature(0.2)
+                .with_max_tokens(4096);
+            let completion = match tokio::time::timeout(
+                crate::bot::BOT_TURN_TIMEOUT,
+                self.deps.gateway.complete(&model, request),
+            )
+            .await
+            {
+                Ok(Ok(completion)) => completion,
+                Ok(Err(err)) => return Err(EngineError::Model(err.to_string())),
+                Err(_) => {
+                    return Err(EngineError::Model("bot turn timed out".to_owned()));
+                }
+            };
+            let cost = self
+                .deps
+                .gateway
+                .usage_cost_micros(&model, &completion.usage)
+                .unwrap_or(0);
+            EngineMetrics::add(&self.metrics.cost_micros, cost);
+            EngineMetrics::add(
+                &self.metrics.tokens_input,
+                u64::from(completion.usage.input_tokens),
+            );
+            EngineMetrics::add(
+                &self.metrics.tokens_output,
+                u64::from(completion.usage.output_tokens),
+            );
+            if completion.tool_calls.is_empty() {
+                answer = Some(if completion.text.trim().is_empty() {
+                    "我已处理这条消息。".to_owned()
+                } else {
+                    completion.text
+                });
+                break;
+            }
+            chat.push(ChatMessage {
+                role: ChatRole::Assistant,
+                content: (!completion.text.is_empty()).then_some(completion.text),
+                tool_call_id: None,
+                tool_calls: completion.tool_calls.clone(),
+                name: None,
+            });
+            for call in completion.tool_calls {
+                let result = self.execute_bot_tool(&bot, &call).await;
+                chat.push(tool_message(&call, result));
+            }
+        }
+        let answer = answer.unwrap_or_else(|| {
+            "我已派发本轮工作，但规划达到了步数上限。你可以继续问我进度。".to_owned()
+        });
+        self.deps
+            .store
+            .insert_bot_message(BotMessage {
+                id: BotMessageId::new(),
+                bot_id,
+                workspace_id: bot.workspace_id,
+                role: BotMessageRole::Assistant,
+                content: crate::bot::clip(&answer, crate::bot::BOT_MESSAGE_MAX_CHARS),
+                task_id: None,
+                task_state: None,
+                metadata: json!({ "model": model }),
+                created_at: now(),
+            })
+            .await
+            .map_err(map_store_error)?;
+        Ok(())
+    }
+
+    /// Execute one main-agent tool call. Errors are returned as model-visible
+    /// tool results so the bot can recover without failing the whole turn.
+    async fn execute_bot_tool(&self, bot: &Bot, call: &ToolCall) -> String {
+        let args = match parse_arguments(&call.arguments) {
+            Ok(args) => args,
+            Err(err) => return json!({ "error": err }).to_string(),
+        };
+        match call.name.as_str() {
+            "worker.dispatch" => {
+                let goal = args
+                    .get("goal")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim();
+                if goal.is_empty() {
+                    return json!({ "error": "goal must not be empty" }).to_string();
+                }
+                if let Err(err) = validate_text("goal", goal, MAX_TEXT_CHARS) {
+                    return json!({ "error": err.to_string() }).to_string();
+                }
+                let title = args
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(|value| crate::bot::clip(value, 120))
+                    .unwrap_or_else(|| crate::bot::title_from_goal(goal));
+                let created = match self
+                    .create_task_inner(CreateTaskRequest {
+                        workspace_id: Some(bot.workspace_id),
+                        title: title.clone(),
+                        input: goal.to_owned(),
+                        autonomy: None,
+                        risk_ceiling: None,
+                        idempotency_key: Some(format!("bot:{}:{}", bot.id, ulid::Ulid::new())),
+                        thread_id: None,
+                        context_pack_id: None,
+                        project_id: None,
+                        model: None,
+                        device: None,
+                        required_capabilities: Vec::new(),
+                        memory_mode: None,
+                        skill_id: None,
+                        bot_id: Some(bot.id),
+                    })
+                    .await
+                {
+                    Ok(created) => created,
+                    Err(err) => return json!({ "error": err.to_string() }).to_string(),
+                };
+                json!({
+                    "task_id": created.task.id,
+                    "title": created.task.title,
+                    "state": crate::bot::state_label(created.task.state),
+                })
+                .to_string()
+            }
+            "worker.list" => {
+                let tasks = match self.deps.store.list_bot_tasks(bot.id, 20).await {
+                    Ok(tasks) => tasks,
+                    Err(err) => return json!({ "error": err.to_string() }).to_string(),
+                };
+                let list: Vec<Value> = tasks
+                    .into_iter()
+                    .map(|task| {
+                        json!({
+                            "task_id": task.id,
+                            "title": task.title,
+                            "state": crate::bot::state_label(task.state),
+                            "goal": task.mandate.goal,
+                            "created_at": task.created_at,
+                        })
+                    })
+                    .collect();
+                json!({ "tasks": list }).to_string()
+            }
+            "worker.status" => {
+                let Some(task) = self.bot_owned_task(bot.id, &args).await else {
+                    return json!({ "error": "task not found for this bot" }).to_string();
+                };
+                let report = self.latest_run_report(task.id).await;
+                json!({
+                    "task_id": task.id,
+                    "title": task.title,
+                    "state": crate::bot::state_label(task.state),
+                    "goal": task.mandate.goal,
+                    "report": report,
+                })
+                .to_string()
+            }
+            "worker.send" => {
+                let Some(task) = self.bot_owned_task(bot.id, &args).await else {
+                    return json!({ "error": "task not found for this bot" }).to_string();
+                };
+                let Some(message) = args
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                else {
+                    return json!({ "error": "message must not be empty" }).to_string();
+                };
+                match EngineApi::send_task(self, task.id, message.to_owned()).await {
+                    Ok(()) => json!({ "task_id": task.id, "sent": true }).to_string(),
+                    Err(err) => json!({ "error": err.to_string() }).to_string(),
+                }
+            }
+            "worker.stop" => {
+                let Some(task) = self.bot_owned_task(bot.id, &args).await else {
+                    return json!({ "error": "task not found for this bot" }).to_string();
+                };
+                match EngineApi::stop_task(self, task.id).await {
+                    Ok(task) => json!({
+                        "task_id": task.id,
+                        "state": crate::bot::state_label(task.state),
+                    })
+                    .to_string(),
+                    Err(err) => json!({ "error": err.to_string() }).to_string(),
+                }
+            }
+            "memory.save" => self.bot_memory_save(bot, &args).await,
+            "memory.search" => {
+                let Some(query) = args
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                else {
+                    return json!({ "error": "query must not be empty" }).to_string();
+                };
+                let recalled = match tokio::time::timeout(
+                    RECALL_TIMEOUT,
+                    self.deps.memory.recall(
+                        bot.workspace_id,
+                        query,
+                        self.config.memory_budget_tokens,
+                    ),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => return json!({ "error": "memory search timed out" }).to_string(),
+                };
+                let entries: Vec<Value> = recalled
+                    .core
+                    .iter()
+                    .chain(recalled.relevant.iter())
+                    .map(|entry| {
+                        json!({
+                            "memory_id": entry.memory.id,
+                            "title": entry.memory.title,
+                            "content": entry.memory.content,
+                            "kind": entry.memory.kind.as_str(),
+                            "confidence": entry.memory.confidence,
+                        })
+                    })
+                    .collect();
+                json!({ "memories": entries }).to_string()
+            }
+            other => json!({ "error": format!("unknown bot tool: {other}") }).to_string(),
+        }
+    }
+
+    async fn bot_owned_task(&self, bot_id: BotId, args: &Value) -> Option<Task> {
+        let task_id = args
+            .get("task_id")
+            .and_then(Value::as_str)
+            .and_then(|value| value.parse::<TaskId>().ok())?;
+        let task = self.deps.store.get_task(task_id).await.ok().flatten()?;
+        (task.bot_id == Some(bot_id)).then_some(task)
+    }
+
+    async fn bot_memory_save(&self, bot: &Bot, args: &Value) -> String {
+        let Some(title) = args
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return json!({ "error": "title must not be empty" }).to_string();
+        };
+        let Some(content) = args
+            .get("content")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return json!({ "error": "content must not be empty" }).to_string();
+        };
+        let kind = args
+            .get("kind")
+            .and_then(Value::as_str)
+            .and_then(|value| match value {
+                "fact" => Some(MemoryKind::Fact),
+                "preference" => Some(MemoryKind::Preference),
+                "decision" => Some(MemoryKind::Decision),
+                "constraint" => Some(MemoryKind::Constraint),
+                "summary" => Some(MemoryKind::Summary),
+                _ => None,
+            })
+            .unwrap_or(MemoryKind::Fact);
+        let now = now();
+        // Preferences, constraints and decisions steer every future turn, so
+        // they are pinned core memories injected without a search match. A
+        // plain fact/summary stays semantic and is retrieved on demand; this
+        // also avoids filling the core budget with observations.
+        let durable = matches!(
+            kind,
+            MemoryKind::Preference | MemoryKind::Constraint | MemoryKind::Decision
+        );
+        let memory = Memory {
+            id: MemoryId::new(),
+            workspace_id: bot.workspace_id,
+            project_id: None,
+            scope: MemoryScope::Workspace,
+            scope_id: bot.workspace_id.to_string(),
+            tier: if durable {
+                MemoryTier::Core
+            } else {
+                MemoryTier::Semantic
+            },
+            kind,
+            title: crate::bot::clip(title, 200),
+            content: crate::bot::clip(content, 4_000),
+            source: MemorySource::Native,
+            source_ref: Some(format!("bot:{bot_id}", bot_id = bot.id)),
+            confidence: 0.9,
+            sensitivity: Sensitivity::Internal,
+            state: MemoryState::Active,
+            pinned: durable,
+            superseded_by: None,
+            valid_from: Some(now),
+            valid_to: None,
+            created_at: now,
+            updated_at: now,
+        };
+        match self.deps.memory.remember(memory).await {
+            Ok(memory) => json!({
+                "memory_id": memory.id,
+                "title": memory.title,
+                "saved": true,
+            })
+            .to_string(),
+            Err(err) => json!({ "error": err.to_string() }).to_string(),
+        }
+    }
+}
+
 #[async_trait]
 impl EngineApi for Engine {
     async fn create_task(&self, request: CreateTaskRequest) -> Result<CreatedTask, EngineError> {
         self.create_task_inner(request).await
+    }
+
+    async fn create_bot(&self, request: CreateBotRequest) -> Result<Bot, EngineError> {
+        validate_text("bot name", &request.name, 120)
+            .map_err(|err| EngineError::Validation(err.to_string()))?;
+        if request.instructions.chars().count() > 20_000 {
+            return Err(EngineError::Validation(
+                "bot instructions exceed 20000 characters".to_owned(),
+            ));
+        }
+        let workspace_id = self.resolve_workspace(request.workspace_id).await?;
+        let model = match request.model.as_deref() {
+            Some(value) => Some(self.canonical_model(value)),
+            None => None,
+        };
+        let created_at = now();
+        let bot = Bot {
+            id: BotId::new(),
+            workspace_id,
+            name: request.name.trim().to_owned(),
+            instructions: request.instructions.trim().to_owned(),
+            model,
+            created_at,
+            updated_at: created_at,
+        };
+        let bot = self
+            .deps
+            .store
+            .create_bot(bot)
+            .await
+            .map_err(map_store_error)?;
+        // A static greeting makes a fresh bot useful before the first model
+        // call and documents the dispatch contract to the user.
+        let _ = self
+            .deps
+            .store
+            .insert_bot_message(BotMessage {
+                id: BotMessageId::new(),
+                bot_id: bot.id,
+                workspace_id,
+                role: BotMessageRole::Assistant,
+                content: format!(
+                    "你好，我是 {}。我只负责规划和调度：你说目标，我会拆成独立任务交给 Worker 执行，并把结果汇总给你。需要我记住的偏好可以直接告诉我。",
+                    bot.name
+                ),
+                task_id: None,
+                task_state: None,
+                metadata: json!({ "kind": "greeting" }),
+                created_at: now(),
+            })
+            .await;
+        Ok(bot)
+    }
+
+    async fn list_bots(&self, workspace_id: Option<WorkspaceId>) -> Result<Vec<Bot>, EngineError> {
+        let workspace_id = self.resolve_workspace(workspace_id).await?;
+        self.deps
+            .store
+            .list_bots(workspace_id)
+            .await
+            .map_err(map_store_error)
+    }
+
+    async fn get_bot(&self, bot_id: BotId) -> Result<BotView, EngineError> {
+        let bot = self
+            .deps
+            .store
+            .get_bot(bot_id)
+            .await
+            .map_err(map_store_error)?
+            .ok_or_else(|| EngineError::NotFound(format!("bot {bot_id}")))?;
+        let messages = self
+            .deps
+            .store
+            .list_bot_messages(bot_id, crate::bot::BOT_VIEW_MESSAGE_LIMIT)
+            .await
+            .map_err(map_store_error)?;
+        let tasks = self
+            .deps
+            .store
+            .list_bot_tasks(bot_id, crate::bot::BOT_VIEW_TASK_LIMIT)
+            .await
+            .map_err(map_store_error)?;
+        let thinking = self.bot_busy.lock().await.contains(&bot_id);
+        Ok(BotView {
+            bot,
+            messages,
+            tasks,
+            thinking,
+        })
+    }
+
+    async fn send_bot_message(
+        &self,
+        bot_id: BotId,
+        content: String,
+    ) -> Result<BotMessage, EngineError> {
+        let content = content.trim().to_owned();
+        if content.is_empty() {
+            return Err(EngineError::Validation(
+                "message must not be empty".to_owned(),
+            ));
+        }
+        if content.chars().count() > crate::bot::BOT_MESSAGE_MAX_CHARS {
+            return Err(EngineError::Validation(format!(
+                "message exceeds {} characters",
+                crate::bot::BOT_MESSAGE_MAX_CHARS
+            )));
+        }
+        let bot = self
+            .deps
+            .store
+            .get_bot(bot_id)
+            .await
+            .map_err(map_store_error)?
+            .ok_or_else(|| EngineError::NotFound(format!("bot {bot_id}")))?;
+        let message = self
+            .deps
+            .store
+            .insert_bot_message(BotMessage {
+                id: BotMessageId::new(),
+                bot_id,
+                workspace_id: bot.workspace_id,
+                role: BotMessageRole::User,
+                content,
+                task_id: None,
+                task_state: None,
+                metadata: json!({}),
+                created_at: now(),
+            })
+            .await
+            .map_err(map_store_error)?;
+        self.spawn_bot_turn(bot_id);
+        Ok(message)
     }
 
     fn default_risk_ceiling(&self) -> RiskLevel {
@@ -5093,6 +5823,7 @@ impl EngineApi for Engine {
             required_capabilities: Vec::new(),
             memory_mode: None,
             skill_id: Some(skill.id),
+            bot_id: None,
         })
         .await
     }
@@ -5283,6 +6014,7 @@ impl EngineApi for Engine {
             // already carries the reviewed guidance, and the retry is ordinary
             // work that must not be blocked by later skill archival.
             skill_id: original.skill_id,
+            bot_id: original.bot_id,
             memory_mode: original.memory_mode,
             mandate: Mandate {
                 goal: original.mandate.goal.clone(),
@@ -5647,6 +6379,7 @@ impl EngineApi for Engine {
                 required_capabilities: Vec::new(),
                 memory_mode: None,
                 skill_id: None,
+                bot_id: None,
             })
             .await?;
         Ok(InboundOutcome {
@@ -6403,6 +7136,7 @@ mod recovery_tests {
             device_id: None,
             project_id: None,
             skill_id: None,
+            bot_id: None,
             memory_mode: Default::default(),
             created_at,
             ended_at: None,
@@ -6674,6 +7408,7 @@ mod skill_extraction_tests {
             device_id: None,
             project_id: None,
             skill_id: None,
+            bot_id: None,
             memory_mode: Default::default(),
             created_at,
             ended_at: state.is_terminal().then_some(created_at),
@@ -7152,6 +7887,7 @@ mod skill_extraction_tests {
             required_capabilities: Vec::new(),
             memory_mode: None,
             skill_id: Some(skill.id),
+            bot_id: None,
         };
         assert!(matches!(
             engine.create_task(request).await.unwrap_err(),

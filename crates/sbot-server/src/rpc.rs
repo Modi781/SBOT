@@ -29,7 +29,8 @@ use sbot_domain::{
     WorkspaceId, WorkspaceMember,
 };
 use sbot_engine::{
-    AttentionGate, CreateTaskRequest, EngineError, TaskDetail, build_brief, group_inbox,
+    AttentionGate, BotView, CreateBotRequest, CreateTaskRequest, EngineError, TaskDetail,
+    build_brief, group_inbox,
 };
 use sbot_memory::archive::{
     ArchiveError, ExportOptions, ImportMode, ImportOptions, MemoryArchiveService,
@@ -226,6 +227,11 @@ async fn enforce_id_scope(
     {
         ensure_workspace_scope(bound, skill.workspace_id)?;
     }
+    if let Some(id) = id_param::<sbot_domain::BotId>(map, "bot_id")
+        && let Some(bot) = state.store.get_bot(id).await.map_err(store_error)?
+    {
+        ensure_workspace_scope(bound, bot.workspace_id)?;
+    }
     Ok(())
 }
 
@@ -283,8 +289,12 @@ fn required_capability(method: &str) -> Option<&'static str> {
         | methods::PROJECTS_ITEMS
         | methods::PROJECTS_OVERVIEW
         | methods::SKILLS_LIST
-        | methods::SKILLS_GET => Some("task.read"),
-        methods::TASK_CREATE
+        | methods::SKILLS_GET
+        | methods::BOT_LIST
+        | methods::BOT_GET => Some("task.read"),
+        methods::BOT_CREATE
+        | methods::BOT_MESSAGE
+        | methods::TASK_CREATE
         | methods::TASK_SEND
         | methods::TASK_PAUSE
         | methods::TASK_RESUME
@@ -336,7 +346,9 @@ fn required_capability(method: &str) -> Option<&'static str> {
 fn requires_controller(method: &str) -> bool {
     matches!(
         method,
-        methods::TASK_CREATE
+        methods::BOT_CREATE
+            | methods::BOT_MESSAGE
+            | methods::TASK_CREATE
             | methods::TASK_SEND
             | methods::TASK_STOP
             | methods::TASK_STOP_ALL
@@ -662,6 +674,54 @@ async fn handle(
                 new_default_workspace: report.new_default_workspace,
             })
         }
+        methods::BOT_CREATE => {
+            let params: BotCreateParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let bot = state
+                .engine
+                .create_bot(CreateBotRequest {
+                    workspace_id: Some(workspace_id),
+                    name: params.name,
+                    instructions: params.instructions,
+                    model: params.model,
+                })
+                .await
+                .map_err(engine_error)?;
+            encode(BotCreateResult { bot })
+        }
+        methods::BOT_LIST => {
+            let params: BotListParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let bots = state
+                .engine
+                .list_bots(Some(workspace_id))
+                .await
+                .map_err(engine_error)?;
+            encode(BotListResult { bots })
+        }
+        methods::BOT_GET => {
+            let params: BotIdParams = parse_params(request)?;
+            let view: BotView = state
+                .engine
+                .get_bot(params.bot_id)
+                .await
+                .map_err(engine_error)?;
+            encode(BotGetResult {
+                bot: view.bot,
+                messages: view.messages,
+                tasks: view.tasks,
+                thinking: view.thinking,
+            })
+        }
+        methods::BOT_MESSAGE => {
+            let params: BotMessageParams = parse_params(request)?;
+            let message = state
+                .engine
+                .send_bot_message(params.bot_id, params.content)
+                .await
+                .map_err(engine_error)?;
+            encode(BotMessageResult { message })
+        }
         methods::TASK_CREATE => {
             let params: TaskCreateParams = parse_params(request)?;
             let workspace_id = resolve_workspace(state, params.workspace_id).await?;
@@ -720,6 +780,7 @@ async fn handle(
                     required_capabilities: params.required_capabilities,
                     memory_mode: params.memory_mode,
                     skill_id: None,
+                    bot_id: None,
                 })
                 .await
                 .map_err(engine_error)?;
@@ -5560,6 +5621,7 @@ mod tests {
             device_id: None,
             project_id: None,
             skill_id: None,
+            bot_id: None,
             memory_mode: Default::default(),
             created_at,
             ended_at: Some(created_at),
@@ -5642,6 +5704,7 @@ mod tests {
             device_id: None,
             project_id: Some(project_id),
             skill_id: None,
+            bot_id: None,
             memory_mode: Default::default(),
             created_at,
             ended_at: Some(created_at),
@@ -6534,6 +6597,7 @@ mod tests {
             device_id: None,
             project_id: Some(project.id),
             skill_id: None,
+            bot_id: None,
             memory_mode: Default::default(),
             created_at: now,
             ended_at: Some(now),
@@ -6984,6 +7048,7 @@ mod tests {
             device_id: None,
             project_id: Some(project.id),
             skill_id: None,
+            bot_id: None,
             memory_mode: Default::default(),
             created_at,
             ended_at: Some(created_at),
@@ -7016,6 +7081,7 @@ mod tests {
             device_id: None,
             project_id: None,
             skill_id: None,
+            bot_id: None,
             memory_mode: Default::default(),
             created_at,
             ended_at: Some(created_at),
@@ -8533,6 +8599,7 @@ mod tests {
             device_id: None,
             project_id: None,
             skill_id: None,
+            bot_id: None,
             memory_mode: Default::default(),
             created_at,
             ended_at: None,

@@ -798,8 +798,8 @@ impl Store {
                 conn,
                 &format!(
                     "SELECT id, workspace_id, thread_id, title, state, mandate_json,
-                            policy_version, device_id, project_id, skill_id, memory_mode,
-                            created_at, ended_at
+                            policy_version, device_id, project_id, skill_id, bot_id,
+                            memory_mode, created_at, ended_at
                      FROM tasks
                      WHERE device_id = ?1{filter}
                      ORDER BY created_at ASC, id ASC"

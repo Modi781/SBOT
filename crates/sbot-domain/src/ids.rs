@@ -86,6 +86,8 @@ macro_rules! id_type {
 }
 
 id_type!(WorkspaceId, "ws_");
+id_type!(BotId, "bot_");
+id_type!(BotMessageId, "bmsg_");
 id_type!(ChannelId, "ch_");
 id_type!(ThreadId, "th_");
 id_type!(TriggerId, "tr_");

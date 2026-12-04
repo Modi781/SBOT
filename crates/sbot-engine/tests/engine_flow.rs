@@ -148,6 +148,7 @@ fn request(title: &str, input: &str) -> CreateTaskRequest {
         project_id: None,
         memory_mode: None,
         skill_id: None,
+        bot_id: None,
     }
 }
 
@@ -229,6 +230,7 @@ async fn seed_task_with_run(
         device_id: device,
         project_id: None,
         skill_id: None,
+        bot_id: None,
         memory_mode: Default::default(),
         created_at,
         ended_at: None,
@@ -747,6 +749,7 @@ async fn archived_project_rejects_new_tasks_and_retry_inherits_project() {
         device_id: None,
         project_id: Some(project.id),
         skill_id: None,
+        bot_id: None,
         memory_mode: Default::default(),
         created_at: Utc::now(),
         ended_at: Some(Utc::now()),
@@ -2059,6 +2062,7 @@ async fn stop_all_stops_running_tasks_skips_terminal_and_is_idempotent() {
         device_id: None,
         project_id: None,
         skill_id: None,
+        bot_id: None,
         memory_mode: Default::default(),
         created_at: ended_at,
         ended_at: Some(ended_at),

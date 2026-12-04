@@ -301,6 +301,57 @@ pub struct TaskGetResult {
     pub events: Vec<EventEnvelope>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotCreateParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    pub name: String,
+    #[serde(default)]
+    pub instructions: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotCreateResult {
+    pub bot: sbot_domain::Bot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotListParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotListResult {
+    pub bots: Vec<sbot_domain::Bot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotIdParams {
+    pub bot_id: sbot_domain::BotId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotGetResult {
+    pub bot: sbot_domain::Bot,
+    pub messages: Vec<sbot_domain::BotMessage>,
+    pub tasks: Vec<Task>,
+    pub thinking: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotMessageParams {
+    pub bot_id: sbot_domain::BotId,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotMessageResult {
+    pub message: sbot_domain::BotMessage,
+}
+
 /// Output format for `task.export`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -3592,6 +3643,7 @@ mod tests {
                 device_id: None,
                 project_id: None,
                 skill_id: Some(reuse.skill_id),
+                bot_id: None,
                 memory_mode: Default::default(),
                 created_at: now,
                 ended_at: None,

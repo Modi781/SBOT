@@ -21,6 +21,7 @@ use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::Mutex;
 
+mod bots;
 mod codec;
 mod conflicts;
 mod context_packs;
@@ -64,13 +65,14 @@ const MIGRATION_0014: &str = include_str!("../../../migrations/sqlite/0014_skill
 const MIGRATION_0015: &str = include_str!("../../../migrations/sqlite/0015_skill_tasks.sql");
 const MIGRATION_0016: &str = include_str!("../../../migrations/sqlite/0016_device_quotas.sql");
 const MIGRATION_0017: &str = include_str!("../../../migrations/sqlite/0017_watch_suppression.sql");
+const MIGRATION_0018: &str = include_str!("../../../migrations/sqlite/0018_bots.sql");
 
 /// Highest SQLite migration version embedded in this build.
 ///
 /// Bump this whenever a new `migrations/sqlite/NNNN_*.sql` file is added. The
 /// migration table below uses it as its array length, so adding an entry
 /// without updating this constant is a compile error.
-pub const LATEST_SCHEMA_VERSION: i64 = 17;
+pub const LATEST_SCHEMA_VERSION: i64 = 18;
 
 const MIGRATIONS: [(i64, &str); LATEST_SCHEMA_VERSION as usize] = [
     (1, MIGRATION_0001),
@@ -90,6 +92,7 @@ const MIGRATIONS: [(i64, &str); LATEST_SCHEMA_VERSION as usize] = [
     (15, MIGRATION_0015),
     (16, MIGRATION_0016),
     (17, MIGRATION_0017),
+    (18, MIGRATION_0018),
 ];
 
 /// Upper bound for embedding dimensions accepted by the store.

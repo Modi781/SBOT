@@ -14,8 +14,8 @@ use crate::rows;
 use crate::{Store, StoreError, append_event_tx};
 
 const TASK_COLUMNS: &str = "id, workspace_id, thread_id, title, state, mandate_json, \
-                            policy_version, device_id, project_id, skill_id, memory_mode, \
-                            created_at, ended_at";
+                            policy_version, device_id, project_id, skill_id, bot_id, \
+                            memory_mode, created_at, ended_at";
 const RUN_COLUMNS: &str = "id, task_id, state, model, started_at, ended_at, report_json";
 const APPROVAL_COLUMNS: &str = "id, workspace_id, task_id, run_id, action_json, risk,
      policy_rule_id, state, requested_at, expires_at, decided_at, decided_by, delegation_id,
@@ -109,9 +109,9 @@ impl Store {
             conn.execute(
                 "INSERT INTO tasks
                      (id, workspace_id, thread_id, title, state, mandate_json,
-                      policy_version, device_id, project_id, skill_id, memory_mode,
+                      policy_version, device_id, project_id, skill_id, bot_id, memory_mode,
                       created_at, ended_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     task.id.as_str(),
                     task.workspace_id.as_str(),
@@ -123,6 +123,7 @@ impl Store {
                     task.device_id.map(|id| id.as_str()),
                     task.project_id.map(|id| id.as_str()),
                     task.skill_id.map(|id| id.as_str()),
+                    task.bot_id.map(|id| id.as_str()),
                     codec::wire(&task.memory_mode)?,
                     codec::millis(task.created_at),
                     codec::opt_millis(task.ended_at),

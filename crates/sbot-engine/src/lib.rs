@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod attention;
+mod bot;
 pub mod budget;
 mod context;
 pub mod credentials;
@@ -13,11 +14,11 @@ pub mod skills;
 pub mod trace;
 
 pub use api::{
-    ApprovalOutcome, CreateTaskRequest, CreatedTask, EngineApi, EngineError, EngineMetricsSnapshot,
-    InboundEvent, InboundOutcome, ModelProbe, ModelRoleView, PolicyOverview, PolicyPreview,
-    PolicyPreviewRequest, PolicyRuleOverview, SecondCode, SourceTrust, StopAllFailure, TaskDetail,
-    TaskStopAllOutcome, UndoOutcome, WatchEvaluation, WatchdogConfigView, WatchdogSnapshot,
-    default_trust_for_source,
+    ApprovalOutcome, BotView, CreateBotRequest, CreateTaskRequest, CreatedTask, EngineApi,
+    EngineError, EngineMetricsSnapshot, InboundEvent, InboundOutcome, ModelProbe, ModelRoleView,
+    PolicyOverview, PolicyPreview, PolicyPreviewRequest, PolicyRuleOverview, SecondCode,
+    SourceTrust, StopAllFailure, TaskDetail, TaskStopAllOutcome, UndoOutcome, WatchEvaluation,
+    WatchdogConfigView, WatchdogSnapshot, default_trust_for_source,
 };
 pub use attention::{
     AttentionConfig, AttentionGate, Brief, DeliveryDecision, InboxGroupCount, InterruptionRequest,
