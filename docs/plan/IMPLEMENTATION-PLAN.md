@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.57 |
+| 版本 | v0.58 |
 | 日期 | 2026-12-04 |
 | 状态 | 实施中（本轮新增 78+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收/离线命令队列/性能门禁/混沌门禁/属性与覆盖率门禁/M2 健康中心/成本控制台/工作区导出与清除/运维控制台/反馈入口/上下文图谱/订阅管理/Watch 规则与监控台/项目聚合/项目记忆与归属/项目驾驶舱/项目验收/反馈候选/线程中心/设备迁移/设备配额/技能草案与版本/技能控制台/技能复用/Watch 误报抑制/Doctor 自愈诊断/核心可用版真实模型与配置发现/NSH 0.8 移动网页端/GPUI 桌面端共享同一 NSH app/跨平台 CI 修复与安全依赖升级；剩余见快照） |
 | 基线 | [PRD v0.7](../product/PRD.md) · [技术架构 v0.6](../tech/ARCHITECTURE.md) · [记忆 v0.7](../tech/MEMORY.md) · [UI 架构 v0.2](../tech/UI-ARCHITECTURE.md) · [路线图 v0.6](ROADMAP.md) · [模型 Provider 规划 v0.1](../product/MODEL-PROVIDERS.md) · `design/preview` 44 张原型板 |
@@ -149,9 +149,9 @@ S0 决策冻结
 
 > 产品要求的桌面 GPUI 与移动 NSH Web 已恢复交付；两端共用同一份 TSX app，详见 [ADR-0066](../adr/0066-nsh-mobile-gpui-desktop.md)。
 
-- [x] **D1 NSH 共享 app**：`apps/mobile` 收件箱/任务列表与详情/新建/审批/我的/配对 7 个屏幕，底部四标签 + NavStack；44pt 触控、安全区、加载/错误/空态；`nsh test` 5 passed；主题由 `ui-tokens` 生成，格式化复用 `ui-core`（`54bb016`）。
+- [x] **D1 NSH 共享 app**：`apps/mobile` 收件箱/任务列表与详情/新建/审批详情/我的/设备/项目 M2/每日简报/配对 10 个屏幕，底部五标签（收件箱/项目/任务/设备/我）+ NavStack；按 `design/preview` 重做深色驾驶舱视觉、响应式字号、线图标、分组卡与 44pt 触控；`nsh test` 6 passed（含 1180pt 桌面 Shell 回归）；主题由 `ui-tokens` 生成，格式化复用 `ui-core`（`54bb016`、本次设计对齐提交）。
 - [x] **D2 移动网页 `/m/`**：`nsh package --target web` 静态站点；daemon `/m`、`/m/`、`/m/*` 路由、路径穿越防护、MIME/缓存、SPA 回退、缺失目录 503、独立 CSP；`--mobile-web-dir`/`SBOT_MOBILE_WEB_DIR`；Rust 4 个静态服务测试（`54bb016`）。
-- [x] **D3 GPUI 桌面端**：`apps/desktop` 独立 GPUI 二进制，`nsh-platform-gpui 0.8.0` + `gpui-fast-platform 0.1.19`（关闭 webview/video），一个窗口内嵌同一 `bundle.js`，通过 host params 注入 `daemon_url/token`；WSLg 首帧 370–600ms，4 个单元测试（`0531251`）。
+- [x] **D3 GPUI 桌面端**：`apps/desktop` 独立 GPUI 二进制，`nsh-platform-gpui 0.8.0` + `gpui-fast-platform 0.1.19`（关闭 webview/video），一个窗口内嵌同一 `bundle.js`，通过 host params 注入 `daemon_url/token`；≥1040pt 时同一份屏幕切换为设计稿三栏 Shell（顶栏/侧栏/主区/上下文检查器/状态栏），窄屏回落移动底栏；WSLg 首帧 370–600ms，4 个单元测试（`0531251`、本次设计对齐提交）。
 - [x] **D4 真实模型端到端**：OpenCode Go `deepseek-v4.1-flash` 在移动 UI 创建任务、写文件、查看时间线、撤销回执；R2 `shell.exec` 审批在移动端批准后执行完成。
 - [x] **D5 移动 CI**：`UI` workflow 的 `apps/mobile (NSH v0.8.0)` job 绿（`nsh test` + 构建 dist + 工件上传，`cba36ac`）。
 - [x] **D6 桌面 CI**：`.github/workflows/desktop.yml` 在 `ubuntu-latest` 安装 GPUI 系统库/NSH、跑 4 个单元测试、构建 GPUI 二进制与共享 bundle 并上传工件；首跑成功（`38ad009`）。
@@ -821,3 +821,4 @@ S0 决策冻结
 | v0.55 | 2026-12-04 | M2 自愈诊断：`sbotd --doctor` 只读 config/data_dir/DB/模型/tunnel/TLS/bind/socket 检查 + action hints（ADR-0064），Health/Welcome 提示；全量 workspace 66 个 test result 绿；勾选项仍 110（N4 模板更新待做）、未勾选 214 |
 | v0.56 | 2026-12-04 | 核心可用版优先：真实模型 key-aware 选择（只从有 Key/keyless Provider 选 default 与 router/worker/utility/judge，`mock/echo` 仅哨兵，显式缺 Key 可操作报错，启动日志 `model/source/offline_mock`）、daemon 配置与 `providers.toml` 自动发现、移除 `SBOT_CONFIG` 误解析、CLI 自动发现安装器 `local.token`、README/示例配置同步（`f1e3c32`、`76bbacd`）；debug/release 安装器实测无 Key mock → CLI 任务 → Web 200；全量 66 个 test result / 1128 passed 绿（首次全量时 `engine_flow` 的 `healthy_long_tool_is_not_killed_by_the_watchdog` 在并发负载下超时，单独重跑 0.49s 通过，复跑全量通过）；新增核心项 C1–C4 勾选、C5 真实 Key 冒烟待做，累计勾选 114、未勾选 215 |
 | v0.57 | 2026-12-04 | 桌面/移动共享 NSH app：NSH 0.8 移动 web `/m/`（7 屏、配对/收件箱/任务/审批/我的、`nsh test` 5、Rust `/m` 服务测试 4）、GPUI 桌面 `apps/desktop` 通过 `AppView` 嵌入同一 bundle（host 注入 daemon_url/token、WSLg 首帧 370ms、4 单测、Desktop workflow 构建成功）；真实 OpenCode Go `deepseek-v4.1-flash` 实测移动端创建任务 → `fs.write` → 回执撤销，R2 `shell.exec` 审批在移动端批准后执行；跨平台 CI：zip 9 / rusqlite 0.41 / libsqlite3-sys 0.39 安全升级、cargo-deny 私包路径与 chrono 窄例外、Windows `UnixStream`/doctor、macOS tunnel 竞态；CI、Security、UI（mobile job）、Desktop 四套 workflow 全绿；新增 C5/C6 与 D1–D6 勾选（D7 原生移动/推送留 M2-C），累计勾选 122、未勾选 215 |
+| v0.58 | 2026-12-04 | 按 `design/preview` 重做桌面/移动共享 UI：响应式三栏驾驶舱 Shell（顶栏/侧栏/主区/上下文检查器/状态栏）、移动五标签与浮层导航、收件箱分组/安静时段/审批卡、任务统计与筛选、审批详情 R2/R3、任务时间线与回执、设备/我/每日简报/项目 M2 占位、配对链接+6 位码；新增 Playwright 390×844/1180×780 视觉核对与 `nsh test` 宽视口 Shell 回归（6 passed）；删除旧的重复审批/任务行组件，保持“一个屏幕一份实现”；累计勾选 122、未勾选 215 |

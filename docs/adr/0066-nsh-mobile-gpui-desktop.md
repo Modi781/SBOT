@@ -31,9 +31,18 @@ ADR-0002 在 2026-12-03 决定 Web 优先，把 GPUI 桌面与 NSH 原生壳后�
 | 桌面 host 参数 | host 在加载前 `set_params({daemon_url, token})`；app 的 `resolveDaemonBase()` 优先使用 `host.params.daemon_url`，`resolveInitialToken()` 优先使用 `host.params.token`。令牌来源：`SBOT_TOKEN` → `$SBOT_DATA_DIR/local.token` → `~/.sbot/local.token` → XDG data dir；只记录来源名，不记录值。 |
 | Web 鉴权与 URL | 移动网页在浏览器中与 daemon 同源：本机从 `/api/session` 自动取得本地令牌；远程访问显示配对/令牌输入页。NSH Web 的 app 代码运行在不透明 origin（`"null"`）的 sandbox realm，因此有 location 但 origin 非 http(s) 时使用根绝对路径 `/rpc`；无 location（headless 测试）回退 `http://127.0.0.1:8787`。 |
 | 共享资源 | 主题由 `scripts/gen-nsh-theme.mjs` 从 `packages/ui-tokens/tokens.json` 生成 `theme.ts`/`theme.json`（`--check` 进 CI）；`lib/labels.ts` 直接复用 `packages/ui-core/src/format.mjs` 的 `formatCost/formatDuration/formatCount/countdown`；两端共用 `sbot-client` 的 JSON-RPC 协议与 `/api/session`。 |
-| 页面范围（本期） | 收件箱（简报/待决策/待审批/完成）、任务列表与详情（时间线/停止/回执撤销）、新建任务、审批（R2/R3 二次码）、我的（server/设备/模型）、配对/令牌。产品 M1-L 的桌面原生专属项与 M1-K10 的推送/离线缓存留给后续。 |
+| 页面范围（本期） | 收件箱（安静时段/待决策/待补充/待批准/完成/异常）、任务列表与详情（时间线/停止/回执撤销）、审批详情（R2/R3 二次码）、新建任务、设备、我的、每日简报、项目 M2 占位、配对/令牌。产品 M1-L 的桌面原生专属项与 M1-K10 的推送/离线缓存留给后续。 |
+| 设计对齐 | 视觉按 `design/preview/` 的深色驾驶舱实现：响应式字号（手机 32/22/15，桌面 25/17/12.5）、线图标、分组卡、风险徽章、预算条与底部浮层导航。窗口 ≥1040pt 时同一份屏幕切换为三栏 Shell（顶栏/侧栏/主区/上下文检查器/状态栏），窄屏回落为五个底部标签。没有数据来源的进度、成员和项目指标不伪造；M2 入口明确标注“M2”。 |
 | CI | `UI` workflow 增加 `apps/mobile` job：安装 NSH `v0.8.0`、`gen-nsh-theme --check`、`nsh test`、构建 dist、上传工件。桌面构建单独 job（GPUI 依赖与系统库较重），不阻塞现有 Rust 门禁。 |
 | ADR-0002 关系 | ADR-0002 关于“GPUI/NSH 后移”的结论由本 ADR 取代；Web 控制台仍保留为桌面浏览器与兼容入口，`/m/` 是手机优先入口。 |
+
+## 实现补充（2026-12-04）
+
+- 桌面与手机共用 `components/ui.tsx` 的响应式组件：`isWide()` 读取 NSH 的 `windowSize()`，在 GPUI 窗口与浏览器里使用同一断点（1040pt）。
+- 底部导航固定为：收件箱、项目（M2）、任务、设备、我。审批不再单独占 Tab，而是从收件箱卡片、任务“去审批”或任务详情进入审批详情；每日简报从收件箱安静时段卡与“我”进入。
+- 详情页隐藏底部标签，保留返回头与底部动作区；桌面详情保留侧栏与状态栏。
+- 配对页支持三种路径：`/api/session` 本机自动配对、桌面配对链接（含 `sid`）+ 6 位确认码、能力令牌粘贴。二维码扫描仍属 M2。
+- Playwright 以 390×844 与 1180×780 两种视口、以及 `nsh test` 的宽视口回归测试验证了布局切换。
 
 ## 后果
 

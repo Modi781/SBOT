@@ -161,9 +161,9 @@ test("R3 approval needs the second code and calls approval.respond", async () =>
       "POST http://127.0.0.1:8787/rpc": rpcHandler(state),
     },
   });
-  await app.waitFor("id:tab-approvals");
-  await app.press("id:tab-approvals");
-  await app.waitFor("id:approval-card-appr_1");
+  await app.waitFor("id:inbox-approval-appr_1");
+  await app.press("id:inbox-approval-open-appr_1");
+  await app.waitFor("id:approval-detail-screen");
   await app.type("id:approval-code-appr_1", "123456");
   await app.press("id:approval-approve-appr_1");
   await app.waitUntil(() =>
@@ -219,4 +219,33 @@ test("new task input updates the character count", async () => {
   await app.waitFor("id:new-task-screen");
   await app.type("id:new-task-prompt", "你好 SBOT");
   expect(app.texts()).toContain("7 / 4000");
+});
+
+test("wide viewport renders the desktop cockpit shell", async () => {
+  const state: MockState = {
+    calls: [],
+    tasks: [
+      {
+        id: "task_wide",
+        title: "桌面端任务",
+        state: "running",
+        created_at: now(),
+      },
+    ],
+    approvals: [],
+  };
+  const app = await open("./App.tsx", {
+    width: 1180,
+    height: 780,
+    storage: { "sbot.mobile.token": "test-token" },
+    network: {
+      "POST http://127.0.0.1:8787/rpc": rpcHandler(state),
+    },
+  });
+  await app.waitFor("id:desktop-sidebar");
+  expect(app.shows("id:desktop-topbar")).toBe(true);
+  expect(app.shows("id:desktop-statusbar")).toBe(true);
+  expect(app.shows("id:desktop-inspector")).toBe(true);
+  expect(app.shows("id:tab-bar")).toBe(false);
+  expect(app.texts()).toContain("个人工作区");
 });

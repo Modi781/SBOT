@@ -214,8 +214,10 @@ CLI 按 `--token` / `SBOT_TOKEN` → `$SBOT_DATA_DIR/local.token` → `~/.sbot/l
 
 ### 6. 移动端 Web（`/m/`）
 
-`apps/mobile` 是 NSH（Native Shell 0.8）TSX app：收件箱、任务、审批、我的四个底部标签，
-详情/新建任务用 `NavStack`；移动优先、44pt 触控目标、安全区与加载/错误/空状态齐全。
+`apps/mobile` 是 NSH（Native Shell 0.8）TSX app，按 `design/preview` 的深色驾驶舱实现：
+收件箱、项目（M2）、任务、设备、我五个底部标签，审批详情/任务详情/新建任务用 `NavStack`。
+视觉层包含响应式字号、线图标、分组卡、预算条、风险徽章与 44pt 触控目标；未实现的 M2
+入口会明确标注，不填充假数据。
 
 ```bash
 # 需要 nsh 0.8：curl -fsSL https://nsh.dev/install.sh | sh
@@ -224,8 +226,9 @@ CLI 按 `--token` / `SBOT_TOKEN` → `$SBOT_DATA_DIR/local.token` → `~/.sbot/l
   --mobile-web-dir "$PWD/apps/mobile/dist"
 ```
 
-- 打开 <http://127.0.0.1:8787/m/>；本机浏览器通过 `/api/session` 自动配对，远程访问则粘贴
-  配对码换得的能力令牌（保存在 NSH Storage / localStorage）。
+- 打开 <http://127.0.0.1:8787/m/>；本机浏览器通过 `/api/session` 自动配对。远程访问可粘贴
+  桌面配对页的链接（含 `sid`）加 6 位确认码，或直接粘贴能力令牌；令牌保存在 NSH Storage /
+  localStorage。
 - `--mobile-web-dir` 也可用环境变量 `SBOT_MOBILE_WEB_DIR`；未指定时默认
   `<data_dir>/mobile-web`。目录不存在时 `/m/` 返回 503 并提示构建命令。
 - 静态资源使用内容哈希长缓存；`index.html` 与 SPA 回退不缓存。CSP 为 NSH 运行时单独加上
@@ -238,7 +241,9 @@ CLI 按 `--token` / `SBOT_TOKEN` → `$SBOT_DATA_DIR/local.token` → `~/.sbot/l
 ### 7. 桌面端 GPUI
 
 `apps/desktop` 是一个独立的 GPUI 窗口，通过 `nsh-platform-gpui::AppView` 嵌入与移动端
-**同一份** NSH app；它不复制屏幕，只负责窗口、daemon 地址和本地令牌注入。
+**同一份** NSH app；它不复制屏幕，只负责窗口、daemon 地址和本地令牌注入。窗口宽度
+≥1040pt 时 NSH 自动切换为设计稿的三栏驾驶舱：顶栏、左侧导航、主区、上下文检查器与底部
+状态栏；更窄时回落到移动底部标签，因此桌面和手机共享同一套屏幕与组件。
 
 ```bash
 # 需要 nsh 0.8 与 Linux 图形开发库（xkbcommon/xcb/Wayland/Vulkan）

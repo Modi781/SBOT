@@ -1,14 +1,25 @@
 import { Scroll, Text, View, signal } from "nsh";
-import { ApprovalCard } from "../components/ApprovalCard";
+import { ApprovalInboxCard } from "../components/InboxCards";
 import {
   Badge,
   Button,
   Card,
-  Divider,
   ErrorState,
+  Icon,
+  IconTile,
   KeyValueRow,
   LoadingState,
-  ScreenHeader,
+  PageHeader,
+  Pressable,
+  bodySize,
+  captionSize,
+  color,
+  isWide,
+  pagePadding,
+  palette,
+  radius,
+  smallSize,
+  space,
 } from "../components/ui";
 import { RpcError, type RpcClient } from "../lib/rpc";
 import { usePolling } from "../lib/poll";
@@ -21,17 +32,18 @@ import {
   formatCost,
   formatDuration,
   formatExpiry,
-  riskLabel,
   shortId,
   stateColor,
   stateLabel,
 } from "../lib/labels";
-import { fontSize, monoFamily, palette, radius, space } from "../theme";
+
+const QUIET_EVENTS = new Set(["run_delta", "notification_created", "notification_updated"]);
 
 export function TaskDetailScreen(props: {
   taskId: string;
   rpc: RpcClient;
   onBack: () => void;
+  onOpenApproval: (taskId: string, approvalId: string) => void;
   onAuthRequired: () => void;
 }) {
   const data = signal<TaskGetResult | null>(null);
@@ -40,6 +52,7 @@ export function TaskDetailScreen(props: {
   const actionError = signal<string | null>(null);
   const busy = signal(false);
   const stopArmed = signal(false);
+  const wide = isWide();
   let inFlight = false;
 
   async function load() {
@@ -117,123 +130,150 @@ export function TaskDetailScreen(props: {
   };
   const events = () =>
     (data()?.events ?? [])
+      .filter((event) => !QUIET_EVENTS.has(String(event.kind)))
       .slice()
       .sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0))
-      .slice(-60);
+      .slice(-50);
+  const totalCost = () =>
+    (receipt()?.actions ?? []).reduce((total, action) => total + Number(action.cost_micros ?? 0), 0);
+  const finished = () =>
+    data() ? ["done", "failed", "cancelled", "rejected"].includes(data()!.task.state) : false;
+
+  function eventTone(kind: string): string {
+    if (kind === "tool_call_finished" || kind === "artifact_created" || kind === "receipt_created") {
+      return palette.green;
+    }
+    if (kind === "approval_requested") return palette.accent;
+    if (kind === "approval_decided") return palette.accent;
+    if (kind === "task_state_changed") return palette.text2;
+    return palette.text3;
+  }
+
+  function eventIcon(
+    kind: string,
+  ): "check" | "alert" | "terminal" | "mail" | "doc" | "clock" | "spark" | "shield" | "play" {
+    if (kind === "tool_call_finished") return "check";
+    if (kind === "approval_requested") return "alert";
+    if (kind === "approval_decided") return "shield";
+    if (kind === "artifact_created" || kind === "receipt_created") return "doc";
+    if (kind === "tool_call_started") return "terminal";
+    if (kind === "run_started") return "play";
+    return "clock";
+  }
 
   return (
     <View testID="task-detail-screen" style={{ flex: 1, backgroundColor: palette.bg }}>
-      <ScreenHeader
-        title="任务详情"
-        subtitle={data() ? `任务 ${shortId(data()!.task.id)}` : "加载中…"}
-        onBack={props.onBack}
-        right={<Button label="刷新" compact onPress={() => void load()} testID="detail-refresh" />}
+      <PageHeader
+        compact
+        title="任务"
+        subtitle={data() ? `${shortId(data()!.task.id)} · ${formatAgo(data()!.task.created_at)}` : "加载中…"}
+        back={props.onBack}
+        actions={
+          <>
+            <Pressable
+              label="刷新任务"
+              testID="detail-refresh"
+              onPress={() => void load()}
+              style={{
+                width: 40,
+                height: 40,
+                borderRadius: radius.md,
+                borderWidth: 1,
+                borderColor: palette.line,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: palette.surface,
+              }}
+            >
+              <Icon name="refresh" size={17} color={palette.text2} />
+            </Pressable>
+            {!finished() ? (
+              <Pressable
+                label="更多"
+                testID="detail-stop"
+                onPress={() => void stopTask()}
+                style={{
+                  width: 40,
+                  height: 40,
+                  borderRadius: radius.md,
+                  borderWidth: 1,
+                  borderColor: stopArmed() ? "rgba(242,114,106,0.6)" : palette.line,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: stopArmed() ? color.redSurface : palette.surface,
+                }}
+              >
+                <Icon name="stop" size={13} color={palette.red} />
+              </Pressable>
+            ) : null}
+          </>
+        }
       />
       <Scroll style={{ flex: 1 }}>
-        <View style={{ padding: space.lg, gap: space.md }}>
+        <View
+          style={{
+            width: "100%",
+            maxWidth: wide ? 760 : undefined,
+            alignSelf: "center",
+            paddingHorizontal: pagePadding(wide),
+            paddingBottom: wide ? 30 : 40,
+            gap: wide ? space.sm : space.md,
+          }}
+        >
           {loading() && !data() ? <LoadingState /> : null}
           {error() && !data() ? <ErrorState message={error()!} onRetry={() => void load()} /> : null}
           {error() && data() ? (
-            <Text style={{ fontSize: fontSize.caption + 1, color: palette.red }}>{error()}</Text>
+            <Text style={{ fontSize: smallSize(wide), color: palette.red }}>{error()}</Text>
           ) : null}
 
           {data() ? (
             <>
-              <Card testID="task-summary">
-                <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
-                  <Badge
-                    text={stateLabel(data()!.task.state)}
-                    color={stateColor(data()!.task.state)}
-                    background={palette.surface3}
+              <View style={{ gap: 7, paddingTop: wide ? 2 : 8 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
+                  <View
+                    style={{
+                      width: 8,
+                      height: 8,
+                      borderRadius: radius.pill,
+                      backgroundColor: stateColor(data()!.task.state),
+                    }}
                   />
-                  {data()!.task.mandate?.risk_ceiling ? (
-                    <Badge
-                      text={riskLabel(data()!.task.mandate?.risk_ceiling)}
-                      color={palette.text2}
-                      background={palette.surface3}
-                    />
+                  <Text style={{ fontSize: captionSize(wide), color: palette.text2 }}>
+                    {stateLabel(data()!.task.state)}
+                  </Text>
+                  {stopArmed() ? (
+                    <Text style={{ fontSize: captionSize(wide), color: palette.red }}>
+                      再次点击停止并保留回执
+                    </Text>
                   ) : null}
-                  <Text style={{ flex: 1, fontSize: fontSize.caption, color: palette.text3, textAlign: "right" }}>
-                    创建于 {formatAgo(data()!.task.created_at)}
-                  </Text>
                 </View>
-                <Text style={{ fontSize: fontSize.title, fontWeight: 600, color: palette.text }}>
-                  {data()!.task.title}
-                </Text>
-                {data()!.task.mandate?.goal ? (
-                  <Text
-                    testID="task-prompt"
-                    style={{ fontSize: fontSize.body + 1, color: palette.text2, lineHeight: 20 }}
-                  >
-                    {data()!.task.mandate?.goal}
-                  </Text>
-                ) : null}
-                <Divider />
-                <KeyValueRow label="状态" value={stateLabel(data()!.task.state)} />
-                <KeyValueRow
-                  label="自主级别"
-                  value={String(data()!.task.mandate?.autonomy ?? "L2")}
-                />
-                <KeyValueRow
-                  label="风险上限"
-                  value={riskLabel(data()!.task.mandate?.risk_ceiling)}
-                />
-                {data()!.runs?.[0]?.model ? (
-                  <KeyValueRow label="模型" value={String(data()!.runs[0].model)} mono />
-                ) : null}
-                {data()!.task.ended_at ? (
-                  <KeyValueRow label="结束于" value={formatAgo(data()!.task.ended_at)} />
-                ) : null}
-              </Card>
-
-              {actionError() ? (
-                <View
-                  testID="detail-action-error"
+                <Text
                   style={{
-                    padding: space.md,
-                    borderRadius: radius.md,
-                    borderWidth: 1,
-                    borderColor: palette.red,
-                    backgroundColor: palette.surface,
+                    fontSize: wide ? 24 : 29,
+                    lineHeight: wide ? 31 : 36,
+                    fontWeight: 600,
+                    color: palette.text,
+                    letterSpacing: -0.4,
                   }}
                 >
-                  <Text style={{ fontSize: fontSize.caption + 1, color: palette.red }}>
-                    {actionError()}
-                  </Text>
+                  {data()!.task.title}
+                </Text>
+                <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
+                  <Badge text={String(data()!.task.mandate?.autonomy ?? "L2")} color={palette.text2} />
+                  <Badge text={`风险上限 ${data()!.task.mandate?.risk_ceiling ?? "R2"}`} />
+                  {data()!.runs?.[0]?.model ? (
+                    <Badge text={String(data()!.runs[0].model)} color={palette.text3} />
+                  ) : null}
                 </View>
-              ) : null}
-
-              <View style={{ flexDirection: "row", gap: space.sm }}>
-                <View style={{ flex: 1 }}>
-                  <Button
-                    testID="detail-refresh-now"
-                    label="立即刷新"
-                    onPress={() => void load()}
-                    kind="secondary"
-                  />
-                </View>
-                {!["done", "failed", "cancelled", "rejected"].includes(data()!.task.state) ? (
-                  <View style={{ flex: 1 }}>
-                    <Button
-                      testID="detail-stop"
-                      label={stopArmed() ? "确认停止任务" : "停止任务"}
-                      onPress={() => void stopTask()}
-                      kind="danger"
-                      disabled={busy()}
-                    />
-                  </View>
-                ) : null}
               </View>
 
               {pendingApprovals().length ? (
                 <View testID="detail-approvals" style={{ gap: space.sm }}>
-                  <Text role="header" style={{ fontSize: fontSize.title, fontWeight: 600, color: palette.text }}>
-                    待审批
-                  </Text>
                   {pendingApprovals().map((approval) => (
-                    <ApprovalCard
+                    <ApprovalInboxCard
                       approval={approval}
                       rpc={props.rpc}
+                      onOpen={() => props.onOpenApproval(props.taskId, approval.id)}
                       onChanged={() => void load()}
                       onAuthRequired={props.onAuthRequired}
                     />
@@ -241,151 +281,208 @@ export function TaskDetailScreen(props: {
                 </View>
               ) : null}
 
-              <View testID="detail-timeline" style={{ gap: space.sm }}>
-                <Text role="header" style={{ fontSize: fontSize.title, fontWeight: 600, color: palette.text }}>
-                  时间线
-                </Text>
-                {events().length === 0 ? (
-                  <Text style={{ fontSize: fontSize.caption + 1, color: palette.text3 }}>
-                    暂无事件。
+              {data()!.task.mandate?.goal ? (
+                <Card>
+                  <Text style={{ fontSize: captionSize(wide), color: palette.text3 }}>任务目标</Text>
+                  <Text
+                    testID="task-prompt"
+                    style={{
+                      fontSize: smallSize(wide),
+                      lineHeight: smallSize(wide) + 7,
+                      color: palette.text2,
+                    }}
+                  >
+                    {String(data()!.task.mandate?.goal)}
                   </Text>
+                </Card>
+              ) : null}
+
+              <View testID="detail-timeline" style={{ gap: wide ? 6 : 9 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginTop: space.sm }}>
+                  <Text style={{ flex: 1, fontSize: sectionSizeLocal(wide), fontWeight: 600, color: palette.text }}>
+                    执行步骤
+                  </Text>
+                  <Text style={{ fontSize: captionSize(wide), color: palette.text3 }}>
+                    {events().length} 个事件
+                  </Text>
+                </View>
+                {events().length === 0 ? (
+                  <Text style={{ fontSize: smallSize(wide), color: palette.text3 }}>暂无事件。</Text>
                 ) : (
-                  <Card>
-                    {events().map((event) => (
+                  <View style={{ gap: 0 }}>
+                    {events().map((event, index) => (
                       <View
-                        style={{
-                          flexDirection: "row",
-                          gap: space.sm,
-                          paddingVertical: 4,
-                          alignItems: "flex-start",
-                        }}
+                        style={{ flexDirection: "row", gap: 10, alignItems: "flex-start" }}
                       >
-                        <Text
-                          style={{
-                            width: 56,
-                            fontSize: fontSize.caption,
-                            color: palette.text3,
-                            fontFamily: monoFamily,
-                            textAlign: "right",
-                            lineHeight: 18,
-                          }}
-                        >
-                          {formatClock(event.ts)}
-                        </Text>
-                        <View style={{ flex: 1, gap: 2, minWidth: 0 }}>
-                          <Text
+                        <View style={{ width: 20, alignItems: "center" }}>
+                          <View
                             style={{
-                              fontSize: fontSize.caption + 1,
-                              fontWeight: 600,
-                              color: palette.text2,
-                              lineHeight: 18,
+                              width: wide ? 18 : 22,
+                              height: wide ? 18 : 22,
+                              borderRadius: radius.pill,
+                              borderWidth: 1,
+                              borderColor: eventTone(event.kind),
+                              backgroundColor: palette.bg,
+                              alignItems: "center",
+                              justifyContent: "center",
+                              marginTop: 2,
                             }}
                           >
+                            <Icon name={eventIcon(event.kind)} size={wide ? 10 : 12} color={eventTone(event.kind)} />
+                          </View>
+                          {index < events().length - 1 ? (
+                            <View
+                              style={{
+                                width: 1,
+                                flex: 1,
+                                minHeight: wide ? 18 : 24,
+                                backgroundColor: palette.line,
+                              }}
+                            />
+                          ) : null}
+                        </View>
+                        <View style={{ flex: 1, paddingBottom: wide ? 10 : 14, gap: 2, minWidth: 0 }}>
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                            <Text
+                              style={{
+                                flex: 1,
+                                fontSize: smallSize(wide),
+                                fontWeight: 600,
+                                color: palette.text,
+                                numberOfLines: 2,
+                              }}
+                            >
+                              {eventSummary(event)}
+                            </Text>
+                            <Text style={{ fontSize: captionSize(wide), color: palette.text3 }}>
+                              {formatClock(event.ts)}
+                            </Text>
+                          </View>
+                          <Text style={{ fontSize: captionSize(wide), color: palette.text3 }}>
                             {eventLabel(event.kind)}
-                          </Text>
-                          <Text
-                            style={{
-                              fontSize: fontSize.body,
-                              color: palette.text,
-                              lineHeight: 18,
-                            }}
-                          >
-                            {eventSummary(event)}
                           </Text>
                         </View>
                       </View>
                     ))}
-                  </Card>
+                  </View>
                 )}
               </View>
 
-              <View testID="detail-receipt" style={{ gap: space.sm }}>
-                <Text role="header" style={{ fontSize: fontSize.title, fontWeight: 600, color: palette.text }}>
-                  回执
-                </Text>
-                {!receipt() ? (
-                  <Text style={{ fontSize: fontSize.caption + 1, color: palette.text3 }}>
-                    任务尚未产生回执。
+              <View testID="detail-receipt" style={{ gap: space.sm, marginTop: space.sm }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                  <Text style={{ flex: 1, fontSize: sectionSizeLocal(wide), fontWeight: 600, color: palette.text }}>
+                    行动回执
                   </Text>
+                  {receipt() ? (
+                    <Text style={{ fontSize: captionSize(wide), color: palette.text3 }}>
+                      {receipt()!.actions.length} 个动作 · {formatCost(totalCost())}
+                    </Text>
+                  ) : null}
+                </View>
+                {!receipt() ? (
+                  <Card>
+                    <Text style={{ fontSize: smallSize(wide), color: palette.text3 }}>
+                      任务尚未产生回执；执行工具后会记录可撤销动作。
+                    </Text>
+                  </Card>
                 ) : (
                   <Card>
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
-                      <Badge
-                        text={stateLabel(receipt()!.state)}
-                        color={stateColor(receipt()!.state)}
-                        background={palette.surface3}
-                      />
-                      <Text style={{ flex: 1, fontSize: fontSize.caption, color: palette.text3 }}>
-                        {receipt()!.undo_expires_at
-                          ? `撤销窗口：${formatExpiry(receipt()!.undo_expires_at)}`
-                          : "没有撤销窗口"}
-                      </Text>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                      <View
+                        style={{
+                          width: 34,
+                          height: 34,
+                          borderRadius: 10,
+                          backgroundColor: color.greenSurface,
+                          borderWidth: 1,
+                          borderColor: "rgba(95,217,168,0.4)",
+                          alignItems: "center",
+                          justifyContent: "center",
+                        }}
+                      >
+                        <Icon name="check" size={17} color={palette.green} />
+                      </View>
+                      <View style={{ flex: 1, gap: 1 }}>
+                        <Text style={{ fontSize: smallSize(wide), fontWeight: 600, color: palette.text }}>
+                          {receipt()!.state === "available"
+                            ? "可撤销窗口内"
+                            : receipt()!.state === "undone"
+                              ? "已撤销"
+                              : receipt()!.state === "expired"
+                                ? "撤销窗口已关闭"
+                                : "回执已记录"}
+                        </Text>
+                        <Text style={{ fontSize: captionSize(wide), color: palette.text2 }}>
+                          {receipt()!.undo_expires_at
+                            ? `${formatExpiry(receipt()!.undo_expires_at)} · 审计可追溯`
+                            : "不可逆动作已写入审计日志"}
+                        </Text>
+                      </View>
                     </View>
-                    {(receipt()!.actions ?? []).length === 0 ? (
-                      <Text style={{ fontSize: fontSize.caption + 1, color: palette.text3 }}>
-                        没有可撤销的动作。
-                      </Text>
-                    ) : (
-                      receipt()!.actions.map((action, index) => (
+
+                    <View style={{ gap: 0 }}>
+                      {receipt()!.actions.map((action, index) => (
                         <View
                           style={{
-                            paddingVertical: space.sm,
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 9,
+                            paddingVertical: wide ? 7 : 10,
                             borderTopWidth: index === 0 ? 0 : 1,
-                            borderTopColor: palette.line,
-                            gap: 4,
+                            borderTopColor: palette.lineSoft,
                           }}
                         >
-                          <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+                          <Icon
+                            name={
+                              action.compensated
+                                ? "check"
+                                : action.reversible
+                                  ? "undo"
+                                  : "alert"
+                            }
+                            size={wide ? 13 : 15}
+                            color={
+                              action.compensated
+                                ? palette.green
+                                : action.reversible
+                                  ? palette.accent
+                                  : palette.red
+                            }
+                          />
+                          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                             <Text
                               style={{
-                                flex: 1,
-                                fontSize: fontSize.body,
-                                fontWeight: 600,
+                                fontSize: smallSize(wide),
+                                fontWeight: 500,
                                 color: palette.text,
+                                numberOfLines: 2,
                               }}
                             >
                               {action.summary || action.tool || "动作"}
                             </Text>
-                            <Badge
-                              text={
-                                action.compensated
-                                  ? "已撤销"
-                                  : action.reversible
-                                    ? "可逆"
-                                    : "不可逆"
-                              }
-                              color={
-                                action.compensated
-                                  ? palette.text3
-                                  : action.reversible
-                                    ? palette.green
-                                    : palette.red
-                              }
-                              background={palette.surface3}
-                            />
-                          </View>
-                          <Text style={{ fontSize: fontSize.caption, color: palette.text3 }}>
-                            {action.tool ?? "tool"} · {formatDuration(action.duration_ms)} ·{" "}
-                            {formatCost(action.cost_micros)} · {formatAgo(action.at)}
-                          </Text>
-                          {action.affected ? (
-                            <Text style={{ fontSize: fontSize.caption, color: palette.text2 }}>
-                              影响：{action.affected}
+                            <Text style={{ fontSize: captionSize(wide), color: palette.text3 }}>
+                              {action.tool ?? "tool"} · {formatDuration(action.duration_ms)} ·{" "}
+                              {formatCost(action.cost_micros)}
                             </Text>
-                          ) : null}
-                          {!action.compensated && action.reversible && canUndo(receipt()) ? (
+                          </View>
+                          {action.compensated ? (
+                            <Badge text="已撤销" color={palette.text3} />
+                          ) : action.reversible === false ? (
+                            <Badge text="不可逆" color={palette.red} background={color.redSurface} />
+                          ) : canUndo(receipt()) ? (
                             <Button
                               testID={`receipt-undo-${index}`}
-                              label="撤销此动作"
+                              label="撤销"
                               compact
-                              kind="secondary"
+                              kind="quiet"
                               onPress={() => void undo(index)}
                               disabled={busy()}
                             />
                           ) : null}
                         </View>
-                      ))
-                    )}
+                      ))}
+                    </View>
+
                     {canUndo(receipt()) ? (
                       <Button
                         testID="receipt-undo-all"
@@ -395,7 +492,7 @@ export function TaskDetailScreen(props: {
                         disabled={busy()}
                       />
                     ) : (
-                      <Text style={{ fontSize: fontSize.caption, color: palette.text3 }}>
+                      <Text style={{ fontSize: captionSize(wide), color: palette.text3 }}>
                         {receipt()!.state === "undone"
                           ? "所有可逆动作已撤销。"
                           : "撤销窗口已关闭或回执不可逆。"}
@@ -404,10 +501,48 @@ export function TaskDetailScreen(props: {
                   </Card>
                 )}
               </View>
+
+              <Card tone="quiet">
+                <KeyValueRow label="任务 ID" value={data()!.task.id} mono />
+                <KeyValueRow label="创建" value={formatAgo(data()!.task.created_at)} />
+                {data()!.task.ended_at ? (
+                  <KeyValueRow label="结束" value={formatAgo(data()!.task.ended_at)} />
+                ) : null}
+                <KeyValueRow label="运行次数" value={String(data()!.runs?.length ?? 0)} />
+              </Card>
+
+              {actionError() ? (
+                <Text
+                  testID="detail-action-error"
+                  style={{ fontSize: smallSize(wide), color: palette.red }}
+                >
+                  {actionError()}
+                </Text>
+              ) : null}
+
+              <View style={{ flexDirection: "row", gap: space.sm }}>
+                <View style={{ flex: 1 }}>
+                  <Button label="立即刷新" onPress={() => void load()} kind="secondary" />
+                </View>
+                {!finished() ? (
+                  <View style={{ flex: 1 }}>
+                    <Button
+                      label={stopArmed() ? "确认停止任务" : "停止任务"}
+                      onPress={() => void stopTask()}
+                      kind="danger"
+                      disabled={busy()}
+                    />
+                  </View>
+                ) : null}
+              </View>
             </>
           ) : null}
         </View>
       </Scroll>
     </View>
   );
+}
+
+function sectionSizeLocal(wide: boolean): number {
+  return wide ? 14 : 16.5;
 }
