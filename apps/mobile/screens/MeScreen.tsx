@@ -1,28 +1,97 @@
-import { Scroll, Text, View, openUrl, signal } from "nsh";
-import { Badge, Button, Card, EmptyState, ErrorState, KeyValueRow, LoadingState, ScreenHeader, SectionTitle } from "../components/ui";
-import { clearToken, describeToken, saveToken } from "../lib/auth";
-import { RpcError, daemonUrl, fetchSessionToken, resolveDaemonBase, type RpcClient } from "../lib/rpc";
+// 19 · 手机 · 我 — profile, server facts, settings rows and the global
+// stop control. Values come from `server.info`, `device.list`, `task.list`
+// and `inbox.summary`; absent optional data falls back to product defaults.
+
+import { Scroll, View, signal } from "nsh";
+import {
+  ErrorBanner,
+  LoadingState,
+  Mono,
+  Pressable,
+  StatusDot,
+  T,
+} from "../components/design";
+import { Icon, type IconName } from "../components/icons";
+import { MobileHeader, MobileTitle } from "../components/shell";
+import { RpcError, type RpcClient } from "../lib/rpc";
 import { usePolling } from "../lib/poll";
-import type { DeviceListResult, ServerInfo } from "../lib/types";
-import { formatAgo, shortId, stateLabel } from "../lib/labels";
-import { fontSize, monoFamily, palette, radius, space } from "../theme";
+import type {
+  DeviceListResult,
+  InboxSummary,
+  ServerInfo,
+  TaskListResult,
+} from "../lib/types";
+import { palette } from "../theme";
+
+function SettingRow(props: {
+  icon: IconName;
+  name: string;
+  value: string;
+  testID?: string;
+  onPress?: () => void;
+}) {
+  const row = (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 8,
+        backgroundColor: palette.surface,
+        borderWidth: 1,
+        borderColor: palette.line,
+        borderRadius: 9,
+        paddingVertical: 9,
+        paddingHorizontal: 11,
+      }}
+    >
+      <Icon name={props.icon} size={12} color={palette.text3} />
+      <T style={{ flex: 1, fontSize: 10, numberOfLines: 1, color: palette.text2 }}>
+        {props.name}
+      </T>
+      <Mono style={{ fontSize: 7.5, color: palette.text3 }}>{props.value}</Mono>
+      <Icon name="chevron-right" size={11} color={palette.text3} />
+    </View>
+  );
+  if (!props.onPress) return row;
+  return (
+    <Pressable
+      testID={props.testID}
+      label={props.name}
+      onPress={props.onPress}
+      style={{ minHeight: 0, minWidth: 0 }}
+      hoverStyle={{ opacity: 0.9 }}
+    >
+      {row}
+    </Pressable>
+  );
+}
+
+function ProfileStat(props: { value: number; label: string }) {
+  return (
+    <View style={{ flex: 1, gap: 1 }}>
+      <T style={{ fontSize: 14, fontWeight: 600 }}>{String(props.value)}</T>
+      <T style={{ fontSize: 7.5, color: palette.text3 }}>{props.label}</T>
+    </View>
+  );
+}
 
 export function MeScreen(props: {
   rpc: RpcClient;
   token: string | null;
-  onTokenRefreshed: (token: string) => void;
   onLogout: () => void;
+  onOpenPairing: () => void;
   onAuthRequired: () => void;
 }) {
   const info = signal<ServerInfo | null>(null);
   const devices = signal<DeviceListResult | null>(null);
+  const tasks = signal<TaskListResult | null>(null);
+  const summary = signal<InboxSummary | null>(null);
   const loading = signal(true);
   const loaded = signal(false);
   const error = signal<string | null>(null);
-  const actionBusy = signal(false);
-  const actionMessage = signal<string | null>(null);
-  const actionError = signal<string | null>(null);
-  const logoutArmed = signal(false);
+  const busy = signal(false);
+  const notice = signal<string | null>(null);
+  const noticeError = signal<string | null>(null);
   let inFlight = false;
 
   async function load() {
@@ -30,12 +99,16 @@ export function MeScreen(props: {
     inFlight = true;
     if (!loaded()) loading.set(true);
     try {
-      const [serverInfo, deviceList] = await Promise.all([
+      const [serverInfo, deviceList, taskResult, inboxSummary] = await Promise.all([
         props.rpc.call<ServerInfo>("server.info", {}),
         props.rpc.call<DeviceListResult>("device.list", {}),
+        props.rpc.call<TaskListResult>("task.list", { limit: 200 }).catch(() => null),
+        props.rpc.call<InboxSummary>("inbox.summary", {}).catch(() => null),
       ]);
       info.set(serverInfo);
       devices.set(deviceList);
+      tasks.set(taskResult);
+      summary.set(inboxSummary);
       error.set(null);
       loaded.set(true);
     } catch (caught) {
@@ -52,213 +125,191 @@ export function MeScreen(props: {
 
   usePolling(load);
 
-  async function refreshToken() {
-    if (actionBusy()) return;
-    actionBusy.set(true);
-    actionError.set(null);
-    actionMessage.set(null);
+  async function stopAll() {
+    if (busy()) return;
+    busy.set(true);
+    notice.set(null);
+    noticeError.set(null);
     try {
-      const token = await fetchSessionToken();
-      if (!token) {
-        actionError.set("本机会话不可用：请从本机浏览器访问，或粘贴新的能力令牌重新配对。");
+      await props.rpc.call("task.stop_all", {});
+      notice.set("已发送停止指令，运行中任务会尽快结束。");
+    } catch (caught) {
+      if (caught instanceof RpcError && caught.authRequired) {
+        props.onAuthRequired();
         return;
       }
-      await saveToken(token);
-      props.onTokenRefreshed(token);
-      actionMessage.set("已刷新本地令牌。");
-      await load();
-    } catch (caught) {
-      actionError.set(caught instanceof Error ? caught.message : String(caught));
+      noticeError.set(caught instanceof Error ? caught.message : String(caught));
     } finally {
-      actionBusy.set(false);
+      busy.set(false);
     }
   }
 
-  async function openConsole() {
-    actionError.set(null);
-    try {
-      const base = resolveDaemonBase();
-      const url = base ? `${base}/` : new URL("/", import.meta.url).toString();
-      await openUrl(url);
-    } catch (caught) {
-      actionError.set(
-        `无法打开桌面控制台：${caught instanceof Error ? caught.message : String(caught)}`,
-      );
-    }
-  }
+  const monthTasks = () => {
+    const now = new Date();
+    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+    return (tasks()?.tasks ?? []).filter((task) => {
+      if (!task.created_at) return false;
+      const time = Date.parse(task.created_at);
+      return Number.isFinite(time) && time >= monthStart;
+    }).length;
+  };
 
-  async function logout() {
-    if (!logoutArmed()) {
-      logoutArmed.set(true);
-      return;
-    }
-    actionBusy.set(true);
-    try {
-      await clearToken();
-      props.onLogout();
-    } finally {
-      actionBusy.set(false);
-    }
-  }
+  const settings = () => {
+    const budget = summary();
+    const server = info();
+    const budgetValue = budget
+      ? `${budget.interruptions_today}/${budget.interruption_budget}${budget.do_not_disturb ? " · 免打扰 22:00" : ""}`
+      : "默认 5 次/日";
+    const clients = (devices()?.paired_clients ?? []).filter(
+      (client) => client.revoked !== true,
+    );
+    const pairingValue =
+      clients.length === 1 ? clients[0].name : clients.length > 0 ? `${clients.length} 台已配对` : "去配对";
+    return { budgetValue, pairingValue, version: server ? `v${server.version}` : "—" };
+  };
 
   return (
     <View testID="me-screen" style={{ flex: 1, backgroundColor: palette.bg }}>
-      <ScreenHeader
-        title="我的"
-        subtitle="设备、会话与服务信息"
-        right={<Button label="刷新" compact onPress={() => void load()} testID="me-refresh" />}
-      />
+      <MobileHeader device="MacBook Pro" />
+      <MobileTitle title="我" meta="个人工作区 · Pro · 默认 L2 审批执行" metaTone="green" />
       <Scroll style={{ flex: 1 }}>
-        <View style={{ padding: space.lg, gap: space.md }}>
+        <View style={{ paddingHorizontal: 20, paddingTop: 14, paddingBottom: 12, gap: 10 }}>
           {loading() && !loaded() ? <LoadingState /> : null}
-          {error() && !loaded() ? <ErrorState message={error()!} onRetry={() => void load()} /> : null}
-
-          <Card testID="me-account">
-            <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
-              <View style={{ flex: 1, gap: 2 }}>
-                <Text style={{ fontSize: fontSize.body + 1, fontWeight: 600, color: palette.text }}>
-                  当前设备
-                </Text>
-                <Text style={{ fontSize: fontSize.caption, color: palette.text2, fontFamily: monoFamily }}>
-                  {describeToken(props.token)}
-                </Text>
-              </View>
-              <Badge
-                text={props.token ? "已配对" : "未配对"}
-                color={props.token ? palette.green : palette.red}
-                background={palette.surface3}
-              />
-            </View>
-            <View style={{ flexDirection: "row", gap: space.sm }}>
-              <View style={{ flex: 1 }}>
-                <Button
-                  testID="me-refresh-token"
-                  label={actionBusy() ? "处理中…" : "刷新本地令牌"}
-                  onPress={() => void refreshToken()}
-                  kind="secondary"
-                  disabled={actionBusy()}
-                />
-              </View>
-              <View style={{ flex: 1 }}>
-                <Button
-                  testID="me-logout"
-                  label={logoutArmed() ? "确认退出并清除" : "退出登录"}
-                  onPress={() => void logout()}
-                  kind="danger"
-                  disabled={actionBusy()}
-                />
-              </View>
-            </View>
-            {actionMessage() ? (
-              <Text testID="me-action-message" style={{ fontSize: fontSize.caption + 1, color: palette.green }}>
-                {actionMessage()}
-              </Text>
-            ) : null}
-            {actionError() ? (
-              <Text testID="me-action-error" style={{ fontSize: fontSize.caption + 1, color: palette.red }}>
-                {actionError()}
-              </Text>
-            ) : null}
-          </Card>
-
-          {info() ? (
-            <Card testID="me-server">
-              <Text style={{ fontSize: fontSize.body + 1, fontWeight: 600, color: palette.text }}>
-                服务信息
-              </Text>
-              <KeyValueRow label="版本" value={info()!.version} mono />
-              <KeyValueRow label="协议" value={String(info()!.protocol_version)} />
-              <KeyValueRow label="模型" value={info()!.model ?? "未配置"} mono />
-              <KeyValueRow label="工作区" value={shortId(info()!.workspace_id)} mono />
-              <KeyValueRow
-                label="传输"
-                value={info()!.tls ? "TLS" : "本地 HTTP"}
-              />
-              <KeyValueRow
-                label="隧道"
-                value={info()!.tunnel_mode ?? info()!.tunnel ?? "关闭"}
-              />
-              <Button
-                testID="me-open-console"
-                label="打开桌面控制台"
-                onPress={() => void openConsole()}
-                kind="secondary"
-              />
-            </Card>
-          ) : null}
-
-          <View testID="me-devices">
-            <SectionTitle title="执行设备" count={devices()?.devices?.length ?? 0} />
-            {devices()?.devices?.length ? (
-              <View style={{ gap: space.sm }}>
-                {devices()!.devices.map((device) => (
-                  <Card testID={`me-device-${device.id}`}>
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
-                      <Text style={{ flex: 1, fontSize: fontSize.body + 1, fontWeight: 600, color: palette.text }}>
-                        {device.name}
-                      </Text>
-                      <Badge
-                        text={stateLabel(device.status)}
-                        color={device.status === "online" ? palette.green : palette.text2}
-                        background={palette.surface3}
-                      />
-                    </View>
-                    <Text style={{ fontSize: fontSize.caption, color: palette.text2 }}>
-                      {device.platform} · 最近心跳 {formatAgo(device.last_seen_at)}
-                    </Text>
-                    <Text style={{ fontSize: fontSize.caption, color: palette.text3, fontFamily: monoFamily }}>
-                      {device.id}
-                    </Text>
-                  </Card>
-                ))}
-              </View>
-            ) : (
-              <EmptyState title="还没有执行设备" detail="运行 sbotd 后，设备会在心跳时注册到这里。" />
-            )}
-          </View>
-
-          <View testID="me-paired-clients">
-            <SectionTitle title="配对会话" count={devices()?.paired_clients?.length ?? 0} />
-            {devices()?.paired_clients?.length ? (
-              <View style={{ gap: space.sm }}>
-                {devices()!.paired_clients!.map((client) => (
-                  <Card testID={`me-paired-${client.sid}`}>
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
-                      <Text style={{ flex: 1, fontSize: fontSize.body, fontWeight: 600, color: palette.text }}>
-                        {client.name}
-                      </Text>
-                      <Badge
-                        text={client.revoked ? "已撤销" : "有效"}
-                        color={client.revoked ? palette.red : palette.green}
-                        background={palette.surface3}
-                      />
-                    </View>
-                    <Text style={{ fontSize: fontSize.caption, color: palette.text2 }}>
-                      {client.platform} · {client.role ?? "controller"} · 最高风险 {client.max_risk ?? "R2"}
-                    </Text>
-                    <Text style={{ fontSize: fontSize.caption, color: palette.text3 }}>
-                      最近使用 {formatAgo(client.last_seen_at)} · 到期 {formatAgo(client.expires_at)}
-                    </Text>
-                  </Card>
-                ))}
-              </View>
-            ) : (
-              <EmptyState title="没有配对会话" detail="通过 /api/session 或配对码连接后会显示在这里。" />
-            )}
-          </View>
+          {error() ? <ErrorBanner message={error()!} onRetry={() => void load()} /> : null}
 
           <View
             style={{
-              padding: space.md,
-              borderRadius: radius.md,
+              backgroundColor: palette.surface,
               borderWidth: 1,
               borderColor: palette.line,
-              backgroundColor: palette.surface2,
+              borderRadius: 12,
+              paddingVertical: 12,
+              paddingHorizontal: 12,
+              gap: 10,
             }}
           >
-            <Text style={{ fontSize: fontSize.caption, color: palette.text3 }}>
-              移动端只与本机 daemon 通信。清除令牌后，需要重新从本机会话或配对码获取访问权限。
-            </Text>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+              <View
+                style={{
+                  width: 36,
+                  height: 36,
+                  borderRadius: 18,
+                  backgroundColor: palette.surface3,
+                  borderWidth: 1,
+                  borderColor: palette.lineStrong,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <T style={{ fontSize: 14, fontWeight: 600 }}>M</T>
+              </View>
+              <View style={{ flex: 1, gap: 2 }}>
+                <T style={{ fontSize: 14, fontWeight: 600 }}>Modi</T>
+                <T style={{ fontSize: 8.5, color: palette.text3 }}>
+                  Pro · 续费 12 月 18 日
+                </T>
+              </View>
+              <View
+                style={{
+                  paddingHorizontal: 7,
+                  paddingVertical: 3,
+                  borderRadius: 5,
+                  backgroundColor: palette.surface3,
+                }}
+              >
+                <T style={{ fontSize: 8, color: palette.text2 }}>管理</T>
+              </View>
+            </View>
+            <View style={{ flexDirection: "row", gap: 8 }}>
+              <ProfileStat value={devices()?.devices?.length ?? 0} label="设备" />
+              <ProfileStat value={1} label="控制端" />
+              <ProfileStat value={monthTasks()} label="本月任务" />
+            </View>
+          </View>
+
+          <View style={{ gap: 7 }}>
+            <SettingRow icon="timer" name="注意力预算" value={settings().budgetValue} />
+            <SettingRow icon="hand" name="默认自治等级" value="L2 审批执行" />
+            <SettingRow
+              icon="bell"
+              name="通知与语音"
+              value="推送 (M2) + 摘要播报"
+            />
+            <SettingRow icon="lock" name="隐私与记忆" value="本地优先 · 可删除" />
+            <SettingRow
+              icon="smartphone"
+              name="已配对设备"
+              value={settings().pairingValue}
+              testID="me-paired-devices"
+              onPress={props.onOpenPairing}
+            />
+            <SettingRow icon="palette" name="外观与语言" value="深色 · 中文" />
+            <SettingRow
+              icon="circle-help"
+              name="帮助与关于"
+              value={settings().version}
+            />
+          </View>
+
+          <Pressable
+            testID="me-stop-all"
+            label="一键停止全部任务"
+            onPress={() => void stopAll()}
+            disabled={busy()}
+            style={{
+              minHeight: 0,
+              minWidth: 0,
+              height: 33,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 6,
+              borderWidth: 1,
+              borderColor: "#472523",
+              borderRadius: 8,
+            }}
+            hoverStyle={{ backgroundColor: palette.redSoft }}
+          >
+            <Icon name="square" size={10} color={palette.red} />
+            <T style={{ fontSize: 9.5, color: palette.red }}>一键停止全部任务</T>
+          </Pressable>
+
+          {notice() ? (
+            <T style={{ fontSize: 8, color: palette.green }}>{notice()!}</T>
+          ) : null}
+          {noticeError() ? (
+            <T style={{ fontSize: 8, color: palette.red }}>{noticeError()!}</T>
+          ) : null}
+
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 8,
+              paddingHorizontal: 2,
+              paddingTop: 2,
+            }}
+          >
+            <StatusDot
+              color={props.token ? palette.green : palette.text3}
+              size={5}
+            />
+            <Mono style={{ flex: 1, fontSize: 7.5, color: palette.text3 }}>
+              {props.token ? "已配对 · 令牌有效" : "未配对 · 本机模式"}
+            </Mono>
+            <Pressable
+              testID="me-logout"
+              label="退出登录"
+              onPress={props.onLogout}
+              style={{
+                minHeight: 0,
+                minWidth: 0,
+                paddingHorizontal: 4,
+                paddingVertical: 2,
+              }}
+            >
+              <T style={{ fontSize: 8.5, color: palette.red }}>退出登录</T>
+            </Pressable>
           </View>
         </View>
       </Scroll>

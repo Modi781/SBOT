@@ -188,3 +188,27 @@ export interface ServerInfo {
   tunnel_mode?: string | null;
   tunnel_demo_only?: boolean;
 }
+
+export interface PairingCreateResult {
+  sid: string;
+  code: string;
+  endpoint: string;
+  protocol_version: number;
+  expires_at: string;
+  workspace_id?: string;
+  max_risk?: RiskLevel;
+}
+
+export interface PairingClaimResult {
+  token: string;
+  workspace_id?: string;
+  max_risk?: RiskLevel;
+  expires_at?: string;
+  capabilities?: string[];
+}
+
+export interface PairingStatusResult {
+  sid: string;
+  claimed: boolean;
+  expires_at: string;
+}

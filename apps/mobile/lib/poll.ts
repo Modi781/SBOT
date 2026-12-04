@@ -6,7 +6,9 @@ import { effect, lifecycle, untracked } from "nsh";
 
 export function usePolling(load: () => void | Promise<void>, intervalMs = 3_000): void {
   effect(() => {
-    if (lifecycle() !== "active") return;
+    // "inactive" still renders (a desktop window that lost focus, a phone
+    // app mid-transition); only a backgrounded app pauses its polling.
+    if (lifecycle() === "background") return;
     let stopped = false;
     let running = false;
     const tick = () => {

@@ -25,11 +25,21 @@ export function resolveInitialToken(): string | null {
   return null;
 }
 
-/** The token to start with: the host's, else the persisted one. */
+/** The token to start with: the host's, else the persisted one.
+ *
+ * An embedding host (GPUI) may attach its launch parameters a moment after
+ * the JS root starts, so the host's token is retried briefly before falling
+ * back to storage. On the web the host has no parameters and this costs at
+ * most a few hundred milliseconds before the pairing screen. */
 export async function loadInitialToken(): Promise<string | null> {
-  const hosted = resolveInitialToken();
-  if (hosted) return hosted;
-  return loadToken();
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    const hosted = resolveInitialToken();
+    if (hosted) return hosted;
+    const stored = await loadToken();
+    if (stored) return stored;
+    if (attempt < 5) await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return null;
 }
 
 type LocalStorageLike = {
