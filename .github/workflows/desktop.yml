@@ -67,6 +67,7 @@ jobs:
           path: |
             apps/desktop/target/debug/sbot-desktop
             apps/desktop/assets/bundle.js
+            apps/desktop/assets/assets
           if-no-files-found: error
 
   windows:
@@ -114,4 +115,5 @@ jobs:
           path: |
             apps/desktop/target/release/sbot-desktop.exe
             apps/desktop/assets/bundle.js
+            apps/desktop/assets/assets
           if-no-files-found: error
