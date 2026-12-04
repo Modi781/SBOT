@@ -102,12 +102,15 @@
 - M1-H4 真实 `jieba` + `sqlite-vec` 索引（当前 FTS5 + 离线向量回退）；M1-H12 真实 e5/Qwen 权重/ANN/黄金集。
 - M1-L 桌面驾驶舱（GPUI/NSH）；M1-P 已建 ui-core/ui-kit 基础，控制台/桌面/移动接线、AppShell 响应式与 P5 复用审计仍待做；M1 桌面目前由浏览器控制台承担（ADR-0002）。
 - M1-N1/N3 安装器/签名实跑；M1-O6/O7 内测与发布门禁（流程/外部指标）。
+- M2-A1–A5 云端常驻（Postgres/对象存储/队列/lease/KMS/计费/SLO）需要云端基础设施；M2-B1 mTLS、B3 带宽/抢占（待产品定义）、B4 Cloudflare Access、B5 自托管 Relay、B6 E2EE。
+- M2-C 原生移动端/签名/推送/生物识别；M2-D GitHub/Slack/Telegram/Notion/Linear 适配器与信道质量；M2-E 技能包格式/沙箱运行时/MCP 市场；M2-F2 自然语言 Watch。
+- M2-H CoDrive 完整接管；M2-I 投机执行；M2-L3/L4 反馈回归集与影响追踪；M2-N1/N2 场景模板与一键安装、N3 中英文、N4 模板更新；M2-O Web/扩展/语音/自动更新；M2-P Beta 质量门禁。
 
 **验证基线（本轮结束）**
 
-- `cargo test --workspace` 全绿（64 个 test result，含状态机/幂等/协议 proptest、H5 预算/溢出/续读、H9 记忆验收、K3 tunnel、O2 chaos、O4 red-team）；`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check` clean。
-- `scripts/coverage.sh`（关键六 crate）**PASS 89.72% lines / 83.55% functions**（最新一次），CI coverage job 强制 ≥70%。
-- 前端 `node --test` 39/39；GitHub Actions Ubuntu/macOS/Windows 三平台 fmt/clippy/test + Web node 测试全绿；security workflow（cargo-audit/gitleaks/cargo-deny）已配置。
+- `cargo test --workspace` 全绿（66 个 test result，含 proptest、H5/H9、K3 tunnel、O2 chaos、O4 red-team、M2 项目/技能/watch/device 验收）；`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check` clean；迁移链 001–0017 与 head 测试通过。
+- `scripts/coverage.sh`（关键六 crate）**PASS 89.87% lines / 83.83% functions**（最新一次），CI coverage job 强制 ≥70%。
+- 前端 `node --test` 92/92；GitHub Actions Ubuntu/macOS/Windows 三平台 fmt/clippy/test + Web node 测试全绿；security workflow（cargo-audit/gitleaks/cargo-deny/SBOM）已配置。
 - `cargo run -p xtask -- replay-bench --events 100000`：release append p50 0.019ms/p95 0.039ms、100k 事件回放 251ms、投影重建 644ms；`xtask load-bench` release：4 并发 run 10.2ms、1000 inbound 242.8ms（≈247k/min）、审批 E2E 11.3ms（`scripts/perf-smoke.sh`，预算 10s/60s/5s）。
 - 运行时冒烟：mock `sbotd`、CLI 任务、任务导出、上下文包注入、记忆核心晋升/版本/回滚、成员/委托、Outbox 投递/死信、备份/恢复、审计导出/保留、`/metrics`、诊断包导出、未配对 401。
 
