@@ -36,7 +36,7 @@ jobs:
         run: node packages/ui-kit/scripts/check-imports.mjs
 
   mobile:
-    name: apps/mobile (NSH 0.8.0)
+    name: apps/mobile (NSH v0.8.0)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -45,7 +45,7 @@ jobs:
           node-version: 24
       - name: Install NSH 0.8.0
         env:
-          NSH_VERSION: "0.8.0"
+          NSH_VERSION: "v0.8.0"
         run: |
           curl -fsSL https://nsh.dev/install.sh | sh
           for dir in "$HOME/.local/bin" "$HOME/.nsh/bin"; do
