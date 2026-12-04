@@ -14,7 +14,12 @@ import {
   StatusDot,
   T,
 } from "../components/design";
-import { clearPairingQuery, currentPairing, isLoopbackEndpoint } from "../lib/pairing";
+import {
+  clearPairingQuery,
+  currentAddressHost,
+  currentPairing,
+  isLoopbackEndpoint,
+} from "../lib/pairing";
 import { RpcClient, RpcError, resolveDaemonBase } from "../lib/rpc";
 import type { PairingClaimResult } from "../lib/types";
 import { fontSize, monoFamily, palette, radius } from "../theme";
@@ -92,7 +97,7 @@ export function PairingScreen(props: {
   const token = signal("");
   const busy = signal(false);
   const error = signal<string | null>(null);
-  const endpoint = resolveDaemonBase() || "当前页面地址";
+  const endpoint = resolveDaemonBase() || currentAddressHost() || "当前页面地址";
 
   async function claim() {
     if (!query) return;

@@ -250,16 +250,20 @@ fn main() -> ExitCode {
         let display = cx
             .primary_display()
             .map(|display| display.visible_bounds())
-            .unwrap_or_else(|| Bounds::new(point(px(0.0), px(0.0)), size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT))));
+            .unwrap_or_else(|| {
+                Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)),
+                )
+            });
         // Leave room for the titlebar and window borders so the client area
         // still shows the full layout on a 1440x900 display.
-        let window_width = (display.size.width.as_f32() - 48.0)
-            .min(WINDOW_WIDTH)
-            .max(960.0);
-        let window_height = (display.size.height.as_f32() - 72.0)
-            .min(WINDOW_HEIGHT)
-            .max(600.0);
-        log::info!("window: {window_width}x{window_height} pt (display {:?})", display.size);
+        let window_width = (display.size.width.as_f32() - 48.0).clamp(960.0, WINDOW_WIDTH);
+        let window_height = (display.size.height.as_f32() - 72.0).clamp(600.0, WINDOW_HEIGHT);
+        log::info!(
+            "window: {window_width}x{window_height} pt (display {:?})",
+            display.size
+        );
         let bounds = Bounds::centered(None, size(px(window_width), px(window_height)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),

@@ -665,7 +665,10 @@ async fn pairing_qr(State(state): State<AppState>, AxumPath(sid): AxumPath<Strin
         return not_found().await;
     }
     let base = session.endpoint.trim_end_matches('/');
-    let uri = format!("{base}/m/?sid={}&v={}", session.sid, session.protocol_version);
+    let uri = format!(
+        "{base}/m/?sid={}&v={}",
+        session.sid, session.protocol_version
+    );
     let code = match qrcode::QrCode::new(uri.as_bytes()) {
         Ok(code) => code,
         Err(error) => {

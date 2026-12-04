@@ -614,7 +614,9 @@ async fn pairing_qr_is_public_until_the_session_is_claimed() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
         Some("image/svg+xml; charset=utf-8")
     );
     assert!(body.contains("<svg"));

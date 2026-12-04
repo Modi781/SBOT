@@ -79,3 +79,14 @@ export function formatPairingCode(code: string): string {
 export function isLoopbackEndpoint(endpoint: string): boolean {
   return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?/i.test(endpoint);
 }
+
+/** The host the page was served from, when the runtime exposes its address. */
+export function currentAddressHost(): string | null {
+  try {
+    const url = UrlScheme.url() ?? "";
+    const match = /^https?:\/\/([^/?#]+)/i.exec(url);
+    return match ? match[1] : null;
+  } catch {
+    return null;
+  }
+}
