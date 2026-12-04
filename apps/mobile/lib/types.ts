@@ -131,6 +131,49 @@ export interface TaskCreateResult {
   run: Run;
 }
 
+export type BotMessageRole = "user" | "assistant" | "report" | "system";
+
+export interface Bot {
+  id: string;
+  workspace_id: string;
+  name: string;
+  instructions: string;
+  model?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BotMessage {
+  id: string;
+  bot_id: string;
+  workspace_id: string;
+  role: BotMessageRole;
+  content: string;
+  task_id?: string | null;
+  task_state?: TaskState | null;
+  metadata?: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface BotListResult {
+  bots: Bot[];
+}
+
+export interface BotCreateResult {
+  bot: Bot;
+}
+
+export interface BotGetResult {
+  bot: Bot;
+  messages: BotMessage[];
+  tasks: Task[];
+  thinking: boolean;
+}
+
+export interface BotMessageResult {
+  message: BotMessage;
+}
+
 export interface InboxGroup {
   category: string;
   count: number;

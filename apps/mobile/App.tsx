@@ -17,6 +17,7 @@ import { ReceiptScreen } from "./screens/ReceiptScreen";
 import { VoiceScreen } from "./screens/VoiceScreen";
 import { NewTaskScreen } from "./screens/NewTaskScreen";
 import { PairingScreen } from "./screens/PairingScreen";
+import { DesktopBotsScreen } from "./screens/desktop/DesktopBotsScreen";
 import { DesktopInboxScreen } from "./screens/desktop/DesktopInboxScreen";
 import { DesktopPairingScreen } from "./screens/desktop/DesktopPairingScreen";
 import { DesktopConnectScreen } from "./screens/desktop/DesktopConnectScreen";
@@ -55,7 +56,7 @@ const auth = signal<"booting" | "ready" | "pairing">("booting");
 const notice = signal<string | null>(null);
 const mobileTab = signal<MobileTab>("inbox");
 const overlay = signal<MobileOverlay | null>(null);
-const desktopTab = signal<DesktopTab>("inbox");
+const desktopTab = signal<DesktopTab>("bots");
 const desktopRunning = signal(0);
 const desktopNeedsYou = signal(0);
 const desktopInbox = signal(0);
@@ -268,6 +269,16 @@ function DesktopContent() {
           rpc={rpc}
           endpoint={daemon}
           onClose={() => desktopTab.set("inbox")}
+          onAuthRequired={handleAuthRequired}
+        />
+      </If>
+      <If when={desktopTab() === "bots"}>
+        <DesktopBotsScreen
+          rpc={rpc}
+          onOpenTask={(taskId) => {
+            desktopTaskId.set(taskId);
+            desktopTab.set("tasks");
+          }}
           onAuthRequired={handleAuthRequired}
         />
       </If>

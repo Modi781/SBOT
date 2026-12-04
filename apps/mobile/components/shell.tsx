@@ -7,6 +7,7 @@ import { Avatar, Badge, IconButton, Mono, Pressable, StatusDot, T } from "./desi
 import { fontFamily, fontSize, palette, radius, space } from "../theme";
 
 export type DesktopTab =
+  | "bots"
   | "inbox"
   | "projects"
   | "tasks"
@@ -22,6 +23,7 @@ export type DesktopTab =
   | "new";
 
 const desktopNav: { id: DesktopTab; label: string; icon: IconName }[] = [
+  { id: "bots", label: "Bot", icon: "message-square" },
   { id: "inbox", label: "收件箱", icon: "inbox" },
   { id: "projects", label: "项目", icon: "folder" },
   { id: "tasks", label: "任务", icon: "list-checks" },
