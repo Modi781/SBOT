@@ -2,8 +2,8 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.6 Draft |
-| 日期 | 2026-12-02 |
+| 版本 | v0.7 Draft |
+| 日期 | 2026-12-05 |
 | 状态 | 待评审 |
 | 关联 | [PRD](../product/PRD.md) · [路线图](../plan/ROADMAP.md) · [调研报告](RESEARCH.md) · [UI 架构](UI-ARCHITECTURE.md) |
 
@@ -56,7 +56,8 @@ flowchart TB
   end
 
   subgraph Core["Rust Agent Core"]
-    Orchestrator["编排器 Orchestrator<br/>常驻轻量会话"]
+    Bot["主 Agent / Bot<br/>会话 · 规划 · 派工 · 汇总"]
+    Router["入站 Router<br/>Trigger → Eval"]
     Scheduler["调度与评估<br/>Trigger → Eval → Task"]
     WorkerMgr["执行器管理<br/>Runs / 并发 / 取消"]
     Policy["策略与审批"]
@@ -88,10 +89,13 @@ flowchart TB
   CF -. 密文 .-> GW
   Mobile -. 可选 .-> Relay
   Relay -. 密文 .-> GW
-  Sources --> Scheduler
-  GW --> Orchestrator
-  Orchestrator --> Scheduler
+  Sources --> Router
+  Router --> Scheduler
+  GW --> Bot
+  Bot --> Scheduler
   Scheduler --> WorkerMgr
+  Bot --> Memory
+  Bot --> ModelGW
   WorkerMgr --> ToolRT
   WorkerMgr --> ModelGW
   WorkerMgr --> Policy
@@ -378,21 +382,63 @@ Core 在 NAT 后默认没有公网入站；每个 Source 必须显式选择接�
 - Webhook 请求必须验签、去重、限流；未验签请求直接丢弃并计数。
 - 入站事件统一归一化为 Trigger，进入幂等去重与程序快筛，不直接触发工具。
 
-### 4.4 编排器（Router）
+### 4.4 编排层（Bot + Router）
+
+编排层由两个角色组成，职责不同、共用同一套 Task/Run/审批/记忆基础设施：
+
+- **Bot（主 Agent）**：面向人的常驻会话。用户创建 Bot 后只与 Bot 对话；Bot 负责规划、派工、跟踪与汇总，不持有任何执行工具。
+- **Router（入站评估器）**：面向外部信道的无状态快筛/语义评估器。它把 Trigger 判断为 `accept / ignore / unavailable`，必要时创建 Task；它不是用户对话的承载者。
+
+#### 4.4.1 Bot（主 Agent）
+
+![Bot 与 Worker 双层结构](assets/bot-superagent.svg)
+
+**领域与持久化**
+
+| 对象 | 说明 |
+|---|---|
+| `Bot` | 工作区内的一个主 Agent：名称、用户指令、可选模型覆盖、创建/更新时间 |
+| `BotMessage` | Bot 会话消息：`user / assistant / report / system`；报告携带 `task_id` 与 `task_state` 用于幂等去重 |
+| `Task.bot_id` | Worker 的归属主 Agent；为空表示用户或信道直接创建 |
+| 记忆 | Bot 通过 `memory.save / memory.search` 读写工作区记忆；偏好/约束/决策写为 **core**，每轮固定注入；事实/摘要写为 semantic，按需检索 |
+
+**Bot 回合**
+
+```text
+用户消息 → 落库 BotMessage(user)
+        → 读取最近会话 + 当前 Worker 列表 + 长期记忆
+        → 模型（router 角色或 Bot 覆盖模型）最多 8 轮
+        → 工具：worker.dispatch / worker.list / worker.status / worker.send / worker.stop
+                memory.save / memory.search
+        → 落库 BotMessage(assistant)
+```
+
+**Agent 工具与 Worker 工具严格分离**
+
+- Bot 的工具由引擎内联处理，不经过 `sbot-tools::ToolRegistry`；因此 Bot 无法调用 shell、文件、浏览器、邮件等执行工具。
+- `worker.dispatch` 复用现有 Task/Run：写入 `Task.bot_id` 与 `Mandate.created_by = bot:<name>`，由 Worker 走完整策略、审批、回执与审计路径。
+- Worker 进入 `done / failed / cancelled / rejected / waiting_approval / waiting_input / blocked` 时，事件监听器把一条 `report` 幂等写入 Bot 会话，并触发一次 Bot 汇总回合。
+- Bot 只根据报告或 `worker.status` 陈述结果；没有报告时明确说明“未知/待确认”，不得编造。
+
+**并发与恢复**
+
+- 每个 Bot 一把异步会话锁，串行执行回合；多次汇报可以合并到同一回合，避免重复回复。
+- 回合与报告都持久化在 SQLite；进程重启后 Bot 继续读取同一会话与 Worker 列表。
+- 报告去重键为 `(bot_id, task_id, task_state)`，事件日志回放不会产生重复汇报。
+
+#### 4.4.2 Router（入站评估器）
 
 **职责**
 
-- 承接所有人类交互与跨任务决策。
-- 维护全局记忆与任务索引。
-- 判断新 Trigger 是否立项、分派给哪个 Run、是否需要人工确认。
-- 统一对外回复；不直接执行重任务；默认不挂载 Shell 等执行工具。
-- 支持多个编排器分片（P1）：按工作区/团队水平切分。
+- 判断新 Trigger 是否立项、是否需要人工确认；必要时创建 Task。
+- 线程已有活跃 Task 时走订阅直通，不重复创建。
+- 不直接执行重任务；默认不挂载 Shell 等执行工具。
+- 与 Bot 共用事件、任务与记忆基础设施，但 Router 的评估结果不进入 Bot 会话。
 
 **实现**
 
-- 一个常驻 LLM Session（轻量模型），上下文由：系统策略、工作区摘要、活跃任务索引、待处理 Trigger 批次、最近交互组成。
-- 长输入、短输出；结构化决策。
-- 批处理：上一轮推理期间积压的 Trigger 合并到下一轮。
+- 每次评估是一次有界模型调用（`ROUTER_TIMEOUT = 4s`），输出结构化决策；失败按 `unavailable` 回退为接受，避免丢事件。
+- 同一 Thread 同时最多一个 Eval；策略变更使进行中的 Eval 失效并重新评估。
 - 上下文超限时：摘要旧任务、Spill 全文、保留 ID 供链式召回。
 
 **决策输出**
@@ -417,7 +463,8 @@ Core 在 NAT 后默认没有公网入站；每个 Source 必须显式选择接�
 
 - 在隔离上下文中完成单一任务。
 - 规划、调用工具、处理错误、产出交付物。
-- 向编排器报告状态、问题与结果；不直接对用户输出。
+- 向编排层报告状态、问题与结果；不直接对用户输出。
+- 由 Bot 派工时记录 `Task.bot_id`；终态与待审批/待输入状态会以 `BotMessage(report)` 回流给 Bot。
 - 订阅相关 Thread，感知同一环境的后续事件。
 
 **Run 循环**

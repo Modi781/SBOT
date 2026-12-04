@@ -382,13 +382,23 @@ ZCode 是智谱推出的桌面 Agent 开发环境（ADE），支持 Goal 长程�
 
 ### 7.1 架构结论
 
-1. **采用双层架构**：编排器只做交互与分派；执行器隔离并发。不要用单 Session + Subagent 提示词工程替代系统设计。
+1. **采用双层架构**：面向人的主 Agent 只做交互与分派；执行器隔离并发。不要用单 Session + Subagent 提示词工程替代系统设计。
 2. **事件驱动是主动性的基础**：统一 Trigger、两级过滤、Thread 订阅直通、批量 Eval。
 3. **上下文按 Cache 管理**：Inline & Spill + 链式召回 + 预算；这是成本与质量的关键。
 4. **异步工具是体验分水岭**：`start/stop` + 事件回投，消除长任务阻塞。
 5. **存算/环境分离是持久在线的唯一现实路径**：云状态 + 本地无状态 daemon + BYOM。
 6. **Watchdog 必须是外部回路**：进程监控 + 任务进展判断 + 自然语言运维。
 7. **安全是规模化前提**：来源标签、策略、审批、凭据代理、E2EE、沙箱。
+
+**SBOT 当前落地（v0.7）**
+
+| 调研结论 | SBOT 实现 |
+|---|---|
+| 双层架构 | `Bot`（主 Agent，只规划/派工/汇总）+ `Task/Run`（Worker，完整工具）；Bot 不暴露执行工具 |
+| Worker 向主 Agent 汇报 | `TaskStateChanged / TaskReported` → 幂等 `BotMessage(report)` → 触发汇总回合 |
+| 全局记忆 | Bot 每轮注入 core 记忆；`memory.save` 将偏好/约束/决策写为 core，事实/摘要写为 semantic |
+| 向人交互 | 桌面 Bot 驾驶舱：Bot 列表 + 会话 + Worker 任务栏；最新汇报固定可见 |
+| 入站事件 | Router 保持轻量评估器，与 Bot 会话解耦，避免把信道噪声灌入主会话 |
 
 ### 7.2 技术路线结论
 

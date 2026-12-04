@@ -82,16 +82,17 @@ flowchart LR
 
 ## 核心架构（摘要）
 
-采用 DeepSeek 提出的 Super-agent 双层结构：
+采用 DeepSeek 提出的 Super-agent 双层结构，并把“面向人的主 Agent”和“面向信道的入站评估”拆开：
 
-1. **编排器（Router）**：常驻、轻量、只做人类交互与任务分派，不直接执行具体工作；汇总全局记忆与跨任务决策。
-2. **执行器（Worker）**：上下文隔离，挂载完整工具，独立完成单一任务；不直接对外回复，由编排器统一输出。
+1. **主 Agent（Bot）**：用户创建并长期对话的常驻会话；只做规划、派工、跟踪和汇总，不挂载任何执行工具。Worker 的终态/待审批汇报会自动回流到 Bot 会话。
+2. **入站 Router**：面向飞书、邮件、Webhook 等信道的快筛 + 语义评估器；判断是否立项并创建 Task，不承载用户对话。
+3. **执行器（Worker）**：上下文隔离，挂载完整工具，独立完成单一任务；不直接对外回复，由 Bot 或原 Thread 统一输出。
 3. **事件驱动**：外部事件统一为 Trigger，经"程序快筛 + 模型判断"两级过滤，按 Thread 订阅直通执行器；上下文用 Inline & Spill 管理，支持链式召回。
 4. **全双工交互**：耗时工具改为 `start()` / `stop()` 异步模型，后台执行不阻塞前台对话。
 5. **计算、状态、环境分离**：Agent Loop 与持久化状态在云端（或本地服务）解耦；真实执行环境留在用户设备，由无状态 `sbotd` 按需接入。
 6. **Watchdog**：独立于主系统的控制回路，既监控进程存活，也判断任务是否有实质进展。
 
-产品层将 Session 隐藏为实现细节，用户看到的是**任务（Task）**、**审批（Approval）**、**交付物（Artifact）**与**设备（Device）**。
+产品层将 Session 隐藏为实现细节：用户先创建 **Bot** 并与之对话，Bot 把工作拆成**任务（Task）**交给 Worker；用户仍可在收件箱处理**审批（Approval）**、查看**交付物（Artifact）**与**设备（Device）**。
 
 ---
 
@@ -322,6 +323,8 @@ node scripts/gen-nsh-theme.mjs --check
 | 策略 deny>ask>allow、L0–L4、R3 二次确认、能力令牌、`cred://` 凭据代理 | ✅ |
 | 成员角色与审批委托（delegation_id、过期/撤销校验） | ✅ |
 | Trigger→Eval→Task→Run→Tool→Report、并发、暂停/停止、重试/导出、Router 模型筛选/线程直通 | ✅ |
+| Bot 主 Agent：创建/会话、`worker.dispatch/list/status/send/stop`、Worker 汇报回流与汇总、跨重启会话 | ✅ |
+| Bot 记忆：`memory.save/search`、偏好/约束/决策核心化并每轮注入、跨重启召回 | ✅ |
 | 任务时间/Token/成本/工具调用预算与超限请示 | ✅ |
 | 审批、回执/撤销、注意力预算/DND/摘要、每日简报 | ✅ |
 | 记忆召回/候选/删除不再召回、`.sbotmem` 导入导出/dry-run、向量质量切换 | ✅（默认为离线 hash 向量） |
@@ -340,7 +343,7 @@ node scripts/gen-nsh-theme.mjs --check
 向量默认使用确定性离线 hash（非 e5/Qwen 语义权重），ANN/真实模型下载待接入；shell 在 Linux
 使用 Landlock（文件系统 + ABI>=4 的 TCP 限制）、macOS 使用 Seatbelt，Windows 暂无可用的
 OS 沙箱（明确报告 unsupported），域名级网络白名单不可表达；PTY 仅支持 Unix 一次性执行
-（无交互 ConPTY）；桌面驾驶舱仍由浏览器控制台承担（GPUI/NSH 壳与原生移动端在 M2）；HTTP
+（无交互 ConPTY）；桌面驾驶舱已由 GPUI/NSH 壳承载（Bot、收件箱、任务、审批、回执、记忆等），原生移动端在 M2；HTTP
 私有地址防护只覆盖 IP 字面量与 localhost 名称；Named Tunnel 需要
 预先配置 cloudflared 与域名，Quick Tunnel 仅演示；mock Provider 不调用真实模型。桌面
 GPUI/NSH、原生移动端、E2EE 与云端常驻在 M2。安全与范围决策见 [`docs/adr/`](docs/adr/)。
