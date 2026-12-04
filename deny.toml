@@ -49,7 +49,11 @@ allow = [
 
 [bans]
 multiple-versions = "warn"
+# Workspace crates depend on each other by path without a version; that is a
+# wildcard requirement to cargo-deny. Path-only internal dependencies are
+# allowed, while registry wildcards stay denied.
 wildcards = "deny"
+allow-wildcard-paths = true
 highlight = "all"
 
 [sources]
