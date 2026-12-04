@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.45 |
+| 版本 | v0.46 |
 | 日期 | 2026-12-04 |
-| 状态 | 实施中（本轮新增 58+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收/离线命令队列/性能门禁/混沌门禁/属性与覆盖率门禁/M2 健康中心/成本控制台/工作区导出与清除/运维控制台/反馈入口/上下文图谱/订阅管理/Watch 规则与监控台/项目聚合/项目记忆与归属/项目驾驶舱；剩余见快照） |
+| 状态 | 实施中（本轮新增 59+ 原子提交：投递/恢复/审计/模型韧性/信道/控制器/指标/追踪/策略/打包/UI/设备/Unix Socket/邮件审批/情节记忆/记忆模式/上下文预算/能力令牌约束/多跳链式召回/不可逆动作治理/记忆验收/模型化抽取/补偿器幂等/注意力验收/结构化日志/OTel 与直方图/Watchdog 诊断与 UI/清理与资源门禁/首次配置/Quick Tunnel 护栏/Named Tunnel 监督器与令牌生命周期/安全评审/隐私基线/传输安全验收/离线命令队列/性能门禁/混沌门禁/属性与覆盖率门禁/M2 健康中心/成本控制台/工作区导出与清除/运维控制台/反馈入口/上下文图谱/订阅管理/Watch 规则与监控台/项目聚合/项目记忆与归属/项目驾驶舱/项目验收；剩余见快照） |
 | 基线 | [PRD v0.7](../product/PRD.md) · [技术架构 v0.6](../tech/ARCHITECTURE.md) · [记忆 v0.7](../tech/MEMORY.md) · [UI 架构 v0.2](../tech/UI-ARCHITECTURE.md) · [路线图 v0.6](ROADMAP.md) · [模型 Provider 规划 v0.1](../product/MODEL-PROVIDERS.md) · `design/preview` 44 张原型板 |
 | 用法 | 按依赖顺序推进；`[ ]` 即工作项，完成后勾选；不含时间估算，以验收门槛而非日期驱动 |
 
@@ -59,7 +59,8 @@
 - M2 监控台：`2567cf1` `#/watches`（列表/启停/动作徽标/条件摘要/cooldown/编辑/测试/命中历史/删除；创建编辑表单支持 channel 多选、actors/keywords 逗号输入、case-insensitive；hit 历史含 outcome/reason/task 链接；远程只读）；F2 自然语言/F4 抑制策略未实现（ADR-0052）。
 - M2 项目：`c0ced95` 迁移 0013 `projects`/`project_items` 与 `tasks.project_id`；项目目标/状态/成员/策略（自治/风险/记忆 scope 预留）、唯一名、归档只读/恢复、删除解除归属；任务创建继承项目策略默认（显式任务值优先）、同事务写 item、重试继承且拒绝归档项目；RPC/CLI/Web 项目列表/详情/创建/归档/恢复/删除与任务项目选择（ADR-0053）。
 - M2 项目记忆/归属：`2583930` 项目记忆分区（Project scope + project_id/scope_id 一致性校验、workspace recall 排除项目分区、project recall 合并 workspace+project core/relevant 去重、提取按任务项目落 Project scope）；线程/上下文包/artifact/decision 的 project_items 归属与 task.purge 清理；`projects.overview` 聚合任务/items/项目记忆；跨项目/跨工作区隔离测试（ADR-0054）。
-- M2 项目驾驶舱：本提交将 `#/projects/<id>` 改为 overview-first 驾驶舱（统计卡、任务、交付物/决策/线程/上下文包 ID-first、项目记忆、成员、策略、编辑/归档/恢复/删除；`-32601` 回退旧接口）；共享创建/编辑弹窗；项目列表聚合摘要；纯 helpers 与响应式布局（ADR-0055）。
+- M2 项目驾驶舱：`7869f96` `#/projects/<id>` overview-first 驾驶舱（统计卡、任务、交付物/决策/线程/上下文包 ID-first、项目记忆、成员、策略、编辑/归档/恢复/删除；`-32601` 回退旧接口）；共享创建/编辑弹窗；项目列表聚合摘要；纯 helpers 与响应式布局（ADR-0055）。
+- M2 项目验收：本提交新增 `project_acceptance` 套件——项目内任务 A 结论被任务 B 召回且 workspace/其他项目不可见；归档后任务/记忆/上下文包归属可读、新任务 Validation，恢复后新任务完成且历史不丢；归档一个项目不影响另一个项目。
 - 运维：`03b33a8` 安装/服务/签名模板 + 安全 CI。
 
 **已落地（已勾选）**
@@ -509,7 +510,7 @@ S0 决策冻结
 - [x] **M2-G1 Project 聚合与迁移**：新增 `projects/project_items`；目标、状态、成员、项目级策略与自治等级；归档/恢复。实现：迁移 0013 `projects`（id/workspace/name/goal/status/policy_json/members_json/created_by/timestamps，UNIQUE workspace+name）与 `project_items`（kind task|thread|artifact|context_pack|decision，UNIQUE project+kind+item）、`tasks.project_id`（ON DELETE SET NULL，索引）；`ProjectPolicy { autonomy?, risk_ceiling?, memory_scope? }` 作为默认值，显式任务值优先，归档项目拒绝新任务/重试；任务创建同事务写 `project_items(task)`，重试继承 project_id；`projects.create/list/get/update/archive/restore/delete/tasks/items`（create/update/archive/restore 需 task.write+controller，delete 本地+controller，读 task.read）与审计；CLI `sbot projects ...`/`run --project`；Web `#/projects` 列表/详情/创建表单/归档恢复删除、任务表单项目选择与徽标；项目记忆分区/artifact 集合/context pack/决策留待 M2-G2，见 [ADR-0053](../adr/0053-projects.md)。
 - [x] **M2-G2 项目归属**：任务、线程、交付物、决策、上下文包；项目级记忆分区与跨任务召回。实现：project 记忆必须 `scope=project` 且 `project_id == scope_id`，workspace/user/session 不得携带 project_id；`Store::list_project_memories/search_project_memories/search_workspace_memories/list_workspace_core_memories` 严格 workspace+project 分区；`MemoryPort::recall_scoped`/`MemoryService::recall_for_project` 合并 workspace core/relevant 与 project core/relevant，按 id 去重、共享预算、degraded 降级；引擎项目任务使用 scoped recall，确定性/模型抽取写入 Project scope；任务创建同事务写 thread item，context pack/undo artifact/approval decision 以幂等 `add_project_item_if_project` 最佳努力归属，task.purge 清理 task/artifact/decision item 及事件；`projects.overview` 返回项目/任务/分组 items/项目记忆/计数；跨项目与跨工作区隔离测试，见 [ADR-0054](../adr/0054-project-memory-and-attribution.md)。
 - [x] **M2-G3 项目 UI**：原型 09 / 16；项目概览、任务、交付物、决策、线程、成员。实现：项目详情改为 `projects.overview` 优先（仅 `-32601` 回退 `projects.get/tasks`），展示名称/状态/目标/策略摘要/成员 chips/创建更新时间、六格统计（任务/交付物/决策/线程/上下文包/项目记忆）、任务表（状态/风险/自治/成本/更新时间/链接）、交付物/决策/线程/上下文包 ID-first 分区（上下文包可跳转）、项目记忆卡（标题/状态/kind/tier/confidence/scope/预览）、成员与策略卡、Edit/Archive/Restore/Delete（删除本地）；共享 `openProjectEditor` 创建/编辑；项目列表显示聚合摘要；`formatProjectMembers/projectItemGroups/projectOverviewStats/projectListSummary` 纯函数与测试；桌面网格/移动单列，见 [ADR-0055](../adr/0055-project-cockpit.md)。
-- [ ] **M2-G4 项目验收**：项目内跨任务召回上下文；归档/恢复不丢数据。
+- [x] **M2-G4 项目验收**：项目内跨任务召回上下文；归档/恢复不丢数据。实现：`project_acceptance` 套件——项目 P 的任务 A 抽取并激活 `ORBITAL/BLUE-FALCON` 项目记忆后，同项目任务 B 的 system prompt 含该记忆与 `<recall id=...>`，workspace 任务与项目 Q 均不可见（Q 只见自己的 RED-DRAGON）；项目 P 归档后任务/记忆/上下文包 project_items 仍可读、同项目新任务返回 Validation，恢复后新任务完成且 T/M/T2 与归属全部保留；归档一个项目不影响另一个项目的任务与归属。
 
 ### 4.8 M2-H 人工接管与共驾完整版
 
@@ -773,3 +774,4 @@ S0 决策冻结
 | v0.43 | 2026-12-04 | M2 项目聚合：迁移 0013 projects/project_items/tasks.project_id、策略默认与归档只读、任务归属/重试继承、RPC/CLI/Web 项目管理（ADR-0053）；全量 workspace 65 个 test result 绿、Web logic 78 测试；勾选项 **100**、未勾选 224，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-G2/G3/G4、M2-H/K 等其余 M2/M3 |
 | v0.44 | 2026-12-04 | M2 项目记忆/归属：Project memory 分区与 workspace/project recall 去重合并、项目任务抽取落项目、thread/context pack/artifact/decision project_items、purge 清理、`projects.overview`（ADR-0054）；全量 workspace 65 个 test result 绿；勾选项 101、未勾选 223，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-G3/G4、M2-H/K 等其余 M2/M3 |
 | v0.45 | 2026-12-04 | M2 项目驾驶舱：overview-first 详情、统计/任务/交付物/决策/线程/上下文包/项目记忆/成员/策略、创建编辑、归档恢复删除、列表摘要（ADR-0055）；全量 workspace 65 个 test result 绿、Web logic 83 测试；勾选项 102、未勾选 222，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-G4、M2-H/K 等其余 M2/M3 |
+| v0.46 | 2026-12-04 | M2 项目验收：项目内跨任务召回 + workspace/跨项目隔离 + 归档恢复数据完整性 + 项目间隔离（`project_acceptance`）；全量 workspace 66 个 test result 绿；勾选项 103、未勾选 221，剩余集中在 M1 H4/H12/O6/O7/D5/L/P/N1/N3 与 M2-H/K/N 等其余 M2/M3 |
