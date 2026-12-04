@@ -660,20 +660,23 @@ fn check_named_tunnel(config: &DaemonConfig) -> DoctorCheck {
         }
     };
 
-    // The tuple is only assigned on Unix; the explicit type keeps the
-    // Windows build (where the cfg block is removed) inference-free.
-    let mut permission_warning: Option<(String, u32)> = None;
     #[cfg(unix)]
-    if token_source.is_some()
-        && let Some(path) = &token_file
-        && let Ok(metadata) = fs::metadata(path)
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = metadata.permissions().mode() & 0o777;
-        if mode != 0o600 {
-            permission_warning = Some((path.display().to_string(), mode));
+    let permission_warning: Option<(String, u32)> = {
+        let mut warning = None;
+        if token_source.is_some()
+            && let Some(path) = &token_file
+            && let Ok(metadata) = fs::metadata(path)
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = metadata.permissions().mode() & 0o777;
+            if mode != 0o600 {
+                warning = Some((path.display().to_string(), mode));
+            }
         }
-    }
+        warning
+    };
+    #[cfg(not(unix))]
+    let permission_warning: Option<(String, u32)> = None;
 
     let hostname_label = hostname.unwrap_or("<unset>");
     if !problems.is_empty() {
