@@ -123,6 +123,7 @@ test("renders tasks returned by task.list", async () => {
   });
   await app.waitFor("id:tab-tasks");
   await app.press("id:tab-tasks");
+  await app.waitFor("id:tasks-screen");
   await app.waitFor("整理发布说明");
   expect(app.texts()).toContain("整理发布说明");
   expect(state.calls.some((call) => call.method === "task.list")).toBe(true);
@@ -161,11 +162,11 @@ test("R3 approval needs the second code and calls approval.respond", async () =>
       "POST http://127.0.0.1:8787/rpc": rpcHandler(state),
     },
   });
-  await app.waitFor("id:tab-approvals");
-  await app.press("id:tab-approvals");
-  await app.waitFor("id:approval-card-appr_1");
-  await app.type("id:approval-code-appr_1", "123456");
-  await app.press("id:approval-approve-appr_1");
+  await app.waitFor("id:inbox-approval-appr_1");
+  await app.press("id:inbox-approval-appr_1");
+  await app.waitFor("id:approval-screen");
+  await app.type("id:approval-second-code", "123456");
+  await app.press("id:approval-approve");
   await app.waitUntil(() =>
     state.calls.some((call) => call.method === "approval.respond"),
   );
@@ -214,8 +215,9 @@ test("new task input updates the character count", async () => {
   });
   await app.waitFor("id:tab-tasks");
   await app.press("id:tab-tasks");
-  await app.waitFor("id:tasks-new");
-  await app.press("id:tasks-new");
+  await app.waitFor("id:tasks-screen");
+  await app.waitFor("id:tasks-empty-new");
+  await app.press("id:tasks-empty-new");
   await app.waitFor("id:new-task-screen");
   await app.type("id:new-task-prompt", "你好 SBOT");
   expect(app.texts()).toContain("7 / 4000");

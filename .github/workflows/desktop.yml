@@ -68,3 +68,50 @@ jobs:
             apps/desktop/target/debug/sbot-desktop
             apps/desktop/assets/bundle.js
           if-no-files-found: error
+
+  windows:
+    name: sbot-desktop (GPUI + NSH, windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/desktop -> target"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install NSH v0.8.0
+        shell: pwsh
+        run: |
+          $env:NSH_VERSION = "v0.8.0"
+          irm https://nsh.dev/install.ps1 | iex
+          Join-Path $env:LOCALAPPDATA "nsh/bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Unit tests
+        run: cargo test --manifest-path apps/desktop/Cargo.toml
+
+      - name: Build the shared NSH bundle
+        run: nsh build apps/mobile/App.tsx --release -o apps/desktop/assets
+
+      - name: Build the GPUI shell
+        run: cargo build --manifest-path apps/desktop/Cargo.toml --release
+
+      - name: Assert artifacts
+        shell: pwsh
+        run: |
+          if (-not (Test-Path apps/desktop/assets/bundle.js)) { throw "missing bundle" }
+          if (-not (Test-Path apps/desktop/target/release/sbot-desktop.exe)) { throw "missing binary" }
+
+      - name: Upload desktop binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbot-desktop-windows-x86_64
+          path: |
+            apps/desktop/target/release/sbot-desktop.exe
+            apps/desktop/assets/bundle.js
+          if-no-files-found: error

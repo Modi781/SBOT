@@ -15,8 +15,8 @@ use nsh_platform_gpui::{App, AppOptions, AppView, Bundle};
 
 const APP_ID: &str = "dev.sbot.desktop";
 const WINDOW_TITLE: &str = "SBOT";
-const WINDOW_WIDTH: f32 = 1180.0;
-const WINDOW_HEIGHT: f32 = 780.0;
+const WINDOW_WIDTH: f32 = 1440.0;
+const WINDOW_HEIGHT: f32 = 900.0;
 const DEFAULT_DAEMON_URL: &str = "http://127.0.0.1:8787";
 const TOKEN_FILE: &str = "local.token";
 
