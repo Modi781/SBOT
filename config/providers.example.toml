@@ -1,4 +1,7 @@
-# Model Gateway configuration (point sbotd at it with model.config_path).
+# Model Gateway configuration.
+# Auto-discovered when saved as $XDG_CONFIG_HOME/sbot/providers.toml
+# (~/.config/sbot/providers.toml) or ~/.sbot/providers.toml; otherwise point
+# sbotd at it with [model].config_path.
 # Keys are read from the environment; never put real keys in this file.
 
 default_model = "opencode-go/deepseek-v4.1-flash"

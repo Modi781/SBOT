@@ -1,5 +1,7 @@
 # Example sbotd configuration.
-# Copy to ~/.sbot/config.toml or pass with `sbotd --config <path>`.
+# Installer path: $XDG_CONFIG_HOME/sbot/sbot.toml (default ~/.config/sbot/sbot.toml),
+# discovered automatically when `sbotd` runs without --config/SBOT_CONFIG.
+# Manual fallbacks: ~/.config/sbot/sbot.toml, then ~/.sbot/config.toml.
 # Every field has a default; this file documents the M1 surface.
 
 bind = "127.0.0.1:8787"
@@ -58,9 +60,12 @@ token_env = "CLOUDFLARED_TOKEN"
 # packaging/install.sh and docs); `auto_start` here is descriptive.
 
 [model]
-# provider/model; `mock/echo` is the offline deterministic provider.
+# `mock/echo` means "no explicit model": with a provider API key the daemon
+# selects a usable model automatically; without keys it stays on the offline
+# deterministic mock. Set provider/model to pin one explicitly.
 default_model = "mock/echo"
-# Optional GatewayConfig TOML with [[providers]] and model catalogs.
+# Optional GatewayConfig TOML with [[providers]] and model catalogs. When this
+# is unset, providers.toml is discovered under ~/.config/sbot or ~/.sbot.
 # config_path = "~/.sbot/providers.toml"
 mock_if_missing = true
 # router_model = "opencode-go/deepseek-v4.1-flash"

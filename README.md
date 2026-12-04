@@ -142,22 +142,42 @@ cargo build --release
 ```
 
 - 首次启动会在数据目录生成 `sbot.db` 与权限为 `0600` 的 `local.token`。
-- 离线模式使用确定性的 `mock/echo` Provider，可完整演示任务、审批、回执与 Web 事件流。
+- 离线模式使用确定性的 `mock/echo` Provider，可演示任务创建、状态流转与 Web 事件流；
+  它不会发起工具调用，因此审批/撤销需要配置真实模型后体验。
 - 打开 <http://127.0.0.1:8787>；本地浏览器通过 `/api/session` 自动取得本地令牌。
 
 ### 3. 接入真实模型
 
+设置任一 P0 Provider 的 Key 后直接启动即可。daemon 只会从**实际有 Key 的 Provider**
+中选择默认模型，并把 default/router/worker/utility/judge 指向可用模型：
+
 ```bash
-cp config/providers.example.toml ~/.sbot/providers.toml
-export OPENCODE_API_KEY=...        # 或 DEEPSEEK_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY
-./target/release/sbotd \
-  --workspace-root ~/sbot-workspace \
-  --model opencode-go/deepseek-v4.1-flash
+export OPENAI_API_KEY=...          # 或 DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY / OPENCODE_API_KEY
+./target/release/sbotd --workspace-root ~/sbot-workspace
 ```
 
-Daemon 配置示例见 [`config/sbot.example.toml`](config/sbot.example.toml)，
+启动日志会显示最终选择，例如
+`model gateway ready model=openai/gpt-6.1-sol source=defaults offline_mock=false`。
+
+- 指定模型：`--model provider/model`。该 Provider 没有 Key 时启动直接失败，并提示缺少的
+  环境变量，不会静默回退到 mock。
+- 没有 Key：`mock_if_missing = true`（默认）时回退到 `mock/echo`；设为 `false` 则启动失败
+  并列出可设置的环境变量。
+- 安装器部署时，把 Key 写入 `~/.config/sbot/sbotd.env`（权限 `0600`），systemd 会自动加载；
+  `sbot` CLI 会自动读取 `~/.local/share/sbot/local.token`，无需手动设置 `SBOT_DATA_DIR`。
+
+未传 `--config` / `SBOT_CONFIG` 时，daemon 按以下顺序自动发现配置（取第一个存在的文件）：
+
+1. `$XDG_CONFIG_HOME/sbot/sbot.toml`（默认 `~/.config/sbot/sbot.toml`，安装器写入）
+2. `~/.config/sbot/sbot.toml`
+3. `~/.sbot/config.toml`
+
+`[model].config_path` 未设置时，Provider 注册表按
+`$XDG_CONFIG_HOME/sbot/providers.toml` → `~/.config/sbot/providers.toml` →
+`~/.sbot/providers.toml` 自动发现。示例见
+[`config/sbot.example.toml`](config/sbot.example.toml) 与
+[`config/providers.example.toml`](config/providers.example.toml)；
 Provider 能力目录与四协议说明见 [`docs/product/MODEL-PROVIDERS.md`](docs/product/MODEL-PROVIDERS.md)。
-没有可用 Key 时默认回退到 mock；设置 `mock_if_missing = false` 可关闭回退。
 
 ### 4. CLI
 

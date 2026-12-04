@@ -343,6 +343,40 @@ pub fn default_data_dir() -> PathBuf {
     PathBuf::from(home).join(".sbot")
 }
 
+/// Conventional `sbotd` config paths, in priority order.
+///
+/// The installer writes `<config-dir>/sbot.toml` (XDG config home by default);
+/// `~/.sbot/config.toml` is the long-standing manual location. Only the first
+/// existing file is loaded.
+pub fn daemon_config_candidates() -> Vec<PathBuf> {
+    let home = expand_tilde(Path::new("~"));
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    daemon_config_candidates_in(xdg.as_deref(), &home)
+}
+
+fn daemon_config_candidates_in(xdg_config_home: Option<&Path>, home: &Path) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(xdg) = xdg_config_home {
+        candidates.push(xdg.join("sbot").join("sbot.toml"));
+    }
+    let conventional = home.join(".config").join("sbot").join("sbot.toml");
+    if !candidates.contains(&conventional) {
+        candidates.push(conventional);
+    }
+    candidates.push(home.join(".sbot").join("config.toml"));
+    candidates
+}
+
+/// Discover the daemon config when neither `--config` nor `SBOT_CONFIG` was
+/// given. Returns the first existing conventional path.
+pub fn discover_config_path() -> Option<PathBuf> {
+    daemon_config_candidates()
+        .into_iter()
+        .find(|path| path.is_file())
+}
+
 pub fn expand_tilde(path: &Path) -> PathBuf {
     let raw = path.to_string_lossy();
     if raw == "~" {
@@ -469,6 +503,46 @@ mod tests {
         let home = default_home();
         assert_eq!(expand_tilde(Path::new("~/x")), home.join("x"));
         assert_eq!(expand_tilde(Path::new("~")), home);
+    }
+
+    #[test]
+    fn daemon_config_discovery_respects_xdg_then_legacy_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let xdg = dir.path().join("xdg");
+        let installer = xdg.join("sbot").join("sbot.toml");
+        let conventional = home.join(".config").join("sbot").join("sbot.toml");
+        let legacy = home.join(".sbot").join("config.toml");
+        std::fs::create_dir_all(installer.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(conventional.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+
+        let candidates = daemon_config_candidates_in(Some(&xdg), &home);
+        assert_eq!(
+            candidates,
+            vec![installer.clone(), conventional.clone(), legacy.clone()]
+        );
+        assert_eq!(
+            daemon_config_candidates_in(Some(&home.join(".config")), &home),
+            vec![conventional.clone(), legacy.clone()]
+        );
+        assert_eq!(
+            daemon_config_candidates_in(None, &home),
+            vec![conventional.clone(), legacy.clone()]
+        );
+
+        // Only existing files are discovered, in priority order.
+        std::fs::write(&legacy, "[log]\nlevel = \"debug\"\n").unwrap();
+        let found = candidates.iter().find(|path| path.is_file()).cloned();
+        assert_eq!(found, Some(legacy.clone()));
+
+        std::fs::write(&conventional, "[log]\nlevel = \"info\"\n").unwrap();
+        let found = candidates.iter().find(|path| path.is_file()).cloned();
+        assert_eq!(found, Some(conventional.clone()));
+
+        std::fs::write(&installer, "[log]\nlevel = \"warn\"\n").unwrap();
+        let found = candidates.iter().find(|path| path.is_file()).cloned();
+        assert_eq!(found, Some(installer.clone()));
     }
 
     #[test]

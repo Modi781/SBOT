@@ -1,84 +1,393 @@
 //! Model gateway bootstrap.
 //!
 //! A fresh install has no API keys. In that case the daemon must still start
-//! and run the demo/offline loop, so we register a deterministic mock provider
-//! under `mock/echo`. When a provider config or any P0 API key exists we build
-//! the real gateway and only fall back to mock when explicitly allowed.
+//! and run the offline loop, so we register a deterministic mock provider
+//! under `mock/echo`. When keys are present we build the real gateway and pick
+//! a default model, plus router/worker/utility/judge roles, from the providers
+//! that can actually authenticate.
+//!
+//! `SBOT_CONFIG` is the `sbotd` daemon configuration path (`--config`), not a
+//! provider registry. Provider configuration comes only from
+//! `[model].config_path` or a discovered providers file; daemon TOML is never
+//! parsed as a [`GatewayConfig`].
 
+use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use sbot_model::{Capabilities, Gateway, GatewayConfig, MockProvider, ModelSpec, Role};
+use sbot_model::{
+    AuthKind, Capabilities, Gateway, GatewayConfig, MockProvider, ModelSpec, ProviderConfig, Role,
+};
 
-use crate::config::ModelConfig;
+use crate::config::{ModelConfig, expand_tilde};
+
+/// Sentinel used by the daemon configuration to mean "no model requested".
+const MOCK_MODEL: &str = "mock/echo";
 
 #[derive(Debug, Clone)]
 pub struct ModelBootstrap {
     pub gateway: Arc<Gateway>,
     pub model: String,
     pub mock: bool,
+    /// Where the provider catalog came from. Safe to log (no secrets).
+    pub source: ModelSource,
+}
+
+/// Provider-configuration origin, reported at startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelSource {
+    /// A provider registry loaded from this path.
+    ConfigFile(PathBuf),
+    /// Built-in P0 presets, filtered to providers with credentials.
+    Defaults,
+    /// Deterministic offline mock.
+    Mock,
+}
+
+impl fmt::Display for ModelSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ConfigFile(path) => write!(f, "config:{}", path.display()),
+            Self::Defaults => f.write_str("defaults"),
+            Self::Mock => f.write_str("mock"),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ModelBootstrapError {
     #[error("model gateway config error: {0}")]
     Config(String),
-    #[error("no provider API key configured; set a key or enable mock_if_missing")]
-    NoProvider,
+    #[error("no provider API key configured: {0}")]
+    NoProvider(String),
+    /// An explicitly requested model cannot be served. The message names the
+    /// missing environment variable and the providers that do have keys.
+    #[error("{0}")]
+    ModelUnavailable(String),
 }
 
-pub fn build_gateway(config: &ModelConfig) -> Result<ModelBootstrap, ModelBootstrapError> {
-    let configured_path = config
-        .config_path
-        .clone()
-        .or_else(|| std::env::var("SBOT_CONFIG").ok().map(Into::into));
+/// Key lookup used for selection and validation. Production resolves the
+/// provider environment variable; tests inject a deterministic closure without
+/// mutating process state.
+type KeyLookup<'a> = &'a dyn Fn(&ProviderConfig) -> Option<String>;
 
-    let mut real_config = match configured_path {
-        Some(path) => Some(
-            GatewayConfig::from_path(&path)
-                .map_err(|err| ModelBootstrapError::Config(format!("{}: {err}", path.display())))?,
-        ),
-        None => None,
+pub fn build_gateway(config: &ModelConfig) -> Result<ModelBootstrap, ModelBootstrapError> {
+    let path = match &config.config_path {
+        Some(path) => Some(expand_tilde(path)),
+        None => discover_provider_config(),
+    };
+    build_gateway_from(
+        config,
+        &|provider| provider.resolved_api_key(),
+        path.as_deref(),
+    )
+}
+
+/// Provider registry candidates, in priority order.
+///
+/// Only provider files (`[[providers]]`) are listed here. The sbotd daemon
+/// config written by the installer (`sbot.toml`) is a different document and
+/// is discovered by the daemon itself.
+pub fn provider_config_candidates() -> Vec<PathBuf> {
+    let home = expand_tilde(Path::new("~"));
+    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+
+    let mut candidates = vec![config_home.join("sbot").join("providers.toml")];
+    let conventional = home.join(".config").join("sbot").join("providers.toml");
+    if conventional != candidates[0] {
+        candidates.push(conventional);
+    }
+    candidates.push(home.join(".sbot").join("providers.toml"));
+    candidates
+}
+
+/// First existing provider registry, if any.
+pub fn discover_provider_config() -> Option<PathBuf> {
+    provider_config_candidates()
+        .into_iter()
+        .find(|path| path.is_file())
+}
+
+fn build_gateway_from(
+    config: &ModelConfig,
+    key_for: KeyLookup<'_>,
+    provider_path: Option<&Path>,
+) -> Result<ModelBootstrap, ModelBootstrapError> {
+    let (mut gateway_config, source) = match provider_path {
+        Some(path) => {
+            let gateway_config = GatewayConfig::from_path(path).map_err(|error| {
+                ModelBootstrapError::Config(format!("{}: {error}", path.display()))
+            })?;
+            (gateway_config, ModelSource::ConfigFile(path.to_path_buf()))
+        }
+        None => (GatewayConfig::defaults(), ModelSource::Defaults),
     };
 
-    if real_config.is_none() {
-        let defaults = GatewayConfig::defaults();
-        if defaults
-            .providers
-            .iter()
-            .any(|provider| provider.resolved_api_key().is_some())
+    // `mock/echo` is the daemon's "not explicitly requested" sentinel, not a
+    // provider reference. Drop it so selection can pick a usable model.
+    if gateway_config.default_model.as_deref() == Some(MOCK_MODEL) {
+        gateway_config.default_model = None;
+    }
+
+    let requested = explicit_model_reference(config);
+    let has_explicit_model = requested.is_some();
+    let overrides = role_overrides(config);
+
+    // Validate explicit choices against the full catalog first. Filtering
+    // keyless providers later must not hide which env key is missing.
+    if let Some(model) = requested.as_deref() {
+        validate_model_reference(&gateway_config, model, key_for, "model")?;
+    }
+    for (role, model) in &overrides {
+        validate_model_reference(&gateway_config, model, key_for, role)?;
+    }
+
+    if source == ModelSource::Defaults {
+        // A fresh install: keep only providers that can authenticate and point
+        // the default plus all roles at the first usable model.
+        if gateway_config
+            .select_available(|provider| provider_available(provider, key_for))
+            .is_none()
         {
-            real_config = Some(defaults);
+            return mock_or_no_provider(config, &gateway_config, key_for);
         }
     }
 
-    match real_config {
-        Some(mut cfg) => {
-            if config.default_model != "mock/echo" {
-                cfg.default_model = Some(config.default_model.clone());
+    if let Some(model) = requested {
+        gateway_config.default_model = Some(model);
+    }
+    for (role, model) in overrides {
+        gateway_config.roles.insert(role.to_owned(), model);
+    }
+
+    if !has_explicit_model {
+        match gateway_config.default_model.clone() {
+            Some(default) => {
+                if let Err(error) =
+                    validate_model_reference(&gateway_config, &default, key_for, "default_model")
+                {
+                    // A providers file naming a keyless default is explicit
+                    // config: report it instead of silently mocking, unless
+                    // the machine has no usable provider at all.
+                    if !has_any_credentials(&gateway_config, key_for) {
+                        return mock_or_no_provider(config, &gateway_config, key_for);
+                    }
+                    return Err(error);
+                }
             }
-            if let Some(router) = &config.router_model {
-                cfg.roles.insert("router".to_owned(), router.clone());
-            }
-            if let Some(worker) = &config.worker_model {
-                cfg.roles.insert("worker".to_owned(), worker.clone());
-            }
-            if let Some(utility) = &config.utility_model {
-                cfg.roles.insert("utility".to_owned(), utility.clone());
-            }
-            let gateway =
-                Gateway::new(cfg).map_err(|err| ModelBootstrapError::Config(err.to_string()))?;
-            let model = gateway
-                .default_model()
-                .unwrap_or(&config.default_model)
-                .to_owned();
-            Ok(ModelBootstrap {
-                gateway: Arc::new(gateway),
-                model,
-                mock: false,
-            })
+            None => match first_available_model(&gateway_config, key_for) {
+                Some(selected) => {
+                    gateway_config.default_model = Some(selected.clone());
+                    if gateway_config.roles.is_empty() {
+                        for role in ["router", "worker", "utility", "judge"] {
+                            gateway_config
+                                .roles
+                                .insert(role.to_owned(), selected.clone());
+                        }
+                    }
+                }
+                None => return mock_or_no_provider(config, &gateway_config, key_for),
+            },
         }
-        None if config.mock_if_missing => Ok(mock_bootstrap()),
-        None => Err(ModelBootstrapError::NoProvider),
+    }
+
+    let model = gateway_config
+        .default_model
+        .clone()
+        .unwrap_or_else(|| config.default_model.clone());
+    let gateway = Gateway::new(gateway_config)
+        .map_err(|error| ModelBootstrapError::Config(error.to_string()))?;
+    Ok(ModelBootstrap {
+        gateway: Arc::new(gateway),
+        model,
+        mock: false,
+        source,
+    })
+}
+
+/// Explicit `[model].default_model` / `--model` value, ignoring the sentinel.
+fn explicit_model_reference(config: &ModelConfig) -> Option<String> {
+    let model = config.default_model.trim();
+    (!model.is_empty() && model != MOCK_MODEL).then(|| model.to_owned())
+}
+
+/// Explicit role overrides from `[model]`.
+fn role_overrides(config: &ModelConfig) -> Vec<(&'static str, String)> {
+    [
+        ("router", config.router_model.as_deref()),
+        ("worker", config.worker_model.as_deref()),
+        ("utility", config.utility_model.as_deref()),
+    ]
+    .into_iter()
+    .filter_map(|(role, model)| {
+        model
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(|model| (role, model.to_owned()))
+    })
+    .collect()
+}
+
+fn provider_available(provider: &ProviderConfig, key_for: KeyLookup<'_>) -> bool {
+    provider.auth == AuthKind::None || key_for(provider).is_some_and(|key| !key.trim().is_empty())
+}
+
+fn has_any_credentials(gateway_config: &GatewayConfig, key_for: KeyLookup<'_>) -> bool {
+    gateway_config
+        .providers
+        .iter()
+        .any(|provider| provider_available(provider, key_for))
+}
+
+fn first_available_model(gateway_config: &GatewayConfig, key_for: KeyLookup<'_>) -> Option<String> {
+    gateway_config.providers.iter().find_map(|provider| {
+        if !provider_available(provider, key_for) {
+            return None;
+        }
+        provider
+            .models
+            .first()
+            .map(|model| format!("{}/{}", provider.id, model.id))
+    })
+}
+
+fn mock_or_no_provider(
+    config: &ModelConfig,
+    gateway_config: &GatewayConfig,
+    key_for: KeyLookup<'_>,
+) -> Result<ModelBootstrap, ModelBootstrapError> {
+    if config.mock_if_missing {
+        Ok(mock_bootstrap())
+    } else {
+        Err(ModelBootstrapError::NoProvider(no_provider_hint(
+            gateway_config,
+            key_for,
+        )))
+    }
+}
+
+fn no_provider_hint(gateway_config: &GatewayConfig, key_for: KeyLookup<'_>) -> String {
+    let mut keys: Vec<&str> = Vec::new();
+    for provider in &gateway_config.providers {
+        if let Some(env) = provider.api_key_env.as_deref()
+            && !env.trim().is_empty()
+            && !keys.contains(&env)
+        {
+            keys.push(env);
+        }
+    }
+    let providers = available_provider_list(gateway_config, key_for);
+    if keys.is_empty() {
+        format!("configure a provider API key (providers with keys: {providers})")
+    } else {
+        format!(
+            "set one of {} (providers with keys: {providers})",
+            keys.join(", ")
+        )
+    }
+}
+
+fn available_provider_list(gateway_config: &GatewayConfig, key_for: KeyLookup<'_>) -> String {
+    let providers: Vec<&str> = gateway_config
+        .providers
+        .iter()
+        .filter(|provider| provider_available(provider, key_for))
+        .map(|provider| provider.id.as_str())
+        .collect();
+    if providers.is_empty() {
+        "none".to_owned()
+    } else {
+        providers.join(", ")
+    }
+}
+
+fn key_hint(provider: &ProviderConfig) -> String {
+    match provider
+        .api_key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|env| !env.is_empty())
+    {
+        Some(env) => format!("Set {env} in the environment and restart."),
+        None => "Set api_key or api_key_env in the provider config and restart.".to_owned(),
+    }
+}
+
+/// Validate that `reference` (a role, a unique model id, or provider/model)
+/// resolves to a configured provider that can authenticate.
+fn validate_model_reference(
+    gateway_config: &GatewayConfig,
+    reference: &str,
+    key_for: KeyLookup<'_>,
+    label: &str,
+) -> Result<(), ModelBootstrapError> {
+    let reference = reference.trim();
+    let resolved = if let Some(role) = Role::parse(reference) {
+        gateway_config
+            .roles
+            .get(role.as_str())
+            .map(String::as_str)
+            .ok_or_else(|| {
+                ModelBootstrapError::ModelUnavailable(format!(
+                    "{label} '{reference}' is unavailable: role '{role}' has no model mapping; \
+                     providers with configured keys: {}",
+                    available_provider_list(gateway_config, key_for)
+                ))
+            })?
+    } else {
+        reference
+    };
+
+    let provider_id = match resolved.split_once('/') {
+        Some((provider, model)) if !provider.trim().is_empty() && !model.trim().is_empty() => {
+            provider
+        }
+        _ => {
+            let matches: Vec<&ProviderConfig> = gateway_config
+                .providers
+                .iter()
+                .filter(|provider| provider.model(resolved).is_some())
+                .collect();
+            match matches.as_slice() {
+                [provider] => provider.id.as_str(),
+                [] => {
+                    return Err(ModelBootstrapError::ModelUnavailable(format!(
+                        "{label} '{reference}' is unavailable: unknown model '{resolved}'; \
+                         providers with configured keys: {}",
+                        available_provider_list(gateway_config, key_for)
+                    )));
+                }
+                _ => {
+                    return Err(ModelBootstrapError::ModelUnavailable(format!(
+                        "{label} '{reference}' is ambiguous; use provider/model; \
+                         providers with configured keys: {}",
+                        available_provider_list(gateway_config, key_for)
+                    )));
+                }
+            }
+        }
+    };
+
+    let provider = gateway_config.provider(provider_id).ok_or_else(|| {
+        ModelBootstrapError::ModelUnavailable(format!(
+            "{label} '{reference}' is unavailable: unknown provider '{provider_id}'; \
+             providers with configured keys: {}",
+            available_provider_list(gateway_config, key_for)
+        ))
+    })?;
+
+    if provider_available(provider, key_for) {
+        Ok(())
+    } else {
+        Err(ModelBootstrapError::ModelUnavailable(format!(
+            "{label} '{reference}' is unavailable: provider '{provider_id}' has no API key. {} \
+             Providers with configured keys: {}.",
+            key_hint(provider),
+            available_provider_list(gateway_config, key_for)
+        )))
     }
 }
 
@@ -105,14 +414,15 @@ pub fn mock_bootstrap() -> ModelBootstrap {
             pricing: None,
         },
     );
-    gateway.set_default_model("mock/echo");
-    gateway.set_role_model(Role::Worker, "mock/echo");
-    gateway.set_role_model(Role::Router, "mock/echo");
-    gateway.set_role_model(Role::Utility, "mock/echo");
+    gateway.set_default_model(MOCK_MODEL);
+    gateway.set_role_model(Role::Worker, MOCK_MODEL);
+    gateway.set_role_model(Role::Router, MOCK_MODEL);
+    gateway.set_role_model(Role::Utility, MOCK_MODEL);
     ModelBootstrap {
         gateway: Arc::new(gateway),
-        model: "mock/echo".to_owned(),
+        model: MOCK_MODEL.to_owned(),
         mock: true,
+        source: ModelSource::Mock,
     }
 }
 
@@ -120,35 +430,185 @@ pub fn mock_bootstrap() -> ModelBootstrap {
 mod tests {
     use super::*;
 
-    #[test]
-    fn mock_gateway_resolves_worker_and_default() {
-        let boot = mock_bootstrap();
-        assert!(boot.mock);
-        assert_eq!(boot.model, "mock/echo");
-        assert!(boot.gateway.resolve("worker").is_ok());
-        assert!(boot.gateway.resolve("mock/echo").is_ok());
+    fn keys_for<'a>(ids: &'a [&'a str]) -> impl Fn(&ProviderConfig) -> Option<String> + 'a {
+        move |provider| {
+            ids.contains(&provider.id.as_str())
+                .then(|| "test-key".to_owned())
+        }
+    }
+
+    fn model_config() -> ModelConfig {
+        ModelConfig {
+            config_path: None,
+            default_model: MOCK_MODEL.to_owned(),
+            mock_if_missing: true,
+            ..Default::default()
+        }
     }
 
     #[test]
-    fn missing_provider_can_fail_closed() {
+    fn only_openai_key_selects_openai_for_default_and_roles() {
+        let bootstrap = build_gateway_from(&model_config(), &keys_for(&["openai"]), None)
+            .expect("real gateway");
+        assert!(!bootstrap.mock);
+        assert_eq!(bootstrap.source, ModelSource::Defaults);
+        assert_eq!(bootstrap.model, "openai/gpt-6.1-sol");
+        assert_eq!(
+            bootstrap.gateway.default_model(),
+            Some("openai/gpt-6.1-sol")
+        );
+        for role in [Role::Router, Role::Worker, Role::Utility, Role::Judge] {
+            assert_eq!(
+                bootstrap.gateway.role_model(role),
+                Some("openai/gpt-6.1-sol")
+            );
+            assert!(bootstrap.gateway.resolve(role.as_str()).is_ok());
+        }
+        assert_eq!(bootstrap.gateway.provider_ids(), vec!["openai"]);
+    }
+
+    #[test]
+    fn only_deepseek_key_selects_deepseek_for_default_and_roles() {
+        let bootstrap = build_gateway_from(&model_config(), &keys_for(&["deepseek"]), None)
+            .expect("real gateway");
+        assert!(!bootstrap.mock);
+        assert_eq!(bootstrap.model, "deepseek/deepseek-flash");
+        for role in [Role::Router, Role::Worker, Role::Utility, Role::Judge] {
+            assert_eq!(
+                bootstrap.gateway.role_model(role),
+                Some("deepseek/deepseek-flash")
+            );
+        }
+        assert_eq!(bootstrap.gateway.provider_ids(), vec!["deepseek"]);
+    }
+
+    #[test]
+    fn no_keys_mocks_only_when_enabled() {
+        let mock = build_gateway_from(&model_config(), &keys_for(&[]), None).expect("mock");
+        assert!(mock.mock);
+        assert_eq!(mock.model, MOCK_MODEL);
+        assert_eq!(mock.source, ModelSource::Mock);
+
+        let strict = ModelConfig {
+            mock_if_missing: false,
+            ..model_config()
+        };
+        let error = build_gateway_from(&strict, &keys_for(&[]), None).expect_err("no provider");
+        match error {
+            ModelBootstrapError::NoProvider(message) => {
+                assert!(message.contains("OPENCODE_API_KEY"), "{message}");
+                assert!(message.contains("OPENAI_API_KEY"), "{message}");
+                assert!(message.contains("providers with keys: none"), "{message}");
+            }
+            other => panic!("expected NoProvider, got {other}"),
+        }
+    }
+
+    #[test]
+    fn explicit_model_without_its_key_is_actionable_and_never_mocks() {
         let config = ModelConfig {
-            config_path: None,
-            default_model: "mock/echo".to_owned(),
+            default_model: "openai/gpt-6.1-sol".to_owned(),
+            mock_if_missing: true,
+            ..model_config()
+        };
+        let error =
+            build_gateway_from(&config, &keys_for(&["deepseek"]), None).expect_err("missing key");
+        let message = error.to_string();
+        assert!(message.contains("openai/gpt-6.1-sol"), "{message}");
+        assert!(message.contains("OPENAI_API_KEY"), "{message}");
+        assert!(message.contains("deepseek"), "{message}");
+        assert!(!message.contains("test-key"), "keys must never be logged");
+    }
+
+    #[test]
+    fn explicit_model_wins_when_its_provider_has_a_key() {
+        let config = ModelConfig {
+            default_model: "deepseek/deepseek-v4-pro".to_owned(),
+            ..model_config()
+        };
+        let bootstrap =
+            build_gateway_from(&config, &keys_for(&["deepseek"]), None).expect("explicit model");
+        assert!(!bootstrap.mock);
+        assert_eq!(bootstrap.model, "deepseek/deepseek-v4-pro");
+        assert_eq!(
+            bootstrap.gateway.default_model(),
+            Some("deepseek/deepseek-v4-pro")
+        );
+        assert_eq!(
+            bootstrap.gateway.role_model(Role::Worker),
+            Some("deepseek/deepseek-flash")
+        );
+    }
+
+    #[test]
+    fn explicit_provider_file_is_used_and_reported_as_source() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("providers.toml");
+        std::fs::write(
+            &path,
+            r#"
+default_model = "local/test"
+
+[[providers]]
+id = "local"
+protocol = "openai_chat"
+base_url = "https://local.test/v1"
+api_key = "inline-test-key"
+
+[[providers.models]]
+id = "test"
+display_name = "Local Test"
+"#,
+        )
+        .expect("write providers");
+        let config = ModelConfig {
+            config_path: Some(path.clone()),
+            default_model: MOCK_MODEL.to_owned(),
             mock_if_missing: false,
             ..Default::default()
         };
-        // No keys are expected in the test environment; this asserts the
-        // fail-closed path without mutating process env.
-        if std::env::var("OPENCODE_API_KEY").is_err()
-            && std::env::var("DEEPSEEK_API_KEY").is_err()
-            && std::env::var("OPENAI_API_KEY").is_err()
-            && std::env::var("ANTHROPIC_API_KEY").is_err()
-            && std::env::var("GEMINI_API_KEY").is_err()
-        {
-            assert!(matches!(
-                build_gateway(&config),
-                Err(ModelBootstrapError::NoProvider)
-            ));
+        let bootstrap = build_gateway_from(
+            &config,
+            &|provider| provider.resolved_api_key(),
+            Some(&path),
+        )
+        .expect("explicit providers file");
+        assert!(!bootstrap.mock);
+        assert_eq!(bootstrap.model, "local/test");
+        assert_eq!(bootstrap.source, ModelSource::ConfigFile(path));
+    }
+
+    #[test]
+    fn sbot_config_is_not_parsed_as_a_provider_registry() {
+        // `SBOT_CONFIG` belongs to the daemon (`--config` / `SBOT_CONFIG`).
+        // Parsing it as a provider registry silently produced a gateway with
+        // no providers and the `mock/echo` sentinel as its model. Guard the
+        // removal of that fallback at the source level so it cannot return.
+        let source = include_str!("model_bootstrap.rs");
+        let env_reads =
+            ["env::var(", "env::var_os("].map(|call| [call, "\"SBOT", "_CONFIG\""].concat());
+        for needle in &env_reads {
+            assert!(
+                !source.contains(needle),
+                "model bootstrap must not read SBOT_CONFIG as a provider registry"
+            );
         }
+    }
+
+    #[test]
+    fn provider_config_candidates_follow_xdg_then_legacy_paths() {
+        let candidates = provider_config_candidates();
+        assert!(
+            candidates
+                .iter()
+                .all(|path| path.file_name() == Some(std::ffi::OsStr::new("providers.toml"))),
+            "only provider registries belong here: {candidates:?}"
+        );
+        assert!(
+            candidates
+                .iter()
+                .any(|path| path.ends_with(".sbot/providers.toml")),
+            "{candidates:?}"
+        );
     }
 }

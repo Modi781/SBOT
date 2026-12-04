@@ -451,12 +451,13 @@ impl GatewayConfig {
         Self::from_toml_str(&text)
     }
 
-    /// Load from `$SBOT_CONFIG` when set; otherwise use built-in defaults.
+    /// Built-in defaults.
+    ///
+    /// `SBOT_CONFIG` is the `sbotd` daemon configuration path, not a provider
+    /// registry, so it is deliberately never read here. Callers that have a
+    /// provider config file should use [`Self::from_path`] instead.
     pub fn from_env() -> Result<Self, ConfigError> {
-        match std::env::var("SBOT_CONFIG") {
-            Ok(path) if !path.trim().is_empty() => Self::from_path(path),
-            _ => Ok(Self::defaults()),
-        }
+        Ok(Self::defaults())
     }
 
     /// Default configuration: all five P0 vendors, a default model and role
@@ -492,6 +493,38 @@ impl GatewayConfig {
             providers,
             roles,
         }
+    }
+
+    /// Restrict this configuration to providers accepted by `available` and
+    /// repoint the default model plus every role at the first remaining
+    /// provider's first model.
+    ///
+    /// Used by the daemon for built-in defaults: a fresh install must route to
+    /// a vendor that actually has a credential instead of the first preset.
+    /// Returns the selected `provider/model` reference, or `None` (leaving
+    /// `self` untouched) when no provider passes `available` or none has a
+    /// model.
+    pub fn select_available(
+        &mut self,
+        available: impl Fn(&ProviderConfig) -> bool,
+    ) -> Option<String> {
+        let selected = self.providers.iter().find_map(|provider| {
+            if !available(provider) {
+                return None;
+            }
+            provider
+                .models
+                .first()
+                .map(|model| format!("{}/{}", provider.id, model.id))
+        })?;
+
+        self.providers.retain(|provider| available(provider));
+        self.default_model = Some(selected.clone());
+        self.roles.clear();
+        for role in ["router", "worker", "utility", "judge"] {
+            self.roles.insert(role.to_owned(), selected.clone());
+        }
+        Some(selected)
     }
 
     /// All built-in vendor presets, including Gemini native, the OpenCode Go
@@ -1182,6 +1215,74 @@ auth = "x_api_key"
         }
         assert_eq!(defaults.providers.len(), 5);
         defaults.validate().expect("defaults validate");
+    }
+
+    #[test]
+    fn select_available_follows_the_only_keyed_provider() {
+        let mut openai = GatewayConfig::defaults();
+        let selected = openai
+            .select_available(|provider| provider.id == "openai")
+            .expect("openai is available");
+        assert_eq!(selected, "openai/gpt-6.1-sol");
+        assert_eq!(openai.default_model.as_deref(), Some("openai/gpt-6.1-sol"));
+        assert_eq!(openai.providers.len(), 1);
+        assert_eq!(openai.providers[0].id, "openai");
+        for role in ["router", "worker", "utility", "judge"] {
+            assert_eq!(
+                openai.roles.get(role).map(String::as_str),
+                Some("openai/gpt-6.1-sol")
+            );
+        }
+
+        let mut deepseek = GatewayConfig::defaults();
+        let selected = deepseek
+            .select_available(|provider| provider.id == "deepseek")
+            .expect("deepseek is available");
+        assert_eq!(selected, "deepseek/deepseek-flash");
+        assert_eq!(
+            deepseek.default_model.as_deref(),
+            Some("deepseek/deepseek-flash")
+        );
+        assert_eq!(deepseek.providers.len(), 1);
+        assert_eq!(deepseek.providers[0].id, "deepseek");
+        for role in ["router", "worker", "utility", "judge"] {
+            assert_eq!(
+                deepseek.roles.get(role).map(String::as_str),
+                Some("deepseek/deepseek-flash")
+            );
+        }
+    }
+
+    #[test]
+    fn select_available_without_keys_leaves_defaults_untouched() {
+        let mut config = GatewayConfig::defaults();
+        assert!(config.select_available(|_| false).is_none());
+        assert_eq!(
+            config.default_model.as_deref(),
+            Some("opencode-go/deepseek-v4.1-flash")
+        );
+        assert_eq!(config.providers.len(), 5);
+        assert_eq!(
+            config.roles.get("worker").map(String::as_str),
+            Some("opencode-go/deepseek-v4.1-flash")
+        );
+        config
+            .validate()
+            .expect("untouched defaults still validate");
+    }
+
+    #[test]
+    fn select_available_skips_providers_without_models() {
+        let mut config = GatewayConfig::defaults();
+        let mut empty = ProviderConfig::new("empty", Protocol::OpenAiChat, "https://empty.test");
+        empty.api_key_env = Some("EMPTY_API_KEY".to_owned());
+        config.providers.insert(0, empty);
+        let selected = config
+            .select_available(|provider| provider.id == "empty" || provider.id == "openai")
+            .expect("openai has models");
+        assert_eq!(selected, "openai/gpt-6.1-sol");
+        assert_eq!(config.providers.len(), 2);
+        assert_eq!(config.default_model.as_deref(), Some("openai/gpt-6.1-sol"));
     }
 
     #[test]

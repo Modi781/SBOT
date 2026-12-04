@@ -31,7 +31,14 @@ use tokio_util::sync::CancellationToken;
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let mut config = match &args.config {
+    // `--config` also covers `SBOT_CONFIG`, which is the daemon TOML path.
+    // Only when neither was given do we look at the conventional install
+    // locations; an explicit path never falls back to discovery.
+    let config_path = match &args.config {
+        Some(path) => Some(path.clone()),
+        None => sbot_daemon::config::discover_config_path(),
+    };
+    let mut config = match &config_path {
         Some(path) => sbot_daemon::DaemonConfig::load(path)
             .with_context(|| format!("loading config {}", path.display()))?,
         None => {
@@ -45,6 +52,10 @@ async fn main() -> Result<()> {
     // Kept alive for the process lifetime so batched OTLP spans flush on exit.
     let _telemetry =
         sbot_daemon::telemetry::TelemetryGuard::new(init_tracing(&config, args.verbose));
+    match &config_path {
+        Some(path) => tracing::info!(config = %path.display(), "daemon config loaded"),
+        None => tracing::info!("using built-in daemon config defaults"),
+    }
 
     // Cleanup, backup, restore and Named Tunnel lifecycle commands are
     // one-shot: they run before any engine/server construction and exit
@@ -93,6 +104,7 @@ async fn main() -> Result<()> {
     };
     tracing::info!(
         model = %model.model,
+        source = %model.source,
         offline_mock = model.mock,
         "model gateway ready"
     );
