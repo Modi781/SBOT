@@ -577,12 +577,25 @@ async fn rotate_saves_new_token_and_restarts_with_it() {
     assert_eq!(rotated.restarts, 0);
     assert!(!format!("{rotated:?}").contains("token-b"));
 
-    wait_for_contents(&token_out, "token-b").await;
+    // The rotated process writes the token before its run marker; wait for
+    // both so the restart count below cannot read the first process only.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let recorded = loop {
+        let token = std::fs::read_to_string(&token_out).unwrap_or_default();
+        let runs = std::fs::read_to_string(&runs).unwrap_or_default();
+        if token == "token-b" && runs.lines().count() >= 2 {
+            break runs;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "rotated cloudflared did not record its token and run"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     assert_eq!(
         std::fs::read_to_string(&token_file).expect("read saved token"),
         "token-b"
     );
-    let recorded = std::fs::read_to_string(&runs).expect("read run log");
     assert!(
         recorded.lines().count() >= 2,
         "cloudflared should have started twice, got {recorded:?}"
