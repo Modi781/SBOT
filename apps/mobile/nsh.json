@@ -1,0 +1,11 @@
+{
+  "name": "SBOT 移动端",
+  "id": "dev.sbot.mobile",
+  "version": "0.1.0",
+  "build": 1,
+  "entry": "App.tsx",
+  "theme": "theme.json",
+  "web": {
+    "base": "/m/"
+  }
+}

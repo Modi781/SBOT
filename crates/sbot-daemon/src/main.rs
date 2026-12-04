@@ -256,6 +256,12 @@ async fn main() -> Result<()> {
         workspace_root: config.workspace_root.clone(),
         data_dir: Some(config.data_dir.clone()),
         database_path: Some(config.database_path()),
+        mobile_web_dir: Some(
+            config
+                .mobile_web_dir
+                .clone()
+                .unwrap_or_else(|| config.data_dir.join("mobile-web")),
+        ),
         model_name: Some(model.model.clone()),
         tls,
         public_endpoint: None,
@@ -401,6 +407,7 @@ async fn main() -> Result<()> {
     let _email_shutdown = email_cancel.drop_guard();
 
     let server = Server::from_config(store, engine, server_config);
+    #[cfg(unix)]
     if !args.no_unix_socket {
         let socket_path = args
             .unix_socket
@@ -417,6 +424,12 @@ async fn main() -> Result<()> {
         // The listener task ends with the process; a stale socket file is
         // removed by the next `serve` call.
         drop(unix_cancel);
+    }
+    #[cfg(not(unix))]
+    if !args.no_unix_socket {
+        tracing::warn!(
+            "unix socket transport is not supported on this platform; using HTTP/WebSocket only"
+        );
     }
     server.run().await.context("server stopped")
 }
@@ -562,6 +575,9 @@ fn apply_overrides(config: &mut sbot_daemon::DaemonConfig, args: &Args) {
     }
     if let Some(root) = &args.workspace_root {
         config.workspace_root = root.clone();
+    }
+    if let Some(path) = &args.mobile_web_dir {
+        config.mobile_web_dir = Some(path.clone());
     }
     if let Some(model) = &args.model {
         config.model.default_model = model.clone();

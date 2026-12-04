@@ -22,6 +22,10 @@ pub struct Args {
     /// Directory tools are allowed to read/write.
     #[arg(long)]
     pub workspace_root: Option<PathBuf>,
+    /// Directory of the built NSH mobile web app served at /m
+    /// (env SBOT_MOBILE_WEB_DIR; default: <data_dir>/mobile-web).
+    #[arg(long, env = "SBOT_MOBILE_WEB_DIR")]
+    pub mobile_web_dir: Option<PathBuf>,
     /// Model reference provider/model (overrides config).
     #[arg(long)]
     pub model: Option<String>,
@@ -118,6 +122,16 @@ impl Args {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mobile_web_dir_flag_parses() {
+        let args = Args::try_parse_from(["sbotd", "--mobile-web-dir", "/tmp/sbot-mobile"])
+            .expect("parse mobile web dir");
+        assert_eq!(
+            args.mobile_web_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/sbot-mobile"))
+        );
+    }
 
     #[test]
     fn backup_flag_parses() {

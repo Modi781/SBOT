@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -44,6 +44,9 @@ const STYLES_CSS: &str = include_str!("../web/styles.css");
 const TOKENS_CSS: &str = include_str!("../web/tokens.css");
 
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'";
+/// The NSH web runtime loads a wasm module and starts it from inline scripts.
+const MOBILE_CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob: 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; frame-ancestors 'none'";
+const MOBILE_BUILD_HINT: &str = "移动端 Web 包未构建：运行 scripts/build-mobile-web.sh，或用 --mobile-web-dir / SBOT_MOBILE_WEB_DIR 指定目录。";
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const REQUEST_LIMIT_PER_MINUTE: usize = 120;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
@@ -84,6 +87,9 @@ pub struct ServerConfig {
     /// Actual SQLite database path reported by the daemon. The health center
     /// stats this path directly instead of assuming a filename.
     pub database_path: Option<PathBuf>,
+    /// Directory holding the built NSH mobile web app (`/m`). When unset the
+    /// daemon falls back to `<data_dir>/mobile-web`.
+    pub mobile_web_dir: Option<PathBuf>,
     pub model_name: Option<String>,
     pub tls: Option<TlsSettings>,
     pub public_endpoint: Option<String>,
@@ -96,6 +102,14 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
+    /// The directory the mobile web app is served from: the explicit setting,
+    /// else `<data_dir>/mobile-web` when a data directory is known.
+    pub fn resolved_mobile_web_dir(&self) -> Option<PathBuf> {
+        self.mobile_web_dir
+            .clone()
+            .or_else(|| self.data_dir.as_ref().map(|dir| dir.join("mobile-web")))
+    }
+
     pub fn new(bind: SocketAddr, local_token: impl Into<String>) -> Self {
         Self {
             bind,
@@ -104,6 +118,7 @@ impl ServerConfig {
             workspace_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             data_dir: None,
             database_path: None,
+            mobile_web_dir: None,
             model_name: None,
             tls: None,
             public_endpoint: None,
@@ -127,6 +142,8 @@ pub struct ServerState {
     pub data_dir: Option<PathBuf>,
     /// Actual SQLite database path when known; zero-filename assumptions.
     pub database_path: Option<PathBuf>,
+    /// Resolved directory for the built NSH mobile web app (`/m`).
+    pub mobile_web_dir: Option<PathBuf>,
     pub tls: bool,
     pub bind: SocketAddr,
     pub public_endpoint: Option<String>,
@@ -158,6 +175,7 @@ impl ServerState {
             workspace_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             data_dir: None,
             database_path: None,
+            mobile_web_dir: None,
             tls: false,
             bind: SocketAddr::from(([127, 0, 0, 1], 8787)),
             public_endpoint: None,
@@ -192,6 +210,7 @@ impl ServerState {
             workspace_root: config.workspace_root.clone(),
             data_dir: config.data_dir.clone(),
             database_path: config.database_path.clone(),
+            mobile_web_dir: config.resolved_mobile_web_dir(),
             tls: config.tls.is_some(),
             bind: config.bind,
             public_endpoint: config.public_endpoint.clone(),
@@ -249,6 +268,7 @@ impl ServerState {
         self.workspace_root = config.workspace_root.clone();
         self.data_dir = config.data_dir.clone();
         self.database_path = config.database_path.clone();
+        self.mobile_web_dir = config.resolved_mobile_web_dir();
         self.attention = config.attention.clone();
         self.started_at = config.started_at;
     }
@@ -370,6 +390,9 @@ impl Server {
             .route("/logic.mjs", get(logic_mjs))
             .route("/styles.css", get(styles_css))
             .route("/tokens.css", get(tokens_css))
+            .route("/m", get(mobile_index))
+            .route("/m/", get(mobile_index))
+            .route("/m/{*path}", get(mobile_asset))
             .route("/api/session", get(api_session))
             .route("/rpc", post(rpc_handler))
             .route("/webhook/feishu", post(webhooks::feishu_webhook))
@@ -484,6 +507,143 @@ fn static_response(body: &'static str, content_type: &'static str) -> Response {
 
 async fn not_found() -> Response {
     (StatusCode::NOT_FOUND, "not found").into_response()
+}
+
+async fn mobile_index(State(state): State<AppState>) -> Response {
+    serve_mobile_asset(&state, "").await
+}
+
+async fn mobile_asset(State(state): State<AppState>, AxumPath(path): AxumPath<String>) -> Response {
+    serve_mobile_asset(&state, &path).await
+}
+
+/// Serve the built NSH web app from `mobile_web_dir` under `/m/`.
+///
+/// Paths are decoded by axum, split on `/`, and rejected when any segment is
+/// `..`, empty components are ignored. The final canonical path must still be
+/// inside the canonical root, so symlinks cannot escape it. Missing assets
+/// with an extension are 404; extensionless app routes fall back to
+/// `index.html`; a missing root is 503 with the build command.
+async fn serve_mobile_asset(state: &ServerState, relative: &str) -> Response {
+    let Some(configured) = state.mobile_web_dir.as_deref() else {
+        return mobile_web_unavailable();
+    };
+    let root = match tokio::fs::canonicalize(configured).await {
+        Ok(root) if root.is_dir() => root,
+        _ => return mobile_web_unavailable(),
+    };
+    let Some(relative_path) = sanitize_mobile_path(relative) else {
+        return (StatusCode::BAD_REQUEST, "invalid path").into_response();
+    };
+
+    let mut target = root.join(&relative_path);
+    if relative.is_empty() || relative.ends_with('/') {
+        target.push("index.html");
+    }
+    if matches!(tokio::fs::metadata(&target).await, Ok(meta) if meta.is_dir()) {
+        target.push("index.html");
+    }
+
+    match tokio::fs::canonicalize(&target).await {
+        Ok(path) if path.starts_with(&root) && path.is_file() => {
+            match tokio::fs::read(&path).await {
+                Ok(bytes) => mobile_file_response(&path, bytes),
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), error = %error, "failed to read mobile web asset");
+                    (StatusCode::INTERNAL_SERVER_ERROR, "failed to read asset").into_response()
+                }
+            }
+        }
+        _ => {
+            if mobile_app_route(relative) {
+                let index = root.join("index.html");
+                match tokio::fs::read(&index).await {
+                    Ok(bytes) => mobile_file_response(&index, bytes),
+                    Err(_) => mobile_web_unavailable(),
+                }
+            } else {
+                (StatusCode::NOT_FOUND, "not found").into_response()
+            }
+        }
+    }
+}
+
+fn mobile_web_unavailable() -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    (StatusCode::SERVICE_UNAVAILABLE, headers, MOBILE_BUILD_HINT).into_response()
+}
+
+/// A relative path with no parent, root or Windows separator components.
+fn sanitize_mobile_path(raw: &str) -> Option<PathBuf> {
+    if raw.contains('\0') || raw.contains('\\') {
+        return None;
+    }
+    let mut path = PathBuf::new();
+    for segment in raw.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." || segment.contains(':') {
+            return None;
+        }
+        path.push(segment);
+    }
+    Some(path)
+}
+
+/// Extensionless paths are client-side routes and get the app shell.
+fn mobile_app_route(raw: &str) -> bool {
+    if raw.is_empty() || raw.ends_with('/') {
+        return true;
+    }
+    let last = raw.rsplit('/').next().unwrap_or(raw);
+    !last.contains('.')
+}
+
+fn mobile_file_response(path: &std::path::Path, bytes: Vec<u8>) -> Response {
+    let content_type = mobile_content_type(path);
+    let is_index = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "index.html");
+    let cache = if is_index {
+        "no-cache"
+    } else {
+        "public, max-age=31536000, immutable"
+    };
+    let mut response = bytes.into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    response
+}
+
+fn mobile_content_type(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("html") | Some("htm") => "text/html; charset=utf-8",
+        Some("js") | Some("mjs") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("wasm") => "application/wasm",
+        Some("bin") => "application/octet-stream",
+        Some("webmanifest") => "application/manifest+json",
+        Some("json") | Some("map") => "application/json",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        Some("txt") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
 }
 
 async fn api_session(State(state): State<AppState>, request: Request) -> Response {
@@ -924,9 +1084,14 @@ async fn secure_headers(request: Request, next: Next) -> Response {
     let path = request.uri().path().to_owned();
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
+    let csp = if path == "/m" || path.starts_with("/m/") {
+        MOBILE_CONTENT_SECURITY_POLICY
+    } else {
+        CONTENT_SECURITY_POLICY
+    };
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(CONTENT_SECURITY_POLICY),
+        HeaderValue::from_static(csp),
     );
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,

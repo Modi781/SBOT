@@ -17,6 +17,9 @@ pub struct DaemonConfig {
     pub bind: String,
     pub data_dir: PathBuf,
     pub workspace_root: PathBuf,
+    /// Directory of the built NSH mobile web app served at `/m`. Defaults to
+    /// `<data_dir>/mobile-web` at runtime when unset.
+    pub mobile_web_dir: Option<PathBuf>,
     pub log: LogConfig,
     pub tls: TlsConfig,
     pub tunnel: TunnelConfig,
@@ -31,6 +34,7 @@ impl Default for DaemonConfig {
             bind: "127.0.0.1:8787".to_owned(),
             data_dir: default_data_dir(),
             workspace_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            mobile_web_dir: None,
             log: LogConfig::default(),
             tls: TlsConfig::default(),
             tunnel: TunnelConfig::default(),
@@ -70,6 +74,9 @@ impl DaemonConfig {
         if let Ok(value) = std::env::var("SBOT_WORKSPACE_ROOT") {
             self.workspace_root = PathBuf::from(value);
         }
+        if let Ok(value) = std::env::var("SBOT_MOBILE_WEB_DIR") {
+            self.mobile_web_dir = Some(PathBuf::from(value));
+        }
         if let Ok(value) = std::env::var("SBOT_MODEL") {
             self.model.default_model = value;
         }
@@ -87,6 +94,9 @@ impl DaemonConfig {
     pub fn normalize(&mut self) {
         self.data_dir = expand_tilde(&self.data_dir);
         self.workspace_root = expand_tilde(&self.workspace_root);
+        if let Some(path) = self.mobile_web_dir.clone() {
+            self.mobile_web_dir = Some(expand_tilde(&path));
+        }
         if let Some(token_file) = &self.tunnel.token_file {
             self.tunnel.token_file = Some(expand_tilde(token_file));
         }
