@@ -65,6 +65,19 @@ function snapshotKey(snapshot: BotGetResult): string {
   ].join("|");
 }
 
+/** Bot replies are plain text on the wire. Strip the most common Markdown
+ * markers so an IM bubble does not show raw `**` or backticks. */
+function plainText(value: string): string {
+  return value
+    .replace(/```[a-zA-Z]*\n?/g, "")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/^\s*[-*]\s+/gm, "• ")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
+}
+
 function stateTone(state: TaskState) {
   if (state === "done") return palette.green;
   if (state === "failed" || state === "cancelled" || state === "rejected") return palette.red;
@@ -264,7 +277,9 @@ function MessageBubble(props: {
             paddingVertical: 6,
           }}
         >
-          <T style={{ fontSize: fontSize.micro, color: "#F3B0AA" }}>{message.content}</T>
+          <T style={{ fontSize: fontSize.micro, color: "#F3B0AA" }}>
+            {plainText(message.content)}
+          </T>
         </View>
       </View>
     );
@@ -308,7 +323,7 @@ function MessageBubble(props: {
             <Mono style={{ fontSize: fontSize.micro, color: palette.text3 }}>{timestamp}</Mono>
           </View>
           <T style={{ fontSize: fontSize.caption, color: palette.text2 }}>
-            {message.content}
+            {plainText(message.content)}
           </T>
           {message.task_id ? (
             <Pressable
@@ -356,7 +371,7 @@ function MessageBubble(props: {
             color: user ? palette.accentInk : palette.text,
           }}
         >
-          {message.content}
+          {plainText(message.content)}
         </T>
         <Mono
           style={{
@@ -683,9 +698,15 @@ export function DesktopBotsScreen(props: {
   function scrollToBottom(animated: boolean) {
     atBottom = true;
     unread.set(0);
-    setTimeout(() => {
-      historyScroll?.scrollTo({ y: 1_000_000, animated });
-    }, 30);
+    // Text wrapping changes the content height after the first layout pass.
+    // Re-apply the bottom anchor once the message list has settled; otherwise
+    // the newest bubble can remain just below the viewport.
+    for (const delay of [0, 200, 600, 1200]) {
+      setTimeout(() => {
+        if (!atBottom) return;
+        historyScroll?.scrollTo({ y: 1_000_000, animated: delay === 0 ? animated : false });
+      }, delay);
+    }
   }
 
   // New messages always append at the bottom. If the user is at the bottom we
@@ -781,7 +802,7 @@ export function DesktopBotsScreen(props: {
   const preview = () => {
     const message = lastMessage();
     if (!message) return "开始一段新对话";
-    return message.content.replace(/\s+/g, " ").slice(0, 42);
+    return plainText(message.content).replace(/\s+/g, " ").slice(0, 42);
   };
   const previewTime = () => formatAgo(lastMessage()?.created_at);
   const workerCount = () => snapshot()?.tasks.length ?? 0;
@@ -897,7 +918,6 @@ export function DesktopBotsScreen(props: {
             </View>
             <Scroll
               ref={historyScroll}
-              contentOffset={{ y: historyOffset }}
               scrollEventThrottle={100}
               onScroll={(event: ScrollProgress) => {
                 historyOffset = event.offset.y;
@@ -910,10 +930,11 @@ export function DesktopBotsScreen(props: {
             >
               <View
                 style={{
-                  minHeight: "100%",
-                  justifyContent: "flex-end",
                   paddingHorizontal: 24,
-                  paddingVertical: 14,
+                  paddingTop: 14,
+                  // Extra tail room keeps the newest bubble clear of the
+                  // composer while the scroll view settles its content size.
+                  paddingBottom: 72,
                   gap: 12,
                 }}
               >
@@ -1051,17 +1072,29 @@ export function DesktopBotsScreen(props: {
                   />
                   <Icon name="paperclip" size={14} color={palette.text3} />
                 </View>
-                <Button
+                <Pressable
                   testID="bot-send"
-                  label={sending() ? "发送中…" : "发送"}
-                  kind="primary"
-                  icon="send"
+                  role="button"
+                  label={sending() ? "发送中" : "发送"}
                   onPress={send}
                   disabled={sending() || !composer().trim()}
-                />
+                  style={{
+                    minHeight: 0,
+                    minWidth: 0,
+                    width: 36,
+                    height: 36,
+                    borderRadius: 18,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    backgroundColor: palette.accent,
+                    opacity: sending() || !composer().trim() ? 0.45 : 1,
+                  }}
+                >
+                  <Icon name="send" size={15} color={palette.accentInk} />
+                </Pressable>
               </View>
               <T style={{ fontSize: fontSize.micro, color: palette.text3 }}>
-                Enter 发送 · Shift + Enter 换行 · Bot 只会派工，不会直接执行
+                Bot 只会派工与汇总，不会直接执行 · 长文本可换行
               </T>
             </View>
           </View>
