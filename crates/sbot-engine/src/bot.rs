@@ -92,7 +92,26 @@ pub(crate) fn tools() -> Vec<ToolDefinition> {
                 "type": "object",
                 "properties": {
                     "title": { "type": "string", "description": "Short worker task title (max 120 chars)." },
-                    "goal": { "type": "string", "description": "Self-contained instructions for the worker. It cannot see the chat history." }
+                    "goal": { "type": "string", "description": "Self-contained instructions for the worker. It cannot see the chat history." },
+                    "thread_id": { "type": "string", "description": "Optional primary thread id; defaults to the inbound thread that woke this turn." },
+                    "subscribe_threads": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Additional thread ids whose follow-up events should direct-pass to this worker."
+                    }
+                },
+                "required": ["title", "goal"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "worker.speculate".to_owned(),
+            description: "Dispatch a background speculative candidate. Its result is delivered only when it is valuable; otherwise it is silently discarded.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "Short candidate title (max 120 chars)." },
+                    "goal": { "type": "string", "description": "What to prepare, reproduce or draft in the background." }
                 },
                 "required": ["title", "goal"],
                 "additionalProperties": false
@@ -145,6 +164,45 @@ pub(crate) fn tools() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
+            name: "worker.subscribe".to_owned(),
+            description: "Subscribe a worker to an additional thread so its follow-up events direct-pass to the worker.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "thread_id": { "type": "string" }
+                },
+                "required": ["task_id", "thread_id"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "worker.unsubscribe".to_owned(),
+            description: "Remove a worker from a thread; the next event falls back to this bot.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "thread_id": { "type": "string" }
+                },
+                "required": ["task_id", "thread_id"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "context.expand".to_owned(),
+            description: "Expand one stable id (trigger/thread/task/run/memory/approval/context) into a compact summary and next-hop refs.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["trigger", "thread", "task", "run", "memory", "approval", "context"] },
+                    "id": { "type": "string" }
+                },
+                "required": ["kind", "id"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
             name: "memory.save".to_owned(),
             description: "Persist a durable fact, preference, decision or constraint for future conversations.".to_owned(),
             parameters: json!({
@@ -192,6 +250,9 @@ pub(crate) fn history(messages: &[BotMessage]) -> Vec<ChatMessage> {
                         .map(|id| id.to_string())
                         .unwrap_or_else(|| "a worker".to_owned())
                 ))),
+                BotMessageRole::Event => {
+                    Some(ChatMessage::user(format!("[inbound event]\n{content}")))
+                }
                 // Local turn failures are for the user, not planning context.
                 BotMessageRole::System => None,
             }
@@ -275,6 +336,7 @@ pub(crate) fn state_label(state: TaskState) -> &'static str {
         TaskState::Failed => "failed",
         TaskState::Cancelled => "cancelled",
         TaskState::Rejected => "rejected",
+        TaskState::Discarded => "discarded",
     }
 }
 
@@ -286,5 +348,112 @@ pub(crate) fn title_from_goal(goal: &str) -> String {
         "Worker task".to_owned()
     } else {
         clipped
+    }
+}
+
+/// Fixed operating prompt for the system watchdog agent.
+pub(crate) fn watchdog_system_prompt(bot: &Bot) -> String {
+    format!(
+        "You are {name}, the independent Watchdog of SBOT. You observe task runs, devices and
+         infrastructure alerts. You do NOT execute user work and you do NOT receive shell/file/
+         browser tools. Use run.inspect, run.trace, run.prompt, run.restart, run.terminate,
+         run.notify, device.inspect and policy.preview to diagnose and act. Prefer the least destructive action:
+         notify or prompt before restarting, and restart before terminating. Explain what you
+         observed, what you did and what still needs a human. Be concise.",
+        name = bot.name
+    )
+}
+
+/// Tools exposed to the watchdog agent. These are handled by the engine and
+/// deliberately exclude every execution surface.
+pub(crate) fn watchdog_tools() -> Vec<ToolDefinition> {
+    fn task_tool(name: &str, description: &str) -> ToolDefinition {
+        ToolDefinition {
+            name: name.to_owned(),
+            description: description.to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string" }
+                },
+                "required": ["task_id"],
+                "additionalProperties": false
+            }),
+        }
+    }
+    vec![
+        task_tool(
+            "run.inspect",
+            "Read a task's state, latest report and recent trace.",
+        ),
+        task_tool("run.trace", "Read a task's redacted tool/model trace."),
+        TaskToolBuilder::prompt(),
+        task_tool(
+            "run.restart",
+            "Stop a running task and retry it as a fresh run.",
+        ),
+        task_tool(
+            "run.terminate",
+            "Stop a running task and leave it cancelled.",
+        ),
+        ToolDefinition {
+            name: "run.notify".to_owned(),
+            description: "Raise one anomaly notification for a task.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "title": { "type": "string" },
+                    "body": { "type": "string" }
+                },
+                "required": ["task_id", "title", "body"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "device.inspect".to_owned(),
+            description: "List devices and their current status.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "policy.preview".to_owned(),
+            description: "Preview whether a tool call would be allowed, require approval or be denied under the current policy. This does not execute anything.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "tool": { "type": "string" },
+                    "arguments": { "type": "object" },
+                    "risk": { "type": "string", "enum": ["R0", "R1", "R2", "R3"] },
+                    "autonomy": { "type": "string", "enum": ["L0", "L1", "L2", "L3", "L4"] }
+                },
+                "required": ["tool"],
+                "additionalProperties": false
+            }),
+        },
+    ]
+}
+
+struct TaskToolBuilder;
+
+impl TaskToolBuilder {
+    fn prompt() -> ToolDefinition {
+        ToolDefinition {
+            name: "run.prompt".to_owned(),
+            description: "Send a diagnostic prompt into a running task's next model step."
+                .to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "message": { "type": "string" }
+                },
+                "required": ["task_id", "message"],
+                "additionalProperties": false
+            }),
+        }
     }
 }

@@ -302,6 +302,7 @@ pub(crate) fn state_label(state: TaskState) -> &'static str {
         TaskState::Failed => "failed",
         TaskState::Cancelled => "cancelled",
         TaskState::Rejected => "rejected",
+        TaskState::Discarded => "discarded",
     }
 }
 

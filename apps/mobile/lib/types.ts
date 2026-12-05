@@ -11,7 +11,8 @@ export type TaskState =
   | "done"
   | "failed"
   | "cancelled"
-  | "rejected";
+  | "rejected"
+  | "discarded";
 
 export type ApprovalState = "pending" | "approved" | "rejected" | "expired" | "revoked";
 export type RiskLevel = "R0" | "R1" | "R2" | "R3" | string;
@@ -131,7 +132,7 @@ export interface TaskCreateResult {
   run: Run;
 }
 
-export type BotMessageRole = "user" | "assistant" | "report" | "system";
+export type BotMessageRole = "user" | "assistant" | "report" | "system" | "event";
 
 export interface Bot {
   id: string;
@@ -139,6 +140,8 @@ export interface Bot {
   name: string;
   instructions: string;
   model?: string | null;
+  is_default?: boolean;
+  kind?: "user" | "watchdog";
   created_at: string;
   updated_at: string;
 }
@@ -151,6 +154,9 @@ export interface BotMessage {
   content: string;
   task_id?: string | null;
   task_state?: TaskState | null;
+  thread_id?: string | null;
+  channel_id?: string | null;
+  trigger_id?: string | null;
   metadata?: Record<string, unknown>;
   created_at: string;
 }

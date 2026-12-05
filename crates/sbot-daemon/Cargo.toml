@@ -12,6 +12,8 @@ path = "src/main.rs"
 [dependencies]
 sbot-domain = { workspace = true }
 sbot-engine = { workspace = true }
+sbot-executor = { workspace = true }
+sbot-protocol = { workspace = true }
 sbot-store = { workspace = true }
 sbot-model = { workspace = true }
 sbot-tools = { workspace = true }
@@ -20,6 +22,7 @@ sbot-memory = { workspace = true }
 sbot-server = { workspace = true }
 sbot-watchdog = { workspace = true }
 sbot-channels = { workspace = true }
+async-trait = { workspace = true }
 tokio = { workspace = true }
 tokio-util = "0.7"
 anyhow = { workspace = true }

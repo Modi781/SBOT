@@ -78,6 +78,10 @@ impl Region {
 pub struct RegionInput {
     pub region: Region,
     pub body: String,
+    /// Stable ids that explain where this region came from (trigger, thread,
+    /// task, run, memory, context pack...). Written next to spilled bodies so
+    /// the model can walk references with `read_object`/`context.expand`.
+    pub refs: Vec<String>,
 }
 
 /// Reference to the full body written under `.sbot/context`.
@@ -86,6 +90,7 @@ pub struct SpillRef {
     pub id: String,
     pub total_chars: usize,
     pub next_offset: u64,
+    pub refs: Vec<String>,
 }
 
 /// Per-region budget outcome.
@@ -138,6 +143,7 @@ pub async fn assemble(
         } else {
             let id = spill_id(&input.body);
             write_spill(workspace_root, &id, &input.body).await?;
+            write_spill_refs(workspace_root, &id, body_chars, &input.refs).await?;
             let inline_chars = cap
                 .saturating_sub(SPILL_NOTICE_RESERVE_CHARS)
                 .min(body_chars);
@@ -156,6 +162,7 @@ pub async fn assemble(
                 id,
                 total_chars: body_chars,
                 next_offset: inline_chars as u64,
+                refs: input.refs.clone(),
             };
             (inline, inline_chars, Some(spill))
         };
@@ -180,6 +187,25 @@ fn region_cap(total_chars: usize, region: Region) -> usize {
 fn spill_id(body: &str) -> String {
     let digest = Sha256::digest(body.as_bytes());
     hex::encode(digest)[..SPILL_ID_HEX_CHARS].to_owned()
+}
+
+/// Persist the provenance sidecar next to a spilled body.
+async fn write_spill_refs(
+    workspace_root: &Path,
+    id: &str,
+    total_chars: usize,
+    refs: &[String],
+) -> std::io::Result<()> {
+    let dir = workspace_root.join(CONTEXT_DIR);
+    tokio::fs::create_dir_all(&dir).await?;
+    let payload = serde_json::json!({
+        "id": id,
+        "total_chars": total_chars,
+        "refs": refs,
+    });
+    let bytes = serde_json::to_vec_pretty(&payload)
+        .map_err(|err| std::io::Error::other(err.to_string()))?;
+    tokio::fs::write(dir.join(format!("{id}.json")), bytes).await
 }
 
 async fn write_spill(workspace_root: &Path, id: &str, body: &str) -> std::io::Result<()> {
@@ -222,6 +248,7 @@ mod tests {
         RegionInput {
             region,
             body: body.into(),
+            refs: Vec::new(),
         }
     }
 
@@ -371,11 +398,18 @@ mod tests {
         let mut entries = tokio::fs::read_dir(dir.path().join(CONTEXT_DIR))
             .await
             .expect("read dir");
-        let mut count = 0;
+        let mut bodies = 0;
+        let mut refs = 0;
         while let Some(entry) = entries.next_entry().await.expect("entry") {
-            assert!(!entry.file_name().to_string_lossy().starts_with('.'));
-            count += 1;
+            let name = entry.file_name().to_string_lossy().to_string();
+            assert!(!name.starts_with('.'));
+            if name.ends_with(".txt") {
+                bodies += 1;
+            } else if name.ends_with(".json") {
+                refs += 1;
+            }
         }
-        assert_eq!(count, 1, "stable id must reuse a single spill file");
+        assert_eq!(bodies, 1, "stable id must reuse a single spill body");
+        assert_eq!(refs, 1, "stable id must reuse a single spill sidecar");
     }
 }

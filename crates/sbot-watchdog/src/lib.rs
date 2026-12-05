@@ -155,6 +155,12 @@ impl Watchdog {
         &self.config
     }
 
+    /// Replace the rule set. Pending escalations keep their timestamps; the
+    /// new thresholds apply from the next observation.
+    pub fn update_config(&mut self, config: WatchdogConfig) {
+        self.config = config;
+    }
+
     /// Forget finished runs so the watcher does not leak state.
     pub fn forget(&mut self, run_id: &RunId) {
         self.runs.remove(run_id);

@@ -5,14 +5,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use sbot_domain::{
-    Approval, ApprovalDecision, ApprovalDelegation, Artifact, AutonomyLevel, ChannelId,
-    ChannelKind, ContextPack, ContextPackId, ContextSource, DelegationId, DelegationScope,
-    EventEnvelope, Feedback, FeedbackId, FeedbackKind, FeedbackState, MemberRole, Memory,
-    Notification, Project, ProjectId, ProjectItem, ProjectItemKind, ProjectPolicy, ProjectStatus,
-    Receipt, RiskLevel, Run, RunState, Skill, SkillId, SkillPermissions, SkillState, SkillStep,
-    Subscription, SubscriptionId, SubscriptionKind, SubscriptionState, Task, TaskId, TaskState,
-    Thread, ThreadId, Trigger, TriggerId, Watch, WatchAction, WatchCondition, WatchFeedback,
-    WatchHit, WatchHitId, WatchId, Workspace, WorkspaceId, WorkspaceMember,
+    Approval, ApprovalDecision, ApprovalDelegation, Artifact, AutonomyLevel, BotBinding,
+    BotBindingId, ChannelId, ChannelKind, ContextPack, ContextPackId, ContextSource, DelegationId,
+    DelegationScope, EventEnvelope, Feedback, FeedbackId, FeedbackKind, FeedbackState, MemberRole,
+    Memory, Notification, Project, ProjectId, ProjectItem, ProjectItemKind, ProjectPolicy,
+    ProjectStatus, Receipt, RiskLevel, Run, RunState, Skill, SkillId, SkillPermissions, SkillState,
+    SkillStep, Subscription, SubscriptionId, SubscriptionKind, SubscriptionState, Task, TaskId,
+    TaskState, Thread, ThreadId, Trigger, TriggerId, Watch, WatchAction, WatchCondition,
+    WatchFeedback, WatchHit, WatchHitId, WatchId, Workspace, WorkspaceId, WorkspaceMember,
 };
 
 fn default_limit() -> usize {
@@ -331,6 +331,86 @@ pub struct BotListResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotIdParams {
     pub bot_id: sbot_domain::BotId,
+    /// Optional transcript filter for a bot that owns multiple threads.
+    #[serde(default)]
+    pub thread_id: Option<ThreadId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotSetDefaultParams {
+    pub bot_id: sbot_domain::BotId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotBindParams {
+    pub bot_id: sbot_domain::BotId,
+    #[serde(default)]
+    pub channel_id: Option<ChannelId>,
+    #[serde(default)]
+    pub thread_id: Option<ThreadId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotBindResult {
+    pub binding: BotBinding,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotUnbindParams {
+    pub binding_id: BotBindingId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotBindingsParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    #[serde(default)]
+    pub bot_id: Option<sbot_domain::BotId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotBindingsResult {
+    pub bindings: Vec<BotBinding>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskSubscribeParams {
+    pub task_id: TaskId,
+    pub thread_id: ThreadId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskSubscribeResult {
+    pub task_id: TaskId,
+    pub thread_id: ThreadId,
+    pub inserted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskUnsubscribeResult {
+    pub task_id: TaskId,
+    pub thread_id: ThreadId,
+    pub removed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadSubscribersParams {
+    pub thread_id: ThreadId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadSubscriberView {
+    pub task_id: TaskId,
+    pub kind: String,
+    pub state: TaskState,
+    pub title: String,
+    #[serde(default)]
+    pub bot_id: Option<sbot_domain::BotId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadSubscribersResult {
+    pub subscribers: Vec<ThreadSubscriberView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -696,6 +776,48 @@ pub struct DeviceResult {
     /// Tasks resumed by this heartbeat (empty on ordinary heartbeats).
     #[serde(default)]
     pub resumed_tasks: Vec<sbot_domain::TaskId>,
+}
+
+/// `device.enroll_ticket`: one-time ticket authorizing one executor enrollment.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DeviceEnrollTicketParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    /// Restrict the ticket to one device id; `None` lets the executor choose.
+    #[serde(default)]
+    pub device_id: Option<sbot_domain::DeviceId>,
+    /// Lifetime in seconds; defaults to 15 minutes, clamped to 1..=60 minutes.
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceEnrollTicketResult {
+    pub token: String,
+    pub workspace_id: WorkspaceId,
+    pub device_id: Option<sbot_domain::DeviceId>,
+    pub expires_at: DateTime<Utc>,
+    /// CA certificate PEM the executor must pin (`--ca-cert`).
+    pub ca_pem: String,
+    /// SHA-256 fingerprint of `ca_pem` for out-of-band verification.
+    pub ca_fingerprint: String,
+}
+
+/// One connected executor session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecutorSessionView {
+    pub device_id: sbot_domain::DeviceId,
+    pub workspace_id: WorkspaceId,
+    pub session_id: String,
+    pub connected_at: DateTime<Utc>,
+    pub capabilities: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DeviceExecutorsResult {
+    pub sessions: Vec<ExecutorSessionView>,
+    /// Whether this Core has an executor listener configured.
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1969,6 +2091,81 @@ pub struct WatchdogStatusResult {
     /// Serialized `WatchdogConfigView` (rule and grace thresholds).
     #[serde(default)]
     pub config: Value,
+    /// External `sbot-watchdogd` lease, when one is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<Value>,
+}
+
+/// `watchdog.tick`: run one control-loop pass on behalf of an external
+/// `sbot-watchdogd`. Metadata identifies the process holding the lease.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WatchdogTickParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub hostname: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+/// `watchdog.ask`: talk to the workspace's hidden Watchdog bot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchdogAskParams {
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    pub message: String,
+}
+
+/// `watchdog.rules.propose`: validate a partial rule update without applying.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WatchdogRulesProposeParams {
+    #[serde(default)]
+    pub no_progress_secs: Option<u64>,
+    #[serde(default)]
+    pub prompt_secs: Option<u64>,
+    #[serde(default)]
+    pub restart_secs: Option<u64>,
+    #[serde(default)]
+    pub terminate_secs: Option<u64>,
+    #[serde(default)]
+    pub long_task_grace_secs: Option<u64>,
+    #[serde(default)]
+    pub loop_repeat_threshold: Option<usize>,
+    #[serde(default)]
+    pub error_threshold: Option<u32>,
+    #[serde(default)]
+    pub backlog_threshold: Option<usize>,
+    #[serde(default)]
+    pub provider_error_threshold: Option<u32>,
+    /// Replaces the whole long-task allowlist.
+    #[serde(default)]
+    pub long_task_tools: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchdogRulesProposalResult {
+    pub proposal_id: String,
+    pub expires_at: DateTime<Utc>,
+    pub current: Value,
+    pub proposed: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchdogRulesApplyParams {
+    pub proposal_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchdogRulesApplyResult {
+    pub config: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchdogAskResult {
+    pub bot_id: sbot_domain::BotId,
+    pub message: sbot_domain::BotMessage,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3662,5 +3859,28 @@ mod tests {
         assert_eq!(encoded["task"]["skill_id"], reuse.skill_id.to_string());
         let decoded: SkillReuseResult = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded.task.skill_id, Some(reuse.skill_id));
+    }
+    #[test]
+    fn bot_bind_params_accept_a_single_thread_target() {
+        let bot_id = sbot_domain::BotId::new();
+        let thread_id = sbot_domain::ThreadId::new();
+        let params: BotBindParams = serde_json::from_value(serde_json::json!({
+            "bot_id": bot_id,
+            "thread_id": thread_id,
+        }))
+        .expect("bot bind params");
+        assert_eq!(params.bot_id, bot_id);
+        assert_eq!(params.thread_id, Some(thread_id));
+        assert!(params.channel_id.is_none());
+
+        let explicit: BotBindParams = serde_json::from_value(serde_json::json!({
+            "bot_id": "bot_01M92ZHRZZJC5Q3Y6MF55WX5K3",
+            "thread_id": "th_01M92ZHRZZJC5Q3Y6MF55WX5K3",
+        }))
+        .expect("explicit ids");
+        assert_eq!(
+            explicit.thread_id.unwrap().as_str(),
+            "th_01M92ZHRZZJC5Q3Y6MF55WX5K3"
+        );
     }
 }

@@ -18,6 +18,7 @@ use crate::builtin::{
 };
 use crate::context::ToolContext;
 use crate::error::ToolError;
+use crate::remote::RemoteToolDispatcher;
 use crate::tool::Tool;
 use crate::types::{ToolOutput, ToolStart};
 
@@ -25,6 +26,9 @@ use crate::types::{ToolOutput, ToolStart};
 #[derive(Default)]
 pub struct ToolRegistry {
     tools: BTreeMap<String, Arc<dyn Tool>>,
+    /// When set, device-bound tasks dispatch here instead of running the
+    /// local implementation.
+    remote: Option<Arc<dyn RemoteToolDispatcher>>,
 }
 
 impl ToolRegistry {
@@ -92,6 +96,16 @@ impl ToolRegistry {
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
         self.tools.get(name).cloned()
+    }
+
+    /// Enable remote dispatch for device-bound tasks.
+    pub fn set_remote(&mut self, remote: Arc<dyn RemoteToolDispatcher>) {
+        self.remote = Some(remote);
+    }
+
+    /// The remote dispatcher, when this deployment has executors.
+    pub fn remote(&self) -> Option<&Arc<dyn RemoteToolDispatcher>> {
+        self.remote.as_ref()
     }
 
     pub fn contains(&self, name: &str) -> bool {
@@ -178,36 +192,7 @@ impl ToolRegistry {
         ctx: ToolContext,
         args: Value,
     ) -> Result<ToolOutput, ToolError> {
-        let tool = self
-            .get(name)
-            .ok_or_else(|| ToolError::UnknownTool(name.to_owned()))?;
-        let tool_name = tool.name().to_owned();
-        let cancel = ctx.cancel.clone();
-        let timeout = ctx.timeout;
-        let timeout_ms = duration_millis(timeout);
-
-        let start = tool.start(ctx, args);
-        tokio::pin!(start);
-
-        let started = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                return Err(ToolError::Cancelled { tool: tool_name });
-            }
-            result = tokio::time::timeout(timeout, &mut start) => {
-                match result {
-                    Ok(result) => result?,
-                    Err(_) => {
-                        return Err(ToolError::Timeout {
-                            tool: tool_name,
-                            timeout_ms,
-                        });
-                    }
-                }
-            }
-        };
-
-        match started {
+        match self.start(name, ctx, args).await? {
             ToolStart::Completed(output) => Ok(output),
             ToolStart::Started { handle, eta_ms } => Ok(ToolOutput {
                 content: String::new(),
@@ -223,6 +208,56 @@ impl ToolRegistry {
                 cost_micros: 0,
             }),
         }
+    }
+
+    /// Start one invocation and preserve `Started` handles for the caller.
+    ///
+    /// This is the full-duplex entry point: the engine stores the handle and
+    /// receives completion through the context's [`crate::context::ToolReporter`].
+    pub async fn start(
+        &self,
+        name: &str,
+        ctx: ToolContext,
+        args: Value,
+    ) -> Result<ToolStart, ToolError> {
+        let tool = self
+            .get(name)
+            .ok_or_else(|| ToolError::UnknownTool(name.to_owned()))?;
+        let tool_name = tool.name().to_owned();
+        let cancel = ctx.cancel.clone();
+        let timeout = ctx.timeout;
+        let timeout_ms = duration_millis(timeout);
+
+        let start = tool.start(ctx, args);
+        tokio::pin!(start);
+
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                Err(ToolError::Cancelled { tool: tool_name })
+            }
+            result = tokio::time::timeout(timeout, &mut start) => {
+                match result {
+                    Ok(result) => result,
+                    Err(_) => Err(ToolError::Timeout {
+                        tool: tool_name,
+                        timeout_ms,
+                    }),
+                }
+            }
+        }
+    }
+
+    /// Stop one asynchronous invocation by name and handle.
+    pub async fn stop(
+        &self,
+        name: &str,
+        handle: crate::types::ToolHandle,
+    ) -> Result<(), ToolError> {
+        let tool = self
+            .get(name)
+            .ok_or_else(|| ToolError::UnknownTool(name.to_owned()))?;
+        tool.stop(handle).await
     }
 }
 

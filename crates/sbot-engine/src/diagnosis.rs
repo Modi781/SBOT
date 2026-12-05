@@ -248,6 +248,10 @@ fn apply_rules(
             actions.push("Retry the task if the work is still needed.".to_owned());
             format!("Task \"{title}\" was cancelled.")
         }
+        TaskState::Discarded => {
+            actions.push("This was a speculative candidate; no action is required.".to_owned());
+            format!("Task \"{title}\" was discarded as a low-value speculative candidate.")
+        }
         TaskState::Rejected => {
             actions.push("Create a new task or adjust the request.".to_owned());
             format!("Task \"{title}\" was rejected.")

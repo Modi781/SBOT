@@ -82,15 +82,15 @@ flowchart LR
 
 ## 核心架构（摘要）
 
-采用 DeepSeek 提出的 Super-agent 双层结构，并把“面向人的主 Agent”和“面向信道的入站评估”拆开：
+采用 DeepSeek 提出的 Super-agent 双层结构。**Bot 就是 Router**：每个 Bot 是一个独立 super-agent 实例，工作区可以创建多个 Bot；每个 Bot 只有一个编排主 Agent，负责它自己的会话、入站评估与 Worker 池。
 
-1. **主 Agent（Bot）**：用户创建并长期对话的常驻会话；只做规划、派工、跟踪和汇总，不挂载任何执行工具。Worker 的终态/待审批汇报会自动回流到 Bot 会话。
-2. **入站 Router**：面向飞书、邮件、Webhook 等信道的快筛 + 语义评估器；判断是否立项并创建 Task，不承载用户对话。
-3. **执行器（Worker）**：上下文隔离，挂载完整工具，独立完成单一任务；不直接对外回复，由 Bot 或原 Thread 统一输出。
-3. **事件驱动**：外部事件统一为 Trigger，经"程序快筛 + 模型判断"两级过滤，按 Thread 订阅直通执行器；上下文用 Inline & Spill 管理，支持链式召回。
-4. **全双工交互**：耗时工具改为 `start()` / `stop()` 异步模型，后台执行不阻塞前台对话。
-5. **计算、状态、环境分离**：Agent Loop 与持久化状态在云端（或本地服务）解耦；真实执行环境留在用户设备，由无状态 `sbotd` 按需接入。
-6. **Watchdog**：独立于主系统的控制回路，既监控进程存活，也判断任务是否有实质进展。
+1. **主 Agent（Bot = Router）**：用户创建并长期对话的常驻会话，同时承担飞书、邮件、Webhook 等入站事件的两级过滤与语义评估；只做评估、规划、派工、跟踪和汇总，不挂载任何执行工具。入站绑定优先级为 Thread > Channel > 工作区默认 Bot。
+2. **入站事件队列**：非直通事件先持久化为 `pending` Trigger 并进入所属 Bot 的队列，按批窗口合并后由同一个 Bot 决策 `accept / stop / ignore`；Webhook 不再等待模型调用，进程重启后可恢复未决事件。被接受、忽略、直通和停止的事件都会写入 Bot 会话。
+3. **执行器（Worker）**：上下文隔离，挂载完整工具，独立完成单一任务；不直接对外回复，终态/待审批汇报自动回流 Bot，由 Bot 统一回复原线程。Worker 可多对多订阅 Thread。
+4. **事件驱动**：外部事件统一为 Trigger，经"程序快筛 + Bot 语义评估"两级过滤；已订阅 Thread 的后续事件直通所有活跃 Worker；上下文用 Inline & Spill 管理，支持链式召回。
+5. **全双工交互**：耗时工具改为 `start()` / `stop()` 异步模型，后台执行不阻塞前台对话。
+6. **计算、状态、环境分离**：Agent Loop 与持久化状态在 Core；真实执行环境留在用户设备，由无状态 `sbot-executor` 通过独立 mTLS 监听器出站接入。设备绑定任务只在设备侧产生副作用，断线进入 `Blocked`、重连按配额恢复。
+7. **Watchdog**：独立于主系统的控制回路，既监控进程存活，也判断任务是否有实质进展；可选 `sbot-watchdogd` 进程接管 tick，Core 在租约过期后自动回退到内置循环。
 
 产品层将 Session 隐藏为实现细节：用户先创建 **Bot** 并与之对话，Bot 把工作拆成**任务（Task）**交给 Worker；用户仍可在收件箱处理**审批（Approval）**、查看**交付物（Artifact）**与**设备（Device）**。
 
@@ -114,6 +114,8 @@ ZCode 的远程控制是把桌面窗口临时开放给手机浏览器；SBOT 从
 | 自托管 Relay | M2 / 企业 | 需运维；E2EE；回退方案 |
 
 详见 [PRD 远程控制章节](docs/product/PRD.md#8-远程控制规格) 与 [架构远程控制章节](docs/tech/ARCHITECTURE.md#8-远程控制与同步)。
+
+> 远程执行器默认关闭；启用后使用 `sbot device enroll-ticket` 签发一次性票据，端侧运行 `sbot-executor enroll` / `run`。详见 [架构 §4.11](docs/tech/ARCHITECTURE.md#411-远程执行器sbot-executor)。
 
 ---
 

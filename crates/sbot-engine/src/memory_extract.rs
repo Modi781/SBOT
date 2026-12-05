@@ -13,7 +13,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use sbot_domain::{
-    MemoryKind, MemoryScope, MemoryState, MemoryTier, ProjectId, Sensitivity, WorkspaceId,
+    BotId, MemoryKind, MemoryScope, MemoryState, MemoryTier, ProjectId, Sensitivity, WorkspaceId,
 };
 use sbot_memory::{Candidate, MemoryPort, redact_secrets};
 use sbot_model::{ChatMessage, CompletionRequest, Gateway};
@@ -60,6 +60,7 @@ pub async fn extract_with_model(
     model: String,
     workspace_id: WorkspaceId,
     project_id: Option<ProjectId>,
+    bot_id: Option<BotId>,
     source_ref: String,
     text: String,
     fallback: Vec<Candidate>,
@@ -85,7 +86,14 @@ pub async fn extract_with_model(
         Some(candidates) => (candidates, false),
         None => (fallback, true),
     };
-    let count = persist_candidates(memory.as_ref(), workspace_id, project_id, candidates).await;
+    let count = persist_candidates(
+        memory.as_ref(),
+        workspace_id,
+        project_id,
+        bot_id,
+        candidates,
+    )
+    .await;
     tracing::info!(
         model = %model,
         count,
@@ -174,6 +182,7 @@ async fn persist_candidates(
     memory: &dyn MemoryPort,
     workspace_id: WorkspaceId,
     project_id: Option<ProjectId>,
+    bot_id: Option<BotId>,
     candidates: Vec<Candidate>,
 ) -> usize {
     let mut persisted = 0;
@@ -182,7 +191,12 @@ async fn persist_candidates(
             Some(project_id) => {
                 candidate.into_project_memory(workspace_id, project_id, MemoryState::Candidate)
             }
-            None => candidate.into_memory(workspace_id, MemoryState::Candidate),
+            None => match bot_id {
+                Some(bot_id) => {
+                    candidate.into_bot_memory(workspace_id, bot_id, MemoryState::Candidate)
+                }
+                None => candidate.into_memory(workspace_id, MemoryState::Candidate),
+            },
         };
         match memory.remember(row).await {
             Ok(_) => persisted += 1,

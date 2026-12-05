@@ -160,6 +160,12 @@ impl Tool for ReadObjectTool {
         let content: String = text.chars().skip(offset).take(end - offset).collect();
         let eof = end >= total_chars;
         let next_offset = if eof { None } else { Some(end as u64) };
+        let refs = tokio::fs::read_to_string(context_dir.join(format!("{}.json", args.id)))
+            .await
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|value| value.get("refs").cloned())
+            .unwrap_or_else(|| json!([]));
 
         Ok(ToolStart::Completed(
             ToolOutput::new(content).with_metadata(json!({
@@ -168,6 +174,7 @@ impl Tool for ReadObjectTool {
                 "total_chars": total_chars,
                 "next_offset": next_offset,
                 "eof": eof,
+                "refs": refs,
             })),
         ))
     }

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 
 use sbot_domain::RiskLevel;
 
@@ -28,7 +28,7 @@ use crate::context::ToolContext;
 use crate::error::ToolError;
 use crate::sandbox::{Sandbox, SandboxMetadata};
 use crate::tool::Tool;
-use crate::types::{ToolOutput, ToolStart};
+use crate::types::{ToolHandle, ToolOutput, ToolStart};
 
 const NAME: &str = "shell.exec";
 /// Combined stdout+stderr content cap returned to the model.
@@ -55,6 +55,9 @@ struct ShellArgs {
     env: BTreeMap<String, String>,
     #[serde(default)]
     timeout_ms: Option<u64>,
+    /// Return a `Started` handle immediately and report completion later.
+    #[serde(default)]
+    background: bool,
 }
 
 #[async_trait::async_trait]
@@ -84,6 +87,10 @@ impl Tool for ShellExecTool {
                     "type": "integer",
                     "minimum": 1,
                     "description": "Optional per-command timeout, capped by the context timeout."
+                },
+                "background": {
+                    "type": "boolean",
+                    "description": "Return immediately with a handle and deliver completion as a later tool event. Use tool.status/tool.stop to manage it."
                 }
             },
             "required": ["command"],
@@ -148,6 +155,31 @@ impl Tool for ShellExecTool {
         let stdout_task = tokio::spawn(read_capped(child.stdout.take(), MAX_STREAM_BYTES));
         let stderr_task = tokio::spawn(read_capped(child.stderr.take(), MAX_STREAM_BYTES));
 
+        if args.background {
+            let Some(reporter) = ctx.reporter.clone() else {
+                let _ = child.kill().await;
+                return Err(ToolError::invalid(
+                    NAME,
+                    "background execution requires an async tool runtime",
+                ));
+            };
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let handle = ToolHandle::new(format!("tool_{}", ulid::Ulid::new()), cancel.clone());
+            let eta_ms = millis(timeout);
+            tokio::spawn(run_background(
+                child,
+                stdout_task,
+                stderr_task,
+                timeout,
+                cancel,
+                ctx,
+                reporter,
+                started,
+                sandbox_meta,
+            ));
+            return Ok(ToolStart::Started { handle, eta_ms });
+        }
+
         let outcome = {
             let wait = child.wait();
             tokio::pin!(wait);
@@ -200,6 +232,74 @@ impl Tool for ShellExecTool {
                 let _ = join_output(stderr_task).await;
                 Err(ToolError::io(NAME, err))
             }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_background(
+    mut child: Child,
+    stdout_task: tokio::task::JoinHandle<(Vec<u8>, bool)>,
+    stderr_task: tokio::task::JoinHandle<(Vec<u8>, bool)>,
+    timeout: Duration,
+    cancel: tokio_util::sync::CancellationToken,
+    ctx: ToolContext,
+    reporter: crate::context::ToolReporter,
+    started: Instant,
+    sandbox_meta: SandboxMetadata,
+) {
+    let outcome = {
+        let wait = child.wait();
+        tokio::pin!(wait);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => WaitOutcome::Cancelled,
+            _ = ctx.cancel.cancelled() => WaitOutcome::Cancelled,
+            result = tokio::time::timeout(timeout, &mut wait) => match result {
+                Ok(Ok(status)) => WaitOutcome::Exited(status),
+                Ok(Err(err)) => WaitOutcome::Failed(err),
+                Err(_) => WaitOutcome::TimedOut,
+            },
+        }
+    };
+    match outcome {
+        WaitOutcome::Exited(status) => {
+            let stdout = join_output(stdout_task).await;
+            let stderr = join_output(stderr_task).await;
+            reporter.completed(build_output(
+                &ctx,
+                status,
+                stdout,
+                stderr,
+                started.elapsed(),
+                sandbox_meta,
+            ));
+        }
+        WaitOutcome::TimedOut => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = join_output(stdout_task).await;
+            let _ = join_output(stderr_task).await;
+            reporter.failed(ToolError::Timeout {
+                tool: NAME.to_owned(),
+                timeout_ms: millis(timeout),
+            });
+        }
+        WaitOutcome::Cancelled => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = join_output(stdout_task).await;
+            let _ = join_output(stderr_task).await;
+            reporter.failed(ToolError::Cancelled {
+                tool: NAME.to_owned(),
+            });
+        }
+        WaitOutcome::Failed(err) => {
+            let _ = join_output(stdout_task).await;
+            let _ = join_output(stderr_task).await;
+            reporter.failed(ToolError::Spawn(format!(
+                "{NAME}: background wait failed: {err}"
+            )));
         }
     }
 }

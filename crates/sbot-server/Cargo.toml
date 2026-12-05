@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 sbot-domain = { workspace = true }
 sbot-engine = { workspace = true }
+sbot-executor = { workspace = true }
 sbot-store = { workspace = true }
 sbot-protocol = { workspace = true }
 sbot-policy = { workspace = true }

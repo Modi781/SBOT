@@ -32,10 +32,10 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::cli::{
-    AuditCommand, Cli, Command, ContextCommand, DelegationCommand, DeviceCommand,
+    AuditCommand, BotCommand, Cli, Command, ContextCommand, DelegationCommand, DeviceCommand,
     DiagnosticsCommand, EmailCommand, FeedbackCommand, InboxCommand, MemberCommand, MemoryCommand,
     ProjectCommand, ReceiptCommand, SkillCommand, SubscriptionCommand, TaskCommand, ThreadCommand,
-    WatchCommand, WatchdogCommand, WorkspaceCommand,
+    WatchCommand, WatchdogCommand, WatchdogRulesCommand, WorkspaceCommand,
 };
 use crate::render::RenderedEvent;
 
@@ -260,6 +260,7 @@ async fn dispatch(ctx: Ctx, command: Command) -> anyhow::Result<()> {
         Command::Workspaces => cmd_workspaces(&ctx).await,
         Command::Workspace { command } => cmd_workspace(&ctx, command).await,
         Command::Memory { command } => cmd_memory(&ctx, command).await,
+        Command::Bot { command } => cmd_bot(&ctx, command).await,
         Command::Device { command } => cmd_device(&ctx, command).await,
         Command::Member { command } => cmd_member(&ctx, command).await,
         Command::Delegation { command } => cmd_delegation(&ctx, command).await,
@@ -3456,6 +3457,255 @@ fn parse_email_draft_state(value: &str) -> anyhow::Result<sbot_domain::EmailDraf
     }
 }
 
+/// Poll the bot transcript until this turn produces an assistant/system reply.
+async fn wait_for_bot_reply(
+    ctx: &Ctx,
+    bot_id: sbot_domain::BotId,
+    since: DateTime<Utc>,
+) -> anyhow::Result<Option<String>> {
+    let mut idle = 0;
+    for _ in 0..240 {
+        let view = ctx
+            .client
+            .get_bot(BotIdParams {
+                bot_id,
+                thread_id: None,
+            })
+            .await
+            .ctx(&ctx.server)?;
+        if let Some(message) = view.messages.iter().rev().find(|message| {
+            matches!(
+                message.role,
+                sbot_domain::BotMessageRole::Assistant | sbot_domain::BotMessageRole::System
+            ) && message.created_at >= since
+        }) {
+            return Ok(Some(message.content.clone()));
+        }
+        if view.thinking {
+            idle = 0;
+        } else {
+            idle += 1;
+        }
+        if idle >= 10 {
+            return Ok(None);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    Ok(None)
+}
+
+async fn cmd_bot(ctx: &Ctx, command: BotCommand) -> anyhow::Result<()> {
+    match command {
+        BotCommand::List => {
+            let result = ctx
+                .client
+                .list_bots(BotListParams {
+                    workspace_id: ctx.workspace,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!("Bots ({})", result.bots.len());
+            for bot in &result.bots {
+                println!(
+                    "  {}  {}{}  kind={:?}  model={}",
+                    bot.id,
+                    bot.name,
+                    if bot.is_default { "  [default]" } else { "" },
+                    bot.kind,
+                    bot.model.as_deref().unwrap_or("<role default>")
+                );
+            }
+            Ok(())
+        }
+        BotCommand::Create {
+            name,
+            instructions,
+            model,
+        } => {
+            let result = ctx
+                .client
+                .create_bot(BotCreateParams {
+                    workspace_id: ctx.workspace,
+                    name,
+                    instructions,
+                    model,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Created bot {} ({}){}",
+                result.bot.id,
+                result.bot.name,
+                if result.bot.is_default {
+                    " as the workspace default"
+                } else {
+                    ""
+                }
+            );
+            Ok(())
+        }
+        BotCommand::Get { bot_id, thread } => {
+            let bot_id = parse_bot_id(&bot_id)?;
+            let thread_id = thread.as_deref().map(parse_thread_id).transpose()?;
+            let result = ctx
+                .client
+                .get_bot(BotIdParams { bot_id, thread_id })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Bot {} ({}){}{}",
+                result.bot.name,
+                result.bot.id,
+                if result.bot.is_default {
+                    " [default]"
+                } else {
+                    ""
+                },
+                if result.thinking { " [thinking]" } else { "" }
+            );
+            for message in &result.messages {
+                let tag = match message.role {
+                    sbot_domain::BotMessageRole::User => "you",
+                    sbot_domain::BotMessageRole::Assistant => "bot",
+                    sbot_domain::BotMessageRole::Event => "event",
+                    sbot_domain::BotMessageRole::Report => "report",
+                    sbot_domain::BotMessageRole::System => "system",
+                };
+                println!("  [{tag}] {}", message.content);
+            }
+            if !result.tasks.is_empty() {
+                println!("Workers ({})", result.tasks.len());
+                for task in &result.tasks {
+                    println!("  {}  {}  {}", task.id, task.title, wire_label(&task.state));
+                }
+            }
+            Ok(())
+        }
+        BotCommand::Say { bot_id, message } => {
+            let bot_id = parse_bot_id(&bot_id)?;
+            let result = ctx
+                .client
+                .send_bot_message(BotMessageParams {
+                    bot_id,
+                    content: message,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            match wait_for_bot_reply(ctx, bot_id, result.message.created_at).await? {
+                Some(reply) => println!("{reply}"),
+                None => println!("(no reply yet; the bot is still thinking)"),
+            }
+            Ok(())
+        }
+        BotCommand::SetDefault { bot_id } => {
+            let bot_id = parse_bot_id(&bot_id)?;
+            let result = ctx
+                .client
+                .set_default_bot(BotSetDefaultParams { bot_id })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Bot {} ({}) is now the workspace default",
+                result.bot.id, result.bot.name
+            );
+            Ok(())
+        }
+        BotCommand::Bind {
+            bot_id,
+            channel,
+            thread,
+        } => {
+            if channel.is_none() == thread.is_none() {
+                bail!("pass exactly one of --channel or --thread");
+            }
+            let bot_id = parse_bot_id(&bot_id)?;
+            let channel_id = channel.as_deref().map(parse_channel_id).transpose()?;
+            let thread_id = thread.as_deref().map(parse_thread_id).transpose()?;
+            let result = ctx
+                .client
+                .bind_bot(BotBindParams {
+                    bot_id,
+                    channel_id,
+                    thread_id,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            let target = result
+                .binding
+                .channel_id
+                .map(|id| format!("channel {id}"))
+                .or_else(|| result.binding.thread_id.map(|id| format!("thread {id}")))
+                .unwrap_or_else(|| "workspace".to_owned());
+            println!(
+                "Bound bot {} to {} ({})",
+                result.binding.bot_id, target, result.binding.id
+            );
+            Ok(())
+        }
+        BotCommand::Unbind { binding_id } => {
+            let binding_id = parse_binding_id(&binding_id)?;
+            let result = ctx
+                .client
+                .unbind_bot(BotUnbindParams { binding_id })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!("Removed binding {}", result.binding.id);
+            Ok(())
+        }
+        BotCommand::Bindings { bot_id } => {
+            let bot_id = bot_id.as_deref().map(parse_bot_id).transpose()?;
+            let result = ctx
+                .client
+                .list_bot_bindings(BotBindingsParams {
+                    workspace_id: ctx.workspace,
+                    bot_id,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!("Bindings ({})", result.bindings.len());
+            for binding in &result.bindings {
+                let target = binding
+                    .channel_id
+                    .map(|id| format!("channel {id}"))
+                    .or_else(|| binding.thread_id.map(|id| format!("thread {id}")))
+                    .unwrap_or_else(|| "workspace".to_owned());
+                println!(
+                    "  {}  bot {}  {}  created {}",
+                    binding.id,
+                    binding.bot_id,
+                    target,
+                    render::format_timestamp(binding.created_at)
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
 async fn cmd_device(ctx: &Ctx, command: DeviceCommand) -> anyhow::Result<()> {
     match command {
         DeviceCommand::List => {
@@ -3558,6 +3808,69 @@ async fn cmd_device(ctx: &Ctx, command: DeviceCommand) -> anyhow::Result<()> {
                 wire_label(&result.device.status),
                 result.resumed_tasks.len()
             );
+            Ok(())
+        }
+        DeviceCommand::EnrollTicket {
+            device_id,
+            ttl_secs,
+            ca_out,
+        } => {
+            let device_id = device_id.as_deref().map(parse_device_id).transpose()?;
+            let result = ctx
+                .client
+                .issue_device_enroll_ticket(DeviceEnrollTicketParams {
+                    workspace_id: ctx.workspace,
+                    device_id,
+                    ttl_secs,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            let written_ca = if let Some(path) = &ca_out {
+                std::fs::write(path, &result.ca_pem)
+                    .with_context(|| format!("writing {}", path.display()))?;
+                Some(path.clone())
+            } else {
+                None
+            };
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!("Enrollment ticket (single use): {}", result.token);
+            println!("  workspace: {}", result.workspace_id);
+            if let Some(device) = result.device_id {
+                println!("  device: {device}");
+            }
+            println!("  expires: {}", render::format_timestamp(result.expires_at));
+            println!("  CA fingerprint: {}", result.ca_fingerprint);
+            if let Some(path) = written_ca {
+                println!("  CA certificate: {}", path.display());
+            }
+            println!(
+                "Run: sbot-executor enroll --core <host:port> --token <token>                  --device-id <dev_...> --workspace-id {} --ca-cert <ca.pem> --out-dir <dir>",
+                result.workspace_id
+            );
+            Ok(())
+        }
+        DeviceCommand::Executors => {
+            let result = ctx.client.list_executors().await.ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            if !result.enabled {
+                println!("Remote executors are disabled on this daemon.");
+                return Ok(());
+            }
+            println!("Executor sessions ({})", result.sessions.len());
+            for session in &result.sessions {
+                println!(
+                    "  {}  {}  {}  tools={}  connected {}",
+                    session.device_id,
+                    session.workspace_id,
+                    session.session_id,
+                    session.capabilities.len(),
+                    render::format_timestamp(session.connected_at)
+                );
+            }
             Ok(())
         }
         DeviceCommand::Quota {
@@ -4161,6 +4474,93 @@ async fn cmd_watchdog(ctx: &Ctx, command: WatchdogCommand) -> anyhow::Result<()>
             println!("{WATCHDOG_CONFIG_NOTE}");
             Ok(())
         }
+        WatchdogCommand::Ask { message } => {
+            let result = ctx
+                .client
+                .ask_watchdog(WatchdogAskParams {
+                    workspace_id: ctx.workspace,
+                    message,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            match wait_for_bot_reply(ctx, result.bot_id, result.message.created_at).await? {
+                Some(reply) => println!("{reply}"),
+                None => println!("(no reply yet; the watchdog is still thinking)"),
+            }
+            Ok(())
+        }
+        WatchdogCommand::Rules { command } => match command {
+            WatchdogRulesCommand::Show => {
+                let snapshot = ctx.client.watchdog_status().await.ctx(&ctx.server)?;
+                if ctx.out.json {
+                    return ctx.out.result(&snapshot.config);
+                }
+                println!("{}", serde_json::to_string_pretty(&snapshot.config)?);
+                Ok(())
+            }
+            WatchdogRulesCommand::Propose {
+                no_progress_secs,
+                prompt_secs,
+                restart_secs,
+                terminate_secs,
+                long_task_grace_secs,
+                loop_repeat_threshold,
+                error_threshold,
+                backlog_threshold,
+                provider_error_threshold,
+                long_task_tools,
+            } => {
+                let proposal = ctx
+                    .client
+                    .propose_watchdog_rules(WatchdogRulesProposeParams {
+                        no_progress_secs,
+                        prompt_secs,
+                        restart_secs,
+                        terminate_secs,
+                        long_task_grace_secs,
+                        loop_repeat_threshold,
+                        error_threshold,
+                        backlog_threshold,
+                        provider_error_threshold,
+                        long_task_tools,
+                    })
+                    .await
+                    .ctx(&ctx.server)?;
+                if ctx.out.json {
+                    return ctx.out.result(&proposal);
+                }
+                println!("Rule proposal {}", proposal.proposal_id);
+                println!(
+                    "  expires: {}",
+                    render::format_timestamp(proposal.expires_at)
+                );
+                println!("  current:  {}", serde_json::to_string(&proposal.current)?);
+                println!("  proposed: {}", serde_json::to_string(&proposal.proposed)?);
+                println!(
+                    "Apply with: sbot watchdog rules apply {}",
+                    proposal.proposal_id
+                );
+                Ok(())
+            }
+            WatchdogRulesCommand::Apply { proposal_id } => {
+                let result = ctx
+                    .client
+                    .apply_watchdog_rules(WatchdogRulesApplyParams { proposal_id })
+                    .await
+                    .ctx(&ctx.server)?;
+                if ctx.out.json {
+                    return ctx.out.result(&result);
+                }
+                println!(
+                    "Watchdog rules updated: {}",
+                    serde_json::to_string(&result.config)?
+                );
+                Ok(())
+            }
+        },
         WatchdogCommand::Diagnose { task_id } => {
             let task_id = parse_task_id(&task_id)?;
             let diagnosis = ctx
@@ -4303,6 +4703,26 @@ fn parse_workspace(raw: &str) -> anyhow::Result<WorkspaceId> {
 fn parse_task_id(raw: &str) -> anyhow::Result<TaskId> {
     raw.parse()
         .map_err(|error| anyhow!("invalid task id `{raw}`: {error}"))
+}
+
+fn parse_bot_id(raw: &str) -> anyhow::Result<sbot_domain::BotId> {
+    raw.parse()
+        .map_err(|error| anyhow!("invalid bot id `{raw}`: {error}"))
+}
+
+fn parse_thread_id(raw: &str) -> anyhow::Result<sbot_domain::ThreadId> {
+    raw.parse()
+        .map_err(|error| anyhow!("invalid thread id `{raw}`: {error}"))
+}
+
+fn parse_channel_id(raw: &str) -> anyhow::Result<sbot_domain::ChannelId> {
+    raw.parse()
+        .map_err(|error| anyhow!("invalid channel id `{raw}`: {error}"))
+}
+
+fn parse_binding_id(raw: &str) -> anyhow::Result<sbot_domain::BotBindingId> {
+    raw.parse()
+        .map_err(|error| anyhow!("invalid binding id `{raw}`: {error}"))
 }
 
 fn parse_device_id(raw: &str) -> anyhow::Result<sbot_domain::DeviceId> {

@@ -6,9 +6,9 @@ use serde_json::Value;
 
 use crate::error::DomainError;
 use crate::ids::{
-    ApprovalId, ArtifactId, BotId, BotMessageId, ChannelId, ContextPackId, DelegationId, DeviceId,
-    EmailDraftId, FeedbackId, MemoryId, NotificationId, OutboxId, ProjectId, ReceiptId, RunId,
-    SubscriptionId, TaskId, ThreadId, TriggerId, WorkspaceId,
+    ApprovalId, ArtifactId, BotBindingId, BotId, BotMessageId, ChannelId, ContextPackId,
+    DelegationId, DeviceId, EmailDraftId, FeedbackId, MemoryId, NotificationId, OutboxId,
+    ProjectId, ReceiptId, RunId, SubscriptionId, TaskId, ThreadId, TriggerId, WorkspaceId,
 };
 use crate::risk::{AutonomyLevel, NotificationCategory, Priority, RiskLevel};
 use crate::state::{ApprovalState, ChannelState, RunState, TaskState, ThreadState};
@@ -135,6 +135,9 @@ impl TriggerContent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TriggerDisposition {
+    /// Persisted before the main agent decides; the durable inbound queue
+    /// resumes these after a restart.
+    Pending,
     Accepted,
     Filtered,
     Duplicate,
@@ -143,6 +146,7 @@ pub enum TriggerDisposition {
 impl TriggerDisposition {
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::Pending => "pending",
             Self::Accepted => "accepted",
             Self::Filtered => "filtered",
             Self::Duplicate => "duplicate",
@@ -151,6 +155,7 @@ impl TriggerDisposition {
 
     pub fn from_wire(value: &str) -> Option<Self> {
         Some(match value {
+            "pending" => Self::Pending,
             "accepted" => Self::Accepted,
             "filtered" => Self::Filtered,
             "duplicate" => Self::Duplicate,
@@ -239,6 +244,35 @@ impl MemorySessionMode {
 /// A bot owns the conversation with the user and dispatches work to isolated
 /// [`Task`] workers. It never executes tools itself: its only tools create,
 /// inspect, message and stop worker tasks, plus read/write long-term memory.
+/// Role of a bot in the workspace.
+///
+/// User bots are created and named by the user; watchdog bots are system-owned
+/// and hidden from the ordinary bot list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotKind {
+    #[default]
+    User,
+    Watchdog,
+}
+
+impl BotKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Watchdog => "watchdog",
+        }
+    }
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Some(match value {
+            "user" => Self::User,
+            "watchdog" => Self::Watchdog,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Bot {
     pub id: BotId,
@@ -251,8 +285,27 @@ pub struct Bot {
     /// engine's configured bot role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Whether this bot is the workspace fallback for unbound inbound events.
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub kind: BotKind,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BotBinding {
+    pub id: BotBindingId,
+    pub workspace_id: WorkspaceId,
+    pub bot_id: BotId,
+    /// Channel-wide binding. Exactly one of `channel_id`/`thread_id` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<ChannelId>,
+    /// Thread override; wins over the channel binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<ThreadId>,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,6 +317,8 @@ pub enum BotMessageRole {
     Report,
     /// Local operational notice (for example a failed bot turn).
     System,
+    /// Compact inbound-channel event (accepted, ignored, direct-passed, stopped).
+    Event,
 }
 
 impl BotMessageRole {
@@ -273,6 +328,7 @@ impl BotMessageRole {
             Self::Assistant => "assistant",
             Self::Report => "report",
             Self::System => "system",
+            Self::Event => "event",
         }
     }
 
@@ -282,6 +338,7 @@ impl BotMessageRole {
             "assistant" => Self::Assistant,
             "report" => Self::Report,
             "system" => Self::System,
+            "event" => Self::Event,
             _ => return None,
         })
     }
@@ -302,6 +359,18 @@ pub struct BotMessage {
     pub task_id: Option<TaskId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_state: Option<TaskState>,
+    /// Originating thread for inbound events and channel replies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<ThreadId>,
+    /// Originating channel for inbound events and channel replies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<ChannelId>,
+    /// Trigger that produced an inbound event message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_id: Option<TriggerId>,
+    /// Durable idempotency key for replayed events. `None` for chat messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedupe_key: Option<String>,
     #[serde(default = "default_metadata")]
     pub metadata: Value,
     pub created_at: DateTime<Utc>,
@@ -929,15 +998,18 @@ pub enum MemoryScope {
     Workspace,
     Project,
     Session,
+    /// Private memory of one main agent (scope_id is the bot id).
+    Bot,
 }
 
 impl MemoryScope {
-    pub fn as_str(&self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             Self::User => "user",
             Self::Workspace => "workspace",
             Self::Project => "project",
             Self::Session => "session",
+            Self::Bot => "bot",
         }
     }
 
@@ -947,6 +1019,7 @@ impl MemoryScope {
             "workspace" => Self::Workspace,
             "project" => Self::Project,
             "session" => Self::Session,
+            "bot" => Self::Bot,
             _ => return None,
         })
     }

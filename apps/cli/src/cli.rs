@@ -76,6 +76,12 @@ pub enum Command {
         detach: bool,
     },
 
+    /// Bots: create, chat, default selection and channel/thread bindings.
+    Bot {
+        #[command(subcommand)]
+        command: BotCommand,
+    },
+
     /// List or inspect tasks.
     Task {
         #[command(subcommand)]
@@ -310,6 +316,45 @@ pub enum WatchdogCommand {
     Status,
     /// Explain why a task is stuck, failed, waiting or done.
     Diagnose { task_id: String },
+    /// Ask the hidden Watchdog bot a question in natural language.
+    Ask { message: String },
+    /// Inspect and update watchdog rules (two-step confirmation).
+    Rules {
+        #[command(subcommand)]
+        command: WatchdogRulesCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WatchdogRulesCommand {
+    /// Show the runtime rule set.
+    Show,
+    /// Validate a partial rule update and hold it for confirmation.
+    Propose {
+        #[arg(long)]
+        no_progress_secs: Option<u64>,
+        #[arg(long)]
+        prompt_secs: Option<u64>,
+        #[arg(long)]
+        restart_secs: Option<u64>,
+        #[arg(long)]
+        terminate_secs: Option<u64>,
+        #[arg(long)]
+        long_task_grace_secs: Option<u64>,
+        #[arg(long)]
+        loop_repeat_threshold: Option<usize>,
+        #[arg(long)]
+        error_threshold: Option<u32>,
+        #[arg(long)]
+        backlog_threshold: Option<usize>,
+        #[arg(long)]
+        provider_error_threshold: Option<u32>,
+        /// Comma-separated replacement allowlist.
+        #[arg(long, value_delimiter = ',')]
+        long_task_tools: Option<Vec<String>>,
+    },
+    /// Apply a proposal by id.
+    Apply { proposal_id: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -485,6 +530,47 @@ pub enum ContextCommand {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum BotCommand {
+    /// List bots in the workspace.
+    List,
+    /// Create a bot.
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "")]
+        instructions: String,
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Show one bot's transcript and workers.
+    Get {
+        bot_id: String,
+        /// Only the transcript for this thread.
+        #[arg(long)]
+        thread: Option<String>,
+    },
+    /// Send a message and print the bot's reply.
+    Say { bot_id: String, message: String },
+    /// Make a bot the workspace default for unbound inbound events.
+    SetDefault { bot_id: String },
+    /// Bind a bot to a channel or thread.
+    Bind {
+        bot_id: String,
+        #[arg(long)]
+        channel: Option<String>,
+        #[arg(long)]
+        thread: Option<String>,
+    },
+    /// Remove a binding.
+    Unbind { binding_id: String },
+    /// List bindings.
+    Bindings {
+        #[arg(long)]
+        bot_id: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum DeviceCommand {
     /// List devices and paired clients.
     List,
@@ -500,6 +586,20 @@ pub enum DeviceCommand {
     },
     /// Send a heartbeat for a registered device and resume its blocked tasks.
     Heartbeat { device_id: String },
+    /// Issue a one-time ticket so `sbot-executor` can enroll this device.
+    EnrollTicket {
+        /// Restrict the ticket to this device id.
+        #[arg(long)]
+        device_id: Option<String>,
+        /// Ticket lifetime in seconds (default 900, max 3600).
+        #[arg(long)]
+        ttl_secs: Option<u64>,
+        /// Write the Core executor CA certificate here.
+        #[arg(long)]
+        ca_out: Option<std::path::PathBuf>,
+    },
+    /// List connected executor sessions.
+    Executors,
     /// Update a device's concurrent and daily task quotas.
     Quota {
         /// Device id (`dev_…`).

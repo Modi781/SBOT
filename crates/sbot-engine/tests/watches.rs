@@ -71,6 +71,8 @@ async fn build_harness(router: Arc<MockProvider>) -> Harness {
         EngineConfig {
             workspace_root: dir.path().to_path_buf(),
             worker_model: Some("worker/test".to_owned()),
+            inbound_batch_window: Duration::ZERO,
+            bot_route_timeout: Duration::from_secs(2),
             ..Default::default()
         },
     );
@@ -115,6 +117,38 @@ fn inbound(
         text: text.to_owned(),
         metadata: json!({}),
         trust: None,
+    }
+}
+
+async fn wait_filtered(harness: &Harness, thread_external: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let threads = harness
+            .store
+            .list_threads(harness.workspace)
+            .await
+            .expect("threads");
+        if let Some(thread) = threads
+            .iter()
+            .find(|thread| thread.external_id == thread_external)
+        {
+            let triggers = harness
+                .store
+                .list_triggers(thread.id)
+                .await
+                .expect("triggers");
+            if triggers
+                .iter()
+                .any(|trigger| trigger.disposition == sbot_domain::TriggerDisposition::Filtered)
+            {
+                return;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for a filtered trigger"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -220,9 +254,9 @@ async fn watch_keyword_and_channel_match_creates_notification() {
         ))
         .await
         .expect("inbound");
-    // Notify is additive: the router still owns the disposition.
-    assert!(!outcome.accepted);
-    assert_eq!(outcome.disposition, "filtered");
+    // Notify is additive: the bot still owns the disposition.
+    assert_eq!(outcome.disposition, "queued");
+    wait_filtered(&harness, "thread-watch-notify").await;
     assert_eq!(router.requests().len(), 1);
 
     let notifications = harness
@@ -447,7 +481,8 @@ async fn watch_non_match_has_no_side_effects() {
         ))
         .await
         .expect("inbound");
-    assert_eq!(outcome.disposition, "filtered");
+    assert_eq!(outcome.disposition, "queued");
+    wait_filtered(&harness, "thread-watch-miss").await;
     assert!(
         harness
             .store

@@ -12,9 +12,9 @@ use thiserror::Error;
 use tokio::sync::broadcast;
 
 use sbot_domain::{
-    Approval, ApprovalDecision, ApprovalId, Artifact, AutonomyLevel, Bot, BotId, BotMessage,
-    ChannelKind, ContextPackId, EventEnvelope, Receipt, RiskLevel, Run, Skill, Task, TaskId,
-    ThreadId, WatchAction, WatchId, WatchOutcome, WorkspaceId,
+    Approval, ApprovalDecision, ApprovalId, Artifact, AutonomyLevel, Bot, BotBinding, BotBindingId,
+    BotId, BotMessage, ChannelId, ChannelKind, ContextPackId, EventEnvelope, Receipt, RiskLevel,
+    Run, Skill, Task, TaskId, ThreadId, WatchAction, WatchId, WatchOutcome, WorkspaceId,
 };
 
 use crate::latency::LatencySnapshot;
@@ -116,6 +116,12 @@ pub struct EngineMetricsSnapshot {
     pub approvals_requested: u64,
     pub approvals_approved: u64,
     pub approvals_rejected: u64,
+    #[serde(default)]
+    pub speculative_runs: u64,
+    #[serde(default)]
+    pub speculative_delivered: u64,
+    #[serde(default)]
+    pub speculative_discarded: u64,
     pub tokens_input: u64,
     pub tokens_output: u64,
     pub cost_micros: u64,
@@ -218,6 +224,34 @@ pub struct WatchdogSnapshot {
     pub alerts: Vec<Value>,
     #[serde(default)]
     pub config: WatchdogConfigView,
+    /// External `sbot-watchdogd` lease, when one is driving the control loop.
+    #[serde(default)]
+    pub external: Option<ExternalWatchdogView>,
+}
+
+/// Metadata about an external watchdog process.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalWatchdogReport {
+    pub pid: u32,
+    pub hostname: String,
+    pub version: String,
+}
+
+/// Result of `watchdog.ask`: the hidden bot id plus the user message that
+/// started the turn. The reply arrives asynchronously in the bot transcript.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchdogAskOutcome {
+    pub bot_id: sbot_domain::BotId,
+    pub message: sbot_domain::BotMessage,
+}
+
+/// External watchdog liveness as reported by the last tick.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalWatchdogView {
+    pub pid: u32,
+    pub hostname: String,
+    pub version: String,
+    pub last_seen_at: DateTime<Utc>,
 }
 
 /// Wire-friendly view of the watchdog rule and grace configuration.
@@ -257,6 +291,41 @@ impl From<&sbot_watchdog::WatchdogConfig> for WatchdogConfigView {
             long_task_tools,
         }
     }
+}
+
+/// Partial update for the watchdog rules. Omitted fields keep their current
+/// values; `long_task_tools` replaces the whole allowlist.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WatchdogRulesPatch {
+    #[serde(default)]
+    pub no_progress_secs: Option<u64>,
+    #[serde(default)]
+    pub prompt_secs: Option<u64>,
+    #[serde(default)]
+    pub restart_secs: Option<u64>,
+    #[serde(default)]
+    pub terminate_secs: Option<u64>,
+    #[serde(default)]
+    pub long_task_grace_secs: Option<u64>,
+    #[serde(default)]
+    pub loop_repeat_threshold: Option<usize>,
+    #[serde(default)]
+    pub error_threshold: Option<u32>,
+    #[serde(default)]
+    pub backlog_threshold: Option<usize>,
+    #[serde(default)]
+    pub provider_error_threshold: Option<u32>,
+    #[serde(default)]
+    pub long_task_tools: Option<Vec<String>>,
+}
+
+/// A validated rule change awaiting explicit confirmation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchdogRulesProposal {
+    pub proposal_id: String,
+    pub expires_at: DateTime<Utc>,
+    pub current: WatchdogConfigView,
+    pub proposed: WatchdogConfigView,
 }
 
 /// Trust classification of the content that started a task.
@@ -431,6 +500,17 @@ impl EngineError {
 #[async_trait]
 pub trait EngineApi: Send + Sync {
     async fn create_task(&self, request: CreateTaskRequest) -> Result<CreatedTask, EngineError>;
+    /// Create a background candidate whose result is gated by value. Engines
+    /// without speculation report it as unsupported.
+    async fn create_speculative_task(
+        &self,
+        request: CreateTaskRequest,
+    ) -> Result<CreatedTask, EngineError> {
+        let _ = request;
+        Err(EngineError::Invalid(
+            "speculative tasks are not supported by this engine".to_owned(),
+        ))
+    }
     /// Create a user-facing main agent. The default reports that the engine
     /// does not implement bot orchestration.
     async fn create_bot(&self, request: CreateBotRequest) -> Result<Bot, EngineError> {
@@ -453,6 +533,15 @@ pub trait EngineApi: Send + Sync {
             "bots are not supported by this engine".to_owned(),
         ))
     }
+    /// Read one bot conversation filtered to a single thread.
+    async fn get_bot_thread(
+        &self,
+        bot_id: BotId,
+        thread_id: ThreadId,
+    ) -> Result<BotView, EngineError> {
+        let _ = thread_id;
+        self.get_bot(bot_id).await
+    }
     /// Append a user message and start one bot planning turn.
     async fn send_bot_message(
         &self,
@@ -462,6 +551,88 @@ pub trait EngineApi: Send + Sync {
         let _ = (bot_id, content);
         Err(EngineError::Invalid(
             "bots are not supported by this engine".to_owned(),
+        ))
+    }
+    /// Make one bot the workspace fallback for unbound inbound events.
+    async fn set_default_bot(&self, bot_id: BotId) -> Result<Bot, EngineError> {
+        let _ = bot_id;
+        Err(EngineError::Invalid(
+            "bots are not supported by this engine".to_owned(),
+        ))
+    }
+    /// Bind a bot to one channel or thread.
+    async fn bind_bot(
+        &self,
+        bot_id: BotId,
+        channel_id: Option<ChannelId>,
+        thread_id: Option<ThreadId>,
+    ) -> Result<BotBinding, EngineError> {
+        let _ = (bot_id, channel_id, thread_id);
+        Err(EngineError::Invalid(
+            "bot bindings are not supported by this engine".to_owned(),
+        ))
+    }
+    /// Remove one bot binding.
+    async fn unbind_bot(&self, binding_id: BotBindingId) -> Result<BotBinding, EngineError> {
+        let _ = binding_id;
+        Err(EngineError::Invalid(
+            "bot bindings are not supported by this engine".to_owned(),
+        ))
+    }
+    /// List bot bindings in a workspace.
+    async fn list_bot_bindings(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        bot_id: Option<BotId>,
+    ) -> Result<Vec<BotBinding>, EngineError> {
+        let _ = (workspace_id, bot_id);
+        Err(EngineError::Invalid(
+            "bot bindings are not supported by this engine".to_owned(),
+        ))
+    }
+    /// Subscribe an existing worker to another thread.
+    async fn subscribe_task(
+        &self,
+        task_id: TaskId,
+        thread_id: ThreadId,
+    ) -> Result<bool, EngineError> {
+        let _ = (task_id, thread_id);
+        Err(EngineError::Invalid(
+            "thread subscriptions are not supported by this engine".to_owned(),
+        ))
+    }
+    /// Remove a worker from one thread.
+    async fn unsubscribe_task(
+        &self,
+        task_id: TaskId,
+        thread_id: ThreadId,
+    ) -> Result<bool, EngineError> {
+        let _ = (task_id, thread_id);
+        Err(EngineError::Invalid(
+            "thread subscriptions are not supported by this engine".to_owned(),
+        ))
+    }
+    /// Expand one stable reference (trigger/thread/task/run/memory/approval/
+    /// context) into a compact summary and next-hop refs.
+    async fn expand_context(
+        &self,
+        workspace_id: WorkspaceId,
+        kind: String,
+        id: String,
+    ) -> Result<Value, EngineError> {
+        let _ = (workspace_id, kind, id);
+        Err(EngineError::Invalid(
+            "context expansion is not supported by this engine".to_owned(),
+        ))
+    }
+    /// Active workers subscribed to a thread, with their subscription kind.
+    async fn thread_subscribers(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Vec<(Task, String)>, EngineError> {
+        let _ = thread_id;
+        Err(EngineError::Invalid(
+            "thread subscriptions are not supported by this engine".to_owned(),
         ))
     }
     async fn send_task(&self, task_id: TaskId, message: String) -> Result<(), EngineError>;
@@ -641,6 +812,44 @@ pub trait EngineApi: Send + Sync {
         None
     }
     async fn watchdog_status(&self) -> Result<WatchdogSnapshot, EngineError>;
+    /// Validate a rule patch and hold it for confirmation.
+    async fn propose_watchdog_rules(
+        &self,
+        _patch: WatchdogRulesPatch,
+    ) -> Result<WatchdogRulesProposal, EngineError> {
+        Err(EngineError::Invalid(
+            "watchdog rule updates are not supported by this engine".to_owned(),
+        ))
+    }
+    /// Apply a previously proposed rule change.
+    async fn apply_watchdog_rules(
+        &self,
+        _proposal_id: String,
+    ) -> Result<WatchdogConfigView, EngineError> {
+        Err(EngineError::Invalid(
+            "watchdog rule updates are not supported by this engine".to_owned(),
+        ))
+    }
+    /// Append a user message to the workspace's hidden Watchdog bot and run
+    /// one turn. Engines without bot support report the feature as invalid.
+    async fn ask_watchdog(
+        &self,
+        _workspace_id: WorkspaceId,
+        _message: String,
+    ) -> Result<WatchdogAskOutcome, EngineError> {
+        Err(EngineError::Invalid(
+            "watchdog conversations are not supported by this engine".to_owned(),
+        ))
+    }
+    /// Run one watchdog pass, optionally leasing the loop to an external
+    /// `sbot-watchdogd` process. Engines without a control loop only return
+    /// their current status.
+    async fn watchdog_tick_now(
+        &self,
+        _external: Option<ExternalWatchdogReport>,
+    ) -> Result<WatchdogSnapshot, EngineError> {
+        self.watchdog_status().await
+    }
     /// Risk ceiling applied when a task omits `risk_ceiling`. The server
     /// compares it against a capability token's cap before creating the task.
     fn default_risk_ceiling(&self) -> RiskLevel {

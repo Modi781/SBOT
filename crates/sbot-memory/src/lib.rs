@@ -25,8 +25,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use sbot_domain::{
-    Memory, MemoryId, MemoryKind, MemoryScope, MemorySource, MemoryState, MemoryTier, ProjectId,
-    Sensitivity, WorkspaceId,
+    BotId, Memory, MemoryId, MemoryKind, MemoryScope, MemorySource, MemoryState, MemoryTier,
+    ProjectId, Sensitivity, WorkspaceId,
 };
 
 #[derive(Debug, Error)]
@@ -128,6 +128,19 @@ pub trait MemoryPort: Send + Sync {
         self.recall(workspace_id, query, budget_tokens).await
     }
 
+    /// Recall for a bot-owned task: workspace memories plus the bot's private
+    /// partition. Ports without bot storage fall back to workspace recall.
+    async fn recall_for_bot(
+        &self,
+        workspace_id: WorkspaceId,
+        bot_id: BotId,
+        query: &str,
+        budget_tokens: usize,
+    ) -> RecallResult {
+        let _ = bot_id;
+        self.recall(workspace_id, query, budget_tokens).await
+    }
+
     async fn remember(&self, memory: Memory) -> Result<Memory, MemoryError>;
     async fn forget(&self, memory_id: MemoryId) -> Result<(), MemoryError>;
     async fn archive(&self, memory_id: MemoryId) -> Result<(), MemoryError>;
@@ -166,6 +179,16 @@ impl<R: MemoryRepository + 'static> MemoryPort for MemoryService<R> {
             }
             None => MemoryService::recall(self, workspace_id, query, budget_tokens).await,
         }
+    }
+
+    async fn recall_for_bot(
+        &self,
+        workspace_id: WorkspaceId,
+        bot_id: BotId,
+        query: &str,
+        budget_tokens: usize,
+    ) -> RecallResult {
+        MemoryService::recall_for_bot(self, workspace_id, bot_id, query, budget_tokens).await
     }
 
     async fn remember(&self, memory: Memory) -> Result<Memory, MemoryError> {
@@ -215,6 +238,27 @@ pub trait MemoryRepository: Send + Sync {
         &self,
         _workspace_id: WorkspaceId,
         _project_id: ProjectId,
+        _query: &str,
+        _limit: usize,
+    ) -> Result<Vec<Memory>, MemoryError> {
+        Ok(Vec::new())
+    }
+
+    /// List memories in one bot's private partition.
+    async fn list_bot(
+        &self,
+        _workspace_id: WorkspaceId,
+        _bot_id: BotId,
+        _states: Option<&[MemoryState]>,
+    ) -> Result<Vec<Memory>, MemoryError> {
+        Ok(Vec::new())
+    }
+
+    /// Search active memories in one bot's private partition.
+    async fn search_bot(
+        &self,
+        _workspace_id: WorkspaceId,
+        _bot_id: BotId,
         _query: &str,
         _limit: usize,
     ) -> Result<Vec<Memory>, MemoryError> {
@@ -605,6 +649,92 @@ impl<R: MemoryRepository> MemoryService<R> {
         result
     }
 
+    /// Recall for a bot-owned task: workspace memories plus the bot's private
+    /// partition. This is the same union/budget policy as project recall, with
+    /// the bot id as the second partition.
+    pub async fn recall_for_bot(
+        &self,
+        workspace_id: WorkspaceId,
+        bot_id: BotId,
+        query: &str,
+        budget_tokens: usize,
+    ) -> RecallResult {
+        let settings = self.settings();
+        let mut result = RecallResult::default();
+        if !settings.can_recall() {
+            return result;
+        }
+
+        if settings.can_inject_core() {
+            let core_limit = settings.core_budget_tokens.min(budget_tokens);
+            let mut used = 0usize;
+            match self.repository.list_core(workspace_id).await {
+                Ok(memories) => {
+                    for memory in memories {
+                        if !push_core(&mut result, memory, &mut used, core_limit) {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => result.degraded = true,
+            }
+            let active_states = [MemoryState::Active];
+            match self
+                .repository
+                .list_bot(workspace_id, bot_id, Some(&active_states))
+                .await
+            {
+                Ok(memories) => {
+                    for memory in memories {
+                        if memory.tier != MemoryTier::Core {
+                            continue;
+                        }
+                        if !push_core(&mut result, memory, &mut used, core_limit) {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => result.degraded = true,
+            }
+        }
+
+        if settings.recall && !query.trim().is_empty() {
+            let recall_limit = settings.recall_budget_tokens.min(budget_tokens);
+            let mut used = result
+                .core
+                .iter()
+                .map(|entry| estimate_tokens(&entry.memory.content))
+                .sum::<usize>();
+            match self.repository.search(workspace_id, query, 16).await {
+                Ok(memories) => {
+                    for memory in memories {
+                        if !push_relevant(&mut result, memory, &mut used, recall_limit, "workspace")
+                        {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => result.degraded = true,
+            }
+            match self
+                .repository
+                .search_bot(workspace_id, bot_id, query, 16)
+                .await
+            {
+                Ok(memories) => {
+                    for memory in memories {
+                        if !push_relevant(&mut result, memory, &mut used, recall_limit, "bot") {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => result.degraded = true,
+            }
+        }
+
+        result
+    }
+
     /// Insert a user-confirmed long-term memory. Candidate/tool-derived content
     /// must not be promoted directly; callers set the source and state.
     pub async fn remember(&self, memory: Memory) -> Result<Memory, MemoryError> {
@@ -918,6 +1048,31 @@ impl MemoryRepository for StoreMemoryRepository {
             .map_err(|err| MemoryError::Unavailable(err.to_string()))
     }
 
+    async fn list_bot(
+        &self,
+        workspace_id: WorkspaceId,
+        bot_id: BotId,
+        states: Option<&[MemoryState]>,
+    ) -> Result<Vec<Memory>, MemoryError> {
+        self.store
+            .list_bot_memories(workspace_id, bot_id, states)
+            .await
+            .map_err(|err| MemoryError::Unavailable(err.to_string()))
+    }
+
+    async fn search_bot(
+        &self,
+        workspace_id: WorkspaceId,
+        bot_id: BotId,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<Memory>, MemoryError> {
+        self.store
+            .search_bot_memories(workspace_id, bot_id, query, limit)
+            .await
+            .map_err(|err| MemoryError::Unavailable(err.to_string()))
+    }
+
     async fn insert(&self, memory: Memory) -> Result<Memory, MemoryError> {
         self.store
             .insert_memory(memory)
@@ -1090,6 +1245,23 @@ impl Candidate {
         }
     }
 
+    /// Convert a candidate into one bot's private memory.
+    ///
+    /// This overrides any scope parsed from the candidate: work owned by a
+    /// bot belongs to that super-agent, not to the whole workspace.
+    pub fn into_bot_memory(
+        self,
+        workspace_id: WorkspaceId,
+        bot_id: BotId,
+        state: MemoryState,
+    ) -> Memory {
+        let mut memory = self.into_memory(workspace_id, state);
+        memory.project_id = None;
+        memory.scope = MemoryScope::Bot;
+        memory.scope_id = bot_id.to_string();
+        memory
+    }
+
     /// Convert a candidate into a memory partitioned to `project_id`.
     ///
     /// This overrides any scope parsed from the candidate: extracted content
@@ -1216,10 +1388,15 @@ fn validate_memory_scope(memory: &Memory) -> Result<(), MemoryError> {
                 ));
             }
         }
-        MemoryScope::Workspace | MemoryScope::User | MemoryScope::Session => {
+        MemoryScope::Workspace | MemoryScope::User | MemoryScope::Session | MemoryScope::Bot => {
             if memory.project_id.is_some() {
                 return Err(MemoryError::Validation(
                     "only project-scoped memories may carry project_id".to_owned(),
+                ));
+            }
+            if memory.scope == MemoryScope::Bot && memory.scope_id.trim().is_empty() {
+                return Err(MemoryError::Validation(
+                    "bot-scoped memory requires a bot id in scope_id".to_owned(),
                 ));
             }
         }
@@ -1297,6 +1474,7 @@ mod tests {
                 .iter()
                 .filter(|m| {
                     m.workspace_id == workspace_id
+                        && m.scope == MemoryScope::Workspace
                         && m.tier == MemoryTier::Core
                         && m.project_id.is_none()
                 })
@@ -1317,6 +1495,7 @@ mod tests {
                 .iter()
                 .filter(|m| {
                     m.workspace_id == workspace_id
+                        && m.scope == MemoryScope::Workspace
                         && m.project_id.is_none()
                         && m.state == MemoryState::Active
                         && (m.content.contains(query) || m.title.contains(query))
@@ -1361,6 +1540,51 @@ mod tests {
                 .filter(|m| {
                     m.workspace_id == workspace_id
                         && m.project_id == Some(project_id)
+                        && m.state == MemoryState::Active
+                        && (m.content.contains(query) || m.title.contains(query))
+                })
+                .take(limit)
+                .cloned()
+                .collect())
+        }
+
+        async fn list_bot(
+            &self,
+            workspace_id: WorkspaceId,
+            bot_id: BotId,
+            states: Option<&[MemoryState]>,
+        ) -> Result<Vec<Memory>, MemoryError> {
+            Ok(self
+                .memories
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| {
+                    m.workspace_id == workspace_id
+                        && m.scope == MemoryScope::Bot
+                        && m.scope_id == bot_id.to_string()
+                        && states.is_none_or(|states| states.contains(&m.state))
+                })
+                .cloned()
+                .collect())
+        }
+
+        async fn search_bot(
+            &self,
+            workspace_id: WorkspaceId,
+            bot_id: BotId,
+            query: &str,
+            limit: usize,
+        ) -> Result<Vec<Memory>, MemoryError> {
+            Ok(self
+                .memories
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| {
+                    m.workspace_id == workspace_id
+                        && m.scope == MemoryScope::Bot
+                        && m.scope_id == bot_id.to_string()
                         && m.state == MemoryState::Active
                         && (m.content.contains(query) || m.title.contains(query))
                 })
@@ -1767,5 +1991,60 @@ mod tests {
             service.conflicts_for(second.id).await,
             Err(MemoryError::NotFound(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn bot_recall_is_partitioned_and_includes_workspace_core() {
+        let repository = Arc::new(MockRepo::default());
+        let service = MemoryService::new(Arc::clone(&repository), MemorySettings::default());
+        let workspace = WorkspaceId::new();
+        let bot_a = BotId::new();
+        let bot_b = BotId::new();
+
+        let mut private_a = memory(workspace, MemoryTier::Core, "bot A private preference");
+        private_a.scope = MemoryScope::Bot;
+        private_a.scope_id = bot_a.to_string();
+        private_a.pinned = true;
+        private_a.source_ref = Some("test:bot-a".to_owned());
+        let private_a_id = private_a.id;
+        repository.insert(private_a).await.expect("insert a");
+
+        let mut private_b = memory(workspace, MemoryTier::Core, "bot B private preference");
+        private_b.scope = MemoryScope::Bot;
+        private_b.scope_id = bot_b.to_string();
+        private_b.pinned = true;
+        private_b.source_ref = Some("test:bot-b".to_owned());
+        let private_b_id = private_b.id;
+        repository.insert(private_b).await.expect("insert b");
+
+        let mut shared = memory(workspace, MemoryTier::Core, "workspace shared preference");
+        shared.pinned = true;
+        shared.source_ref = Some("test:workspace".to_owned());
+        let shared_id = shared.id;
+        repository.insert(shared).await.expect("insert shared");
+
+        let recalled_a = service
+            .recall_for_bot(workspace, bot_a, "preference", 2_000)
+            .await;
+        let ids_a: Vec<_> = recalled_a
+            .core
+            .iter()
+            .map(|entry| entry.memory.id)
+            .collect();
+        assert!(ids_a.contains(&private_a_id));
+        assert!(ids_a.contains(&shared_id));
+        assert!(!ids_a.contains(&private_b_id));
+
+        let recalled_b = service
+            .recall_for_bot(workspace, bot_b, "preference", 2_000)
+            .await;
+        let ids_b: Vec<_> = recalled_b
+            .core
+            .iter()
+            .map(|entry| entry.memory.id)
+            .collect();
+        assert!(ids_b.contains(&private_b_id));
+        assert!(ids_b.contains(&shared_id));
+        assert!(!ids_a.contains(&private_b_id));
     }
 }

@@ -412,6 +412,7 @@ async fn open_applies_migration_and_persists() {
             "projects",
             "project_items",
             "events",
+            "app_settings",
             "audit_log",
             "audit_anchors",
             "memories_fts",
@@ -862,7 +863,7 @@ async fn migration_0014_adds_skills_table_to_existing_db() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 18);
+    assert_eq!(version, crate::LATEST_SCHEMA_VERSION);
     drop(store);
 }
 
@@ -930,7 +931,7 @@ async fn migration_0015_adds_skill_id_to_existing_tasks() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 18);
+    assert_eq!(version, crate::LATEST_SCHEMA_VERSION);
     drop(store);
 }
 
@@ -1016,7 +1017,7 @@ async fn migration_0016_adds_device_quota_columns_with_defaults() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 18);
+    assert_eq!(version, crate::LATEST_SCHEMA_VERSION);
     drop(store);
 }
 
@@ -1143,7 +1144,7 @@ async fn migration_0017_adds_watch_suppression_defaults() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 18);
+    assert_eq!(version, crate::LATEST_SCHEMA_VERSION);
     drop(store);
 }
 
@@ -2797,6 +2798,30 @@ async fn settings_stats_and_artifact_round_trip() {
         .unwrap();
     assert_eq!(settings["theme"], json!("dark"));
 
+    assert!(
+        store
+            .get_app_setting("watchdog_rules")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    store
+        .set_app_setting("watchdog_rules", json!({"no_progress_secs": 30}))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_app_setting("watchdog_rules").await.unwrap(),
+        Some(json!({"no_progress_secs": 30}))
+    );
+    store
+        .set_app_setting("watchdog_rules", json!({"no_progress_secs": 60}))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_app_setting("watchdog_rules").await.unwrap(),
+        Some(json!({"no_progress_secs": 60}))
+    );
+
     let artifact = store
         .create_artifact(Artifact {
             id: sbot_domain::ArtifactId::new(),
@@ -3106,6 +3131,55 @@ async fn device_quotas_persist_emit_an_event_and_counts_are_scoped() {
             .unwrap(),
         0
     );
+}
+
+#[tokio::test]
+async fn upsert_enrolled_device_rotates_credentials_and_preserves_state() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, _thread) = seed(&store).await;
+    let device = Device {
+        id: sbot_domain::DeviceId::new(),
+        workspace_id: workspace.id,
+        name: "enrolled".to_owned(),
+        platform: "linux".to_owned(),
+        public_key: "fp-one".to_owned(),
+        capabilities: vec!["fs.read".to_owned()],
+        status: DeviceStatus::Online,
+        last_seen_at: Some(now_ms()),
+        max_concurrent_tasks: 3,
+        max_daily_tasks: 9,
+    };
+    store.upsert_enrolled_device(device.clone()).await.unwrap();
+
+    let rotated = Device {
+        name: "renamed".to_owned(),
+        platform: "darwin".to_owned(),
+        public_key: "fp-two".to_owned(),
+        capabilities: vec!["fs.read".to_owned(), "shell.exec".to_owned()],
+        ..device.clone()
+    };
+    let updated = store.upsert_enrolled_device(rotated).await.unwrap();
+    assert_eq!(updated.public_key, "fp-two");
+    assert_eq!(updated.name, "renamed");
+    assert_eq!(updated.platform, "darwin");
+    assert_eq!(updated.capabilities.len(), 2);
+    // Liveness and quotas belong to the running Core, not to enrollment.
+    assert_eq!(updated.status, DeviceStatus::Online);
+    assert_eq!(updated.max_concurrent_tasks, 3);
+    assert_eq!(updated.max_daily_tasks, 9);
+
+    let events = store.events_since(workspace.id, 0, 100).await.unwrap();
+    let event = events
+        .iter()
+        .rev()
+        .find(|event| {
+            event.kind == EventKind::DeviceStatusChanged
+                && event.aggregate_id == device.id.as_str()
+                && event.payload["transition"] == "enrolled"
+        })
+        .expect("enrollment rotation event");
+    assert_eq!(event.payload["public_key"], "fp-two");
+    assert_eq!(store.list_devices(workspace.id).await.unwrap().len(), 1);
 }
 
 fn cost_action(

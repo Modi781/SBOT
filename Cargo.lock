@@ -2917,6 +2917,7 @@ name = "sbot-daemon"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "base64 0.22.1",
  "chrono",
  "clap",
@@ -2927,9 +2928,11 @@ dependencies = [
  "sbot-channels",
  "sbot-domain",
  "sbot-engine",
+ "sbot-executor",
  "sbot-memory",
  "sbot-model",
  "sbot-policy",
+ "sbot-protocol",
  "sbot-server",
  "sbot-store",
  "sbot-tools",
@@ -2989,6 +2992,37 @@ dependencies = [
  "tracing",
  "ulid",
  "url",
+]
+
+[[package]]
+name = "sbot-executor"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "futures-util",
+ "hex",
+ "rand 0.9.5",
+ "rcgen",
+ "rustls",
+ "rustls-pemfile",
+ "sbot-domain",
+ "sbot-protocol",
+ "sbot-tools",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.28.0",
+ "tokio-util",
+ "tracing",
+ "ulid",
 ]
 
 [[package]]
@@ -3083,6 +3117,7 @@ dependencies = [
  "sbot-channels",
  "sbot-domain",
  "sbot-engine",
+ "sbot-executor",
  "sbot-memory",
  "sbot-model",
  "sbot-policy",
@@ -3166,6 +3201,27 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "sbot-watchdogd"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "clap",
+ "reqwest 0.12.28",
+ "sbot-client",
+ "sbot-domain",
+ "sbot-protocol",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

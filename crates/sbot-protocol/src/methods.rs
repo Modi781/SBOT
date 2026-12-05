@@ -14,10 +14,22 @@ pub const BOT_LIST: &str = "bot.list";
 pub const BOT_GET: &str = "bot.get";
 /// Append a user message and start one planning turn.
 pub const BOT_MESSAGE: &str = "bot.message";
+/// Make one bot the workspace fallback for unbound inbound events.
+pub const BOT_SET_DEFAULT: &str = "bot.set_default";
+/// List channel/thread bindings, optionally for one bot.
+pub const BOT_BINDINGS_LIST: &str = "bot.bindings.list";
+/// Bind one channel or thread to a bot.
+pub const BOT_BIND: &str = "bot.bind";
+/// Remove one channel/thread binding.
+pub const BOT_UNBIND: &str = "bot.unbind";
 
 pub const TASK_CREATE: &str = "task.create";
 pub const TASK_SEND: &str = "task.send";
 pub const TASK_STOP: &str = "task.stop";
+/// Subscribe an existing worker to an additional thread.
+pub const TASK_SUBSCRIBE: &str = "task.subscribe";
+/// Remove a worker from one thread.
+pub const TASK_UNSUBSCRIBE: &str = "task.unsubscribe";
 /// Stop every non-terminal task in a workspace (controller/local only).
 pub const TASK_STOP_ALL: &str = "task.stop_all";
 pub const TASK_PAUSE: &str = "task.pause";
@@ -67,6 +79,8 @@ pub const DEVICE_LIST: &str = "device.list";
 pub const DEVICE_REGISTER: &str = "device.register";
 pub const DEVICE_HEARTBEAT: &str = "device.heartbeat";
 pub const DEVICE_REVOKE: &str = "device.revoke";
+pub const DEVICE_ENROLL_TICKET: &str = "device.enroll_ticket";
+pub const DEVICE_EXECUTORS: &str = "device.executors";
 pub const DEVICE_QUOTAS_SET: &str = "device.quotas.set";
 
 pub const EMAIL_DRAFT_CREATE: &str = "email.draft.create";
@@ -98,6 +112,8 @@ pub const SUBSCRIPTIONS_DELETE: &str = "subscriptions.delete";
 /// Read one thread aggregate: channel, triggers, tasks, subscriptions,
 /// direct-pass task and project attribution.
 pub const THREADS_GET: &str = "threads.get";
+/// List active worker subscribers of one thread.
+pub const THREADS_SUBSCRIBERS: &str = "threads.subscribers";
 
 /// Create a deterministic watch rule (local controller only).
 pub const WATCHES_CREATE: &str = "watches.create";
@@ -218,6 +234,10 @@ pub const PAIRING_STATUS: &str = "pairing.status";
 pub const PAIRING_REVOKE: &str = "pairing.revoke";
 
 pub const WATCHDOG_STATUS: &str = "watchdog.status";
+pub const WATCHDOG_TICK: &str = "watchdog.tick";
+pub const WATCHDOG_ASK: &str = "watchdog.ask";
+pub const WATCHDOG_RULES_PROPOSE: &str = "watchdog.rules.propose";
+pub const WATCHDOG_RULES_APPLY: &str = "watchdog.rules.apply";
 /// Explain why a task is stuck, failed, waiting or done.
 pub const WATCHDOG_DIAGNOSE: &str = "watchdog.diagnose";
 pub const SERVER_HEALTH: &str = "server.health";

@@ -6,14 +6,18 @@
 //! connected clients reload on the normal sync path.
 
 use rusqlite::params;
-use sbot_domain::{Bot, BotId, BotMessage, EventKind, Task, TaskId, TaskState, WorkspaceId};
+use sbot_domain::{
+    Bot, BotId, BotKind, BotMessage, EventKind, Task, TaskId, TaskState, ThreadId, WorkspaceId,
+};
 
 use crate::codec;
 use crate::rows;
 use crate::{Store, StoreError, append_event_tx};
 
-const BOT_COLUMNS: &str = "id, workspace_id, name, instructions, model, created_at, updated_at";
+pub(crate) const BOT_COLUMNS: &str = "id, workspace_id, name, instructions, model, is_default, kind, \
+                           created_at, updated_at";
 const BOT_MESSAGE_COLUMNS: &str = "id, bot_id, workspace_id, role, content, task_id, task_state, \
+                                  thread_id, channel_id, trigger_id, dedupe_key, \
                                   metadata_json, created_at";
 const TASK_COLUMNS: &str = "id, workspace_id, thread_id, title, state, mandate_json, \
                             policy_version, device_id, project_id, skill_id, bot_id, \
@@ -24,23 +28,38 @@ pub const BOT_MESSAGE_LIMIT_MAX: usize = 500;
 
 impl Store {
     /// Insert a bot and emit `bot_created`.
+    ///
+    /// The first user bot in a workspace becomes the default fallback for
+    /// unbound inbound channels. Callers may pass `is_default = true`
+    /// explicitly; the partial unique index keeps it single per workspace.
     pub async fn create_bot(&self, bot: Bot) -> Result<Bot, StoreError> {
-        let bot = Bot {
+        let mut bot = Bot {
             created_at: codec::truncate(bot.created_at),
             updated_at: codec::truncate(bot.updated_at),
             ..bot
         };
         self.with_write(|conn| {
+            if !bot.is_default && bot.kind == BotKind::User {
+                let defaults: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM bots WHERE workspace_id = ?1 AND is_default = 1",
+                    params![bot.workspace_id.as_str()],
+                    |row| row.get(0),
+                )?;
+                bot.is_default = defaults == 0;
+            }
             conn.execute(
                 "INSERT INTO bots
-                     (id, workspace_id, name, instructions, model, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                     (id, workspace_id, name, instructions, model, is_default, kind,
+                      created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     bot.id.as_str(),
                     bot.workspace_id.as_str(),
                     &bot.name,
                     &bot.instructions,
                     &bot.model,
+                    i64::from(bot.is_default),
+                    codec::wire(&bot.kind)?,
                     codec::millis(bot.created_at),
                     codec::millis(bot.updated_at),
                 ],
@@ -89,6 +108,9 @@ impl Store {
     }
 
     /// Append one conversation message and emit `bot_message_created`.
+    ///
+    /// A non-null `dedupe_key` makes the insert idempotent: replaying an event
+    /// log returns the existing row instead of failing or duplicating it.
     pub async fn insert_bot_message(&self, message: BotMessage) -> Result<BotMessage, StoreError> {
         let message = BotMessage {
             created_at: codec::truncate(message.created_at),
@@ -96,27 +118,59 @@ impl Store {
         };
         self.with_write(|conn| {
             let metadata_json = codec::to_json(&message.metadata, "bot_message.metadata")?;
-            conn.execute(
-                "INSERT INTO bot_messages
-                     (id, bot_id, workspace_id, role, content, task_id, task_state,
-                      metadata_json, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    message.id.as_str(),
-                    message.bot_id.as_str(),
-                    message.workspace_id.as_str(),
-                    codec::wire(&message.role)?,
-                    &message.content,
-                    message.task_id.map(|id| id.as_str()),
-                    message
-                        .task_state
-                        .map(|state| codec::wire(&state))
-                        .transpose()?,
-                    metadata_json,
-                    codec::millis(message.created_at),
-                ],
-            )
-            .map_err(|err| codec::conflict(err, format!("bot message exists: {}", message.id)))?;
+            let sql = if message.dedupe_key.is_some() {
+                "INSERT OR IGNORE INTO bot_messages"
+            } else {
+                "INSERT INTO bot_messages"
+            };
+            let inserted = conn
+                .execute(
+                    &format!(
+                        "{sql}
+                         (id, bot_id, workspace_id, role, content, task_id, task_state,
+                          thread_id, channel_id, trigger_id, dedupe_key, metadata_json, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+                    ),
+                    params![
+                        message.id.as_str(),
+                        message.bot_id.as_str(),
+                        message.workspace_id.as_str(),
+                        codec::wire(&message.role)?,
+                        &message.content,
+                        message.task_id.map(|id| id.as_str()),
+                        message
+                            .task_state
+                            .map(|state| codec::wire(&state))
+                            .transpose()?,
+                        message.thread_id.map(|id| id.as_str()),
+                        message.channel_id.map(|id| id.as_str()),
+                        message.trigger_id.map(|id| id.as_str()),
+                        &message.dedupe_key,
+                        metadata_json,
+                        codec::millis(message.created_at),
+                    ],
+                )
+                .map_err(|err| {
+                    codec::conflict(err, format!("bot message exists: {}", message.id))
+                })?;
+            if inserted == 0 {
+                // `INSERT OR IGNORE` only runs when a dedupe key is present, so
+                // the row can be resolved by that key.
+                let existing = codec::query_opt(
+                    conn,
+                    &format!(
+                        "SELECT {BOT_MESSAGE_COLUMNS} FROM bot_messages WHERE dedupe_key = ?1"
+                    ),
+                    params![message.dedupe_key.as_deref().unwrap_or_default()],
+                    rows::bot_message,
+                )?;
+                return existing.ok_or_else(|| {
+                    StoreError::Validation(format!(
+                        "bot message insert was ignored but no dedupe row exists: {}",
+                        message.id
+                    ))
+                });
+            }
             append_event_tx(
                 conn,
                 message.workspace_id,
@@ -149,6 +203,33 @@ impl Store {
                      ORDER BY created_at ASC, id ASC"
                 ),
                 params![bot_id.as_str(), limit],
+                rows::bot_message,
+            )
+        })
+        .await
+    }
+
+    /// Read the newest `limit` messages for one bot thread.
+    pub async fn list_bot_messages_for_thread(
+        &self,
+        bot_id: BotId,
+        thread_id: ThreadId,
+        limit: usize,
+    ) -> Result<Vec<BotMessage>, StoreError> {
+        let limit = codec::sql_limit(limit.min(BOT_MESSAGE_LIMIT_MAX));
+        self.with_read(|conn| {
+            codec::query_vec(
+                conn,
+                &format!(
+                    "SELECT * FROM (
+                         SELECT {BOT_MESSAGE_COLUMNS} FROM bot_messages
+                         WHERE bot_id = ?1 AND thread_id = ?2
+                         ORDER BY created_at DESC, id DESC
+                         LIMIT ?3
+                     )
+                     ORDER BY created_at ASC, id ASC"
+                ),
+                params![bot_id.as_str(), thread_id.as_str(), limit],
                 rows::bot_message,
             )
         })

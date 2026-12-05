@@ -66,7 +66,9 @@ impl Store {
             )?;
 
             let kind = match trigger.disposition {
-                TriggerDisposition::Accepted => EventKind::TriggerReceived,
+                TriggerDisposition::Pending | TriggerDisposition::Accepted => {
+                    EventKind::TriggerReceived
+                }
                 TriggerDisposition::Filtered => EventKind::TriggerFiltered,
                 TriggerDisposition::Duplicate => EventKind::TriggerDuplicate,
             };
@@ -107,6 +109,86 @@ impl Store {
                 params![thread_id.as_str()],
                 rows::trigger,
             )
+        })
+        .await
+    }
+
+    /// Pending triggers that lost their queue row in a crash between the two
+    /// inserts. Startup recovery re-enqueues them for the resolved bot.
+    pub async fn list_pending_triggers_without_job(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<Trigger>, StoreError> {
+        let limit = codec::sql_limit(limit);
+        self.with_read(|conn| {
+            codec::query_vec(
+                conn,
+                "SELECT t.* FROM triggers t
+                 LEFT JOIN inbound_jobs j ON j.trigger_id = t.id
+                 WHERE t.disposition = 'pending' AND j.id IS NULL
+                 ORDER BY t.received_at ASC, t.id ASC
+                 LIMIT ?1",
+                params![limit],
+                rows::trigger,
+            )
+        })
+        .await
+    }
+
+    /// Settle a queued trigger after the main agent decided.
+    ///
+    /// Only `Pending -> Accepted|Filtered` is a real transition. Repeating the
+    /// same disposition is idempotent, which keeps replayed inbound jobs safe.
+    pub async fn update_trigger_disposition(
+        &self,
+        id: TriggerId,
+        next: TriggerDisposition,
+    ) -> Result<Trigger, StoreError> {
+        if next == TriggerDisposition::Duplicate {
+            return Err(StoreError::Validation(
+                "a queued trigger cannot settle as duplicate".to_owned(),
+            ));
+        }
+        self.with_write(move |conn| {
+            let trigger = codec::query_opt(
+                conn,
+                &format!("SELECT {TRIGGER_COLUMNS} FROM triggers WHERE id = ?1"),
+                params![id.as_str()],
+                rows::trigger,
+            )?
+            .ok_or_else(|| StoreError::NotFound {
+                kind: "trigger",
+                id: id.to_string(),
+            })?;
+            if trigger.disposition == next {
+                return Ok(trigger);
+            }
+            if trigger.disposition != TriggerDisposition::Pending {
+                return Err(StoreError::InvalidTransition {
+                    from: trigger.disposition.as_str().to_owned(),
+                    to: next.as_str().to_owned(),
+                });
+            }
+            conn.execute(
+                "UPDATE triggers SET disposition = ?2 WHERE id = ?1",
+                params![trigger.id.as_str(), codec::wire(&next)?],
+            )?;
+            let updated = Trigger {
+                disposition: next,
+                ..trigger
+            };
+            append_event_tx(
+                conn,
+                updated.workspace_id,
+                EventKind::TriggerRouted,
+                updated.id.as_str(),
+                serde_json::json!({
+                    "trigger_id": updated.id,
+                    "thread_id": updated.thread_id,
+                    "disposition": updated.disposition.as_str(),
+                }),
+            )?;
+            Ok(updated)
         })
         .await
     }

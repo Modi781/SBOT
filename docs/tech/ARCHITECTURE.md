@@ -216,14 +216,16 @@ crates/
 ├── sbot-channels/   Source 适配器（飞书/邮件/GitHub/...）
 ├── sbot-policy/     规则引擎、风险分级、审批、凭据代理
 ├── sbot-memory/     记忆子系统：原始对话、语义/核心/技能、召回、索引、抽取、治理
-├── sbot-protocol/   线协议、JSON-RPC、事件类型、版本
-├── sbot-daemon/     sbotd：设备执行代理
+├── sbot-protocol/   线协议、JSON-RPC、执行器帧、事件类型、版本
+├── sbot-executor/   远程执行器（Core 会话中心 + 无状态端侧进程）
+├── sbot-daemon/     sbotd：Core 进程、执行器监听与设备恢复
 ├── sbot-server/     控制平面 API、鉴权、同步、推送（M2）
 ├── sbot-relay/      E2EE 中继（M2）
-└── sbot-watchdog/   外部守护会话
+├── sbot-watchdog/   看门狗规则与观察模型
+└── sbot-watchdogd/  独立 Watchdog 进程（租约、告警、重启）
 ```
 
-依赖方向：`domain ← engine ← {store, model, tools, channels, policy} ← {server, daemon}`。`memory` 只依赖 `domain/store/model` 端口，由 `engine` 通过 `MemoryPort` 调用，不反向依赖 Runtime。`protocol` 被所有层依赖，但不依赖业务。
+依赖方向：`domain ← engine ← {store, model, tools, channels, policy} ← {server, daemon}`；`engine` 只依赖 `tools::RemoteToolDispatcher` 端口，`executor` 实现该端口并持有 mTLS 传输与端侧运行时。`memory` 只依赖 `domain/store/model` 端口，由 `engine` 通过 `MemoryPort` 调用，不反向依赖 Runtime。`protocol` 被所有层依赖，但不依赖业务。
 
 客户端运行时 `sbot-client` 不属于控制平面，依赖 `sbot-protocol`/`sbot-domain`，供桌面与 NSH 共用；禁止在客户端各写一套传输与同步。
 
@@ -382,12 +384,11 @@ Core 在 NAT 后默认没有公网入站；每个 Source 必须显式选择接�
 - Webhook 请求必须验签、去重、限流；未验签请求直接丢弃并计数。
 - 入站事件统一归一化为 Trigger，进入幂等去重与程序快筛，不直接触发工具。
 
-### 4.4 编排层（Bot + Router）
+### 4.4 编排层（Bot = Router）
 
-编排层由两个角色组成，职责不同、共用同一套 Task/Run/审批/记忆基础设施：
+编排层只有一个角色：**Bot 就是 Router**。每个 Bot 是一个独立 super-agent 实例，工作区可创建多个 Bot；每个 Bot 只有一个编排主 Agent，负责自己的会话、入站评估与 Worker 池，共用同一套 Task/Run/审批/记忆基础设施。
 
-- **Bot（主 Agent）**：面向人的常驻会话。用户创建 Bot 后只与 Bot 对话；Bot 负责规划、派工、跟踪与汇总，不持有任何执行工具。
-- **Router（入站评估器）**：面向外部信道的无状态快筛/语义评估器。它把 Trigger 判断为 `accept / ignore / unavailable`，必要时创建 Task；它不是用户对话的承载者。
+入站绑定优先级为 **Thread > Channel > 工作区默认 Bot**；没有 Bot 时惰性创建默认 Bot。Bot 不持有任何执行工具。
 
 #### 4.4.1 Bot（主 Agent）
 
@@ -397,10 +398,11 @@ Core 在 NAT 后默认没有公网入站；每个 Source 必须显式选择接�
 
 | 对象 | 说明 |
 |---|---|
-| `Bot` | 工作区内的一个主 Agent：名称、用户指令、可选模型覆盖、创建/更新时间 |
-| `BotMessage` | Bot 会话消息：`user / assistant / report / system`；报告携带 `task_id` 与 `task_state` 用于幂等去重 |
+| `Bot` | 工作区内的一个主 Agent：名称、用户指令、可选模型覆盖、是否默认、类型、创建/更新时间 |
+| `BotBinding` | Channel 级绑定或 Thread 级覆盖；Thread 优先于 Channel |
+| `BotMessage` | Bot 会话消息：`user / assistant / report / system / event`；事件与报告携带 thread/channel/trigger 与 `dedupe_key` |
 | `Task.bot_id` | Worker 的归属主 Agent；为空表示用户或信道直接创建 |
-| 记忆 | Bot 通过 `memory.save / memory.search` 读写工作区记忆；偏好/约束/决策写为 **core**，每轮固定注入；事实/摘要写为 semantic，按需检索 |
+| 记忆 | Bot 通过 `memory.save / memory.search` 读写 `MemoryScope::Bot` 私有记忆；召回合并 Bot 私有分区与工作区共享 core |
 
 **Bot 回合**
 
@@ -424,22 +426,23 @@ Core 在 NAT 后默认没有公网入站；每个 Source 必须显式选择接�
 
 - 每个 Bot 一把异步会话锁，串行执行回合；多次汇报可以合并到同一回合，避免重复回复。
 - 回合与报告都持久化在 SQLite；进程重启后 Bot 继续读取同一会话与 Worker 列表。
-- 报告去重键为 `(bot_id, task_id, task_state)`，事件日志回放不会产生重复汇报。
+- 报告去重键为 `dedupe_key = report:{task_id}:{state}:{event_seq}`，同一状态可重复进入，事件回放不会产生重复汇报。
 
-#### 4.4.2 Router（入站评估器）
+#### 4.4.2 入站评估模式（同一个 Bot）
 
 **职责**
 
-- 判断新 Trigger 是否立项、是否需要人工确认；必要时创建 Task。
-- 线程已有活跃 Task 时走订阅直通，不重复创建。
-- 不直接执行重任务；默认不挂载 Shell 等执行工具。
-- 与 Bot 共用事件、任务与记忆基础设施，但 Router 的评估结果不进入 Bot 会话。
+- 判断新 Trigger 是否立项、停止线程活跃 Worker、或忽略；接受时创建归属该 Bot 的 Task。
+- 线程已有活跃订阅者时走程序直通，不调用模型、不重复创建 Task。
+- 不直接执行重任务；评估模式不挂载 Shell 等执行工具。
 
 **实现**
 
-- 每次评估是一次有界模型调用（`ROUTER_TIMEOUT = 4s`），输出结构化决策；失败按 `unavailable` 回退为接受，避免丢事件。
-- 同一 Thread 同时最多一个 Eval；策略变更使进行中的 Eval 失效并重新评估。
-- 上下文超限时：摘要旧任务、Spill 全文、保留 ID 供链式召回。
+- 非直通事件先以 `TriggerDisposition::Pending` 持久化，并写入 `inbound_jobs`；Webhook/IMAP 立即返回 `queued`，不等待模型。
+- 每个 Bot 一个持久化队列 worker：按批窗口（默认 1.5s，最多 20 条）合并事件，一次有界模型调用返回每条事件的 `accept / stop / ignore` 决策；失败 fail-open 接受并记录 `inbound_fallback`。
+- 上一批推理期间到达的事件进入下一批；崩溃后重新认领 `claimed` 与丢失队列行的 `pending` Trigger。
+- 策略版本变化使在途批次失效并重排；上下文超限时摘要旧任务、Spill 全文、保留 ID 供链式召回。
+- accepted / ignored / direct / stopped 都会写一条紧凑 `BotMessage(event)`，保持单个 Router 的全局连续性。
 
 **决策输出**
 
@@ -498,9 +501,10 @@ pub trait Tool: Send + Sync {
 }
 ```
 
-- `start()` 立即返回 `Started { handle, eta }`。
-- 完成/失败/进度作为事件回投到 Run 的收件箱。
-- 模型可在后续步骤调用 `stop()`；Run 取消时级联取消。
+- `start()` 立即返回 `Started { handle, eta }`；`shell.exec {background:true}` 是首个真实异步生产者。
+- 完成/失败/进度通过 `ToolReporter` 回投到 Run；Run 在每次模型调用前 drain 完成事件，写 `ToolProgress` / `ToolCallFinished`、回执与撤销，再交给模型。
+- 模型可调用 `tool.status` 查看运行中的句柄，或 `tool.stop {handle}` 取消；Run 取消/超时会级联停止并记录 `tool_stopped`。
+- 有异步工具未完成时，最终回答会等待完成（受 Run deadline 约束）后再落报告，避免遗漏结果。
 - 副作用工具必须支持幂等键或补偿操作。
 
 ### 4.6 上下文与记忆
@@ -517,7 +521,11 @@ pub trait Tool: Send + Sync {
 | 召回区 | 语义记忆、历史摘要 | 按相关性注入 |
 | 引用区 | 对象 ID、摘要、读取句柄 | Inline & Spill |
 
-**Inline & Spill**
+**Inline & Spill + 链式召回**
+
+- 每个 Region 携带稳定 `refs`（trigger/thread/task/run/bot/project/memory/context pack），近期输入直接内联 `trigger:<id> thread:<id>`。
+- Spill 时同时写 `<id>.json` sidecar；`read_object` 返回 `refs`，模型可逐跳展开。
+- `context.expand {kind,id}` 支持 trigger/thread/task/run/memory/approval/context，返回摘要与下一跳 refs；`ContextBudgeted` 事件持久化每个区域的 spill 与 refs。
 
 - 近期高概率使用：全文内联（消息、相邻评论、文件片段）。
 - 低频/超预算：只保留 ID + 摘要 + 读取入口；模型按需调用 `read_object`。
@@ -705,7 +713,15 @@ Agent → tool(cred://github/work) → Credential Broker
 
 **实现**
 
-- 独立进程（推荐）或独立 Tokio 任务 + 独立模型会话。
+- 当前：独立 Tokio 任务 + 每个工作区一个 `BotKind::Watchdog` 系统 Bot（会话、模型与固定 `run.*`/`device.inspect` 工具）；系统 Bot 不出现在普通 Bot 列表，也不挂载任何执行工具。告警写入其会话并触发回合。
+- 独立进程：`sbot-watchdogd` 每 N 秒调用 `watchdog.tick` 驱动同一套观察逻辑，并把进程元数据写入 Core 的租约；租约在 3 个周期内有效，期间 Core 内置 tick 让位，租约过期后自动恢复本地降级模式。`watchdog.tick` 只允许本机控制器调用。
+- 告警外发：watchdogd 把 tick 返回的新告警按 `(task_id, run_id, action, at)` 去重后转发到可选 JSON webhook，不经过注意力门。
+- Core 不可达时，watchdogd 发送 `core_unreachable` webhook，并按冷却窗口执行可选的服务管理器重启命令；达到 `--max-restarts` 后停止重启并持续告警。观察范围包含设备心跳、执行器会话与设备队列（通过 tick 内的 `check_device_health`）。
+- 交互：`watchdog.ask` 把问题写入隐藏 Watchdog Bot 的会话并启动一个回合；CLI 为 `sbot watchdog ask "<question>"`，客户端可轮询 `bot.get` 或订阅 `bot.updated` 获取回复。
+- 规则热更新：`watchdog.rules.propose` 校验补丁并返回 10 分钟有效的 proposal；`watchdog.rules.apply`
+  单次消费 proposal，持久化到 `app_settings` 并替换运行中的规则。两步都只允许本机控制器
+  （`settings.write`），变更写审计；不经过任务审批表，因为规则不是某个 Task 的动作。
+- `policy.preview` 已加入 Watchdog 工具集：只做策略判定预览，不执行任何工具。
 - 定时驱动（默认 60s），也可被告警事件触发。
 - 观察：心跳、事件流、Run 进度、工具调用模式、API 错误、队列长度、磁盘/内存。
 - 判断：
@@ -722,7 +738,47 @@ Agent → tool(cred://github/work) → Credential Broker
 - 动作分级：提示（安全）→ 重启（需确认或策略允许）→ 终止（高风险）。
 - 所有干预记录审计，可回放。
 
-### 4.11 产品增强能力映射
+### 4.11 远程执行器（sbot-executor）
+
+**目标**：计算、状态与环境分离。Core 持有任务、策略、审批与事件；执行器只持有工具注册表和工作区根，出站连接 Core，不暴露入站端口。
+
+**传输与身份**
+
+- 独立监听器（默认 `127.0.0.1:8788`），不复用 Web/移动端端口。传输为 TLS 1.3 + WebSocket；启用时在 `<data_dir>/executor` 生成 Core CA、服务端证书和设备证书链。
+- 设备首次上线：控制器通过 `device.enroll_ticket` 签发一次性 ticket（默认 15 分钟，`devices.public_key` 记录证书 SHA-256 指纹）。`sbot-executor enroll` 提交 CSR，Core 以 CA 签发客户端证书，SAN 绑定 device_id / workspace_id。
+- TLS 层允许无客户端证书的连接，但这类连接只能发送 `enroll` 帧；`hello` 必须携带与 `devices.public_key` 匹配的证书指纹，且设备未被吊销。`device.revoke` 立即断开对应会话并失败在途调用。
+- 当前吊销在握手时校验；CRL/OCSP 与证书轮换为后续项。
+
+**协议帧**（`sbot_protocol::executor`）
+
+| 帧 | 方向 | 说明 |
+|---|---|---|
+| `enroll` / `enrolled` | E→C / C→E | 一次性 ticket + CSR 换取证书链与 CA |
+| `hello` / `hello_ack` | E→C / C→E | 协议版本、设备/工作区、工具清单、工作区根；拒绝时带原因 |
+| `heartbeat` / `heartbeat_ack` | E→C / C→E | 10s 心跳；Core 30s 无帧即判定断线 |
+| `invoke` | C→E | 调用 id、tool、参数、task/run/workspace、超时 |
+| `cancel` | C→E | 协作取消；执行器取消对应调用令牌 |
+| `progress` | E→C | 进度消息与百分比（可选） |
+| `completed` / `failed` | E→C | `ToolOutput` 镜像或稳定错误 kind（可重建 `ToolError`） |
+| `prepare_workspace` / `workspace_prepared` | C→E / E→C | 工作区根物化与可写性检查 |
+
+**会话与路由**
+
+- `ExecutorHub` 维护 `device_id -> DeviceSession`，每个会话有独立出站队列与待完成调用表；重连会替换旧会话并失败旧调用。
+- 设备绑定的任务只走远程：`ToolRegistry.remote` 设置后，`execute_tool` 按 `task.device_id` 选择 `RemoteToolDispatcher`；未连接、工具不在能力清单或指纹不匹配都直接失败，不回落本地执行，避免副作用发生在错误机器上。
+- 远程调用复用 P2 异步工具契约：`invoke` 立即返回 `Started`，完成/失败由 `ToolReporter` 回投，Run 的 drain、回执、撤销、`tool.status`、`tool.stop` 与本地异步工具完全一致。Core 侧另有 `timeout + 10s` 兜底，防止执行器卡死。
+- 断线：会话结束 → 失败在途调用 → 设备标记 `Offline` → 运行中的任务转 `Blocked`（复用 `watchdog_handled`，避免 worker 抢先写 `Cancelled`）。重连 → `resume_device_tasks` 按并发/日配额恢复 `Blocked` 任务为新的 Run。
+- 执行器进程把 `fs.*`、`shell.exec` 等工具限制在 `--workspace-root`；Core 仍负责策略、审批与凭据注入，审计只记录调用元数据，不记录明文参数或文件内容。
+
+**运维接口**
+
+- RPC：`device.enroll_ticket`（本地控制器，返回 token/CA/指纹，不落审计）、`device.executors`（在线会话）、`device.revoke`（联动断线）。
+- CLI：`sbot device enroll-ticket --ca-out ca.pem`、`sbot device executors`；端侧 `sbot-executor enroll` / `sbot-executor run`。
+- 配置：`[executor] enabled / bind / pki_dir`，或 `SBOT_EXECUTOR_ENABLED` / `SBOT_EXECUTOR_BIND`。默认关闭，启用时监听回环地址；对外暴露应经出站隧道或显式绑定。
+
+**边界**：`prepare_workspace` 只负责工作区根的存在性与可写性检查。上下文包/产物的跨设备物化仍由执行器工作区内的引用与路径承担，尚未做双向文件流；执行器只上报引用摘要，Core 不把设备文件拉回本地。
+
+### 4.12 产品增强能力映射
 
 产品层新增能力不改变五模块，而是对现有模块的扩展：
 
@@ -733,7 +789,7 @@ Agent → tool(cred://github/work) → Credential Broker
 | 项目空间 | Domain + Memory | `Project` 聚合；任务/线程/交付物/决策归属；记忆按项目分区 |
 | 上下文包 | Memory + Retrieval | `ContextPack` 保存附件与索引；注入引用，支持链式召回 |
 | 监控中心 | Source / Trigger + Scheduler | Watch 作为 Source 配置；程序快筛 + 语义过滤 |
-| 投机执行与静默准备 | Run + Outbox | 后台 Run 产出候选；按价值阈值交付或丢弃 |
+| 投机执行与静默准备 | Run + `speculative_tasks` + Outbox | 独立并发信号量；确定性价值评分 >= 阈值则正常交付，否则任务转 `Discarded`、只写审计与 `Silenced` 摘要 |
 | 人工接管与共驾 | Task/Run 状态机 + Protocol | `Paused / CoDrive` 状态；命令幂等；单控制端 |
 | 线程订阅中心与上下文图谱 | Subscription + Memory | 复用订阅表；引用图由对象 ID/引用边投影 |
 | 示范一次，重复执行 | Skills + Run Trace | 从事件轨迹抽取步骤/参数/权限，生成技能草案 |

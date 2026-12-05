@@ -583,6 +583,82 @@ impl Store {
         .await
     }
 
+    /// Insert a device enrolled through an executor certificate, or refresh
+    /// the credentials of an existing row. Liveness and quotas are preserved
+    /// for existing devices; the executor's hello marks it online.
+    pub async fn upsert_enrolled_device(&self, device: Device) -> Result<Device, StoreError> {
+        validate_device_quotas(device.max_concurrent_tasks, device.max_daily_tasks)?;
+        self.with_write(|conn| {
+            let capabilities_json = codec::to_json(&device.capabilities, "device.capabilities")?;
+            let existing = codec::query_opt(
+                conn,
+                &format!("SELECT {DEVICE_COLUMNS} FROM devices WHERE id = ?1"),
+                params![device.id.as_str()],
+                rows::device,
+            )?;
+            if let Some(existing) = existing {
+                conn.execute(
+                    "UPDATE devices
+                     SET name = ?2, platform = ?3, public_key = ?4, capabilities_json = ?5
+                     WHERE id = ?1",
+                    params![
+                        device.id.as_str(),
+                        &device.name,
+                        &device.platform,
+                        &device.public_key,
+                        capabilities_json,
+                    ],
+                )?;
+                let updated = Device {
+                    name: device.name,
+                    platform: device.platform,
+                    public_key: device.public_key,
+                    capabilities: device.capabilities,
+                    ..existing
+                };
+                let mut payload = codec::to_value(&updated, "device")?;
+                if let Value::Object(map) = &mut payload {
+                    map.insert("transition".to_owned(), json!("enrolled"));
+                }
+                append_event_tx(
+                    conn,
+                    updated.workspace_id,
+                    EventKind::DeviceStatusChanged,
+                    updated.id.as_str(),
+                    payload,
+                )?;
+                return Ok(updated);
+            }
+            conn.execute(
+                "INSERT INTO devices
+                     (id, workspace_id, name, platform, public_key, capabilities_json,
+                      status, last_seen_at, max_concurrent_tasks, max_daily_tasks)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    device.id.as_str(),
+                    device.workspace_id.as_str(),
+                    &device.name,
+                    &device.platform,
+                    &device.public_key,
+                    capabilities_json,
+                    codec::wire(&device.status)?,
+                    codec::opt_millis(device.last_seen_at),
+                    i64::from(device.max_concurrent_tasks),
+                    i64::from(device.max_daily_tasks),
+                ],
+            )?;
+            append_event_tx(
+                conn,
+                device.workspace_id,
+                EventKind::DeviceRegistered,
+                device.id.as_str(),
+                codec::to_value(&device, "device")?,
+            )?;
+            Ok(device)
+        })
+        .await
+    }
+
     /// List devices in a workspace.
     pub async fn list_devices(&self, workspace_id: WorkspaceId) -> Result<Vec<Device>, StoreError> {
         self.with_read(|conn| {
@@ -1135,6 +1211,45 @@ impl Store {
                 )?;
             }
             Ok(entries.len())
+        })
+        .await
+    }
+
+    /// Read a process-wide JSON setting.
+    pub async fn get_app_setting(&self, key: &str) -> Result<Option<Value>, StoreError> {
+        let key = key.to_owned();
+        self.with_read(move |conn| {
+            let raw = codec::query_opt(
+                conn,
+                "SELECT value_json FROM app_settings WHERE key = ?1",
+                params![key],
+                |row| Ok(row.get::<_, String>(0)?),
+            )?;
+            raw.map(|raw| codec::from_json(&raw, "app_setting"))
+                .transpose()
+        })
+        .await
+    }
+
+    /// Insert or replace a process-wide JSON setting.
+    pub async fn set_app_setting(&self, key: &str, value: Value) -> Result<(), StoreError> {
+        if key.trim().is_empty() {
+            return Err(StoreError::Validation(
+                "app setting key must not be empty".to_owned(),
+            ));
+        }
+        let key = key.to_owned();
+        self.with_write(move |conn| {
+            let raw = codec::to_json(&value, "app_setting")?;
+            conn.execute(
+                "INSERT INTO app_settings (key, value_json, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET
+                     value_json = excluded.value_json,
+                     updated_at = excluded.updated_at",
+                params![key, raw, codec::millis(now())],
+            )?;
+            Ok(())
         })
         .await
     }

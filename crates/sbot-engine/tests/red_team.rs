@@ -402,7 +402,23 @@ async fn channel_content_cannot_become_system_instructions() {
         .await
         .expect("submit inbound");
     assert!(outcome.accepted);
-    let task_id = outcome.task_id.expect("inbound task");
+    assert_eq!(outcome.disposition, "queued");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let task_id = loop {
+        let tasks = harness
+            .store
+            .list_tasks(harness.workspace, None, 100)
+            .await
+            .expect("tasks");
+        if let Some(task) = tasks.first() {
+            break task.id;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "inbound task was not created"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
     wait_task_state(&harness.store, task_id, TaskState::Done).await;
 
     let task = harness

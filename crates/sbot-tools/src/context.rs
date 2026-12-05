@@ -1,6 +1,7 @@
 //! Execution context passed to every tool invocation.
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sbot_domain::{RunId, TaskId, WorkspaceId};
@@ -8,9 +9,93 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::ToolError;
 use crate::sandbox::SandboxPolicy;
+use crate::types::ToolOutput;
 
 /// Default wall-clock budget for a single tool invocation.
 pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Completion reported by a tool that returned [`crate::types::ToolStart::Started`].
+#[derive(Debug)]
+pub enum ToolCompletion {
+    Completed(ToolOutput),
+    Failed(ToolError),
+}
+
+#[derive(Debug, Default)]
+struct CompletionSlot {
+    result: Option<ToolCompletion>,
+}
+
+/// Shared completion slot handed to an asynchronous tool.
+///
+/// The tool owns the work; the engine polls or waits on the slot. The slot is
+/// intentionally single-shot: the first completion/failure wins and later
+/// reports are ignored.
+#[derive(Debug, Clone, Default)]
+pub struct ToolReporter {
+    slot: Arc<Mutex<CompletionSlot>>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl ToolReporter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn completed(&self, output: ToolOutput) {
+        if let Ok(mut slot) = self.slot.lock()
+            && slot.result.is_none()
+        {
+            slot.result = Some(ToolCompletion::Completed(output));
+            self.notify.notify_one();
+        }
+    }
+
+    pub fn failed(&self, error: ToolError) {
+        if let Ok(mut slot) = self.slot.lock()
+            && slot.result.is_none()
+        {
+            slot.result = Some(ToolCompletion::Failed(error));
+            self.notify.notify_one();
+        }
+    }
+
+    /// Take the completion if one is ready.
+    pub fn try_take(&self) -> Option<ToolCompletion> {
+        self.slot
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.result.take())
+    }
+
+    /// Wait until a completion is ready without consuming it.
+    ///
+    /// The engine uses this so it can drain and account the result itself;
+    /// consuming here would lose the completion.
+    pub async fn wait_ready(&self) {
+        loop {
+            if self
+                .slot
+                .lock()
+                .ok()
+                .is_some_and(|slot| slot.result.is_some())
+            {
+                return;
+            }
+            self.notify.notified().await;
+        }
+    }
+
+    /// Wait for the completion. Cancellation is the caller's responsibility.
+    pub async fn wait(&self) -> ToolCompletion {
+        loop {
+            if let Some(completion) = self.try_take() {
+                return completion;
+            }
+            self.notify.notified().await;
+        }
+    }
+}
 
 /// Everything a tool may rely on during one invocation.
 ///
@@ -32,6 +117,9 @@ pub struct ToolContext {
     /// Process sandbox applied to child processes (currently `shell.exec`).
     /// Defaults to [`SandboxPolicy::default`]; set `enabled = false` to opt out.
     pub sandbox: SandboxPolicy,
+    /// Completion slot for tools that return `Started`. `None` means the tool
+    /// runs synchronously and must return `Completed` from `start`.
+    pub reporter: Option<ToolReporter>,
 }
 
 impl ToolContext {
@@ -59,6 +147,7 @@ impl Default for ToolContext {
                 network_allowlist: Vec::new(),
                 allow_private_network: false,
                 sandbox: SandboxPolicy::default(),
+                reporter: None,
             })
     }
 }
@@ -75,6 +164,7 @@ pub struct ToolContextBuilder {
     network_allowlist: Vec<String>,
     allow_private_network: bool,
     sandbox: SandboxPolicy,
+    reporter: Option<ToolReporter>,
 }
 
 impl ToolContextBuilder {
@@ -89,6 +179,7 @@ impl ToolContextBuilder {
             network_allowlist: Vec::new(),
             allow_private_network: false,
             sandbox: SandboxPolicy::default(),
+            reporter: None,
         }
     }
 
@@ -154,6 +245,12 @@ impl ToolContextBuilder {
         self
     }
 
+    /// Attach the completion slot for an asynchronous tool invocation.
+    pub fn reporter(mut self, reporter: ToolReporter) -> Self {
+        self.reporter = Some(reporter);
+        self
+    }
+
     pub fn build(self) -> Result<ToolContext, ToolError> {
         let workspace_root = std::fs::canonicalize(&self.workspace_root)
             .map_err(|err| ToolError::io(self.workspace_root.display().to_string(), err))?;
@@ -178,6 +275,7 @@ impl ToolContextBuilder {
             network_allowlist: self.network_allowlist,
             allow_private_network: self.allow_private_network,
             sandbox: self.sandbox,
+            reporter: self.reporter,
         })
     }
 }

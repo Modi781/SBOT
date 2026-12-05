@@ -24,6 +24,7 @@ pub fn state_badge(state: TaskState) -> &'static str {
         TaskState::Failed => "failed",
         TaskState::Cancelled => "cancelled",
         TaskState::Rejected => "rejected",
+        TaskState::Discarded => "discarded",
     }
 }
 

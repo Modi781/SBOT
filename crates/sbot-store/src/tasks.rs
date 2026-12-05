@@ -22,6 +22,22 @@ const APPROVAL_COLUMNS: &str = "id, workspace_id, task_id, run_id, action_json, 
      decision_json, second_confirmed";
 const ARTIFACT_COLUMNS: &str = "id, task_id, kind, uri, metadata_json, created_at";
 
+/// One task-to-thread binding. `primary` owns the reply target; `context`
+/// subscriptions only receive follow-up events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadTaskSubscription {
+    pub thread_id: ThreadId,
+    pub task_id: TaskId,
+    pub kind: String,
+}
+
+/// A task joined with the subscription kind used for one thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubscribedTask {
+    pub task: Task,
+    pub kind: String,
+}
+
 pub(crate) fn fetch_task(conn: &Connection, id: TaskId) -> Result<Task, StoreError> {
     codec::query_opt(
         conn,
@@ -317,6 +333,180 @@ impl Store {
                 ),
                 params![thread_id.as_str(), limit],
                 rows::task,
+            )
+        })
+        .await
+    }
+
+    /// Subscribe an existing task to another thread (or reinforce the primary
+    /// binding). Both rows must belong to the same workspace.
+    pub async fn subscribe_task_to_thread(
+        &self,
+        workspace_id: WorkspaceId,
+        thread_id: ThreadId,
+        task_id: TaskId,
+        kind: &str,
+    ) -> Result<bool, StoreError> {
+        if !matches!(kind, "primary" | "context") {
+            return Err(StoreError::Validation(format!(
+                "invalid thread subscription kind: {kind}"
+            )));
+        }
+        let kind = kind.to_owned();
+        self.with_write(move |conn| {
+            let task_workspace: Option<String> = conn
+                .query_row(
+                    "SELECT workspace_id FROM tasks WHERE id = ?1",
+                    params![task_id.as_str()],
+                    |row| row.get(0),
+                )
+                .ok();
+            if task_workspace != Some(workspace_id.as_str()) {
+                return Err(StoreError::Validation(
+                    "task belongs to another workspace".to_owned(),
+                ));
+            }
+            let thread_workspace: Option<String> = conn
+                .query_row(
+                    "SELECT workspace_id FROM threads WHERE id = ?1",
+                    params![thread_id.as_str()],
+                    |row| row.get(0),
+                )
+                .ok();
+            if thread_workspace != Some(workspace_id.as_str()) {
+                return Err(StoreError::Validation(
+                    "thread belongs to another workspace".to_owned(),
+                ));
+            }
+            let inserted = conn.execute(
+                "INSERT OR IGNORE INTO thread_task_subscriptions
+                     (thread_id, task_id, kind, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    thread_id.as_str(),
+                    task_id.as_str(),
+                    &kind,
+                    codec::millis(codec::now_millis()),
+                ],
+            )?;
+            if inserted == 0 && kind == "primary" {
+                conn.execute(
+                    "UPDATE thread_task_subscriptions SET kind = 'primary'
+                     WHERE thread_id = ?1 AND task_id = ?2 AND kind != 'primary'",
+                    params![thread_id.as_str(), task_id.as_str()],
+                )?;
+            }
+            Ok(inserted > 0)
+        })
+        .await
+    }
+
+    /// Remove a task's subscription to one thread.
+    pub async fn unsubscribe_task_from_thread(
+        &self,
+        workspace_id: WorkspaceId,
+        thread_id: ThreadId,
+        task_id: TaskId,
+    ) -> Result<bool, StoreError> {
+        self.with_write(move |conn| {
+            let task_workspace: Option<String> = conn
+                .query_row(
+                    "SELECT workspace_id FROM tasks WHERE id = ?1",
+                    params![task_id.as_str()],
+                    |row| row.get(0),
+                )
+                .ok();
+            if task_workspace != Some(workspace_id.as_str()) {
+                return Err(StoreError::Validation(
+                    "task belongs to another workspace".to_owned(),
+                ));
+            }
+            let deleted = conn.execute(
+                "DELETE FROM thread_task_subscriptions
+                 WHERE thread_id = ?1 AND task_id = ?2",
+                params![thread_id.as_str(), task_id.as_str()],
+            )?;
+            Ok(deleted > 0)
+        })
+        .await
+    }
+
+    /// Every subscription row for one thread, including inactive tasks.
+    pub async fn list_thread_subscriptions(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Vec<ThreadTaskSubscription>, StoreError> {
+        self.with_read(|conn| {
+            codec::query_vec(
+                conn,
+                "SELECT thread_id, task_id, kind FROM thread_task_subscriptions
+                 WHERE thread_id = ?1 ORDER BY created_at ASC, task_id ASC",
+                params![thread_id.as_str()],
+                |row| {
+                    let thread_id: String = row.get(0)?;
+                    let task_id: String = row.get(1)?;
+                    Ok(ThreadTaskSubscription {
+                        thread_id: codec::parse_id(&thread_id, "thread")?,
+                        task_id: codec::parse_id(&task_id, "task")?,
+                        kind: row.get(2)?,
+                    })
+                },
+            )
+        })
+        .await
+    }
+
+    /// Every thread a task is subscribed to.
+    pub async fn list_task_subscriptions(
+        &self,
+        task_id: TaskId,
+    ) -> Result<Vec<ThreadTaskSubscription>, StoreError> {
+        self.with_read(|conn| {
+            codec::query_vec(
+                conn,
+                "SELECT thread_id, task_id, kind FROM thread_task_subscriptions
+                 WHERE task_id = ?1 ORDER BY created_at ASC, thread_id ASC",
+                params![task_id.as_str()],
+                |row| {
+                    let thread_id: String = row.get(0)?;
+                    let task_id: String = row.get(1)?;
+                    Ok(ThreadTaskSubscription {
+                        thread_id: codec::parse_id(&thread_id, "thread")?,
+                        task_id: codec::parse_id(&task_id, "task")?,
+                        kind: row.get(2)?,
+                    })
+                },
+            )
+        })
+        .await
+    }
+
+    /// Active non-terminal tasks subscribed to one thread, with their kind.
+    ///
+    /// This is the direct-pass query; terminal tasks stay in the join table
+    /// for history but never receive new events.
+    pub async fn list_active_tasks_subscribed_to_thread(
+        &self,
+        thread_id: ThreadId,
+        limit: usize,
+    ) -> Result<Vec<SubscribedTask>, StoreError> {
+        let limit = codec::sql_limit(limit);
+        self.with_read(|conn| {
+            codec::query_vec(
+                conn,
+                "SELECT t.*, s.kind FROM thread_task_subscriptions s
+                 JOIN tasks t ON t.id = s.task_id
+                 WHERE s.thread_id = ?1
+                   AND t.state NOT IN ('done', 'failed', 'cancelled', 'rejected')
+                 ORDER BY t.created_at ASC, t.id ASC
+                 LIMIT ?2",
+                params![thread_id.as_str(), limit],
+                |row| {
+                    Ok(SubscribedTask {
+                        task: rows::task(row)?,
+                        kind: row.get("kind")?,
+                    })
+                },
             )
         })
         .await

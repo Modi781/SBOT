@@ -19,13 +19,32 @@ pub enum TaskState {
     Failed,
     Cancelled,
     Rejected,
+    /// A speculative candidate whose value fell below the delivery gate. The
+    /// work is retained for audit but never shown as a normal completion.
+    Discarded,
 }
 
 impl TaskState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Proposed => "proposed",
+            Self::Running => "running",
+            Self::Paused => "paused",
+            Self::WaitingApproval => "waiting_approval",
+            Self::WaitingInput => "waiting_input",
+            Self::Blocked => "blocked",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Rejected => "rejected",
+            Self::Discarded => "discarded",
+        }
+    }
+
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,
-            Self::Done | Self::Failed | Self::Cancelled | Self::Rejected
+            Self::Done | Self::Failed | Self::Cancelled | Self::Rejected | Self::Discarded
         )
     }
 
@@ -36,7 +55,14 @@ impl TaskState {
             (Proposed, Running | Rejected | Cancelled)
                 | (
                     Running,
-                    Paused | WaitingApproval | WaitingInput | Blocked | Done | Failed | Cancelled
+                    Paused
+                        | WaitingApproval
+                        | WaitingInput
+                        | Blocked
+                        | Done
+                        | Failed
+                        | Cancelled
+                        | Discarded
                 )
                 | (Paused, Running | Cancelled)
                 | (WaitingApproval, Running | WaitingInput | Cancelled)
@@ -143,7 +169,7 @@ pub enum ChannelState {
 mod tests {
     use super::*;
 
-    const TASK_STATES: [TaskState; 10] = [
+    const TASK_STATES: [TaskState; 11] = [
         TaskState::Proposed,
         TaskState::Running,
         TaskState::Paused,
@@ -154,6 +180,7 @@ mod tests {
         TaskState::Failed,
         TaskState::Cancelled,
         TaskState::Rejected,
+        TaskState::Discarded,
     ];
 
     #[test]

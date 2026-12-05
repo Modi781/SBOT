@@ -21,6 +21,7 @@ use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::Mutex;
 
+mod bot_router;
 mod bots;
 mod codec;
 mod conflicts;
@@ -36,6 +37,7 @@ mod projects;
 mod purge;
 mod rows;
 mod skills;
+mod speculative;
 mod subscriptions;
 mod tasks;
 mod triggers;
@@ -46,7 +48,10 @@ mod workspaces;
 #[cfg(test)]
 mod tests;
 
+pub use bot_router::{INBOUND_BATCH_MAX, INBOUND_JOB_MAX_ATTEMPTS, InboundJob, InboundJobState};
 pub use maintenance::{IntegrityReport, ProjectionRebuildReport};
+pub use speculative::SpeculativeTask;
+pub use tasks::{SubscribedTask, ThreadTaskSubscription};
 
 const MIGRATION_0001: &str = include_str!("../../../migrations/sqlite/0001_init.sql");
 const MIGRATION_0002: &str = include_str!("../../../migrations/sqlite/0002_memory_vectors.sql");
@@ -66,13 +71,16 @@ const MIGRATION_0015: &str = include_str!("../../../migrations/sqlite/0015_skill
 const MIGRATION_0016: &str = include_str!("../../../migrations/sqlite/0016_device_quotas.sql");
 const MIGRATION_0017: &str = include_str!("../../../migrations/sqlite/0017_watch_suppression.sql");
 const MIGRATION_0018: &str = include_str!("../../../migrations/sqlite/0018_bots.sql");
+const MIGRATION_0019: &str = include_str!("../../../migrations/sqlite/0019_bot_router.sql");
+const MIGRATION_0020: &str = include_str!("../../../migrations/sqlite/0020_speculative.sql");
+const MIGRATION_0021: &str = include_str!("../../../migrations/sqlite/0021_app_settings.sql");
 
 /// Highest SQLite migration version embedded in this build.
 ///
 /// Bump this whenever a new `migrations/sqlite/NNNN_*.sql` file is added. The
 /// migration table below uses it as its array length, so adding an entry
 /// without updating this constant is a compile error.
-pub const LATEST_SCHEMA_VERSION: i64 = 18;
+pub const LATEST_SCHEMA_VERSION: i64 = 21;
 
 const MIGRATIONS: [(i64, &str); LATEST_SCHEMA_VERSION as usize] = [
     (1, MIGRATION_0001),
@@ -93,6 +101,9 @@ const MIGRATIONS: [(i64, &str); LATEST_SCHEMA_VERSION as usize] = [
     (16, MIGRATION_0016),
     (17, MIGRATION_0017),
     (18, MIGRATION_0018),
+    (19, MIGRATION_0019),
+    (20, MIGRATION_0020),
+    (21, MIGRATION_0021),
 ];
 
 /// Upper bound for embedding dimensions accepted by the store.

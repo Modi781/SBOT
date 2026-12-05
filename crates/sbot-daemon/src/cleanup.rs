@@ -89,7 +89,7 @@ pub fn cleanup_days_from_env() -> u64 {
 ///
 /// Only these locations are considered:
 ///
-/// - `<workspace_root>/.sbot/context/*.txt` and `*.tmp`
+/// - `<workspace_root>/.sbot/context/*.txt`, `*.json` and `*.tmp`
 /// - `<workspace_root>/.sbot/undo/*` and `*.tmp`
 /// - `<workspace_root>/.sbot/*.tmp`
 /// - `<data_dir>/*.bak`, `*.pre-restore-*`, `*.pre-migrate-*` and `*.tmp`
@@ -103,7 +103,7 @@ pub fn cleanup(data_dir: &Path, workspace_root: &Path, policy: &CleanupPolicy) -
     let mut collector = Collector::default();
 
     collector.collect_dir(&sbot_dir.join("context"), |name| {
-        if name.ends_with(".txt") {
+        if name.ends_with(".txt") || name.ends_with(".json") {
             Some(Retention::Policy)
         } else if name.ends_with(".tmp") {
             Some(Retention::Temp)

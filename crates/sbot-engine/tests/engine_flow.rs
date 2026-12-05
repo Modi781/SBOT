@@ -86,6 +86,16 @@ async fn build_harness_full(
     configure_gateway: impl FnOnce(&mut Gateway),
     configure: impl FnOnce(&mut EngineConfig),
 ) -> Harness {
+    build_harness_full_with_tools(provider, provider_id, configure_gateway, |_| {}, configure).await
+}
+
+async fn build_harness_full_with_tools(
+    provider: Arc<dyn ModelProvider>,
+    provider_id: &str,
+    configure_gateway: impl FnOnce(&mut Gateway),
+    configure_tools: impl FnOnce(&mut ToolRegistry),
+    configure: impl FnOnce(&mut EngineConfig),
+) -> Harness {
     let dir = TempDir::new().expect("tempdir");
     let store = Arc::new(Store::open_in_memory().expect("store"));
 
@@ -106,11 +116,13 @@ async fn build_harness_full(
         ..Default::default()
     };
     configure(&mut config);
+    let mut tools = ToolRegistry::builtin();
+    configure_tools(&mut tools);
     let engine = Engine::new(
         EngineDeps {
             store: Arc::clone(&store),
             gateway,
-            tools: Arc::new(ToolRegistry::builtin()),
+            tools: Arc::new(tools),
             policy: Arc::new(PolicyEngine::from_default_toml().expect("policy")),
             memory,
         },
@@ -157,6 +169,14 @@ fn shell_call(id: &str, command: &str) -> ToolCall {
         id: id.to_owned(),
         name: "shell.exec".to_owned(),
         arguments: json!({ "command": command }),
+    }
+}
+
+fn background_shell_call(id: &str, command: &str) -> ToolCall {
+    ToolCall {
+        id: id.to_owned(),
+        name: "shell.exec".to_owned(),
+        arguments: json!({ "command": command, "background": true }),
     }
 }
 
@@ -1772,6 +1792,185 @@ async fn engine_metrics_track_runs_tools_and_tokens() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watchdog_agent_is_hidden_and_uses_scoped_tools() {
+    let provider = Arc::new(MockProvider::scripted(vec![
+        vec![
+            CompletionEvent::ToolCall(ToolCall {
+                id: "call-devices".to_owned(),
+                name: "device.inspect".to_owned(),
+                arguments: json!({}),
+            }),
+            CompletionEvent::Done,
+        ],
+        vec![
+            CompletionEvent::TextDelta("No devices are registered.".to_owned()),
+            CompletionEvent::Done,
+        ],
+    ]));
+    let harness = build_harness_full(
+        provider,
+        "mock",
+        |gateway| {
+            gateway.set_role_model(Role::Router, "mock/test");
+        },
+        |_| {},
+    )
+    .await;
+    let bots = harness
+        .store
+        .list_bots(harness.workspace)
+        .await
+        .expect("bots");
+    let watchdog = bots
+        .into_iter()
+        .find(|bot| bot.kind == sbot_domain::BotKind::Watchdog)
+        .expect("watchdog bot");
+    assert!(
+        harness
+            .engine
+            .list_bots(Some(harness.workspace))
+            .await
+            .expect("user bots")
+            .is_empty(),
+        "system watchdog must be hidden from the user bot list"
+    );
+
+    harness
+        .engine
+        .send_bot_message(watchdog.id, "what is the device status?".to_owned())
+        .await
+        .expect("watchdog message");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let messages = harness
+            .store
+            .list_bot_messages(watchdog.id, 20)
+            .await
+            .expect("messages");
+        if messages
+            .iter()
+            .any(|message| message.role == sbot_domain::BotMessageRole::Assistant)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "watchdog turn did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn low_value_speculative_task_is_discarded_silently() {
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::TextDelta("ok".to_owned()),
+        CompletionEvent::Done,
+    ]]));
+    let harness = build_harness(provider, "mock").await;
+    let created = harness
+        .engine
+        .create_speculative_task(request("Speculative low", "Speculative low"))
+        .await
+        .expect("create");
+    let task = wait_task_state(&harness.store, created.task.id, TaskState::Discarded).await;
+    assert_eq!(task.state, TaskState::Discarded);
+    let speculative = harness
+        .store
+        .speculative_task(created.task.id)
+        .await
+        .expect("speculative state")
+        .expect("row");
+    assert!(!speculative.delivered);
+    assert_eq!(speculative.verdict.as_deref(), Some("discarded"));
+    assert!(speculative.score.is_some_and(|score| score < 0.6));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn high_value_speculative_task_is_delivered() {
+    let long_answer = "A detailed research result. ".repeat(30);
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::TextDelta(long_answer.clone()),
+        CompletionEvent::Done,
+    ]]));
+    let harness = build_harness(provider, "mock").await;
+    let created = harness
+        .engine
+        .create_speculative_task(request("Speculative high", "Speculative high"))
+        .await
+        .expect("create");
+    let task = wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+    assert_eq!(task.state, TaskState::Done);
+    let speculative = harness
+        .store
+        .speculative_task(created.task.id)
+        .await
+        .expect("speculative state")
+        .expect("row");
+    assert!(speculative.delivered);
+    assert_eq!(speculative.verdict.as_deref(), Some("delivered"));
+    assert!(speculative.score.is_some_and(|score| score >= 0.6));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_shell_completes_before_the_final_report() {
+    let provider = Arc::new(MockProvider::scripted(vec![
+        vec![
+            CompletionEvent::ToolCall(background_shell_call("call-bg", "echo background-done")),
+            CompletionEvent::Done,
+        ],
+        vec![
+            CompletionEvent::TextDelta("finished".to_owned()),
+            CompletionEvent::Done,
+        ],
+    ]));
+    let harness = build_harness(provider, "mock").await;
+    let mut request = request("Background shell", "Run a background command");
+    request.autonomy = Some(AutonomyLevel::L3);
+    let created = harness.engine.create_task(request).await.expect("create");
+    wait_task_state(&harness.store, created.task.id, TaskState::WaitingApproval).await;
+    let approval = wait_pending_approval(&harness.engine, created.task.id).await;
+    harness
+        .engine
+        .respond_approval(
+            approval.id,
+            ApprovalDecision::Approve,
+            Some("tester".to_owned()),
+            None,
+        )
+        .await
+        .expect("approve");
+    wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+
+    let detail = harness
+        .engine
+        .task_detail(created.task.id)
+        .await
+        .expect("detail");
+    assert!(
+        detail
+            .events
+            .iter()
+            .any(|event| event.kind == EventKind::ToolProgress
+                && event.payload["status"] == "started"
+                && event.payload["tool"] == "shell.exec"),
+        "async start must be recorded"
+    );
+    assert!(
+        detail
+            .events
+            .iter()
+            .any(|event| event.kind == EventKind::ToolCallFinished
+                && event.payload["async"] == true
+                && event.payload["ok"] == true
+                && event.payload["summary"]
+                    .as_str()
+                    .is_some_and(|summary| summary.contains("background-done"))),
+        "async completion must be recorded with its output"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn approval_reject_waits_for_input_without_cancelling_or_executing() {
     let provider = Arc::new(MockProvider::scripted(vec![vec![
         CompletionEvent::ToolCall(shell_call("call-shell", "echo hi")),
@@ -2715,10 +2914,11 @@ async fn context_budget_spills_large_reference_and_read_object_continues() {
     let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&spill_dir)
         .expect("spill dir")
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| path.is_file())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("txt"))
         .collect();
     assert_eq!(files.len(), 1, "exactly one spill file: {files:?}");
-    let stored = std::fs::read_to_string(files.remove(0)).expect("spill content");
+    let spill_path = files.remove(0);
+    let stored = std::fs::read_to_string(&spill_path).expect("spill content");
     assert!(stored.contains("TAIL-MARKER-42"));
 
     let id_marker = "read_object id=";
@@ -2750,6 +2950,82 @@ async fn context_budget_spills_large_reference_and_read_object_continues() {
         output.content.contains("TAIL-MARKER-42"),
         "read_object must reach the spilled tail"
     );
+    let spill_id = spill_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .expect("spill id");
+    let sidecar =
+        std::fs::read_to_string(spill_dir.join(format!("{spill_id}.json"))).expect("spill sidecar");
+    assert!(
+        sidecar.contains(&format!("context:{}", pack.id)),
+        "{sidecar}"
+    );
+    assert!(
+        output
+            .metadata
+            .get("refs")
+            .and_then(|refs| refs.as_array())
+            .is_some_and(|refs| refs.iter().any(|item| item
+                .as_str()
+                .is_some_and(|value| value.starts_with("context:")))),
+        "read_object must return provenance refs: {:?}",
+        output.metadata
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn context_expand_walks_task_and_run_refs() {
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::TextDelta("done".to_owned()),
+        CompletionEvent::Done,
+    ]]));
+    let harness = build_harness(provider, "mock").await;
+    let created = harness
+        .engine
+        .create_task(request("Expandable", "Expandable"))
+        .await
+        .expect("create");
+    wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+
+    let task = harness
+        .engine
+        .expand_context(
+            harness.workspace,
+            "task".to_owned(),
+            created.task.id.to_string(),
+        )
+        .await
+        .expect("expand task");
+    let refs = task["refs"].as_array().expect("refs");
+    assert!(
+        refs.iter()
+            .any(|value| value == &format!("task:{}", created.task.id))
+    );
+    assert!(
+        refs.iter()
+            .any(|value| value == &format!("run:{}", created.run.id))
+    );
+
+    let run = harness
+        .engine
+        .expand_context(
+            harness.workspace,
+            "run".to_owned(),
+            created.run.id.to_string(),
+        )
+        .await
+        .expect("expand run");
+    assert_eq!(run["task_id"], json!(created.task.id));
+
+    let error = harness
+        .engine
+        .expand_context(
+            harness.workspace,
+            "task".to_owned(),
+            "task_bogus".to_owned(),
+        )
+        .await;
+    assert!(error.is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3741,4 +4017,308 @@ async fn test_model_probes_the_worker_model() {
         .find(|role| role.role == "worker")
         .expect("worker role");
     assert_eq!(worker.model.as_deref(), Some("mock/test"));
+}
+
+/// Executor dispatcher used by the routing test: records calls and completes
+/// them without running any local tool.
+struct RecordingRemote {
+    device_id: DeviceId,
+    capabilities: HashSet<String>,
+    calls: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
+}
+
+#[async_trait]
+impl sbot_tools::RemoteToolDispatcher for RecordingRemote {
+    fn is_online(&self, device_id: DeviceId) -> bool {
+        device_id == self.device_id
+    }
+
+    fn supports(&self, device_id: DeviceId, tool: &str) -> bool {
+        self.is_online(device_id) && self.capabilities.contains(tool)
+    }
+
+    async fn invoke(
+        &self,
+        request: sbot_tools::RemoteInvoke,
+    ) -> Result<sbot_tools::ToolStart, sbot_tools::ToolError> {
+        if !self.supports(request.device_id, &request.tool) {
+            return Err(sbot_tools::ToolError::Unsupported(format!(
+                "recording remote does not provide {}",
+                request.tool
+            )));
+        }
+        self.calls
+            .lock()
+            .expect("calls")
+            .push((request.tool.clone(), request.arguments.clone()));
+        let output = sbot_tools::ToolOutput::new(format!("ran {} remotely", request.tool))
+            .with_metadata(json!({ "remote": true, "device_id": request.device_id }));
+        request.reporter.completed(output);
+        Ok(sbot_tools::ToolStart::Started {
+            handle: sbot_tools::ToolHandle::new(request.call_id, request.cancel),
+            eta_ms: 0,
+        })
+    }
+
+    async fn stop(&self, _device_id: DeviceId, _handle_id: &str, _reason: &str) {}
+}
+
+async fn register_online_device(
+    store: &Store,
+    workspace: WorkspaceId,
+    device_id: DeviceId,
+) -> Device {
+    let device = Device {
+        id: device_id,
+        workspace_id: workspace,
+        name: "remote device".to_owned(),
+        platform: "linux".to_owned(),
+        public_key: "fingerprint".to_owned(),
+        capabilities: vec!["fs.write".to_owned()],
+        status: DeviceStatus::Online,
+        last_seen_at: Some(Utc::now()),
+        max_concurrent_tasks: 1,
+        max_daily_tasks: 0,
+    };
+    store
+        .register_device(device)
+        .await
+        .expect("register device")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_bound_tasks_dispatch_tools_to_the_executor() {
+    let provider = Arc::new(MockProvider::scripted(vec![
+        vec![
+            CompletionEvent::ToolCall(ToolCall {
+                id: "call-remote".to_owned(),
+                name: "fs.write".to_owned(),
+                arguments: json!({ "path": "remote-only.txt", "content": "remote" }),
+            }),
+            CompletionEvent::Done,
+        ],
+        vec![
+            CompletionEvent::TextDelta("finished".to_owned()),
+            CompletionEvent::Done,
+        ],
+    ]));
+    let device_id = DeviceId::new();
+    let remote = Arc::new(RecordingRemote {
+        device_id,
+        capabilities: HashSet::from(["fs.write".to_owned()]),
+        calls: std::sync::Mutex::new(Vec::new()),
+    });
+    let harness = build_harness_full_with_tools(
+        provider,
+        "mock",
+        |_| {},
+        {
+            let remote = remote.clone();
+            move |tools| tools.set_remote(remote)
+        },
+        |_| {},
+    )
+    .await;
+    let device = register_online_device(&harness.store, harness.workspace, device_id).await;
+
+    let mut create = request("Remote write", "Write the file");
+    create.device = Some(device.id);
+    let created = harness.engine.create_task(create).await.expect("create");
+    wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+
+    let recorded = remote.calls.lock().expect("calls").clone();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].0, "fs.write");
+    assert_eq!(recorded[0].1["path"], "remote-only.txt");
+    assert!(
+        !harness._dir.path().join("remote-only.txt").exists(),
+        "core must not run the tool locally for a device-bound task"
+    );
+
+    let detail = harness
+        .engine
+        .task_detail(created.task.id)
+        .await
+        .expect("detail");
+    assert!(
+        detail
+            .events
+            .iter()
+            .any(|event| event.kind == EventKind::ToolCallFinished
+                && event.payload["ok"] == true
+                && event.payload["summary"]
+                    .as_str()
+                    .is_some_and(|summary| summary.contains("ran fs.write remotely"))),
+        "remote completion must reach the tool receipt path"
+    );
+}
+
+/// Dispatcher that hangs while marked offline and completes once back online.
+struct FlakyRemote {
+    device_id: DeviceId,
+    online: std::sync::atomic::AtomicBool,
+    calls: AtomicU32,
+}
+
+#[async_trait]
+impl sbot_tools::RemoteToolDispatcher for FlakyRemote {
+    fn is_online(&self, device_id: DeviceId) -> bool {
+        device_id == self.device_id
+    }
+
+    fn supports(&self, device_id: DeviceId, tool: &str) -> bool {
+        self.is_online(device_id) && tool == "fs.write"
+    }
+
+    async fn invoke(
+        &self,
+        request: sbot_tools::RemoteInvoke,
+    ) -> Result<sbot_tools::ToolStart, sbot_tools::ToolError> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        // Keep the first run from racing through every scripted turn before
+        // the test has a chance to simulate a disconnect.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if self.online.load(Ordering::Relaxed) {
+            request
+                .reporter
+                .completed(sbot_tools::ToolOutput::new("remote write complete"));
+        }
+        Ok(sbot_tools::ToolStart::Started {
+            handle: sbot_tools::ToolHandle::new(request.call_id, request.cancel),
+            eta_ms: 0,
+        })
+    }
+
+    async fn stop(&self, _device_id: DeviceId, _handle_id: &str, _reason: &str) {}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn executor_disconnect_blocks_the_task_and_reconnect_resumes_it() {
+    let write_call = || {
+        vec![
+            CompletionEvent::ToolCall(ToolCall {
+                id: format!("call-{}", ulid::Ulid::new()),
+                name: "fs.write".to_owned(),
+                arguments: json!({ "path": "resumable.txt", "content": "remote" }),
+            }),
+            CompletionEvent::Done,
+        ]
+    };
+    let mut scripts: Vec<Vec<CompletionEvent>> = (0..7).map(|_| write_call()).collect();
+    scripts.push(vec![
+        CompletionEvent::TextDelta("finished".to_owned()),
+        CompletionEvent::Done,
+    ]);
+    let provider = Arc::new(MockProvider::scripted(scripts));
+    let device_id = DeviceId::new();
+    let remote = Arc::new(FlakyRemote {
+        device_id,
+        online: std::sync::atomic::AtomicBool::new(false),
+        calls: AtomicU32::new(0),
+    });
+    let harness = build_harness_full_with_tools(
+        provider,
+        "mock",
+        |_| {},
+        {
+            let remote = remote.clone();
+            move |tools| tools.set_remote(remote)
+        },
+        |_| {},
+    )
+    .await;
+    let device = register_online_device(&harness.store, harness.workspace, device_id).await;
+
+    let mut create = request("Resumable", "Write on the device");
+    create.device = Some(device.id);
+    let created = harness.engine.create_task(create).await.expect("create");
+    wait_task_state(&harness.store, created.task.id, TaskState::Running).await;
+    for _ in 0..200 {
+        if remote.calls.load(Ordering::Relaxed) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(remote.calls.load(Ordering::Relaxed) >= 1);
+
+    harness
+        .engine
+        .device_disconnected(device.id)
+        .await
+        .expect("disconnect");
+    wait_task_state(&harness.store, created.task.id, TaskState::Blocked).await;
+
+    remote.online.store(true, Ordering::Relaxed);
+    harness
+        .store
+        .touch_device(device.id, DeviceStatus::Online, Utc::now(), None)
+        .await
+        .expect("online");
+    harness
+        .engine
+        .resume_device_tasks(device.id)
+        .await
+        .expect("resume");
+    wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+    assert!(remote.calls.load(Ordering::Relaxed) >= 2);
+    assert!(
+        !harness._dir.path().join("resumable.txt").exists(),
+        "the tool must only run on the executor"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watchdog_ask_runs_a_hidden_bot_turn() {
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::TextDelta("The run is waiting for approval.".to_owned()),
+        CompletionEvent::Done,
+    ]]));
+    let harness = build_harness_with(provider, "mock", |config| {
+        config.bot_model = Some("mock/test".to_owned());
+    })
+    .await;
+    let outcome = harness
+        .engine
+        .ask_watchdog(harness.workspace, "why is it stuck?".to_owned())
+        .await
+        .expect("ask watchdog");
+    assert_eq!(outcome.message.role, sbot_domain::BotMessageRole::User);
+
+    let mut reply = None;
+    for _ in 0..100 {
+        let messages = harness
+            .store
+            .list_bot_messages(outcome.bot_id, 20)
+            .await
+            .expect("bot messages");
+        if let Some(message) = messages
+            .iter()
+            .find(|message| message.role == sbot_domain::BotMessageRole::Assistant)
+        {
+            reply = Some(message.content.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let reply = reply.expect("watchdog reply");
+    assert!(reply.contains("waiting for approval"), "{reply}");
+
+    // The system bot stays out of the user-facing list but is persisted.
+    assert!(
+        harness
+            .engine
+            .list_bots(Some(harness.workspace))
+            .await
+            .expect("list bots")
+            .is_empty()
+    );
+    let bots = harness
+        .store
+        .list_bots(harness.workspace)
+        .await
+        .expect("stored bots");
+    assert!(
+        bots.iter()
+            .any(|bot| bot.kind == sbot_domain::BotKind::Watchdog)
+    );
 }

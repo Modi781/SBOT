@@ -105,6 +105,7 @@ impl EngineApi for FakeEngine {
             active_runs: 0,
             alerts: Vec::new(),
             config: Default::default(),
+            external: None,
         })
     }
 

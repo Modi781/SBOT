@@ -109,7 +109,32 @@ async fn main() -> Result<()> {
         "model gateway ready"
     );
 
-    let tools = Arc::new(ToolRegistry::builtin());
+    // Remote executors are opt-in. The hub is built before the tool registry
+    // so device-bound tasks can dispatch through the shared registry; engine
+    // hooks are attached after the engine starts.
+    let executor_pki = config
+        .executor
+        .pki_dir
+        .clone()
+        .unwrap_or_else(|| config.data_dir.join("executor"));
+    let (executors, executor_authority) = if config.executor.enabled {
+        let (hub, authority) = sbot_daemon::build_hub(store.clone(), &executor_pki)
+            .context("building executor hub")?;
+        tracing::info!(
+            bind = %config.executor.bind,
+            pki = %executor_pki.display(),
+            "remote executor enabled"
+        );
+        (Some(hub), Some(authority))
+    } else {
+        (None, None)
+    };
+
+    let mut tools = ToolRegistry::builtin();
+    if let Some(hub) = &executors {
+        tools.set_remote(hub.clone());
+    }
+    let tools = Arc::new(tools);
     let policy =
         Arc::new(PolicyEngine::from_default_toml().context("loading embedded default policy")?);
     let memory: Arc<dyn MemoryPort> = Arc::new(StoreMemoryService::new(
@@ -162,6 +187,13 @@ async fn main() -> Result<()> {
         max_tokens_per_task: config.engine.max_tokens_per_task,
         max_cost_micros_per_task: config.engine.max_cost_micros_per_task,
         max_tool_calls_per_task: config.engine.max_tool_calls_per_task,
+        inbound_batch_window: std::time::Duration::from_millis(1_500),
+        inbound_batch_max: 20,
+        bot_route_timeout: std::time::Duration::from_secs(8),
+        bot_route_max_tokens: 512,
+        speculative_concurrency: 1,
+        speculative_risk_ceiling: RiskLevel::R1,
+        speculative_delivery_threshold: 0.6,
     };
     let engine = Engine::new(
         EngineDeps {
@@ -174,6 +206,28 @@ async fn main() -> Result<()> {
         engine_config,
     );
     engine.start().await.context("starting engine")?;
+
+    let executor_cancel = CancellationToken::new();
+    if let (Some(hub), Some(authority)) = (&executors, &executor_authority) {
+        sbot_daemon::wire_engine_hooks(hub, engine.clone());
+        let bind: SocketAddr =
+            config.executor.bind.parse().with_context(|| {
+                format!("invalid executor bind address {}", config.executor.bind)
+            })?;
+        let hub = hub.clone();
+        let authority = authority.clone();
+        let cancel = executor_cancel.clone();
+        tokio::spawn(async move {
+            if let Err(error) =
+                sbot_executor::serve_executor_listener(hub, authority, bind, cancel).await
+            {
+                tracing::error!(error = %error, "executor listener stopped");
+            }
+        });
+    }
+    // Kept for the process lifetime (including the disabled case); dropping
+    // the guard cancels a running executor listener.
+    let _executor_shutdown = executor_cancel.drop_guard();
 
     // Timer and calendar-reminder schedulers are cheap local pollers. Their
     // cancellation token is dropped (cancelled) when main exits.
@@ -271,6 +325,7 @@ async fn main() -> Result<()> {
         ),
         model_name: Some(model.model.clone()),
         tls,
+        executors: executors.clone(),
         public_endpoint: None,
         tunnel_mode: None,
         tunnel_demo_only: false,

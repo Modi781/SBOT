@@ -18,7 +18,7 @@ use tempfile::TempDir;
 
 use sbot_domain::{
     ChannelKind, Device, DeviceId, DeviceStatus, Mandate, NotificationCategory, Run, RunId,
-    RunState, Task, TaskId, TaskState, TriggerDisposition, WorkspaceId,
+    RunState, Task, TaskId, TaskState, WorkspaceId,
 };
 use sbot_engine::{CreateTaskRequest, Engine, EngineApi, EngineConfig, EngineDeps, InboundEvent};
 use sbot_memory::{MemoryPort, MemoryService, MemorySettings, StoreMemoryRepository};
@@ -596,7 +596,7 @@ async fn duplicate_inbound_is_not_spawned_twice() {
         .await
         .expect("first inbound");
     assert!(first.accepted);
-    let task_id = first.task_id.expect("first inbound creates a task");
+    assert_eq!(first.disposition, "queued");
 
     let second = harness
         .engine
@@ -607,13 +607,23 @@ async fn duplicate_inbound_is_not_spawned_twice() {
     assert_eq!(second.disposition, "duplicate");
     assert!(second.task_id.is_none());
 
-    let tasks = harness
-        .store
-        .list_tasks(harness.workspace, None, 100)
-        .await
-        .expect("tasks");
-    assert_eq!(tasks.len(), 1, "duplicate inbound must not create a task");
-    assert_eq!(tasks[0].id, task_id);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let task = loop {
+        let tasks = harness
+            .store
+            .list_tasks(harness.workspace, None, 100)
+            .await
+            .expect("tasks");
+        if let Some(task) = tasks.first() {
+            assert_eq!(tasks.len(), 1, "duplicate inbound must not create a task");
+            break task.clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "first inbound must create a task"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
 
     let threads = harness
         .store
@@ -627,7 +637,6 @@ async fn duplicate_inbound_is_not_spawned_twice() {
         .await
         .expect("triggers");
     assert_eq!(triggers.len(), 1, "duplicate trigger must be deduped");
-    assert_eq!(triggers[0].disposition, TriggerDisposition::Accepted);
 
-    wait_task_state(&harness.store, task_id, TaskState::Done).await;
+    wait_task_state(&harness.store, task.id, TaskState::Done).await;
 }

@@ -26,6 +26,7 @@ pub struct DaemonConfig {
     pub model: ModelConfig,
     pub engine: EngineConfig,
     pub attention: AttentionConfig,
+    pub executor: ExecutorConfig,
 }
 
 impl Default for DaemonConfig {
@@ -41,6 +42,7 @@ impl Default for DaemonConfig {
             model: ModelConfig::default(),
             engine: EngineConfig::default(),
             attention: AttentionConfig::default(),
+            executor: ExecutorConfig::default(),
         }
     }
 }
@@ -89,6 +91,15 @@ impl DaemonConfig {
         }) {
             self.tls.enabled = value;
         }
+        if let Ok(value) = std::env::var("SBOT_EXECUTOR_ENABLED").and_then(|v| {
+            v.parse::<bool>()
+                .map_err(|_| std::env::VarError::NotPresent)
+        }) {
+            self.executor.enabled = value;
+        }
+        if let Ok(value) = std::env::var("SBOT_EXECUTOR_BIND") {
+            self.executor.bind = value;
+        }
     }
 
     pub fn normalize(&mut self) {
@@ -99,6 +110,9 @@ impl DaemonConfig {
         }
         if let Some(token_file) = &self.tunnel.token_file {
             self.tunnel.token_file = Some(expand_tilde(token_file));
+        }
+        if let Some(path) = self.executor.pki_dir.clone() {
+            self.executor.pki_dir = Some(expand_tilde(&path));
         }
         if self.data_dir.as_os_str().is_empty() {
             self.data_dir = default_data_dir();
@@ -111,6 +125,9 @@ impl DaemonConfig {
         }
         if self.engine.max_steps == 0 {
             self.engine.max_steps = 64;
+        }
+        if self.executor.bind.trim().is_empty() {
+            self.executor.bind = "127.0.0.1:8788".to_owned();
         }
     }
 
@@ -193,6 +210,27 @@ impl Default for TlsConfig {
             cert_path: None,
             key_path: None,
             self_signed: true,
+        }
+    }
+}
+
+/// Dedicated remote-executor listener. Disabled by default; enabling it
+/// generates a Core CA and server certificate under the data directory.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExecutorConfig {
+    pub enabled: bool,
+    pub bind: String,
+    /// PKI directory; defaults to `<data_dir>/executor`.
+    pub pki_dir: Option<PathBuf>,
+}
+
+impl Default for ExecutorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: "127.0.0.1:8788".to_owned(),
+            pki_dir: None,
         }
     }
 }

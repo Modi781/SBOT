@@ -25,8 +25,8 @@ use tokio_util::sync::CancellationToken;
 
 use sbot_channels::OutboundMessage;
 use sbot_domain::{
-    Channel, ChannelKind, EventEnvelope, EventKind, OutboxEntry, Run, RunId, Task, TaskId,
-    TaskState, Thread, Trigger,
+    BotMessage, BotMessageRole, Channel, ChannelKind, EventEnvelope, EventKind, OutboxEntry, Run,
+    RunId, Task, TaskId, TaskState, Thread, Trigger,
 };
 use sbot_engine::EngineApi;
 use sbot_server::{OutboxPayload, enqueue_outbox};
@@ -184,12 +184,20 @@ impl ReplyDispatcher {
         &self,
         event: &EngineEvent,
     ) -> Result<Option<OutboxEntry>, ReplyError> {
+        if event.kind == EventKind::BotMessageCreated {
+            return self.handle_bot_message(event).await;
+        }
         let Some(terminal) = classify_event(event)? else {
             return Ok(None);
         };
         let Some(target) = self.resolve_target(terminal).await? else {
             return Ok(None);
         };
+        // A bot-owned worker reports into its main agent instead of replying
+        // directly; the bot's assistant message owns the channel reply.
+        if target.task.bot_id.is_some() {
+            return Ok(None);
+        }
         let Some(thread_id) = target.task.thread_id else {
             return Ok(None);
         };
@@ -231,6 +239,110 @@ impl ReplyDispatcher {
                 run_id = %target.run.id,
                 adapter,
                 "task completion reply already queued"
+            );
+        }
+        Ok(Some(entry))
+    }
+
+    /// Queue one bot assistant message back into its originating channel.
+    ///
+    /// Only assistant messages with a thread/channel target are delivered;
+    /// worker reports and local notices stay in the bot transcript.
+    async fn handle_bot_message(
+        &self,
+        event: &EngineEvent,
+    ) -> Result<Option<OutboxEntry>, ReplyError> {
+        let message: BotMessage = serde_json::from_value(event.payload.clone())
+            .map_err(|err| ReplyError::InvalidEvent(format!("invalid bot message: {err}")))?;
+        if message.role != BotMessageRole::Assistant {
+            return Ok(None);
+        }
+        let Some(thread_id) = message.thread_id else {
+            return Ok(None);
+        };
+        let Some(thread) = self.store.get_thread(thread_id).await? else {
+            return Ok(None);
+        };
+        let Some(channel) = self.store.get_channel(thread.channel_id).await? else {
+            return Ok(None);
+        };
+        let adapter = match channel.kind {
+            ChannelKind::Feishu => "feishu",
+            ChannelKind::Email => "email",
+            _ => return Ok(None),
+        };
+        let trigger = match message.trigger_id {
+            Some(trigger_id) => self.store.find_trigger(trigger_id).await?,
+            None => self.latest_inbound_trigger(thread_id).await?,
+        };
+        let reply_to = trigger.as_ref().and_then(|trigger| {
+            trigger
+                .external_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+        });
+
+        let mut metadata = Map::new();
+        metadata.insert("source".to_owned(), json!("bot_reply"));
+        metadata.insert("bot_id".to_owned(), json!(message.bot_id));
+        metadata.insert("bot_message_id".to_owned(), json!(message.id));
+        if let Some(reply_to) = reply_to {
+            metadata.insert("reply_to_message_id".to_owned(), json!(reply_to));
+        }
+        let text = match channel.kind {
+            ChannelKind::Feishu => clip_words(&message.content, FEISHU_REPLY_MAX_WORDS),
+            ChannelKind::Email => {
+                metadata.insert(
+                    "subject".to_owned(),
+                    json!(bot_email_subject(&thread, &message.content)),
+                );
+                if let Some(actor) = trigger
+                    .as_ref()
+                    .and_then(|trigger| trigger.actor.as_deref())
+                    .map(str::trim)
+                    .filter(|actor| actor.contains('@'))
+                {
+                    metadata.insert("to".to_owned(), json!(actor));
+                }
+                message.content.clone()
+            }
+            _ => return Ok(None),
+        };
+        let (text, redacted) = redact_sensitive_content(&text);
+        if redacted {
+            tracing::warn!(
+                bot_id = %message.bot_id,
+                bot_message_id = %message.id,
+                "bot reply contained secret markers and was redacted"
+            );
+        }
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        let key = format!("botmsg:{}", message.id);
+        let outbound = OutboundMessage::new(message.workspace_id, thread.external_id.clone(), text)
+            .with_metadata(Value::Object(metadata));
+        let (entry, inserted) = enqueue_outbox(
+            &self.store,
+            message.workspace_id,
+            key,
+            OutboxPayload::new(adapter, outbound),
+        )
+        .await?;
+        if inserted {
+            tracing::info!(
+                bot_id = %message.bot_id,
+                bot_message_id = %message.id,
+                adapter,
+                "bot reply queued"
+            );
+        } else {
+            tracing::debug!(
+                bot_id = %message.bot_id,
+                bot_message_id = %message.id,
+                adapter,
+                "bot reply already queued"
             );
         }
         Ok(Some(entry))
@@ -482,6 +594,36 @@ fn email_reply_text(task: &Task, state: &str, summary: &str) -> String {
     } else {
         format!("Task: {}\nState: {}\n\n{summary}", task.title, state)
     }
+}
+
+/// Email subject for a bot reply: thread title, first line, or thread id.
+fn bot_email_subject(thread: &Thread, content: &str) -> String {
+    let first_line = content.lines().next().unwrap_or_default().trim();
+    let base = thread
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .or_else(|| (!first_line.is_empty()).then_some(first_line))
+        .unwrap_or(thread.external_id.as_str());
+    let base = if base.chars().count() > 80 {
+        base.chars().take(80).collect::<String>()
+    } else {
+        base.to_owned()
+    };
+    if base.to_ascii_lowercase().starts_with("re:") {
+        base
+    } else {
+        format!("Re: {base}")
+    }
+}
+
+/// Clamp a reply to a word budget without adding an ellipsis.
+fn clip_words(text: &str, max_words: usize) -> String {
+    text.split_whitespace()
+        .take(max_words)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn email_reply_subject(thread: &Thread, task: &Task) -> String {
@@ -921,5 +1063,184 @@ mod tests {
         }
         assert!(text.contains("synced"), "useful text must survive: {text}");
         assert!(text.contains(REDACTED_OUTBOUND));
+    }
+}
+
+#[cfg(test)]
+mod bot_reply_tests {
+    use super::*;
+    use chrono::Utc;
+    use sbot_domain::{
+        Bot, BotId, BotKind, BotMessageId, ChannelId, EventEnvelope, Mandate, Run, RunId, RunState,
+        Task, TaskId, TaskState, ThreadId, TriggerContent, TriggerDisposition, TriggerId,
+        WorkspaceId,
+    };
+
+    async fn bot_fixture() -> (Arc<Store>, WorkspaceId, ChannelId, ThreadId, BotId) {
+        let store = Arc::new(Store::open_in_memory().expect("store"));
+        let workspace = store
+            .get_or_create_default_workspace()
+            .await
+            .expect("workspace");
+        let channel = store
+            .ensure_channel(Channel {
+                id: ChannelId::new(),
+                workspace_id: workspace.id,
+                kind: ChannelKind::Feishu,
+                config: json!({}),
+                enabled: true,
+                read_position: None,
+                created_at: Utc::now(),
+            })
+            .await
+            .expect("channel");
+        let thread = store
+            .get_or_create_thread(channel.id, "oc_bot_reply", Some("Deploy"))
+            .await
+            .expect("thread");
+        let now = Utc::now();
+        let bot = store
+            .create_bot(Bot {
+                id: BotId::new(),
+                workspace_id: workspace.id,
+                name: "Atlas".to_owned(),
+                instructions: String::new(),
+                model: None,
+                is_default: true,
+                kind: BotKind::User,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .expect("bot");
+        (store, workspace.id, channel.id, thread.id, bot.id)
+    }
+
+    #[tokio::test]
+    async fn bot_assistant_message_is_queued_once() {
+        let (store, workspace_id, channel_id, thread_id, bot_id) = bot_fixture().await;
+        let trigger = Trigger {
+            id: TriggerId::new(),
+            workspace_id,
+            channel_id,
+            thread_id,
+            external_id: Some("om_inbound".to_owned()),
+            actor: Some("alice".to_owned()),
+            content: TriggerContent::text("deploy"),
+            disposition: TriggerDisposition::Accepted,
+            received_at: Utc::now(),
+        };
+        store
+            .insert_trigger(trigger.clone())
+            .await
+            .expect("trigger");
+
+        let message = BotMessage {
+            id: BotMessageId::new(),
+            bot_id,
+            workspace_id,
+            role: BotMessageRole::Assistant,
+            content: "Deploy finished.".to_owned(),
+            task_id: None,
+            task_state: None,
+            thread_id: Some(thread_id),
+            channel_id: Some(channel_id),
+            trigger_id: Some(trigger.id),
+            dedupe_key: Some("test:bot-reply".to_owned()),
+            metadata: json!({}),
+            created_at: Utc::now(),
+        };
+        let event = EventEnvelope::new(
+            workspace_id,
+            1,
+            EventKind::BotMessageCreated,
+            message.id.to_string(),
+            serde_json::to_value(&message).expect("payload"),
+        );
+        let dispatcher = ReplyDispatcher::new(Arc::clone(&store));
+        let entry = dispatcher
+            .handle_event(&event)
+            .await
+            .expect("dispatch")
+            .expect("queued");
+        assert_eq!(entry.idempotency_key, format!("botmsg:{}", message.id));
+
+        // Replaying the same event must not enqueue a second row.
+        dispatcher
+            .handle_event(&event)
+            .await
+            .expect("dispatch replay")
+            .expect("existing entry");
+        let queued = store
+            .list_pending_outbox(workspace_id, 10)
+            .await
+            .expect("outbox");
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].payload["adapter"], json!("feishu"));
+        assert_eq!(
+            queued[0].payload["message"]["metadata"]["reply_to_message_id"],
+            json!("om_inbound")
+        );
+        assert_eq!(
+            queued[0].payload["message"]["text"],
+            json!("Deploy finished.")
+        );
+    }
+
+    #[tokio::test]
+    async fn bot_owned_task_terminal_event_does_not_use_legacy_reply() {
+        let (store, workspace_id, _channel_id, _thread_id, bot_id) = bot_fixture().await;
+        let now = Utc::now();
+        let task = Task {
+            id: TaskId::new(),
+            workspace_id,
+            thread_id: None,
+            title: "Bot work".to_owned(),
+            state: TaskState::Done,
+            mandate: Mandate::for_task("do work", "bot:Atlas"),
+            policy_version: 1,
+            device_id: None,
+            project_id: None,
+            skill_id: None,
+            bot_id: Some(bot_id),
+            memory_mode: Default::default(),
+            created_at: now,
+            ended_at: Some(now),
+        };
+        let run = Run {
+            id: RunId::new(),
+            task_id: task.id,
+            state: RunState::Completed,
+            model: None,
+            started_at: now,
+            ended_at: Some(now),
+            report: None,
+        };
+        store
+            .create_task_with_run(task.clone(), run)
+            .await
+            .expect("task");
+        let event = EventEnvelope::new(
+            workspace_id,
+            1,
+            EventKind::TaskStateChanged,
+            task.id.to_string(),
+            json!({ "task_id": task.id, "to": "done" }),
+        );
+        let dispatcher = ReplyDispatcher::new(Arc::clone(&store));
+        assert!(
+            dispatcher
+                .handle_event(&event)
+                .await
+                .expect("dispatch")
+                .is_none()
+        );
+        assert!(
+            store
+                .list_pending_outbox(workspace_id, 10)
+                .await
+                .expect("outbox")
+                .is_empty()
+        );
     }
 }

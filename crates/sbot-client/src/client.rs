@@ -812,6 +812,20 @@ impl SbotClient {
         self.call_unit(methods::DEVICE_REVOKE, &params).await
     }
 
+    /// `device.enroll_ticket`: issue a one-time executor enrollment ticket.
+    pub async fn issue_device_enroll_ticket(
+        &self,
+        params: DeviceEnrollTicketParams,
+    ) -> Result<DeviceEnrollTicketResult, ClientError> {
+        self.call(methods::DEVICE_ENROLL_TICKET, &params).await
+    }
+
+    /// `device.executors`: connected executor sessions.
+    pub async fn list_executors(&self) -> Result<DeviceExecutorsResult, ClientError> {
+        self.call(methods::DEVICE_EXECUTORS, &serde_json::json!({}))
+            .await
+    }
+
     /// `device.quotas.set` (controller). Replaces a device's concurrent and
     /// daily execution quotas.
     pub async fn set_device_quotas(
@@ -1073,9 +1087,93 @@ impl SbotClient {
         self.call(methods::PAIRING_STATUS, &params).await
     }
 
+    /// `bot.create`.
+    pub async fn create_bot(
+        &self,
+        params: BotCreateParams,
+    ) -> Result<BotCreateResult, ClientError> {
+        self.call(methods::BOT_CREATE, &params).await
+    }
+
+    /// `bot.list`.
+    pub async fn list_bots(&self, params: BotListParams) -> Result<BotListResult, ClientError> {
+        self.call(methods::BOT_LIST, &params).await
+    }
+
+    /// `bot.get`.
+    pub async fn get_bot(&self, params: BotIdParams) -> Result<BotGetResult, ClientError> {
+        self.call(methods::BOT_GET, &params).await
+    }
+
+    /// `bot.message`: append a user message and start one planning turn.
+    pub async fn send_bot_message(
+        &self,
+        params: BotMessageParams,
+    ) -> Result<BotMessageResult, ClientError> {
+        self.call(methods::BOT_MESSAGE, &params).await
+    }
+
+    /// `bot.set_default`.
+    pub async fn set_default_bot(
+        &self,
+        params: BotSetDefaultParams,
+    ) -> Result<BotCreateResult, ClientError> {
+        self.call(methods::BOT_SET_DEFAULT, &params).await
+    }
+
+    /// `bot.bind`.
+    pub async fn bind_bot(&self, params: BotBindParams) -> Result<BotBindResult, ClientError> {
+        self.call(methods::BOT_BIND, &params).await
+    }
+
+    /// `bot.unbind`.
+    pub async fn unbind_bot(&self, params: BotUnbindParams) -> Result<BotBindResult, ClientError> {
+        self.call(methods::BOT_UNBIND, &params).await
+    }
+
+    /// `bot.bindings.list`.
+    pub async fn list_bot_bindings(
+        &self,
+        params: BotBindingsParams,
+    ) -> Result<BotBindingsResult, ClientError> {
+        self.call(methods::BOT_BINDINGS_LIST, &params).await
+    }
+
     /// `watchdog.status`.
     pub async fn watchdog_status(&self) -> Result<WatchdogStatusResult, ClientError> {
         self.call(methods::WATCHDOG_STATUS, &empty_params()).await
+    }
+
+    /// `watchdog.tick`: drive the loop and lease it to this process.
+    pub async fn watchdog_tick(
+        &self,
+        params: WatchdogTickParams,
+    ) -> Result<WatchdogStatusResult, ClientError> {
+        self.call(methods::WATCHDOG_TICK, &params).await
+    }
+
+    /// `watchdog.ask`: talk to the hidden Watchdog bot.
+    pub async fn ask_watchdog(
+        &self,
+        params: WatchdogAskParams,
+    ) -> Result<WatchdogAskResult, ClientError> {
+        self.call(methods::WATCHDOG_ASK, &params).await
+    }
+
+    /// `watchdog.rules.propose`: validate a rule patch.
+    pub async fn propose_watchdog_rules(
+        &self,
+        params: WatchdogRulesProposeParams,
+    ) -> Result<WatchdogRulesProposalResult, ClientError> {
+        self.call(methods::WATCHDOG_RULES_PROPOSE, &params).await
+    }
+
+    /// `watchdog.rules.apply`: apply a confirmed proposal.
+    pub async fn apply_watchdog_rules(
+        &self,
+        params: WatchdogRulesApplyParams,
+    ) -> Result<WatchdogRulesApplyResult, ClientError> {
+        self.call(methods::WATCHDOG_RULES_APPLY, &params).await
     }
 
     /// `watchdog.diagnose`.

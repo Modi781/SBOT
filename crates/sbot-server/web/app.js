@@ -112,6 +112,7 @@ const SKILL_LIST_LIMIT = 500;
 const NAV_ITEMS = [
   { key: "inbox", label: "Inbox", glyph: "In", href: "#/inbox", mobile: true },
   { key: "tasks", label: "Tasks", glyph: "Tk", href: "#/tasks", mobile: true },
+  { key: "bots", label: "Bots", glyph: "Bo", href: "#/bots", mobile: true },
   { key: "projects", label: "Projects", glyph: "Pj", href: "#/projects" },
   { key: "skills", label: "Skills", glyph: "Sk", href: "#/skills" },
   { key: "approvals", label: "Approvals", glyph: "Ap", href: "#/approvals", mobile: true },
@@ -230,6 +231,10 @@ let state = {
   auditExportPath: "",
   auditExportResult: null,
   auditExportError: null,
+
+  bots: [],
+  botView: null,
+  botBindings: [],
 
   devices: [],
   deviceUsage: [],
@@ -987,6 +992,7 @@ function parseRoute() {
   if (head === "inbox") return { name: "inbox", id: null, query };
   if (head === "tasks") return id ? { name: "task", id, query } : { name: "tasks", id: null, query };
   if (head === "projects") return id ? { name: "project", id, query } : { name: "projects", id: null, query };
+  if (head === "bots") return id ? { name: "bot", id, query } : { name: "bots", id: null, query };
   if (head === "skills") return { name: "skills", id: null, query };
   if (head === "approvals") return { name: "approvals", id: null, query };
   if (head === "receipts") return id ? { name: "receipt", id, query } : { name: "receipts", id: null, query };
@@ -1011,6 +1017,7 @@ function parseRoute() {
 function routeKey(route = state.route) {
   if (route.name === "task") return "tasks";
   if (route.name === "project") return "projects";
+  if (route.name === "bot") return "bots";
   if (route.name === "receipt") return "receipts";
   if (route.name === "context-pack") return "context-packs";
   if (route.name === "thread") return "subscriptions";
@@ -1538,6 +1545,9 @@ function renderAll(options = {}) {
   updateShell();
   updateNavigation();
   renderCurrentScreen();
+  if (state.route.name === "bot") {
+    window.requestAnimationFrame(scrollBotStreamToBottom);
+  }
   renderInspector();
   state.pendingDeltas.clear();
   tickCountdowns();
@@ -1632,6 +1642,12 @@ function renderCurrentScreen() {
       break;
     case "task":
       nodes = renderTaskScreen(route.id);
+      break;
+    case "bots":
+      nodes = renderBotsScreen();
+      break;
+    case "bot":
+      nodes = renderBotScreen(route.id);
       break;
     case "projects":
       nodes = renderProjectsScreen();
@@ -8882,6 +8898,517 @@ function openWatchHits(watch) {
 
 /* -------------------------------------------------------------- devices */
 
+/* ---------------------------------------------------------------- bots */
+
+async function loadBots() {
+  requireWorkspace();
+  const [botsResult, bindingsResult] = await Promise.allSettled([
+    client.rpc("bot.list", { workspace_id: state.workspaceId }),
+    client.rpc("bot.bindings.list", { workspace_id: state.workspaceId }),
+  ]);
+  if (botsResult.status === "rejected") throw botsResult.reason;
+  state.bots = Array.isArray(botsResult.value?.bots) ? botsResult.value.bots : [];
+  state.botBindings =
+    bindingsResult.status === "fulfilled" && Array.isArray(bindingsResult.value?.bindings)
+      ? bindingsResult.value.bindings
+      : [];
+}
+
+async function loadBotDetail(botId) {
+  requireWorkspace();
+  const [viewResult, bindingsResult] = await Promise.allSettled([
+    client.rpc("bot.get", { bot_id: botId }),
+    client.rpc("bot.bindings.list", { workspace_id: state.workspaceId, bot_id: botId }),
+  ]);
+  if (viewResult.status === "rejected") throw viewResult.reason;
+  state.botView = isObj(viewResult.value) ? viewResult.value : null;
+  state.botBindings =
+    bindingsResult.status === "fulfilled" && Array.isArray(bindingsResult.value?.bindings)
+      ? bindingsResult.value.bindings
+      : [];
+}
+
+function botHref(id) {
+  return `#/bots/${encodeURIComponent(id)}`;
+}
+
+function botKindLabel(kind) {
+  return kind === "watchdog" ? "watchdog" : "user bot";
+}
+
+function renderBotsScreen() {
+  const nodes = [
+    screenHead(
+      "Orchestration",
+      "Bots",
+      "Each bot is an independent super-agent: it owns its conversation, inbound routing and worker pool. Bind a bot to a channel or thread to route inbound events.",
+      [button("New bot", () => openCreateBotDialog(), { variant: "primary" })],
+    ),
+  ];
+  nodes.push(...screenAlerts());
+  if (loadingOrError(nodes, state.bots.length > 0)) return nodes;
+  if (!state.bots.length) {
+    nodes.push(
+      emptyBlock(
+        "No bots yet",
+        "Create a bot to start a long-lived conversation and route inbound events to it.",
+        [button("New bot", () => openCreateBotDialog(), { variant: "primary" })],
+      ),
+    );
+    return nodes;
+  }
+
+  const grid = el("div", { class: "device-grid", role: "list" }, state.bots.map(renderBotCard));
+  nodes.push(grid);
+
+  if (state.botBindings.length) {
+    const section = el("section", { class: "mt-4" });
+    section.append(el("h2", { class: "section-title", text: "Inbound bindings" }));
+    section.append(renderBotBindingsTable(state.botBindings, { showBot: true }));
+    nodes.push(section);
+  }
+  return nodes;
+}
+
+function renderBotCard(bot) {
+  const defaultBadge = bot.is_default ? badge("default", "badge-ok") : null;
+  const bindings = state.botBindings.filter((binding) => binding.bot_id === bot.id);
+  return el(
+    "article",
+    { class: "device-card", role: "listitem" },
+    el(
+      "div",
+      { class: "card-head" },
+      el(
+        "div",
+        {},
+        el(
+          "div",
+          { class: "row" },
+          el("span", { class: "card-title", text: bot.name || bot.id }),
+          defaultBadge,
+        ),
+        el("div", { class: "card-sub mono", text: bot.id }),
+      ),
+      el("span", { class: "spacer" }),
+      badge(botKindLabel(bot.kind), "mono"),
+    ),
+    el(
+      "div",
+      { class: "chips mt-2" },
+      chip("model", bot.model || "role default"),
+      chip("bindings", String(bindings.length)),
+      bot.created_at ? chip("created", formatRelativeTime(bot.created_at)) : null,
+    ),
+    bot.instructions
+      ? el("div", { class: "small-note mt-2", text: truncate(bot.instructions, 180) })
+      : el("div", { class: "small-note mt-2", text: "No custom instructions." }),
+    el(
+      "div",
+      { class: "card-actions mt-3" },
+      button("Open conversation", () => navigate(botHref(bot.id)), { size: "sm" }),
+      !bot.is_default
+        ? button("Set default", () => setDefaultBot(bot), { size: "sm" })
+        : null,
+      button("Bind", () => openBindBotDialog(bot), { size: "sm" }),
+    ),
+  );
+}
+
+function renderBotScreen(botId) {
+  const view = state.botView;
+  const nodes = [];
+  const bot = isObj(view?.bot) ? view.bot : null;
+  nodes.push(
+    screenHead(
+      "Bot conversation",
+      bot ? bot.name : "Bot",
+      bot
+        ? `${bot.id} · ${botKindLabel(bot.kind)}${bot.is_default ? " · workspace default" : ""}`
+        : "Loading the bot transcript…",
+      [
+        button("Back to bots", () => navigate("#/bots"), { variant: "quiet" }),
+        bot && !bot.is_default
+          ? button("Set default", () => setDefaultBot(bot))
+          : null,
+        bot ? button("Bind inbound", () => openBindBotDialog(bot)) : null,
+      ].filter(Boolean),
+    ),
+  );
+  nodes.push(...screenAlerts());
+  if (loadingOrError(nodes, Boolean(bot))) return nodes;
+  if (!bot) {
+    nodes.push(emptyBlock("Bot not found", "The bot may have been deleted or belongs to another workspace."));
+    return nodes;
+  }
+
+  if (bot.instructions) {
+    const instructions = el(
+      "section",
+      { class: "card mt-3" },
+      el("div", { class: "card-title", text: "Instructions" }),
+      el("div", { class: "small-note mt-2", text: bot.instructions }),
+    );
+    nodes.push(instructions);
+  }
+
+  const messages = Array.isArray(view?.messages) ? view.messages : [];
+  const tasks = Array.isArray(view?.tasks) ? view.tasks : [];
+  nodes.push(renderBotTranscript(messages, view?.thinking === true));
+  nodes.push(renderBotComposer(bot.id, view?.thinking === true));
+  if (tasks.length) nodes.push(renderBotWorkers(tasks));
+  if (state.botBindings.length) {
+    const section = el("section", { class: "mt-4" });
+    section.append(el("h2", { class: "section-title", text: "Inbound bindings" }));
+    section.append(renderBotBindingsTable(state.botBindings, { showBot: false }));
+    nodes.push(section);
+  }
+  return nodes;
+}
+
+function renderBotTranscript(messages, thinking) {
+  const stream = el("div", { class: "bot-stream mt-3", role: "log", "aria-label": "Bot transcript" });
+  if (!messages.length) {
+    stream.append(
+      el(
+        "div",
+        { class: "empty" },
+        el("div", { class: "empty-title", text: "No messages yet" }),
+        el("div", { text: "Send a message to start the conversation. Inbound events appear here as compact cards." }),
+      ),
+    );
+  }
+  for (const message of messages) {
+    const role = String(message?.role || "system");
+    const tag =
+      role === "user"
+        ? "you"
+        : role === "assistant"
+          ? "bot"
+          : role === "event"
+            ? "event"
+            : role === "report"
+              ? "worker"
+              : "system";
+    stream.append(
+      el(
+        "article",
+        { class: `bot-msg ${role}` },
+        el(
+          "div",
+          { class: "bot-msg-meta" },
+          el("span", { class: "bot-msg-role", text: tag }),
+          message.task_state ? badge(formatState(message.task_state), "mono") : null,
+          message.created_at ? el("span", { text: formatRelativeTime(message.created_at) }) : null,
+        ),
+        el("div", { class: "bot-msg-body", text: message.content || "" }),
+      ),
+    );
+  }
+  if (thinking) {
+    stream.append(
+      el("article", { class: "bot-msg assistant thinking" }, el("div", { class: "bot-msg-meta" }, el("span", { text: "bot is thinking…" }))),
+    );
+  }
+  return stream;
+}
+
+function renderBotComposer(botId, thinking) {
+  const text = textareaField({
+    placeholder: "Message this bot…",
+    name: "bot_message",
+    ariaLabel: "Message this bot",
+  });
+  text.rows = 2;
+  const send = button(
+    thinking ? "Bot is thinking…" : "Send",
+    async () => {
+      const content = text.value.trim();
+      if (!content) {
+        text.focus();
+        return;
+      }
+      send.disabled = true;
+      try {
+        await client.rpc("bot.message", { bot_id: botId, content });
+        text.value = "";
+        await loadRoute({ quiet: true, forceRender: false });
+      } catch (error) {
+        reportError(error);
+      } finally {
+        send.disabled = false;
+      }
+    },
+    { variant: "primary", disabled: thinking },
+  );
+  text.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+      event.preventDefault();
+      send.click();
+    }
+  });
+  return el(
+    "div",
+    { class: "bot-composer mt-2" },
+    el("div", { class: "form-grid" }, el("div", { class: "span-all" }, text)),
+    el(
+      "div",
+      { class: "row mt-2" },
+      send,
+      el("span", { class: "small-note", text: "Ctrl/⌘ + Enter sends. Replies arrive as the bot turn completes." }),
+    ),
+  );
+}
+
+function renderBotWorkers(tasks) {
+  const section = el("section", { class: "mt-4" });
+  section.append(el("h2", { class: "section-title", text: "Workers" }));
+  section.append(
+    el(
+      "div",
+      { class: "table-wrap" },
+      el(
+        "table",
+        { class: "data-table" },
+        el(
+          "thead",
+          {},
+          el(
+            "tr",
+            {},
+            ["Task", "State", "Created"].map((heading) =>
+              el("th", { scope: "col", text: heading }),
+            ),
+          ),
+        ),
+        el(
+          "tbody",
+          {},
+          tasks.map((task) =>
+            el(
+              "tr",
+              {},
+              el(
+                "td",
+                {},
+                el(
+                  "a",
+                  { href: taskHref(task.id), class: "mono", text: truncate(task.title || task.id, 80) },
+                ),
+              ),
+              el("td", {}, badge(formatState(task.state), "mono")),
+              el("td", { class: "mono", text: task.created_at ? formatRelativeTime(task.created_at) : "—" }),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+  return section;
+}
+
+function renderBotBindingsTable(bindings, options = {}) {
+  return el(
+    "div",
+    { class: "table-wrap" },
+    el(
+      "table",
+      { class: "data-table" },
+      el(
+        "thead",
+        {},
+        el(
+          "tr",
+          {},
+          ["Target", options.showBot ? "Bot" : null, "Created", ""]
+            .filter(Boolean)
+            .map((heading) => el("th", { scope: "col", text: heading })),
+        ),
+      ),
+      el(
+        "tbody",
+        {},
+        bindings.map((binding) => {
+          const target = binding.thread_id
+            ? `thread ${binding.thread_id}`
+            : binding.channel_id
+              ? `channel ${binding.channel_id}`
+              : "workspace";
+          return el(
+            "tr",
+            {},
+            el("td", { class: "mono", text: target }),
+            options.showBot ? el("td", { class: "mono", text: binding.bot_id }) : null,
+            el("td", { class: "mono", text: binding.created_at ? formatRelativeTime(binding.created_at) : "—" }),
+            el(
+              "td",
+              {},
+              button("Remove", () => removeBotBinding(binding), { size: "sm", variant: "quiet" }),
+            ),
+          );
+        }),
+      ),
+    ),
+  );
+}
+
+function openCreateBotDialog() {
+  const formError = el("div", { class: "field-error", role: "alert" });
+  const name = inputField({
+    placeholder: "Research assistant",
+    name: "bot_name",
+    required: true,
+    ariaLabel: "Bot name",
+  });
+  const instructions = textareaField({
+    placeholder: "How this bot should behave, who it serves and what it should avoid.",
+    name: "bot_instructions",
+    ariaLabel: "Bot instructions",
+  });
+  const model = inputField({
+    placeholder: "worker (default) or provider/model",
+    name: "bot_model",
+    ariaLabel: "Bot model override",
+  });
+  const submit = button("Create bot", () => create(), { variant: "primary" });
+  openModal({
+    title: "New bot",
+    subtitle: "A bot is a long-lived super-agent. You can bind it to inbound channels after creation.",
+    body: el(
+      "div",
+      { class: "form-grid" },
+      el("div", {}, field("Name", name)),
+      el("div", { class: "span-all" }, field("Instructions", instructions, "Optional. Appended to the bot's system prompt.")),
+      el("div", {}, field("Model", model, "Optional role or provider/model override.")),
+      el("div", { class: "form-actions span-all" }, formError),
+    ),
+    foot: [button("Cancel", () => closeModal(), { variant: "quiet" }), submit],
+  });
+
+  async function create() {
+    formError.textContent = "";
+    const botName = name.value.trim();
+    if (!botName) {
+      formError.textContent = "A bot name is required.";
+      name.focus();
+      return;
+    }
+    submit.disabled = true;
+    try {
+      const result = await client.rpc("bot.create", {
+        workspace_id: state.workspaceId,
+        name: botName,
+        instructions: instructions.value.trim(),
+        model: model.value.trim() || undefined,
+      });
+      closeModal();
+      setNotice(`Bot ${botName} created.`);
+      const botId = result?.bot?.id;
+      if (botId) navigate(botHref(botId));
+      else await loadRoute({ quiet: true });
+    } catch (error) {
+      formError.textContent = extractInfo(error).message || "Failed to create the bot.";
+      submit.disabled = false;
+    }
+  }
+}
+
+function openBindBotDialog(bot) {
+  const formError = el("div", { class: "field-error", role: "alert" });
+  const channel = inputField({
+    placeholder: "chn_…",
+    name: "bot_bind_channel",
+    ariaLabel: "Channel id",
+  });
+  const thread = inputField({
+    placeholder: "thr_…",
+    name: "bot_bind_thread",
+    ariaLabel: "Thread id",
+  });
+  const submit = button("Bind", () => bind(), { variant: "primary" });
+  openModal({
+    title: "Bind inbound events",
+    subtitle: `${bot.name || bot.id} · thread bindings win over channel bindings, which win over the workspace default.`,
+    body: el(
+      "div",
+      { class: "form-grid" },
+      el(
+        "p",
+        { class: "small-note span-all", text: "Fill exactly one target. Use a channel id for a whole channel or a thread id for one conversation." },
+      ),
+      el(
+        "div",
+        {},
+        field("Channel", channel, "The channel must already exist in this workspace."),
+      ),
+      el(
+        "div",
+        {},
+        field("Thread", thread, "The thread must already exist in this workspace."),
+      ),
+      el("div", { class: "form-actions span-all" }, formError),
+    ),
+    foot: [button("Cancel", () => closeModal(), { variant: "quiet" }), submit],
+  });
+
+  async function bind() {
+    formError.textContent = "";
+    const channelId = channel.value.trim();
+    const threadId = thread.value.trim();
+    if (Boolean(channelId) === Boolean(threadId)) {
+      formError.textContent = "Provide exactly one of a channel id or a thread id.";
+      return;
+    }
+    submit.disabled = true;
+    try {
+      await client.rpc("bot.bind", {
+        bot_id: bot.id,
+        channel_id: channelId || undefined,
+        thread_id: threadId || undefined,
+      });
+      closeModal();
+      setNotice("Inbound binding added.");
+      await loadRoute({ quiet: true });
+    } catch (error) {
+      formError.textContent = extractInfo(error).message || "Failed to bind the bot.";
+      submit.disabled = false;
+    }
+  }
+}
+
+async function setDefaultBot(bot) {
+  try {
+    await client.rpc("bot.set_default", { bot_id: bot.id });
+    setNotice(`${bot.name || bot.id} is now the workspace default bot.`);
+    await loadRoute({ quiet: true });
+  } catch (error) {
+    reportError(error);
+  }
+}
+
+async function removeBotBinding(binding) {
+  const confirmed = await confirmDialog({
+    title: "Remove this inbound binding?",
+    body: "Events for this channel/thread will fall back to the next binding or the workspace default bot.",
+    confirmLabel: "Remove binding",
+    danger: true,
+  });
+  if (!confirmed) return;
+  try {
+    await client.rpc("bot.unbind", { binding_id: binding.id });
+    setNotice("Binding removed.");
+    await loadRoute({ quiet: true });
+  } catch (error) {
+    reportError(error);
+  }
+}
+
+function scrollBotStreamToBottom() {
+  const stream = dom.screen.querySelector(".bot-stream");
+  if (!stream) return;
+  stream.scrollTop = stream.scrollHeight;
+}
+
 function renderDevicesScreen() {
   const nodes = [
     screenHead("Fleet", "Devices", "Paired clients, execution devices and remote pairing.", []),
@@ -12762,6 +13289,12 @@ async function loadForRoute(route) {
     case "task":
       await loadTaskDetail(route.id);
       break;
+    case "bots":
+      await loadBots();
+      break;
+    case "bot":
+      await loadBotDetail(route.id);
+      break;
     case "projects":
       await loadProjects();
       break;
@@ -13441,6 +13974,12 @@ function handlePush(push) {
   if (method === "heartbeat") return;
   if (method === "run.delta" && deltaInfo.taskId && deltaInfo.text) {
     queueDelta(deltaInfo.taskId, deltaInfo.text);
+    return;
+  }
+  if (method === "bot.updated") {
+    if (state.route.name === "bots" || state.route.name === "bot") {
+      loadRoute({ quiet: true, forceRender: false }).catch((error) => reportError(error));
+    }
     return;
   }
   if (method === "notification.updated") {

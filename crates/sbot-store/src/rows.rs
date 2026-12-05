@@ -77,12 +77,15 @@ pub(crate) fn trigger(row: &Row<'_>) -> Result<Trigger, StoreError> {
 pub(crate) fn bot(row: &Row<'_>) -> Result<Bot, StoreError> {
     let id: String = row.get("id")?;
     let workspace_id: String = row.get("workspace_id")?;
+    let kind: String = row.get("kind")?;
     Ok(Bot {
         id: codec::parse_id(&id, "bot")?,
         workspace_id: codec::parse_id(&workspace_id, "workspace")?,
         name: row.get("name")?,
         instructions: row.get("instructions")?,
         model: row.get("model")?,
+        is_default: row.get::<_, i64>("is_default")? != 0,
+        kind: codec::decode_wire(&kind, "bot.kind")?,
         created_at: codec::time(row.get("created_at")?),
         updated_at: codec::time(row.get("updated_at")?),
     })
@@ -95,6 +98,9 @@ pub(crate) fn bot_message(row: &Row<'_>) -> Result<BotMessage, StoreError> {
     let role: String = row.get("role")?;
     let task_id: Option<String> = row.get("task_id")?;
     let task_state: Option<String> = row.get("task_state")?;
+    let thread_id: Option<String> = row.get("thread_id")?;
+    let channel_id: Option<String> = row.get("channel_id")?;
+    let trigger_id: Option<String> = row.get("trigger_id")?;
     let metadata_json: String = row.get("metadata_json")?;
     Ok(BotMessage {
         id: codec::parse_id(&id, "bot_message")?,
@@ -106,6 +112,10 @@ pub(crate) fn bot_message(row: &Row<'_>) -> Result<BotMessage, StoreError> {
         task_state: task_state
             .map(|value| codec::decode_wire(&value, "bot_message.task_state"))
             .transpose()?,
+        thread_id: codec::parse_opt_id(thread_id, "thread")?,
+        channel_id: codec::parse_opt_id(channel_id, "channel")?,
+        trigger_id: codec::parse_opt_id(trigger_id, "trigger")?,
+        dedupe_key: row.get("dedupe_key")?,
         metadata: codec::from_json(&metadata_json, "bot_message.metadata")?,
         created_at: codec::time(row.get("created_at")?),
     })

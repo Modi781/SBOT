@@ -18,6 +18,7 @@ pub mod error;
 pub mod mcp;
 pub mod path;
 pub mod registry;
+pub mod remote;
 pub mod sandbox;
 pub mod tool;
 pub mod types;
@@ -36,7 +37,9 @@ pub use builtin::{
     XlsxWriteTool, classify_shell_command, due_calendar_reminders, due_timers, mark_fired,
     parse_ics, read_calendar_file, upcoming_events,
 };
-pub use context::{DEFAULT_TOOL_TIMEOUT, ToolContext, ToolContextBuilder};
+pub use context::{
+    DEFAULT_TOOL_TIMEOUT, ToolCompletion, ToolContext, ToolContextBuilder, ToolReporter,
+};
 pub use error::ToolError;
 pub use mcp::{
     McpCallResult, McpClient, McpError, McpServerConfig, McpServerInfo, McpToolAdapter,
@@ -44,6 +47,7 @@ pub use mcp::{
 };
 pub use path::{WorkspacePath, resolve_workspace_path};
 pub use registry::ToolRegistry;
+pub use remote::{RemoteInvoke, RemoteToolDispatcher};
 pub use sandbox::{
     NetworkPolicy, Sandbox, SandboxLimitsMetadata, SandboxMetadata, SandboxPolicy, SandboxStatus,
     default_read_roots, default_write_roots, seatbelt_profile, system_read_roots,

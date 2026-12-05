@@ -11,8 +11,8 @@ use tokio_util::sync::CancellationToken;
 
 use sbot_domain::RiskLevel;
 use sbot_tools::{
-    FsReadTool, HttpRequestTool, ShellExecTool, Tool, ToolContext, ToolError, ToolHandle,
-    ToolOutput, ToolRegistry, ToolStart, classify_shell_command,
+    FsReadTool, HttpRequestTool, ShellExecTool, Tool, ToolCompletion, ToolContext, ToolError,
+    ToolHandle, ToolOutput, ToolRegistry, ToolReporter, ToolStart, classify_shell_command,
 };
 
 fn context(root: &Path) -> ToolContext {
@@ -738,4 +738,80 @@ fn tool_output_helpers_build_metadata() {
     assert!(!output.reversible);
     assert_eq!(ToolOutput::default().cost_micros, 0);
     assert!(ToolOutput::default().metadata.is_object());
+}
+
+#[tokio::test]
+async fn background_shell_reports_completion_through_the_reporter() {
+    let dir = tempfile::tempdir().unwrap();
+    let reporter = ToolReporter::new();
+    let ctx = ToolContext::builder(dir.path())
+        .timeout(Duration::from_secs(10))
+        .reporter(reporter.clone())
+        .build()
+        .unwrap();
+    let registry = ToolRegistry::builtin();
+    let started = registry
+        .start(
+            "shell.exec",
+            ctx,
+            json!({ "command": "echo background-done", "background": true }),
+        )
+        .await
+        .expect("start");
+    let ToolStart::Started { handle, .. } = started else {
+        panic!("background shell must return Started");
+    };
+    assert!(!handle.id().is_empty());
+    let completion = tokio::time::timeout(Duration::from_secs(5), reporter.wait())
+        .await
+        .expect("completion timeout");
+    match completion {
+        ToolCompletion::Completed(output) => {
+            assert!(output.content.contains("background-done"));
+        }
+        ToolCompletion::Failed(error) => panic!("background shell failed: {error}"),
+    }
+}
+
+#[tokio::test]
+async fn stopping_a_background_shell_reports_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let reporter = ToolReporter::new();
+    let ctx = ToolContext::builder(dir.path())
+        .timeout(Duration::from_secs(30))
+        .reporter(reporter.clone())
+        .build()
+        .unwrap();
+    let registry = ToolRegistry::builtin();
+    #[cfg(windows)]
+    let command = "ping -n 30 127.0.0.1";
+    #[cfg(not(windows))]
+    let command = "sleep 30";
+    let started = registry
+        .start(
+            "shell.exec",
+            ctx,
+            json!({ "command": command, "background": true }),
+        )
+        .await
+        .expect("start");
+    let ToolStart::Started { handle, .. } = started else {
+        panic!("background shell must return Started");
+    };
+    registry
+        .stop("shell.exec", handle.clone())
+        .await
+        .expect("stop");
+    let completion = tokio::time::timeout(Duration::from_secs(5), reporter.wait())
+        .await
+        .expect("cancel timeout");
+    match completion {
+        ToolCompletion::Failed(ToolError::Cancelled { tool }) => {
+            assert_eq!(tool, "shell.exec");
+        }
+        ToolCompletion::Failed(error) => panic!("unexpected failure: {error}"),
+        ToolCompletion::Completed(output) => {
+            panic!("stopped command must not complete: {}", output.content)
+        }
+    }
 }

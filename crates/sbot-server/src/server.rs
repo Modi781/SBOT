@@ -26,6 +26,7 @@ use serde_json::json;
 use tokio::sync::broadcast;
 
 use sbot_engine::{AttentionConfig, EngineApi};
+use sbot_executor::ExecutorHub;
 use sbot_protocol::methods;
 use sbot_protocol::rpc::{
     PARSE_ERROR, Request as RpcRequest, RequestId, Response as RpcResponse, RpcError, app_codes,
@@ -97,6 +98,8 @@ pub struct ServerConfig {
     pub mobile_web_dir: Option<PathBuf>,
     pub model_name: Option<String>,
     pub tls: Option<TlsSettings>,
+    /// Remote executor sessions; `None` disables executor RPCs.
+    pub executors: Option<Arc<ExecutorHub>>,
     pub public_endpoint: Option<String>,
     /// Selected tunnel mode: `"off"`, `"quick"` or `"named"`.
     pub tunnel_mode: Option<String>,
@@ -126,6 +129,7 @@ impl ServerConfig {
             mobile_web_dir: None,
             model_name: None,
             tls: None,
+            executors: None,
             public_endpoint: None,
             tunnel_mode: None,
             tunnel_demo_only: false,
@@ -150,6 +154,8 @@ pub struct ServerState {
     /// Resolved directory for the built NSH mobile web app (`/m`).
     pub mobile_web_dir: Option<PathBuf>,
     pub tls: bool,
+    /// Connected executor sessions, shared with the executor listener.
+    pub executors: Option<Arc<ExecutorHub>>,
     pub bind: SocketAddr,
     pub public_endpoint: Option<String>,
     /// Selected tunnel mode: `"off"`, `"quick"` or `"named"`.
@@ -182,6 +188,7 @@ impl ServerState {
             database_path: None,
             mobile_web_dir: None,
             tls: false,
+            executors: None,
             bind: SocketAddr::from(([127, 0, 0, 1], 8787)),
             public_endpoint: None,
             tunnel_mode: None,
@@ -217,6 +224,7 @@ impl ServerState {
             database_path: config.database_path.clone(),
             mobile_web_dir: config.resolved_mobile_web_dir(),
             tls: config.tls.is_some(),
+            executors: config.executors.clone(),
             bind: config.bind,
             public_endpoint: config.public_endpoint.clone(),
             tunnel_mode: config.tunnel_mode.clone(),
@@ -269,6 +277,7 @@ impl ServerState {
         self.tunnel_mode = config.tunnel_mode.clone();
         self.tunnel_demo_only = config.tunnel_demo_only;
         self.tls = config.tls.is_some();
+        self.executors = config.executors.clone();
         self.model_name = config.model_name.clone();
         self.workspace_root = config.workspace_root.clone();
         self.data_dir = config.data_dir.clone();

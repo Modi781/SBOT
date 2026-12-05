@@ -94,6 +94,10 @@ event_kinds! {
     TriggerReceived => "trigger_received",
     TriggerFiltered => "trigger_filtered",
     TriggerDuplicate => "trigger_duplicate",
+    // A queued trigger was accepted or filtered by the main agent.
+    TriggerRouted => "trigger_routed",
+    // A channel/thread binding changed for a bot.
+    BotBindingChanged => "bot_binding_changed",
     TaskCreated => "task_created",
     TaskStateChanged => "task_state_changed",
     TaskReported => "task_reported",
@@ -102,6 +106,7 @@ event_kinds! {
     RunDelta => "run_delta",
     ToolCallStarted => "tool_call_started",
     ToolCallFinished => "tool_call_finished",
+    ToolProgress => "tool_progress",
     ApprovalRequested => "approval_requested",
     ApprovalDecided => "approval_decided",
     ArtifactCreated => "artifact_created",
@@ -119,6 +124,7 @@ event_kinds! {
     MemoryUpdated => "memory_updated",
     MemoryDeleted => "memory_deleted",
     ContextPackLoaded => "context_pack_loaded",
+    ContextBudgeted => "context_budgeted",
     FeedbackRecorded => "feedback_recorded",
     FeedbackUpdated => "feedback_updated",
     SubscriptionCreated => "subscription_created",

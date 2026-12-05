@@ -285,6 +285,36 @@ function MessageBubble(props: {
     );
   }
 
+  if (message.role === "event") {
+    return (
+      <View style={{ width: "100%", alignItems: "center", paddingVertical: 2 }}>
+        <View
+          style={{
+            maxWidth: "86%",
+            backgroundColor: palette.surface3,
+            borderWidth: 1,
+            borderColor: palette.line,
+            borderRadius: 8,
+            paddingHorizontal: 10,
+            paddingVertical: 6,
+            gap: 3,
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Icon name="radio" size={11} color={palette.text3} />
+            <T style={{ flex: 1, fontSize: fontSize.micro, color: palette.text3, fontWeight: 600 }}>
+              入站事件
+            </T>
+            <Mono style={{ fontSize: fontSize.micro, color: palette.text3 }}>{timestamp}</Mono>
+          </View>
+          <T style={{ fontSize: fontSize.micro, color: palette.text2 }}>
+            {plainText(message.content)}
+          </T>
+        </View>
+      </View>
+    );
+  }
+
   if (message.role === "report") {
     return (
       <View
@@ -669,7 +699,8 @@ export function DesktopBotsScreen(props: {
         bots.set(items);
       }
       const current = selected();
-      const next = items.some((bot) => bot.id === current) ? current : items[0]?.id ?? null;
+      const fallback = items.find((bot) => bot.is_default) ?? items[0];
+      const next = items.some((bot) => bot.id === current) ? current : fallback?.id ?? null;
       if (next !== current) selected.set(next);
       if (next) {
         const snapshot = await props.rpc.call<BotGetResult>("bot.get", { bot_id: next });
@@ -880,9 +911,18 @@ export function DesktopBotsScreen(props: {
             >
               <BotAvatar size={36} />
               <View style={{ flex: 1, gap: 2 }}>
-                <T style={{ fontSize: fontSize.subtitle, fontWeight: 600 }}>
-                  {currentBot()?.name ?? ""}
-                </T>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <T style={{ fontSize: fontSize.subtitle, fontWeight: 600 }}>
+                    {currentBot()?.name ?? ""}
+                  </T>
+                  {currentBot()?.is_default ? (
+                    <Badge
+                      label="默认"
+                      color={palette.accent}
+                      background={palette.surface3}
+                    />
+                  ) : null}
+                </View>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                   <StatusDot color={palette.green} size={5} />
                   <T style={{ fontSize: fontSize.micro, color: palette.text3 }}>

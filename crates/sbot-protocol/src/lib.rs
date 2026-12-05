@@ -3,6 +3,7 @@
 //! The local CLI, web console and remote mobile browser all use this same
 //! WebSocket + JSON-RPC contract. There is deliberately no SSE dependency.
 
+pub mod executor;
 pub mod methods;
 pub mod params;
 pub mod rpc;

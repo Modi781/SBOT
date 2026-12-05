@@ -291,9 +291,16 @@ fn required_capability(method: &str) -> Option<&'static str> {
         | methods::SKILLS_LIST
         | methods::SKILLS_GET
         | methods::BOT_LIST
-        | methods::BOT_GET => Some("task.read"),
+        | methods::BOT_GET
+        | methods::BOT_BINDINGS_LIST
+        | methods::THREADS_SUBSCRIBERS => Some("task.read"),
         methods::BOT_CREATE
         | methods::BOT_MESSAGE
+        | methods::BOT_SET_DEFAULT
+        | methods::BOT_BIND
+        | methods::BOT_UNBIND
+        | methods::TASK_SUBSCRIBE
+        | methods::TASK_UNSUBSCRIBE
         | methods::TASK_CREATE
         | methods::TASK_SEND
         | methods::TASK_PAUSE
@@ -328,8 +335,10 @@ fn required_capability(method: &str) -> Option<&'static str> {
             Some("receipt.read")
         }
         methods::RECEIPT_UNDO => Some("receipt.undo"),
-        methods::DEVICE_LIST => Some("device.read"),
-        methods::DEVICE_QUOTAS_SET => Some("device.write"),
+        methods::DEVICE_LIST | methods::DEVICE_EXECUTORS => Some("device.read"),
+        methods::DEVICE_QUOTAS_SET | methods::DEVICE_ENROLL_TICKET => Some("device.write"),
+        methods::WATCHDOG_TICK | methods::WATCHDOG_ASK => Some("task.write"),
+        methods::WATCHDOG_RULES_PROPOSE | methods::WATCHDOG_RULES_APPLY => Some("settings.write"),
         methods::EMAIL_DRAFT_LIST => Some("task.read"),
         methods::MEMORY_LIST
         | methods::MEMORY_SEARCH
@@ -348,6 +357,11 @@ fn requires_controller(method: &str) -> bool {
         method,
         methods::BOT_CREATE
             | methods::BOT_MESSAGE
+            | methods::BOT_SET_DEFAULT
+            | methods::BOT_BIND
+            | methods::BOT_UNBIND
+            | methods::TASK_SUBSCRIBE
+            | methods::TASK_UNSUBSCRIBE
             | methods::TASK_CREATE
             | methods::TASK_SEND
             | methods::TASK_STOP
@@ -404,6 +418,7 @@ fn requires_controller(method: &str) -> bool {
             | methods::DEVICE_REGISTER
             | methods::DEVICE_HEARTBEAT
             | methods::DEVICE_REVOKE
+            | methods::DEVICE_ENROLL_TICKET
             | methods::DEVICE_QUOTAS_SET
             | methods::EMAIL_DRAFT_CREATE
             | methods::EMAIL_DRAFT_SUBMIT
@@ -435,6 +450,10 @@ fn is_local_only(method: &str) -> bool {
             | methods::DELEGATION_CREATE
             | methods::DELEGATION_REVOKE
             | methods::DEVICE_REVOKE
+            | methods::DEVICE_ENROLL_TICKET
+            | methods::WATCHDOG_TICK
+            | methods::WATCHDOG_RULES_PROPOSE
+            | methods::WATCHDOG_RULES_APPLY
             | methods::MEMORY_CREATE
             | methods::MEMORY_UPDATE
             | methods::MEMORY_DELETE
@@ -701,11 +720,18 @@ async fn handle(
         }
         methods::BOT_GET => {
             let params: BotIdParams = parse_params(request)?;
-            let view: BotView = state
-                .engine
-                .get_bot(params.bot_id)
-                .await
-                .map_err(engine_error)?;
+            let view: BotView = match params.thread_id {
+                Some(thread_id) => state
+                    .engine
+                    .get_bot_thread(params.bot_id, thread_id)
+                    .await
+                    .map_err(engine_error)?,
+                None => state
+                    .engine
+                    .get_bot(params.bot_id)
+                    .await
+                    .map_err(engine_error)?,
+            };
             encode(BotGetResult {
                 bot: view.bot,
                 messages: view.messages,
@@ -721,6 +747,146 @@ async fn handle(
                 .await
                 .map_err(engine_error)?;
             encode(BotMessageResult { message })
+        }
+        methods::BOT_SET_DEFAULT => {
+            let params: BotSetDefaultParams = parse_params(request)?;
+            let bot = state
+                .store
+                .get_bot(params.bot_id)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "bot_not_found"))?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, bot.workspace_id)?;
+            }
+            let bot = state
+                .engine
+                .set_default_bot(params.bot_id)
+                .await
+                .map_err(engine_error)?;
+            encode(BotCreateResult { bot })
+        }
+        methods::BOT_BIND => {
+            let params: BotBindParams = parse_params(request)?;
+            let bot = state
+                .store
+                .get_bot(params.bot_id)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "bot_not_found"))?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, bot.workspace_id)?;
+            }
+            let binding = state
+                .engine
+                .bind_bot(params.bot_id, params.channel_id, params.thread_id)
+                .await
+                .map_err(engine_error)?;
+            encode(BotBindResult { binding })
+        }
+        methods::BOT_UNBIND => {
+            let params: BotUnbindParams = parse_params(request)?;
+            let bindings = state
+                .engine
+                .list_bot_bindings(context.workspace_id, None)
+                .await
+                .map_err(engine_error)?;
+            if !bindings
+                .iter()
+                .any(|binding| binding.id == params.binding_id)
+            {
+                return Err(RpcError::new(app_codes::NOT_FOUND, "binding_not_found"));
+            }
+            let binding = state
+                .engine
+                .unbind_bot(params.binding_id)
+                .await
+                .map_err(engine_error)?;
+            encode(BotBindResult { binding })
+        }
+        methods::BOT_BINDINGS_LIST => {
+            let params: BotBindingsParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, workspace_id)?;
+            }
+            let bindings = state
+                .engine
+                .list_bot_bindings(Some(workspace_id), params.bot_id)
+                .await
+                .map_err(engine_error)?;
+            encode(BotBindingsResult { bindings })
+        }
+        methods::TASK_SUBSCRIBE => {
+            let params: TaskSubscribeParams = parse_params(request)?;
+            let task = state
+                .store
+                .get_task(params.task_id)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "task_not_found"))?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, task.workspace_id)?;
+            }
+            let inserted = state
+                .engine
+                .subscribe_task(params.task_id, params.thread_id)
+                .await
+                .map_err(engine_error)?;
+            encode(TaskSubscribeResult {
+                task_id: params.task_id,
+                thread_id: params.thread_id,
+                inserted,
+            })
+        }
+        methods::TASK_UNSUBSCRIBE => {
+            let params: TaskSubscribeParams = parse_params(request)?;
+            let task = state
+                .store
+                .get_task(params.task_id)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "task_not_found"))?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, task.workspace_id)?;
+            }
+            let removed = state
+                .engine
+                .unsubscribe_task(params.task_id, params.thread_id)
+                .await
+                .map_err(engine_error)?;
+            encode(TaskUnsubscribeResult {
+                task_id: params.task_id,
+                thread_id: params.thread_id,
+                removed,
+            })
+        }
+        methods::THREADS_SUBSCRIBERS => {
+            let params: ThreadSubscribersParams = parse_params(request)?;
+            let thread = state
+                .store
+                .get_thread(params.thread_id)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "thread_not_found"))?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, thread.workspace_id)?;
+            }
+            let subscribers = state
+                .engine
+                .thread_subscribers(params.thread_id)
+                .await
+                .map_err(engine_error)?
+                .into_iter()
+                .map(|(task, kind)| ThreadSubscriberView {
+                    task_id: task.id,
+                    kind,
+                    state: task.state,
+                    title: task.title,
+                    bot_id: task.bot_id,
+                })
+                .collect();
+            encode(ThreadSubscribersResult { subscribers })
         }
         methods::TASK_CREATE => {
             let params: TaskCreateParams = parse_params(request)?;
@@ -2868,7 +3034,75 @@ async fn handle(
                 .update_device_status(params.device_id, DeviceStatus::Revoked)
                 .await
                 .map_err(store_error)?;
+            // Drop a live executor immediately; its pending remote calls fail
+            // and the device hook blocks any running task.
+            if let Some(executors) = state.executors.as_ref() {
+                executors.revoke_device(params.device_id).await;
+            }
             Ok(json!({}))
+        }
+        methods::DEVICE_ENROLL_TICKET => {
+            let params: DeviceEnrollTicketParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let Some(executors) = state.executors.as_ref() else {
+                return Err(RpcError::new(app_codes::CONFLICT, "executors_disabled"));
+            };
+            let ttl = std::time::Duration::from_secs(
+                params.ttl_secs.unwrap_or(15 * 60).clamp(60, 60 * 60),
+            );
+            let ticket = executors.issue_enrollment(workspace_id, params.device_id, ttl);
+            let ca_pem = executors.ca_pem().unwrap_or_default().to_owned();
+            let ca_fingerprint = executors.ca_fingerprint().unwrap_or_default();
+            // The token itself never enters the audit chain.
+            let _ = state
+                .store
+                .append_audit(
+                    workspace_id,
+                    &context.principal_id,
+                    "device_enroll_ticket_issued",
+                    ticket
+                        .device_id
+                        .map(|id| id.to_string())
+                        .unwrap_or_else(|| "device_enroll_ticket".to_owned())
+                        .as_str(),
+                    json!({
+                        "workspace_id": workspace_id,
+                        "device_id": ticket.device_id,
+                        "expires_at": ticket.expires_at,
+                    }),
+                )
+                .await;
+            encode(DeviceEnrollTicketResult {
+                token: ticket.token,
+                workspace_id: ticket.workspace_id,
+                device_id: ticket.device_id,
+                expires_at: ticket.expires_at,
+                ca_pem,
+                ca_fingerprint,
+            })
+        }
+        methods::DEVICE_EXECUTORS => {
+            let mut sessions = state
+                .executors
+                .as_ref()
+                .map(|executors| executors.sessions())
+                .unwrap_or_default();
+            if let Some(bound) = context.workspace_id {
+                sessions.retain(|session| session.workspace_id() == bound);
+            }
+            encode(DeviceExecutorsResult {
+                enabled: state.executors.is_some(),
+                sessions: sessions
+                    .into_iter()
+                    .map(|session| ExecutorSessionView {
+                        device_id: session.device_id(),
+                        workspace_id: session.workspace_id(),
+                        session_id: session.session_id().to_owned(),
+                        connected_at: session.connected_at(),
+                        capabilities: session.capabilities(),
+                    })
+                    .collect(),
+            })
         }
         methods::DEVICE_QUOTAS_SET => {
             let params: DeviceQuotasSetParams = parse_params(request)?;
@@ -3783,12 +4017,76 @@ async fn handle(
         methods::WATCHDOG_STATUS => {
             let _: ServerInfoParams = parse_params(request)?;
             let snapshot = state.engine.watchdog_status().await.map_err(engine_error)?;
-            encode(WatchdogStatusResult {
-                running: snapshot.running,
-                last_tick_at: snapshot.last_tick_at,
-                active_runs: snapshot.active_runs,
-                alerts: snapshot.alerts,
-                config: serde_json::to_value(snapshot.config)
+            encode(watchdog_result(snapshot)?)
+        }
+        methods::WATCHDOG_TICK => {
+            let params: WatchdogTickParams = parse_params(request)?;
+            let external = match (params.pid, params.hostname, params.version) {
+                (Some(pid), Some(hostname), Some(version)) => {
+                    Some(sbot_engine::ExternalWatchdogReport {
+                        pid,
+                        hostname,
+                        version,
+                    })
+                }
+                _ => None,
+            };
+            let snapshot = state
+                .engine
+                .watchdog_tick_now(external)
+                .await
+                .map_err(engine_error)?;
+            encode(watchdog_result(snapshot)?)
+        }
+        methods::WATCHDOG_ASK => {
+            let params: WatchdogAskParams = parse_params(request)?;
+            let workspace_id = resolve_workspace(state, params.workspace_id).await?;
+            let outcome = state
+                .engine
+                .ask_watchdog(workspace_id, params.message)
+                .await
+                .map_err(engine_error)?;
+            encode(WatchdogAskResult {
+                bot_id: outcome.bot_id,
+                message: outcome.message,
+            })
+        }
+        methods::WATCHDOG_RULES_PROPOSE => {
+            let params: WatchdogRulesProposeParams = parse_params(request)?;
+            let proposal = state
+                .engine
+                .propose_watchdog_rules(sbot_engine::WatchdogRulesPatch {
+                    no_progress_secs: params.no_progress_secs,
+                    prompt_secs: params.prompt_secs,
+                    restart_secs: params.restart_secs,
+                    terminate_secs: params.terminate_secs,
+                    long_task_grace_secs: params.long_task_grace_secs,
+                    loop_repeat_threshold: params.loop_repeat_threshold,
+                    error_threshold: params.error_threshold,
+                    backlog_threshold: params.backlog_threshold,
+                    provider_error_threshold: params.provider_error_threshold,
+                    long_task_tools: params.long_task_tools,
+                })
+                .await
+                .map_err(engine_error)?;
+            encode(WatchdogRulesProposalResult {
+                proposal_id: proposal.proposal_id,
+                expires_at: proposal.expires_at,
+                current: serde_json::to_value(proposal.current)
+                    .map_err(|_| RpcError::new(app_codes::INTERNAL, "internal_error"))?,
+                proposed: serde_json::to_value(proposal.proposed)
+                    .map_err(|_| RpcError::new(app_codes::INTERNAL, "internal_error"))?,
+            })
+        }
+        methods::WATCHDOG_RULES_APPLY => {
+            let params: WatchdogRulesApplyParams = parse_params(request)?;
+            let config = state
+                .engine
+                .apply_watchdog_rules(params.proposal_id)
+                .await
+                .map_err(engine_error)?;
+            encode(WatchdogRulesApplyResult {
+                config: serde_json::to_value(config)
                     .map_err(|_| RpcError::new(app_codes::INTERNAL, "internal_error"))?,
             })
         }
@@ -5059,6 +5357,25 @@ async fn record_control_change(
 
 fn encode<T: serde::Serialize>(value: T) -> Result<Value, RpcError> {
     serde_json::to_value(value).map_err(|_| RpcError::new(app_codes::INTERNAL, "internal_error"))
+}
+
+/// Map an engine watchdog snapshot onto the protocol result.
+fn watchdog_result(
+    snapshot: sbot_engine::WatchdogSnapshot,
+) -> Result<WatchdogStatusResult, RpcError> {
+    Ok(WatchdogStatusResult {
+        running: snapshot.running,
+        last_tick_at: snapshot.last_tick_at,
+        active_runs: snapshot.active_runs,
+        alerts: snapshot.alerts,
+        config: serde_json::to_value(snapshot.config)
+            .map_err(|_| RpcError::new(app_codes::INTERNAL, "internal_error"))?,
+        external: snapshot
+            .external
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|_| RpcError::new(app_codes::INTERNAL, "internal_error"))?,
+    })
 }
 
 /// Append one skill lifecycle audit entry.
@@ -9140,6 +9457,53 @@ mod tests {
         );
     }
 
+    struct NoopExecutorDirectory;
+
+    #[async_trait]
+    impl sbot_executor::ExecutorDirectory for NoopExecutorDirectory {
+        async fn authenticate(
+            &self,
+            _hello: &sbot_protocol::executor::ExecutorHello,
+            _fingerprint: Option<&str>,
+        ) -> Result<(), String> {
+            Err("no executors in this test".to_owned())
+        }
+
+        async fn enroll(
+            &self,
+            _request: &sbot_protocol::executor::ExecutorEnroll,
+            _fingerprint: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn heartbeat(&self, _device_id: sbot_domain::DeviceId, _capabilities: &[String]) {}
+
+        async fn offline(&self, _device_id: sbot_domain::DeviceId) {}
+    }
+
+    async fn state_with_executors() -> (Arc<ServerState>, TempDir) {
+        let dir = TempDir::new().expect("pki dir");
+        let store = Arc::new(sbot_store::Store::open_in_memory().unwrap());
+        store.get_or_create_default_workspace().await.unwrap();
+        let authority = Arc::new(
+            sbot_executor::ExecutorAuthority::load_or_create(dir.path()).expect("authority"),
+        );
+        let hub = Arc::new(
+            sbot_executor::ExecutorHub::new(Arc::new(NoopExecutorDirectory))
+                .with_authority(authority),
+        );
+        let mut config =
+            crate::server::ServerConfig::new("127.0.0.1:8787".parse().unwrap(), "test-token");
+        config.executors = Some(hub);
+        let state = Arc::new(ServerState::from_config(
+            store,
+            Arc::new(NoopEngine),
+            &config,
+        ));
+        (state, dir)
+    }
+
     async fn test_state_with_model(model: Option<&str>) -> Arc<ServerState> {
         let store = Arc::new(sbot_store::Store::open_in_memory().unwrap());
         store.get_or_create_default_workspace().await.unwrap();
@@ -9754,5 +10118,143 @@ mod tests {
         let error = denied.error.expect("cross-workspace reuse denied");
         assert_eq!(error.code, app_codes::POLICY_DENIED);
         assert_eq!(error.message, "workspace_scope_denied");
+    }
+    #[tokio::test]
+    async fn device_enroll_ticket_returns_the_ca_and_is_audited() {
+        let (state, _dir) = state_with_executors().await;
+        let workspace = state.store.get_or_create_default_workspace().await.unwrap();
+        let response = call(
+            &state,
+            &AuthContext::local(),
+            methods::DEVICE_ENROLL_TICKET,
+            json!({ "workspace_id": workspace.id, "ttl_secs": 120 }),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result: DeviceEnrollTicketResult =
+            serde_json::from_value(response.result.expect("result")).expect("ticket result");
+        assert!(!result.token.is_empty());
+        assert_eq!(result.workspace_id, workspace.id);
+        assert!(result.ca_pem.contains("BEGIN CERTIFICATE"));
+        assert!(!result.ca_fingerprint.is_empty());
+        assert_eq!(
+            result.ca_fingerprint,
+            state
+                .executors
+                .as_ref()
+                .expect("executors")
+                .ca_fingerprint()
+                .expect("ca fingerprint")
+        );
+        let audit = state
+            .store
+            .list_audit(workspace.id, 20)
+            .await
+            .expect("audit");
+        let entry = audit
+            .iter()
+            .find(|entry| entry.action == "device_enroll_ticket_issued")
+            .expect("audit entry");
+        // The one-time token must never be persisted in the audit chain.
+        assert!(!entry.detail.to_string().contains(&result.token));
+
+        // Without a listener, the RPC reports a configuration conflict.
+        let plain = test_state().await;
+        let response = call(
+            &plain,
+            &AuthContext::local(),
+            methods::DEVICE_ENROLL_TICKET,
+            json!({ "workspace_id": workspace.id }),
+        )
+        .await;
+        assert_eq!(response.error.expect("error").code, app_codes::CONFLICT);
+    }
+    #[tokio::test]
+    async fn watchdog_rules_are_proposed_then_applied() {
+        let (state, _store, _dir) = engine_state().await;
+        let response = call(
+            &state,
+            &AuthContext::local(),
+            methods::WATCHDOG_RULES_PROPOSE,
+            json!({
+                "no_progress_secs": 30,
+                "restart_secs": 300,
+                "terminate_secs": 600
+            }),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let proposal: WatchdogRulesProposalResult =
+            serde_json::from_value(response.result.expect("result")).expect("proposal");
+        assert_eq!(proposal.proposed["no_progress_secs"], 30);
+        assert_eq!(proposal.proposed["terminate_secs"], 600);
+        // Proposing leaves the live rule set untouched.
+        assert_ne!(proposal.current["no_progress_secs"], 30);
+
+        let denied = call(
+            &state,
+            &remote_read_context(),
+            methods::WATCHDOG_RULES_APPLY,
+            json!({ "proposal_id": proposal.proposal_id }),
+        )
+        .await;
+        assert!(
+            denied.error.is_some(),
+            "remote callers must not apply rules"
+        );
+
+        let response = call(
+            &state,
+            &AuthContext::local(),
+            methods::WATCHDOG_RULES_APPLY,
+            json!({ "proposal_id": proposal.proposal_id }),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let applied: WatchdogRulesApplyResult =
+            serde_json::from_value(response.result.expect("result")).expect("applied");
+        assert_eq!(applied.config["no_progress_secs"], 30);
+        assert_eq!(applied.config["terminate_secs"], 600);
+
+        let replay = call(
+            &state,
+            &AuthContext::local(),
+            methods::WATCHDOG_RULES_APPLY,
+            json!({ "proposal_id": proposal.proposal_id }),
+        )
+        .await;
+        assert!(replay.error.is_some(), "proposals are single use");
+
+        let status = state.engine.watchdog_status().await.expect("status");
+        assert_eq!(status.config.no_progress_secs, 30);
+    }
+
+    #[tokio::test]
+    async fn watchdog_tick_records_the_external_lease() {
+        let (state, _store, _dir) = engine_state().await;
+        let response = call(
+            &state,
+            &AuthContext::local(),
+            methods::WATCHDOG_TICK,
+            json!({ "pid": 4242, "hostname": "watchdogd", "version": "1.2.3" }),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result: WatchdogStatusResult =
+            serde_json::from_value(response.result.expect("result")).expect("tick result");
+        assert!(result.last_tick_at.is_some());
+        let external = result.external.expect("external lease");
+        assert_eq!(external["pid"], 4242);
+        assert_eq!(external["hostname"], "watchdogd");
+
+        // Driving the control loop is local-only.
+        let response = call(
+            &state,
+            &remote_read_context(),
+            methods::WATCHDOG_TICK,
+            json!({ "pid": 1, "hostname": "phone", "version": "1" }),
+        )
+        .await;
+        assert!(response.error.is_some(), "remote callers must not tick");
     }
 }

@@ -370,6 +370,7 @@ impl EngineApi for FakeEngine {
             last_tick_at: Some(Utc::now()),
             active_runs: 1,
             alerts: vec![json!({"kind": "test"})],
+            external: None,
             config: WatchdogConfigView {
                 no_progress_secs: 300,
                 prompt_secs: 60,

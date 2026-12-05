@@ -3,8 +3,8 @@
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, params};
 use sbot_domain::{
-    EventKind, Memory, MemoryConflict, MemoryId, MemoryKind, MemoryScope, MemoryState, MemoryTier,
-    ProjectId, WorkspaceId,
+    BotId, EventKind, Memory, MemoryConflict, MemoryId, MemoryKind, MemoryScope, MemoryState,
+    MemoryTier, ProjectId, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -778,6 +778,82 @@ impl Store {
                     project_id.as_str(),
                     limit
                 ],
+                rows::memory,
+            )
+        })
+        .await
+    }
+
+    /// List memories in one bot's private partition.
+    ///
+    /// The bot id is stored in `scope_id`, matching the project partition
+    /// pattern; `workspace_id` is always part of the predicate so a bot query
+    /// cannot cross a workspace boundary.
+    pub async fn list_bot_memories(
+        &self,
+        workspace_id: WorkspaceId,
+        bot_id: BotId,
+        states: Option<&[MemoryState]>,
+    ) -> Result<Vec<Memory>, StoreError> {
+        let states_json = match states {
+            Some(states) => {
+                let names = states.iter().map(MemoryState::as_str).collect::<Vec<_>>();
+                Some(codec::to_json(&names, "memory.states")?)
+            }
+            None => None,
+        };
+        self.with_read(move |conn| match states_json {
+            Some(states_json) => codec::query_vec(
+                conn,
+                &format!(
+                    "SELECT {MEMORY_COLUMNS} FROM memories
+                     WHERE workspace_id = ?1 AND scope_type = 'bot' AND scope_id = ?2
+                       AND state IN (SELECT value FROM json_each(?3))
+                     ORDER BY updated_at DESC, id DESC"
+                ),
+                params![workspace_id.as_str(), bot_id.as_str(), states_json],
+                rows::memory,
+            ),
+            None => codec::query_vec(
+                conn,
+                &format!(
+                    "SELECT {MEMORY_COLUMNS} FROM memories
+                     WHERE workspace_id = ?1 AND scope_type = 'bot' AND scope_id = ?2
+                     ORDER BY updated_at DESC, id DESC"
+                ),
+                params![workspace_id.as_str(), bot_id.as_str()],
+                rows::memory,
+            ),
+        })
+        .await
+    }
+
+    /// Search active memories in one bot's private partition.
+    pub async fn search_bot_memories(
+        &self,
+        workspace_id: WorkspaceId,
+        bot_id: BotId,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<Memory>, StoreError> {
+        let Some(match_query) = fts_prefix_query(query) else {
+            return Ok(Vec::new());
+        };
+        let limit = codec::sql_limit(limit);
+        self.with_read(|conn| {
+            codec::query_vec(
+                conn,
+                "SELECT m.*
+                 FROM memories_fts
+                 JOIN memories m ON m.rowid = memories_fts.rowid
+                 WHERE memories_fts MATCH ?1
+                   AND m.workspace_id = ?2
+                   AND m.scope_type = 'bot'
+                   AND m.scope_id = ?3
+                   AND m.state = 'active'
+                 ORDER BY bm25(memories_fts), m.updated_at DESC, m.id DESC
+                 LIMIT ?4",
+                params![match_query, workspace_id.as_str(), bot_id.as_str(), limit],
                 rows::memory,
             )
         })
