@@ -115995,7 +115995,7 @@
                                   "fill": "$text",
                                   "textGrowth": "fixed-width",
                                   "width": "fill_container",
-                                  "content": "简报已生成。\n\n**三条重点**\n1. 多端同步延迟降到 200ms\n2. Bot 支持跨会话记忆\n3. 桌面端新增 Worker 任务栏\n\n需要我把它发到飞书发布群吗？",
+                                  "content": "简报已生成。\n\n三条重点\n1. 多端同步延迟降到 200ms\n2. Bot 支持跨会话记忆\n3. 桌面端新增 Worker 任务栏\n\n需要我把它发到飞书发布群吗？",
                                   "lineHeight": 1.55,
                                   "fontFamily": "$ui",
                                   "fontSize": 13,
@@ -116195,7 +116195,7 @@
                           "id": "VcjsA",
                           "name": "Composer Hint",
                           "fill": "$text-3",
-                          "content": "Enter 发送 · Shift + Enter 换行 · Bot 只会派工，不会直接执行",
+                          "content": "Bot 只会派工与汇总，不会直接执行 · 长文本可换行",
                           "fontFamily": "$mono",
                           "fontSize": 9.5,
                           "fontWeight": "normal"
