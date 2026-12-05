@@ -3,7 +3,7 @@
 // isolated worker tasks listed on the right.
 
 import { Input } from "nsh/base";
-import { Scroll, View, signal } from "nsh";
+import { Scroll, View, effect, signal } from "nsh";
 import { Icon } from "../../components/icons";
 import {
   Button,
@@ -412,6 +412,42 @@ function WorkerRail(props: {
   );
 }
 
+/** Stable identity of a bot list; polling must not replace an equal list. */
+function botListKey(bots: Bot[]): string {
+  return bots
+    .map((bot) => `${bot.id}:${bot.name}:${bot.instructions}:${bot.model ?? ""}`)
+    .join("|");
+}
+
+/** Stable identity of a conversation snapshot.
+ *
+ * The daemon is polled every few seconds. Replacing the snapshot signal with
+ * an equal object re-renders the message tree and can make NSH reset the
+ * Scroll offset, which looks like a jump to the top after the pointer leaves.
+ * Messages are immutable, so their ids and content lengths are sufficient.
+ */
+function snapshotKey(snapshot: BotGetResult): string {
+  const messages = snapshot.messages
+    .map((message) => `${message.id}:${message.role}:${message.content.length}`)
+    .join(",");
+  const tasks = snapshot.tasks
+    .map((task) => `${task.id}:${task.state}:${task.title.length}`)
+    .join(",");
+  return [
+    snapshot.bot.id,
+    snapshot.bot.name,
+    snapshot.bot.instructions,
+    snapshot.bot.model ?? "",
+    snapshot.thinking ? "1" : "0",
+    messages,
+    tasks,
+  ].join("|");
+}
+
+type ScrollHandle = {
+  scrollTo: (options: { x?: number; y?: number; animated?: boolean }) => void;
+};
+
 export function DesktopBotsScreen(props: {
   rpc: RpcClient;
   onOpenTask: (taskId: string) => void;
@@ -430,6 +466,14 @@ export function DesktopBotsScreen(props: {
   const createBusy = signal(false);
   const createError = signal<string | null>(null);
   let inFlight = false;
+  let lastBotsKey = "";
+  let lastSnapshotKey = "";
+  // The history Scroll owns the offset natively. These plain variables mirror
+  // it so a data update can restore the user's position instead of jumping to
+  // the first message.
+  let historyScroll!: ScrollHandle;
+  let historyOffset = 0;
+  let lastHistoryCount = -1;
 
   function handleError(caught: unknown) {
     if (caught instanceof RpcError && caught.authRequired) {
@@ -446,7 +490,11 @@ export function DesktopBotsScreen(props: {
     try {
       const list = await props.rpc.call<BotListResult>("bot.list", {});
       const items = list.bots ?? [];
-      bots.set(items);
+      const nextBotsKey = botListKey(items);
+      if (nextBotsKey !== lastBotsKey) {
+        lastBotsKey = nextBotsKey;
+        bots.set(items);
+      }
       const current = selected();
       const next = items.some((bot) => bot.id === current) ? current : items[0]?.id ?? null;
       if (next !== current) selected.set(next);
@@ -454,8 +502,15 @@ export function DesktopBotsScreen(props: {
         const snapshot = await props.rpc.call<BotGetResult>("bot.get", { bot_id: next });
         // A slow response for a bot the user already left must not replace
         // the visible conversation.
-        if (selected() === next) view.set(snapshot);
-      } else {
+        if (selected() === next) {
+          const key = snapshotKey(snapshot);
+          if (key !== lastSnapshotKey) {
+            lastSnapshotKey = key;
+            view.set(snapshot);
+          }
+        }
+      } else if (view() !== null) {
+        lastSnapshotKey = "";
         view.set(null);
       }
       error.set(null);
@@ -468,6 +523,19 @@ export function DesktopBotsScreen(props: {
   }
 
   usePolling(load, 2_500);
+
+  // A new message changes the history content. Restore the mirrored offset
+  // after the layout pass; without this, the native scroll view can reset to
+  // the first message when the message tree is rebuilt.
+  effect(() => {
+    const count = (view()?.messages ?? []).length;
+    if (count === lastHistoryCount) return;
+    lastHistoryCount = count;
+    const restore = historyOffset;
+    setTimeout(() => {
+      historyScroll?.scrollTo({ y: restore, animated: false });
+    }, 0);
+  });
 
   async function createBot() {
     const name = createName().trim();
@@ -539,6 +607,11 @@ export function DesktopBotsScreen(props: {
         onSelect={(id) => {
           creating.set(false);
           selected.set(id);
+          // A different bot starts at the top of its own history.
+          lastSnapshotKey = "";
+          historyOffset = 0;
+          lastHistoryCount = -1;
+          historyScroll?.scrollTo({ y: 0, animated: false });
           view.set(null);
           void load();
         }}
@@ -637,7 +710,15 @@ export function DesktopBotsScreen(props: {
                 />
               </View>
             ) : null}
-            <Scroll style={{ flex: 1 }}>
+            <Scroll
+              ref={historyScroll}
+              contentOffset={{ y: historyOffset }}
+              scrollEventThrottle={100}
+              onScroll={(event) => {
+                historyOffset = event.offset.y;
+              }}
+              style={{ flex: 1 }}
+            >
               <View style={{ paddingHorizontal: 18, paddingTop: 8, paddingBottom: 18, gap: 10 }}>
                 {latestMessage() ? (
                   <T style={{ fontSize: fontSize.micro, color: palette.text3 }}>历史消息</T>
