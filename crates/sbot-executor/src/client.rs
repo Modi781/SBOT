@@ -14,8 +14,8 @@ use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, KeyPair, KeyUsag
 use sbot_domain::{DeviceId, WorkspaceId};
 use sbot_protocol::executor::{
     EXECUTOR_PROTOCOL_VERSION, ExecutorCompleted, ExecutorEnroll, ExecutorEnrolled, ExecutorFailed,
-    ExecutorFrame, ExecutorHeartbeat, ExecutorHello, ExecutorInvoke, ExecutorToolError,
-    ExecutorToolOutput, ExecutorWorkspacePrepared,
+    ExecutorFrame, ExecutorHeartbeat, ExecutorHello, ExecutorInvoke, ExecutorMaterialize,
+    ExecutorMaterialized, ExecutorToolError, ExecutorToolOutput, ExecutorWorkspacePrepared,
 };
 use sbot_tools::{ToolContext, ToolError, ToolRegistry, ToolReporter, ToolStart};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -70,6 +70,7 @@ pub struct EnrolledMaterial {
     pub key_pem: String,
     pub ca_pem: String,
     pub expires_at: i64,
+    pub serial: String,
 }
 
 const HEARTBEAT_SECS: u64 = 10;
@@ -244,6 +245,14 @@ async fn run_once(
                                 };
                                 let _ = outbound.send(frame).await;
                             }
+                            ExecutorFrame::Materialize(request) => {
+                                let root = config.workspace_root.clone();
+                                let outbound = outbound.clone();
+                                tokio::spawn(async move {
+                                    let result = materialize_files(&root, request).await;
+                                    let _ = outbound.send(ExecutorFrame::Materialized(result)).await;
+                                });
+                            }
                             ExecutorFrame::HeartbeatAck(_) => {}
                             ExecutorFrame::Fatal(fatal) => {
                                 tracing::error!(
@@ -359,6 +368,72 @@ fn prepare_workspace(root: &std::path::Path) -> Result<String, String> {
     Ok(canonical.display().to_string())
 }
 
+/// Stage context files under the workspace root.
+///
+/// Absolute paths, `..` components and symlink-like escapes are rejected. An
+/// existing file is left untouched unless its bytes already match, so a
+/// device-side edit is never silently overwritten by Core's copy.
+async fn materialize_files(
+    root: &std::path::Path,
+    request: ExecutorMaterialize,
+) -> ExecutorMaterialized {
+    use std::path::Component;
+    let mut written = 0u64;
+    let mut skipped = 0u64;
+    let mut rejected = Vec::new();
+    let mut total = 0usize;
+    for file in request.files {
+        let relative = match !file.path.is_empty()
+            && std::path::Path::new(&file.path)
+                .components()
+                .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
+        {
+            true => file.path.clone(),
+            false => {
+                rejected.push(file.path);
+                continue;
+            }
+        };
+        total = total.saturating_add(file.content.len());
+        if total > 8 * 1024 * 1024 || file.content.len() > 256 * 1024 {
+            rejected.push(relative);
+            continue;
+        }
+        let destination = root.join(&relative);
+        match tokio::fs::read(&destination).await {
+            Ok(existing) if existing == file.content.as_bytes() => {
+                skipped += 1;
+                continue;
+            }
+            Ok(_) => {
+                rejected.push(relative);
+                continue;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                rejected.push(relative);
+                continue;
+            }
+        }
+        if let Some(parent) = destination.parent()
+            && tokio::fs::create_dir_all(parent).await.is_err()
+        {
+            rejected.push(relative);
+            continue;
+        }
+        match tokio::fs::write(&destination, file.content.as_bytes()).await {
+            Ok(()) => written += 1,
+            Err(_) => rejected.push(relative),
+        }
+    }
+    ExecutorMaterialized {
+        request_id: request.request_id,
+        written,
+        skipped,
+        rejected,
+    }
+}
+
 async fn heartbeat_loop(
     outbound: mpsc::Sender<ExecutorFrame>,
     session_cancel: CancellationToken,
@@ -437,12 +512,14 @@ pub async fn enroll_executor(config: EnrollmentConfig) -> Result<EnrolledMateria
             certificate_pem,
             ca_pem,
             expires_at,
+            serial,
             ..
         }) => Ok(EnrolledMaterial {
             certificate_pem,
             key_pem,
             ca_pem,
             expires_at,
+            serial,
         }),
         ExecutorFrame::Fatal(fatal) => Err(ExecutorError::Auth(fatal.message)),
         _ => Err(ExecutorError::Protocol(

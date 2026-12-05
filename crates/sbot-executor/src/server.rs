@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::ExecutorError;
 use crate::hub::ExecutorHub;
-use crate::tls::{ExecutorAuthority, fingerprint_der};
+use crate::tls::fingerprint_der;
 
 /// Maximum inbound frame/message size; remote file reads are base64.
 const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
@@ -37,24 +37,21 @@ type TlsWebSocket = WebSocketStream<tokio_rustls::server::TlsStream<TcpStream>>;
 /// Serve the executor endpoint until `cancel` fires.
 pub async fn serve_executor_listener(
     hub: Arc<ExecutorHub>,
-    authority: Arc<ExecutorAuthority>,
     bind: SocketAddr,
     cancel: CancellationToken,
 ) -> Result<(), ExecutorError> {
     let listener = TcpListener::bind(bind).await?;
-    serve_executor_listener_on(hub, authority, listener, cancel).await
+    serve_executor_listener_on(hub, listener, cancel).await
 }
 
 /// Serve on an already-bound listener; useful when the caller needs the
 /// ephemeral port (tests, service managers).
 pub async fn serve_executor_listener_on(
     hub: Arc<ExecutorHub>,
-    authority: Arc<ExecutorAuthority>,
     listener: TcpListener,
     cancel: CancellationToken,
 ) -> Result<(), ExecutorError> {
     let bind = listener.local_addr()?;
-    let tls = TlsAcceptor::from(authority.server_config()?);
     tracing::info!(%bind, "executor listener ready (mTLS)");
     loop {
         tokio::select! {
@@ -68,7 +65,15 @@ pub async fn serve_executor_listener_on(
                     }
                 };
                 let hub = hub.clone();
-                let tls = tls.clone();
+                // The acceptor is rebuilt after a CRL change; read it per
+                // connection so new handshakes see the current revocation list.
+                let tls = match hub.tls_acceptor().await {
+                    Ok(tls) => tls,
+                    Err(error) => {
+                        tracing::error!(error = %error, "executor TLS is not configured");
+                        continue;
+                    }
+                };
                 let cancel = cancel.clone();
                 tokio::spawn(async move {
                     if let Err(error) = handle_connection(hub, tls, stream, peer, cancel).await {
@@ -335,6 +340,8 @@ fn frame_name(frame: &ExecutorFrame) -> &'static str {
         ExecutorFrame::Progress(_) => "progress",
         ExecutorFrame::Completed(_) => "completed",
         ExecutorFrame::Failed(_) => "failed",
+        ExecutorFrame::Materialize(_) => "materialize",
+        ExecutorFrame::Materialized(_) => "materialized",
         ExecutorFrame::PrepareWorkspace(_) => "prepare_workspace",
         ExecutorFrame::WorkspacePrepared(_) => "workspace_prepared",
         ExecutorFrame::Fatal(_) => "fatal",

@@ -722,6 +722,11 @@ Agent → tool(cred://github/work) → Credential Broker
   单次消费 proposal，持久化到 `app_settings` 并替换运行中的规则。两步都只允许本机控制器
   （`settings.write`），变更写审计；不经过任务审批表，因为规则不是某个 Task 的动作。
 - `policy.preview` 已加入 Watchdog 工具集：只做策略判定预览，不执行任何工具。
+- 干预审批：`run.restart` / `run.terminate` 先按 `watchdog.<action>` 交给策略引擎。`deny`
+  直接拒绝；`allow`（显式规则）直接执行；默认 `ask` 时在被影响任务的审批流中创建
+  `watchdog.run.*` 记录，模型收到 `approval_required`，人工批准后由审批响应路径执行同一动作
+  （restart 停止旧 Run 并以原目标新建任务，terminate 停止并保持取消）。重复的待审批动作
+  复用同一行，避免刷屏。
 - 定时驱动（默认 60s），也可被告警事件触发。
 - 观察：心跳、事件流、Run 进度、工具调用模式、API 错误、队列长度、磁盘/内存。
 - 判断：
@@ -747,7 +752,10 @@ Agent → tool(cred://github/work) → Credential Broker
 - 独立监听器（默认 `127.0.0.1:8788`），不复用 Web/移动端端口。传输为 TLS 1.3 + WebSocket；启用时在 `<data_dir>/executor` 生成 Core CA、服务端证书和设备证书链。
 - 设备首次上线：控制器通过 `device.enroll_ticket` 签发一次性 ticket（默认 15 分钟，`devices.public_key` 记录证书 SHA-256 指纹）。`sbot-executor enroll` 提交 CSR，Core 以 CA 签发客户端证书，SAN 绑定 device_id / workspace_id。
 - TLS 层允许无客户端证书的连接，但这类连接只能发送 `enroll` 帧；`hello` 必须携带与 `devices.public_key` 匹配的证书指纹，且设备未被吊销。`device.revoke` 立即断开对应会话并失败在途调用。
-- 当前吊销在握手时校验；CRL/OCSP 与证书轮换为后续项。
+- 证书生命周期：每次签发把 serial / 指纹 / PEM / 有效期写入 `device_certificates`；同一设备重新
+  enroll 视为密钥轮换，旧证书立即标记吊销。吊销与轮换都会重新生成 CRL（CA 私钥签名，
+  落盘为 `executor-crl.pem`），`ExecutorHub` 用 CRL 重建 TLS 客户端校验器；新握手被拒绝，
+  已建立会话由 `device.revoke` 显式关闭。当前使用 CRL 而非 OCSP，避免额外在线响应服务。
 
 **协议帧**（`sbot_protocol::executor`）
 
@@ -760,6 +768,7 @@ Agent → tool(cred://github/work) → Credential Broker
 | `cancel` | C→E | 协作取消；执行器取消对应调用令牌 |
 | `progress` | E→C | 进度消息与百分比（可选） |
 | `completed` / `failed` | E→C | `ToolOutput` 镜像或稳定错误 kind（可重建 `ToolError`） |
+| `materialize` / `materialized` | C→E / E→C | 任务启动前把上下文包 UTF-8 文件源写入执行器工作区，回报 written/skipped/rejected |
 | `prepare_workspace` / `workspace_prepared` | C→E / E→C | 工作区根物化与可写性检查 |
 
 **会话与路由**
@@ -769,6 +778,7 @@ Agent → tool(cred://github/work) → Credential Broker
 - 远程调用复用 P2 异步工具契约：`invoke` 立即返回 `Started`，完成/失败由 `ToolReporter` 回投，Run 的 drain、回执、撤销、`tool.status`、`tool.stop` 与本地异步工具完全一致。Core 侧另有 `timeout + 10s` 兜底，防止执行器卡死。
 - 断线：会话结束 → 失败在途调用 → 设备标记 `Offline` → 运行中的任务转 `Blocked`（复用 `watchdog_handled`，避免 worker 抢先写 `Cancelled`）。重连 → `resume_device_tasks` 按并发/日配额恢复 `Blocked` 任务为新的 Run。
 - 执行器进程把 `fs.*`、`shell.exec` 等工具限制在 `--workspace-root`；Core 仍负责策略、审批与凭据注入，审计只记录调用元数据，不记录明文参数或文件内容。
+- 上下文物化：设备绑定任务在加载上下文包时，Core 把文件源和文件夹直接子文件（UTF-8、单文件 ≤256 KiB、单任务 ≤8 MiB/128 个）经 `materialize` 帧写入执行器工作区。执行器拒绝绝对路径与 `..`；目标已存在且内容不同则回报 `rejected`，不覆盖设备侧修改。相同内容回报 `skipped`，重复启动幂等。
 
 **运维接口**
 
@@ -776,7 +786,7 @@ Agent → tool(cred://github/work) → Credential Broker
 - CLI：`sbot device enroll-ticket --ca-out ca.pem`、`sbot device executors`；端侧 `sbot-executor enroll` / `sbot-executor run`。
 - 配置：`[executor] enabled / bind / pki_dir`，或 `SBOT_EXECUTOR_ENABLED` / `SBOT_EXECUTOR_BIND`。默认关闭，启用时监听回环地址；对外暴露应经出站隧道或显式绑定。
 
-**边界**：`prepare_workspace` 只负责工作区根的存在性与可写性检查。上下文包/产物的跨设备物化仍由执行器工作区内的引用与路径承担，尚未做双向文件流；执行器只上报引用摘要，Core 不把设备文件拉回本地。
+**边界**：`prepare_workspace` 只负责工作区根的存在性与可写性检查。上下文物化是单向、尽力而为的：Core 只推送 UTF-8 文本，不删除或覆盖设备侧文件；URL 源没有可推送的文件。执行器产生的文件与撤销备份仍只存在于设备工作区，Core 保存路径/摘要引用，不把设备文件拉回本地；跨设备双向文件流与二进制上下文仍是后续项。
 
 ### 4.12 产品增强能力映射
 

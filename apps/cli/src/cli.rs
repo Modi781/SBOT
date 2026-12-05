@@ -568,6 +568,15 @@ pub enum BotCommand {
         #[arg(long)]
         bot_id: Option<String>,
     },
+    /// List the thread slices of one bot transcript.
+    Threads { bot_id: String },
+    /// Permanently delete a bot and its transcript.
+    Delete {
+        bot_id: String,
+        /// Confirm the irreversible deletion.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

@@ -374,6 +374,31 @@ pub struct BotBindingsResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotDeleteParams {
+    pub bot_id: sbot_domain::BotId,
+    /// Destructive operations require an explicit confirmation.
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotDeleteResult {
+    pub bot_id: sbot_domain::BotId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promoted_default: Option<sbot_domain::BotId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotThreadsParams {
+    pub bot_id: sbot_domain::BotId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotThreadsResult {
+    pub threads: Vec<sbot_domain::BotThreadSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskSubscribeParams {
     pub task_id: TaskId,
     pub thread_id: ThreadId,

@@ -34,6 +34,10 @@ pub enum ExecutorFrame {
     Progress(ExecutorProgress),
     Completed(ExecutorCompleted),
     Failed(ExecutorFailed),
+    /// Stage Core-side context files inside the executor workspace.
+    Materialize(ExecutorMaterialize),
+    /// Result of a materialize request.
+    Materialized(ExecutorMaterialized),
     /// Ask the executor to materialize its workspace root and report it.
     PrepareWorkspace(ExecutorPrepareWorkspace),
     WorkspacePrepared(ExecutorWorkspacePrepared),
@@ -67,6 +71,9 @@ pub struct ExecutorEnrolled {
     pub ca_pem: String,
     /// Unix seconds at which the leaf certificate expires.
     pub expires_at: i64,
+    /// Hex X.509 serial number, echoed so clients can log rotation.
+    #[serde(default)]
+    pub serial: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -172,6 +179,35 @@ pub struct ExecutorToolError {
     pub message: String,
     /// `ToolError::code()` from the executor side.
     pub code: u32,
+}
+
+/// One Core-side file staged into the executor workspace.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExecutorMaterializedFile {
+    /// Workspace-relative destination; parent directories are created.
+    pub path: String,
+    /// UTF-8 body. Binary context sources are not materialized.
+    pub content: String,
+}
+
+/// Stage context-pack sources before a device-bound task starts.
+///
+/// The executor never overwrites a different local file: it reports those
+/// paths as rejected so a device-side edit is not silently discarded.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExecutorMaterialize {
+    pub request_id: String,
+    pub workspace_id: WorkspaceId,
+    pub task_id: TaskId,
+    pub files: Vec<ExecutorMaterializedFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExecutorMaterialized {
+    pub request_id: String,
+    pub written: u64,
+    pub skipped: u64,
+    pub rejected: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

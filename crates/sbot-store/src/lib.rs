@@ -49,6 +49,7 @@ mod workspaces;
 mod tests;
 
 pub use bot_router::{INBOUND_BATCH_MAX, INBOUND_JOB_MAX_ATTEMPTS, InboundJob, InboundJobState};
+pub use bots::DeletedBot;
 pub use maintenance::{IntegrityReport, ProjectionRebuildReport};
 pub use speculative::SpeculativeTask;
 pub use tasks::{SubscribedTask, ThreadTaskSubscription};
@@ -74,13 +75,15 @@ const MIGRATION_0018: &str = include_str!("../../../migrations/sqlite/0018_bots.
 const MIGRATION_0019: &str = include_str!("../../../migrations/sqlite/0019_bot_router.sql");
 const MIGRATION_0020: &str = include_str!("../../../migrations/sqlite/0020_speculative.sql");
 const MIGRATION_0021: &str = include_str!("../../../migrations/sqlite/0021_app_settings.sql");
+const MIGRATION_0022: &str =
+    include_str!("../../../migrations/sqlite/0022_device_certificates.sql");
 
 /// Highest SQLite migration version embedded in this build.
 ///
 /// Bump this whenever a new `migrations/sqlite/NNNN_*.sql` file is added. The
 /// migration table below uses it as its array length, so adding an entry
 /// without updating this constant is a compile error.
-pub const LATEST_SCHEMA_VERSION: i64 = 21;
+pub const LATEST_SCHEMA_VERSION: i64 = 22;
 
 const MIGRATIONS: [(i64, &str); LATEST_SCHEMA_VERSION as usize] = [
     (1, MIGRATION_0001),
@@ -104,6 +107,7 @@ const MIGRATIONS: [(i64, &str); LATEST_SCHEMA_VERSION as usize] = [
     (19, MIGRATION_0019),
     (20, MIGRATION_0020),
     (21, MIGRATION_0021),
+    (22, MIGRATION_0022),
 ];
 
 /// Upper bound for embedding dimensions accepted by the store.
@@ -116,7 +120,9 @@ pub const MAX_VECTOR_DIM: usize = 8_192;
 pub use conflicts::{CONFLICT_THRESHOLD, conflict_score};
 pub use costs::{CostDayTotal, CostTaskBucket, CostTotals};
 pub use memories::MemoryVersion;
-pub use ops::{AUDIT_QUERY_LIMIT_MAX, OutboxCancelOutcome, redact_audit_detail};
+pub use ops::{
+    AUDIT_QUERY_LIMIT_MAX, OutboxCancelOutcome, RevokedCertificate, redact_audit_detail,
+};
 pub use purge::{TaskPurgeReport, WorkspacePurgeReport};
 pub use sbot_domain::MemoryConflict;
 pub use vectors::{VectorRecord, decode_embedding, encode_embedding};

@@ -13,8 +13,9 @@ use tokio::sync::broadcast;
 
 use sbot_domain::{
     Approval, ApprovalDecision, ApprovalId, Artifact, AutonomyLevel, Bot, BotBinding, BotBindingId,
-    BotId, BotMessage, ChannelId, ChannelKind, ContextPackId, EventEnvelope, Receipt, RiskLevel,
-    Run, Skill, Task, TaskId, ThreadId, WatchAction, WatchId, WatchOutcome, WorkspaceId,
+    BotId, BotMessage, BotThreadSummary, ChannelId, ChannelKind, ContextPackId, EventEnvelope,
+    Receipt, RiskLevel, Run, Skill, Task, TaskId, ThreadId, WatchAction, WatchId, WatchOutcome,
+    WorkspaceId,
 };
 
 use crate::latency::LatencySnapshot;
@@ -423,6 +424,17 @@ pub struct BotView {
     pub thinking: bool,
 }
 
+/// Outcome of deleting one bot.
+///
+/// When the deleted bot was the workspace default, the oldest remaining user
+/// bot is promoted and reported here so clients can explain the new fallback.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotDeletion {
+    pub bot_id: BotId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promoted_default: Option<BotId>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InboundEvent {
     #[serde(default)]
@@ -541,6 +553,20 @@ pub trait EngineApi: Send + Sync {
     ) -> Result<BotView, EngineError> {
         let _ = thread_id;
         self.get_bot(bot_id).await
+    }
+    /// List the thread slices present in one bot transcript, newest first.
+    async fn list_bot_threads(&self, bot_id: BotId) -> Result<Vec<BotThreadSummary>, EngineError> {
+        let _ = bot_id;
+        Err(EngineError::Invalid(
+            "bot threads are not supported by this engine".to_owned(),
+        ))
+    }
+    /// Permanently delete one user bot and its transcript.
+    async fn delete_bot(&self, bot_id: BotId) -> Result<BotDeletion, EngineError> {
+        let _ = bot_id;
+        Err(EngineError::Invalid(
+            "bot deletion is not supported by this engine".to_owned(),
+        ))
     }
     /// Append a user message and start one bot planning turn.
     async fn send_bot_message(

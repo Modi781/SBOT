@@ -12,7 +12,10 @@ pub mod tls;
 pub use client::{
     EnrolledMaterial, EnrollmentConfig, ExecutorRuntimeConfig, enroll_executor, run_executor,
 };
-pub use hub::{ENROLLMENT_TICKET_TTL, EnrollmentTicketIssued, ExecutorDirectory, ExecutorHub};
+pub use hub::{
+    ENROLLMENT_TICKET_TTL, EnrollmentTicketIssued, ExecutorDirectory, ExecutorHub,
+    RevokedCertificate,
+};
 pub use server::{serve_executor_listener, serve_executor_listener_on};
 pub use tls::{ExecutorAuthority, ExecutorTlsError, SignedDeviceCertificate};
 

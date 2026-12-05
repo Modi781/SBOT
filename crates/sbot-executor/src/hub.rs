@@ -11,18 +11,21 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use rustls::pki_types::CertificateRevocationListDer;
 use sbot_domain::{DeviceId, RunId, TaskId, WorkspaceId};
 use sbot_protocol::executor::{
     EXECUTOR_PROTOCOL_VERSION, ExecutorCancel, ExecutorCompleted, ExecutorEnroll, ExecutorEnrolled,
-    ExecutorFailed, ExecutorFrame, ExecutorHello, ExecutorInvoke, ExecutorProgress,
-    ExecutorToolError, ExecutorToolOutput,
+    ExecutorFailed, ExecutorFrame, ExecutorHello, ExecutorInvoke, ExecutorMaterialize,
+    ExecutorMaterialized, ExecutorMaterializedFile, ExecutorProgress, ExecutorToolError,
+    ExecutorToolOutput,
 };
 use sbot_tools::{
-    RemoteInvoke, RemoteToolDispatcher, ToolContext, ToolError, ToolHandle, ToolOutput,
-    ToolReporter, ToolStart,
+    RemoteInvoke, RemoteMaterialization, RemoteToolDispatcher, ToolContext, ToolError, ToolHandle,
+    ToolOutput, ToolReporter, ToolStart,
 };
 use sha2::{Digest, Sha256};
-use tokio::sync::mpsc;
+use tokio::sync::{RwLock, mpsc, oneshot};
+use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
 /// Grace added to the executor-side timeout before Core fails a call itself.
@@ -44,11 +47,35 @@ pub trait ExecutorDirectory: Send + Sync {
     /// Persist a completed enrollment (device row + certificate fingerprint).
     async fn enroll(&self, request: &ExecutorEnroll, fingerprint: &str) -> Result<(), String>;
 
+    /// Persist a completed enrollment including the issued certificate.
+    ///
+    /// The default keeps simple directories compile-compatible; the store
+    /// implementation overrides it to retain serial and expiry for CRLs.
+    async fn enroll_certificate(
+        &self,
+        request: &ExecutorEnroll,
+        signed: &crate::tls::SignedDeviceCertificate,
+    ) -> Result<(), String> {
+        self.enroll(request, &signed.fingerprint).await
+    }
+
+    /// Certificates that must appear in the next CRL.
+    async fn revocations(&self) -> Vec<RevokedCertificate> {
+        Vec::new()
+    }
+
     /// Heartbeat: mark the device online and refresh capabilities.
     async fn heartbeat(&self, device_id: DeviceId, capabilities: &[String]);
 
     /// The session ended: mark the device offline.
     async fn offline(&self, device_id: DeviceId);
+}
+
+/// One revoked certificate entry used to sign the executor CRL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokedCertificate {
+    pub serial: String,
+    pub revoked_at: DateTime<Utc>,
 }
 
 /// Ticket returned to an operator/CLI that authorizes one enrollment.
@@ -89,6 +116,8 @@ pub struct DeviceSession {
     capabilities: BTreeSet<String>,
     outbound: mpsc::Sender<ExecutorFrame>,
     pending: Mutex<HashMap<String, PendingCall>>,
+    /// Materialize requests awaiting the executor's acknowledgement.
+    materialize_pending: Mutex<HashMap<String, oneshot::Sender<ExecutorMaterialized>>>,
     close: CancellationToken,
     connected_at: DateTime<Utc>,
 }
@@ -168,6 +197,10 @@ impl DeviceSession {
                 "executor session closed before {call_id} completed: {reason}"
             )));
         }
+        // Dropping the senders wakes materialize callers with a closed channel.
+        if let Ok(mut pending) = self.materialize_pending.lock() {
+            pending.clear();
+        }
     }
 }
 
@@ -178,6 +211,8 @@ pub struct ExecutorHub {
     sessions: Mutex<HashMap<DeviceId, Arc<DeviceSession>>>,
     tickets: Mutex<HashMap<String, EnrollmentTicket>>,
     hooks: Mutex<HubHooks>,
+    /// Current TLS acceptor; replaced when the CRL changes.
+    acceptor: RwLock<Option<TlsAcceptor>>,
 }
 
 impl std::fmt::Debug for ExecutorHub {
@@ -196,6 +231,7 @@ impl ExecutorHub {
             sessions: Mutex::new(HashMap::new()),
             tickets: Mutex::new(HashMap::new()),
             hooks: Mutex::new(HubHooks::default()),
+            acceptor: RwLock::new(None),
         }
     }
 
@@ -212,6 +248,48 @@ impl ExecutorHub {
             hooks.online = online;
             hooks.offline = offline;
         }
+    }
+
+    /// TLS acceptor for new executor connections.
+    ///
+    /// The first call builds the configuration; [`Self::refresh_crls`] swaps
+    /// it after a revocation so existing sessions stay untouched while new
+    /// handshakes reject the revoked certificate.
+    pub async fn tls_acceptor(&self) -> Result<TlsAcceptor, String> {
+        if let Some(acceptor) = self.acceptor.read().await.clone() {
+            return Ok(acceptor);
+        }
+        let Some(authority) = &self.authority else {
+            return Err("executor PKI is not configured".to_owned());
+        };
+        let config = authority.server_config().map_err(|err| err.to_string())?;
+        let acceptor = TlsAcceptor::from(config);
+        *self.acceptor.write().await = Some(acceptor.clone());
+        Ok(acceptor)
+    }
+
+    /// Rebuild the TLS verifier from the directory's revocation list.
+    ///
+    /// The CA signs a fresh CRL and the acceptor is replaced; connections
+    /// already established keep running (their sessions are closed explicitly
+    /// by [`Self::revoke_device`]).
+    pub async fn refresh_crls(&self) -> Result<(), String> {
+        let Some(authority) = &self.authority else {
+            return Ok(());
+        };
+        let revoked = self.directory.revocations().await;
+        let pairs: Vec<(String, DateTime<Utc>)> = revoked
+            .iter()
+            .map(|entry| (entry.serial.clone(), entry.revoked_at))
+            .collect();
+        let der = authority.sign_crl(&pairs).map_err(|err| err.to_string())?;
+        let crl = CertificateRevocationListDer::from(der);
+        let config = authority
+            .server_config_with_crls(&[crl])
+            .map_err(|err| err.to_string())?;
+        *self.acceptor.write().await = Some(TlsAcceptor::from(config));
+        tracing::info!(revoked = revoked.len(), "executor CRL refreshed");
+        Ok(())
     }
 
     /// Online devices, sorted for deterministic diagnostics.
@@ -290,6 +368,7 @@ impl ExecutorHub {
             capabilities: hello.capabilities.iter().cloned().collect(),
             outbound,
             pending: Mutex::new(HashMap::new()),
+            materialize_pending: Mutex::new(HashMap::new()),
             close: CancellationToken::new(),
             connected_at: Utc::now(),
         });
@@ -379,6 +458,11 @@ impl ExecutorHub {
             .and_then(|hooks| hooks.offline.clone());
         if let Some(hook) = hook {
             hook(device_id);
+        }
+        // Publish the revocation for future handshakes. A CRL failure is not
+        // fatal: the device row is already revoked and `authenticate` checks it.
+        if let Err(error) = self.refresh_crls().await {
+            tracing::warn!(device = %device_id, error = %error, "executor CRL refresh failed");
         }
         tracing::info!(device = %device_id, "executor session revoked");
     }
@@ -537,6 +621,86 @@ impl ExecutorHub {
             .await;
     }
 
+    /// Stage Core-side context files in the executor workspace.
+    ///
+    /// The request is capped so a context pack cannot turn into a bulk file
+    /// copy over the control channel; the executor separately refuses paths
+    /// that escape its root or overwrite a different local file.
+    pub async fn materialize(
+        &self,
+        device_id: DeviceId,
+        workspace_id: WorkspaceId,
+        task_id: TaskId,
+        files: Vec<(String, String)>,
+    ) -> Result<RemoteMaterialization, ToolError> {
+        if files.is_empty() {
+            return Ok(RemoteMaterialization::default());
+        }
+        if files.len() > 128 {
+            return Err(ToolError::invalid(
+                "workspace.materialize",
+                "at most 128 files may be staged per task",
+            ));
+        }
+        let total_bytes: usize = files.iter().map(|(_, content)| content.len()).sum();
+        if total_bytes > 8 * 1024 * 1024 {
+            return Err(ToolError::invalid(
+                "workspace.materialize",
+                "materialized files exceed the 8 MiB budget",
+            ));
+        }
+        let Some(session) = self.session(device_id) else {
+            return Err(ToolError::Internal(format!(
+                "device {device_id} has no connected executor"
+            )));
+        };
+        if session.workspace_id != workspace_id {
+            return Err(ToolError::Internal(format!(
+                "executor {device_id} belongs to another workspace"
+            )));
+        }
+        let request_id = format!("mat_{}", ulid::Ulid::new());
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut pending = session
+                .materialize_pending
+                .lock()
+                .map_err(|_| ToolError::Internal("materialize state is poisoned".to_owned()))?;
+            pending.insert(request_id.clone(), tx);
+        }
+        let frame = ExecutorFrame::Materialize(ExecutorMaterialize {
+            request_id: request_id.clone(),
+            workspace_id,
+            task_id,
+            files: files
+                .into_iter()
+                .map(|(path, content)| ExecutorMaterializedFile { path, content })
+                .collect(),
+        });
+        if let Err(error) = session.send(frame).await {
+            if let Ok(mut pending) = session.materialize_pending.lock() {
+                pending.remove(&request_id);
+            }
+            return Err(error);
+        }
+        let result = tokio::time::timeout(Duration::from_secs(30), rx).await;
+        if result.is_err()
+            && let Ok(mut pending) = session.materialize_pending.lock()
+        {
+            pending.remove(&request_id);
+        }
+        let completed = result
+            .map_err(|_| ToolError::Internal("workspace materialization timed out".to_owned()))?
+            .map_err(|_| {
+                ToolError::Internal("executor session closed during materialization".to_owned())
+            })?;
+        Ok(RemoteMaterialization {
+            written: completed.written as usize,
+            skipped: completed.skipped as usize,
+            rejected: completed.rejected,
+        })
+    }
+
     /// Deliver a completion frame to the waiting reporter.
     pub fn complete(&self, device_id: DeviceId, frame: ExecutorCompleted) {
         if let Some(session) = self.session(device_id) {
@@ -629,9 +793,14 @@ impl ExecutorHub {
             )
             .map_err(|err| err.to_string())?;
         self.directory
-            .enroll(&request, &signed.fingerprint)
+            .enroll_certificate(&request, &signed)
             .await
             .map_err(|err| format!("device registration failed: {err}"))?;
+        // Re-enrollment rotates the key: publish the previous certificate in
+        // the CRL immediately so it cannot be used for a new session.
+        if let Err(error) = self.refresh_crls().await {
+            tracing::warn!(device = %request.device_id, error = %error, "CRL refresh after enrollment failed");
+        }
         tracing::info!(
             device = %request.device_id,
             workspace = %request.workspace_id,
@@ -642,6 +811,7 @@ impl ExecutorHub {
             certificate_pem: signed.certificate_pem,
             ca_pem: authority.ca_pem().to_owned(),
             expires_at: signed.expires_at.timestamp(),
+            serial: signed.serial,
         })
     }
 }
@@ -747,6 +917,16 @@ impl DeviceSession {
             ExecutorFrame::Failed(failed) => {
                 hub.fail(self.device_id, failed);
             }
+            ExecutorFrame::Materialized(result) => {
+                let sender = self
+                    .materialize_pending
+                    .lock()
+                    .ok()
+                    .and_then(|mut pending| pending.remove(&result.request_id));
+                if let Some(sender) = sender {
+                    let _ = sender.send(result);
+                }
+            }
             ExecutorFrame::Invoke(_) | ExecutorFrame::Cancel(_) => {
                 tracing::warn!(
                     device = %self.device_id,
@@ -805,5 +985,15 @@ impl RemoteToolDispatcher for ExecutorHub {
 
     async fn stop(&self, device_id: DeviceId, handle_id: &str, reason: &str) {
         ExecutorHub::stop(self, device_id, handle_id, reason).await;
+    }
+
+    async fn materialize(
+        &self,
+        device_id: DeviceId,
+        workspace_id: WorkspaceId,
+        task_id: TaskId,
+        files: Vec<(String, String)>,
+    ) -> Result<RemoteMaterialization, ToolError> {
+        ExecutorHub::materialize(self, device_id, workspace_id, task_id, files).await
     }
 }

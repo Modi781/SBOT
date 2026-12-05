@@ -22,12 +22,12 @@ use tracing::Instrument;
 use sbot_domain::{
     Approval, ApprovalDecision, ApprovalId, ApprovalState, Artifact, ArtifactId, AutonomyLevel,
     Bot, BotBinding, BotBindingId, BotId, BotKind, BotMessage, BotMessageId, BotMessageRole,
-    Channel, ChannelId, ChannelKind, ContextPackId, ContextPackState, Device, DeviceId,
-    DeviceStatus, EventEnvelope, EventKind, Mandate, Memory, MemoryId, MemoryKind, MemoryScope,
-    MemorySource, MemoryState, MemoryTier, Notification, NotificationCategory, NotificationId,
-    NotificationState, ProjectItemKind, ProjectStatus, Receipt, ReceiptAction, ReceiptId,
-    RiskLevel, Run, RunId, RunState, Sensitivity, SkillState, Task, TaskId, TaskReport, TaskState,
-    ThreadId, Trigger, TriggerContent, TriggerDisposition, TriggerId, UndoState, Watch,
+    BotThreadSummary, Channel, ChannelId, ChannelKind, ContextPackId, ContextPackState, Device,
+    DeviceId, DeviceStatus, EventEnvelope, EventKind, Mandate, Memory, MemoryId, MemoryKind,
+    MemoryScope, MemorySource, MemoryState, MemoryTier, Notification, NotificationCategory,
+    NotificationId, NotificationState, ProjectItemKind, ProjectStatus, Receipt, ReceiptAction,
+    ReceiptId, RiskLevel, Run, RunId, RunState, Sensitivity, SkillState, Task, TaskId, TaskReport,
+    TaskState, ThreadId, Trigger, TriggerContent, TriggerDisposition, TriggerId, UndoState, Watch,
     WatchAction, WatchHit, WatchHitId, WatchOutcome, WorkspaceId, now, validate_text,
 };
 use sbot_memory::MemoryPort;
@@ -43,11 +43,12 @@ use sbot_tools::{ToolCompletion, ToolContext, ToolHandle, ToolRegistry, ToolRepo
 use sbot_watchdog::{RunObservation, Watchdog, WatchdogAction, WatchdogConfig};
 
 use crate::api::{
-    ApprovalOutcome, BotView, CreateBotRequest, CreateTaskRequest, CreatedTask, EngineApi,
-    EngineError, EngineMetricsSnapshot, ExternalWatchdogReport, ExternalWatchdogView, InboundEvent,
-    InboundOutcome, ModelProbe, ModelRoleView, SecondCode, SourceTrust, StopAllFailure, TaskDetail,
-    TaskStopAllOutcome, UndoOutcome, WatchEvaluation, WatchdogConfigView, WatchdogRulesPatch,
-    WatchdogRulesProposal, WatchdogSnapshot, default_trust_for_source,
+    ApprovalOutcome, BotDeletion, BotView, CreateBotRequest, CreateTaskRequest, CreatedTask,
+    EngineApi, EngineError, EngineMetricsSnapshot, ExternalWatchdogReport, ExternalWatchdogView,
+    InboundEvent, InboundOutcome, ModelProbe, ModelRoleView, SecondCode, SourceTrust,
+    StopAllFailure, TaskDetail, TaskStopAllOutcome, UndoOutcome, WatchEvaluation,
+    WatchdogConfigView, WatchdogRulesPatch, WatchdogRulesProposal, WatchdogSnapshot,
+    default_trust_for_source,
 };
 use crate::attention::{AttentionConfig, AttentionGate, DeliveryDecision, InterruptionRequest};
 use crate::credentials::{
@@ -785,8 +786,14 @@ impl Engine {
     }
 
     /// Per-bot inbound loop: wait for work, drain one batch, repeat.
+    ///
+    /// Deleting the bot removes its id from `inbound_workers`; the loop
+    /// observes that on its next iteration and exits.
     async fn run_inbound_worker(self: Arc<Self>, bot_id: BotId) {
         loop {
+            if !self.inbound_workers.lock().await.contains(&bot_id) {
+                return;
+            }
             let pending = match self.deps.store.pending_inbound_count(bot_id).await {
                 Ok(count) => count,
                 Err(err) => {
@@ -4463,6 +4470,36 @@ impl Engine {
             }
         };
         let resolved = crate::context::resolve(&pack, &self.config.workspace_root).await;
+        // A device-bound task executes tools against the executor's own root.
+        // Stage pack files first so a remote tool can open the same relative
+        // paths the prompt cites. Failures are best-effort: the context block
+        // is already authoritative for the model.
+        if let Some(device_id) = task.device_id
+            && let Some(remote) = self.deps.tools.remote()
+            && remote.is_online(device_id)
+        {
+            let files = crate::context::materializable(&pack, &self.config.workspace_root).await;
+            if !files.is_empty() {
+                match remote
+                    .materialize(device_id, task.workspace_id, task.id, files)
+                    .await
+                {
+                    Ok(report) => tracing::debug!(
+                        task = %task.id,
+                        written = report.written,
+                        skipped = report.skipped,
+                        rejected = report.rejected.len(),
+                        "context files materialized on the executor"
+                    ),
+                    Err(error) => tracing::warn!(
+                        task = %task.id,
+                        device = %device_id,
+                        error = %error,
+                        "context materialization failed"
+                    ),
+                }
+            }
+        }
         let failures: Vec<Value> = resolved
             .failures
             .iter()
@@ -7739,35 +7776,7 @@ impl Engine {
                     Err(err) => json!({ "error": err.to_string() }).to_string(),
                 }
             }
-            "run.restart" => {
-                let Some(task_id) = task_id() else {
-                    return json!({ "error": "task_id must be valid" }).to_string();
-                };
-                if let Err(err) = self.stop_task_inner(task_id).await {
-                    return json!({ "error": err.to_string() }).to_string();
-                }
-                match self.retry_task(task_id).await {
-                    Ok(created) => json!({
-                        "task_id": created.task.id,
-                        "state": crate::bot::state_label(created.task.state),
-                    })
-                    .to_string(),
-                    Err(err) => json!({ "error": err.to_string() }).to_string(),
-                }
-            }
-            "run.terminate" => {
-                let Some(task_id) = task_id() else {
-                    return json!({ "error": "task_id must be valid" }).to_string();
-                };
-                match self.stop_task_inner(task_id).await {
-                    Ok(task) => json!({
-                        "task_id": task.id,
-                        "state": crate::bot::state_label(task.state),
-                    })
-                    .to_string(),
-                    Err(err) => json!({ "error": err.to_string() }).to_string(),
-                }
-            }
+            "run.restart" | "run.terminate" => self.watchdog_intervention(bot, name, args).await,
             "run.notify" => {
                 let Some(task_id) = task_id() else {
                     return json!({ "error": "task_id must be valid" }).to_string();
@@ -7832,6 +7841,181 @@ impl Engine {
             },
             other => json!({ "error": format!("unknown watchdog tool: {other}") }).to_string(),
         }
+    }
+
+    /// Decide and execute one watchdog intervention.
+    ///
+    /// Policy may allow the action, deny it, or require approval. An approval
+    /// request is persisted against the affected task/run and the model gets
+    /// `approval_required` back; the approval response path applies it.
+    async fn watchdog_intervention(&self, bot: &Bot, name: &str, args: &Value) -> String {
+        let Some(task_id) = args
+            .get("task_id")
+            .and_then(Value::as_str)
+            .and_then(|value| value.parse::<TaskId>().ok())
+        else {
+            return json!({ "error": "task_id must be valid" }).to_string();
+        };
+        let task = match self.deps.store.get_task(task_id).await {
+            Ok(Some(task)) if task.workspace_id == bot.workspace_id => task,
+            Ok(_) => return json!({ "error": "task not found in this workspace" }).to_string(),
+            Err(err) => return json!({ "error": err.to_string() }).to_string(),
+        };
+        let run = match self.deps.store.list_runs(task_id).await {
+            Ok(mut runs) => match runs.pop() {
+                Some(run) => run,
+                None => return json!({ "error": "task has no run" }).to_string(),
+            },
+            Err(err) => return json!({ "error": err.to_string() }).to_string(),
+        };
+        let preview = self.policy_preview(crate::api::PolicyPreviewRequest {
+            tool: format!("watchdog.{name}"),
+            arguments: json!({ "task_id": task_id }),
+            risk: RiskLevel::R2,
+            autonomy: task.mandate.autonomy,
+            workspace_risk_ceiling: Some(self.config.risk_ceiling),
+        });
+        if preview.decision == "deny" {
+            return json!({
+                "error": preview.reason.unwrap_or_else(|| "policy denied the action".to_owned()),
+                "decision": "deny",
+            })
+            .to_string();
+        }
+        if preview.decision == "ask" {
+            return match self
+                .request_watchdog_approval(bot, &task, &run, name, preview.ttl_secs)
+                .await
+            {
+                Ok(approval) => json!({
+                    "status": "approval_required",
+                    "decision": "ask",
+                    "approval_id": approval.id,
+                    "task_id": task.id,
+                    "run_id": run.id,
+                })
+                .to_string(),
+                Err(err) => json!({ "error": err.to_string() }).to_string(),
+            };
+        }
+        match self.apply_watchdog_action(name, task_id).await {
+            Ok(task) => json!({
+                "status": "applied",
+                "decision": "allow",
+                "task_id": task.id,
+                "state": crate::bot::state_label(task.state),
+            })
+            .to_string(),
+            Err(err) => json!({ "error": err.to_string() }).to_string(),
+        }
+    }
+
+    /// Apply one confirmed watchdog intervention.
+    ///
+    /// Restart stops the current run (best effort) and creates a fresh task
+    /// from the same goal; terminate keeps the task cancelled. Both return the
+    /// task the operator should look at next.
+    async fn apply_watchdog_action(
+        &self,
+        name: &str,
+        task_id: TaskId,
+    ) -> Result<Task, EngineError> {
+        match name {
+            "run.restart" => {
+                let _ = self.stop_task_inner(task_id).await;
+                let created = self.retry_task(task_id).await?;
+                Ok(created.task)
+            }
+            "run.terminate" => match self.stop_task_inner(task_id).await {
+                Ok(task) => Ok(task),
+                // Already terminal: the intent is satisfied.
+                Err(EngineError::InvalidState(_)) => self.get_task(task_id).await,
+                Err(error) => Err(error),
+            },
+            other => Err(EngineError::Invalid(format!(
+                "unknown watchdog action: {other}"
+            ))),
+        }
+    }
+
+    /// Create (or reuse) the approval that authorizes one watchdog action.
+    ///
+    /// The row is attached to the affected task/run so it appears in the normal
+    /// approval inbox. Duplicate pending requests for the same task and action
+    /// return the existing row instead of spamming the inbox.
+    async fn request_watchdog_approval(
+        &self,
+        bot: &Bot,
+        task: &Task,
+        run: &Run,
+        name: &str,
+        ttl_secs: Option<u64>,
+    ) -> Result<Approval, EngineError> {
+        let tool = format!("watchdog.{name}");
+        let pending = self
+            .deps
+            .store
+            .list_approvals(task.workspace_id, Some(ApprovalState::Pending))
+            .await
+            .map_err(map_store_error)?;
+        if let Some(existing) = pending
+            .into_iter()
+            .find(|approval| approval.task_id == task.id && approval.action.tool == tool)
+        {
+            return Ok(existing);
+        }
+        let ttl = ttl_secs.unwrap_or(15 * 60).clamp(60, 60 * 60);
+        let action = sbot_domain::ActionRequest {
+            tool: tool.clone(),
+            arguments: json!({ "task_id": task.id }),
+            summary: format!("Watchdog requests {name} for task {}", task.id),
+            impact: if name == "run.restart" {
+                "Stops the current run and starts a fresh one from the same goal.".to_owned()
+            } else {
+                "Stops the task and keeps it cancelled.".to_owned()
+            },
+            preview: None,
+            reversible: name == "run.restart",
+            compensator: None,
+            idempotency_key: format!("watchdog:{}:{name}:{}", task.id, ulid::Ulid::new()),
+        };
+        let approval = Approval {
+            id: ApprovalId::new(),
+            workspace_id: task.workspace_id,
+            task_id: task.id,
+            run_id: run.id,
+            action,
+            risk: RiskLevel::R2,
+            policy_rule_id: Some("watchdog.agent".to_owned()),
+            state: ApprovalState::Pending,
+            requested_at: now(),
+            expires_at: now() + chrono::Duration::seconds(ttl as i64),
+            decided_at: None,
+            decided_by: None,
+            delegation_id: None,
+            decision: None,
+            second_confirmed: false,
+        };
+        let approval = self
+            .deps
+            .store
+            .create_approval(approval)
+            .await
+            .map_err(map_store_error)?;
+        self.audit(
+            task.workspace_id,
+            "watchdog_action_proposed",
+            approval.id.to_string(),
+            json!({
+                "approval_id": approval.id,
+                "task_id": task.id,
+                "run_id": run.id,
+                "action": name,
+                "bot_id": bot.id,
+            }),
+        )
+        .await;
+        Ok(approval)
     }
 
     async fn bot_owned_task(&self, bot_id: BotId, args: &Value) -> Option<Task> {
@@ -8061,6 +8245,86 @@ impl EngineApi for Engine {
         thread_id: ThreadId,
     ) -> Result<BotView, EngineError> {
         self.bot_view(bot_id, Some(thread_id)).await
+    }
+
+    async fn list_bot_threads(&self, bot_id: BotId) -> Result<Vec<BotThreadSummary>, EngineError> {
+        // The bot must exist; an empty transcript is a valid empty list.
+        if self
+            .deps
+            .store
+            .get_bot(bot_id)
+            .await
+            .map_err(map_store_error)?
+            .is_none()
+        {
+            return Err(EngineError::NotFound(format!("bot {bot_id}")));
+        }
+        let mut threads = self
+            .deps
+            .store
+            .list_bot_threads(bot_id, crate::bot::BOT_VIEW_THREAD_LIMIT)
+            .await
+            .map_err(map_store_error)?;
+        // The switcher shows one line per thread; clip untrusted transcript
+        // text at the engine boundary so every client renders the same size.
+        for thread in &mut threads {
+            thread.preview = crate::bot::clip(&thread.preview, 140);
+        }
+        Ok(threads)
+    }
+
+    async fn delete_bot(&self, bot_id: BotId) -> Result<BotDeletion, EngineError> {
+        let bot = self
+            .deps
+            .store
+            .get_bot(bot_id)
+            .await
+            .map_err(map_store_error)?
+            .ok_or_else(|| EngineError::NotFound(format!("bot {bot_id}")))?;
+        if bot.kind != BotKind::User {
+            return Err(EngineError::Invalid(
+                "system bots cannot be deleted".to_owned(),
+            ));
+        }
+        // Detaching active workers would strand them without a transcript or
+        // reply owner; the operator must stop them explicitly first.
+        if self
+            .deps
+            .store
+            .has_active_bot_tasks(bot_id)
+            .await
+            .map_err(map_store_error)?
+        {
+            return Err(EngineError::InvalidState(
+                "bot still owns active tasks; stop them before deleting it".to_owned(),
+            ));
+        }
+        let deleted = self
+            .deps
+            .store
+            .delete_bot(bot_id)
+            .await
+            .map_err(map_store_error)?
+            .ok_or_else(|| EngineError::NotFound(format!("bot {bot_id}")))?;
+        // Stop the per-bot inbound loop on its next iteration and drop the
+        // per-bot turn locks so a later bot with the same name starts clean.
+        self.inbound_workers.lock().await.remove(&bot_id);
+        self.bot_locks.lock().await.remove(&bot_id);
+        self.bot_busy.lock().await.remove(&bot_id);
+        self.audit(
+            bot.workspace_id,
+            "bot_deleted",
+            bot_id.to_string(),
+            json!({
+                "name": deleted.bot.name,
+                "promoted_default": deleted.promoted_default.map(|id| id.to_string()),
+            }),
+        )
+        .await;
+        Ok(BotDeletion {
+            bot_id,
+            promoted_default: deleted.promoted_default,
+        })
     }
 
     async fn send_bot_message(
@@ -9134,6 +9398,76 @@ impl EngineApi for Engine {
             }),
         )
         .await;
+
+        // Watchdog interventions are not a paused model loop: they apply the
+        // stored action and leave the target task in whatever state the action
+        // produced instead of resuming it as Running.
+        if let Some(action) = approval.action.tool.strip_prefix("watchdog.") {
+            let Some(task_id) = approval
+                .action
+                .arguments
+                .get("task_id")
+                .and_then(Value::as_str)
+                .and_then(|value| value.parse::<TaskId>().ok())
+            else {
+                return Err(EngineError::Invalid(
+                    "watchdog approval has no valid task_id".to_owned(),
+                ));
+            };
+            let (task, run) = if state == ApprovalState::Approved {
+                let task = self.apply_watchdog_action(action, task_id).await?;
+                let run = self
+                    .deps
+                    .store
+                    .list_runs(task.id)
+                    .await
+                    .map_err(map_store_error)?
+                    .pop()
+                    .ok_or_else(|| {
+                        EngineError::InvalidState("watchdog action produced no run".to_owned())
+                    })?;
+                self.audit(
+                    approval.workspace_id,
+                    "watchdog_action_applied",
+                    approval.id.to_string(),
+                    json!({
+                        "approval_id": approval.id,
+                        "task_id": task.id,
+                        "action": action,
+                        "decided_by": decided_by,
+                    }),
+                )
+                .await;
+                (task, run)
+            } else {
+                let task = self.get_task(task_id).await?;
+                let run = self
+                    .deps
+                    .store
+                    .get_run(approval.run_id)
+                    .await
+                    .map_err(map_store_error)?
+                    .ok_or_else(|| EngineError::NotFound(format!("run {}", approval.run_id)))?;
+                self.audit(
+                    approval.workspace_id,
+                    "watchdog_action_rejected",
+                    approval.id.to_string(),
+                    json!({
+                        "approval_id": approval.id,
+                        "task_id": task.id,
+                        "action": action,
+                        "decided_by": decided_by,
+                    }),
+                )
+                .await;
+                (task, run)
+            };
+            return Ok(ApprovalOutcome {
+                approval,
+                task,
+                run,
+            });
+        }
 
         let task_next = if state == ApprovalState::Approved {
             TaskState::Running

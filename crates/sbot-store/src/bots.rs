@@ -7,7 +7,8 @@
 
 use rusqlite::params;
 use sbot_domain::{
-    Bot, BotId, BotKind, BotMessage, EventKind, Task, TaskId, TaskState, ThreadId, WorkspaceId,
+    Bot, BotId, BotKind, BotMessage, BotThreadSummary, EventKind, Task, TaskId, TaskState,
+    ThreadId, WorkspaceId, now,
 };
 
 use crate::codec;
@@ -25,6 +26,17 @@ const TASK_COLUMNS: &str = "id, workspace_id, thread_id, title, state, mandate_j
 
 /// Upper bound for one bot transcript read.
 pub const BOT_MESSAGE_LIMIT_MAX: usize = 500;
+
+/// Upper bound for one bot thread summary read.
+pub const BOT_THREAD_LIMIT_MAX: usize = 100;
+
+/// Result of deleting one bot.
+pub struct DeletedBot {
+    /// The removed row, returned so callers can audit its name and kind.
+    pub bot: Bot,
+    /// The user bot promoted to workspace default when a default was removed.
+    pub promoted_default: Option<BotId>,
+}
 
 impl Store {
     /// Insert a bot and emit `bot_created`.
@@ -232,6 +244,134 @@ impl Store {
                 params![bot_id.as_str(), thread_id.as_str(), limit],
                 rows::bot_message,
             )
+        })
+        .await
+    }
+
+    /// One row per thread in a bot transcript, newest activity first.
+    ///
+    /// Window functions keep this a single indexed scan of
+    /// `(bot_id, thread_id, created_at)` instead of loading every message.
+    pub async fn list_bot_threads(
+        &self,
+        bot_id: BotId,
+        limit: usize,
+    ) -> Result<Vec<BotThreadSummary>, StoreError> {
+        let limit = codec::sql_limit(limit.min(BOT_THREAD_LIMIT_MAX));
+        self.with_read(|conn| {
+            codec::query_vec(
+                conn,
+                "WITH ranked AS (
+                     SELECT thread_id, channel_id, role, content, created_at,
+                            COUNT(*) OVER (PARTITION BY thread_id) AS message_count,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY thread_id ORDER BY created_at DESC, id DESC
+                            ) AS rank
+                     FROM bot_messages
+                     WHERE bot_id = ?1 AND thread_id IS NOT NULL
+                 )
+                 SELECT thread_id, channel_id, role, content, created_at, message_count
+                 FROM ranked
+                 WHERE rank = 1
+                 ORDER BY created_at DESC
+                 LIMIT ?2",
+                params![bot_id.as_str(), limit],
+                |row| {
+                    let thread_id: String = row.get(0)?;
+                    let channel_id: Option<String> = row.get(1)?;
+                    let role: String = row.get(2)?;
+                    let preview: String = row.get(3)?;
+                    let message_count: i64 = row.get(5)?;
+                    Ok(BotThreadSummary {
+                        thread_id: codec::parse_id(&thread_id, "thread")?,
+                        channel_id: codec::parse_opt_id(channel_id, "channel")?,
+                        message_count: message_count.max(0) as u64,
+                        last_role: codec::decode_wire(&role, "bot_message.role")?,
+                        preview,
+                        last_at: codec::time(row.get(4)?),
+                    })
+                },
+            )
+        })
+        .await
+    }
+
+    /// Whether a bot still owns a task that has not reached a terminal state.
+    ///
+    /// Deleting the bot would detach those tasks (`tasks.bot_id` is
+    /// `ON DELETE SET NULL`), so callers reject the delete instead.
+    pub async fn has_active_bot_tasks(&self, bot_id: BotId) -> Result<bool, StoreError> {
+        self.with_read(|conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM tasks
+                 WHERE bot_id = ?1
+                   AND state NOT IN ('done', 'failed', 'cancelled', 'rejected', 'discarded')",
+                params![bot_id.as_str()],
+                |row| row.get(0),
+            )?;
+            Ok(count > 0)
+        })
+        .await
+    }
+
+    /// Delete one bot and its owned bindings, transcript and inbound jobs.
+    ///
+    /// Worker tasks keep their history and become unattached (`bot_id` null).
+    /// When the removed bot was the workspace default, the oldest remaining
+    /// user bot takes over so unbound inbound events still resolve.
+    pub async fn delete_bot(&self, bot_id: BotId) -> Result<Option<DeletedBot>, StoreError> {
+        self.with_write(|conn| {
+            let Some(bot) = codec::query_opt(
+                conn,
+                &format!("SELECT {BOT_COLUMNS} FROM bots WHERE id = ?1"),
+                params![bot_id.as_str()],
+                rows::bot,
+            )?
+            else {
+                return Ok(None);
+            };
+            let mut promoted_default = None;
+            if bot.is_default {
+                // The partial unique index allows only one default per
+                // workspace, so clear the old flag before promoting.
+                conn.execute(
+                    "UPDATE bots SET is_default = 0 WHERE id = ?1",
+                    params![bot.id.as_str()],
+                )?;
+                let next = codec::query_opt(
+                    conn,
+                    "SELECT id FROM bots
+                     WHERE workspace_id = ?1 AND kind = ?2 AND id <> ?3
+                     ORDER BY created_at ASC, id ASC
+                     LIMIT 1",
+                    params![
+                        bot.workspace_id.as_str(),
+                        codec::wire(&BotKind::User)?,
+                        bot.id.as_str()
+                    ],
+                    |row| Ok(row.get::<_, String>(0)?),
+                )?;
+                if let Some(next_id) = next {
+                    let next_id: BotId = codec::parse_id(&next_id, "bot")?;
+                    conn.execute(
+                        "UPDATE bots SET is_default = 1, updated_at = ?1 WHERE id = ?2",
+                        params![codec::millis(codec::truncate(now())), next_id.as_str()],
+                    )?;
+                    promoted_default = Some(next_id);
+                }
+            }
+            conn.execute("DELETE FROM bots WHERE id = ?1", params![bot.id.as_str()])?;
+            append_event_tx(
+                conn,
+                bot.workspace_id,
+                EventKind::BotDeleted,
+                bot.id.as_str(),
+                codec::to_value(&bot, "bot")?,
+            )?;
+            Ok(Some(DeletedBot {
+                bot,
+                promoted_default,
+            }))
         })
         .await
     }

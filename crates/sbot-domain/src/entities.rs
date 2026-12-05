@@ -7,8 +7,9 @@ use serde_json::Value;
 use crate::error::DomainError;
 use crate::ids::{
     ApprovalId, ArtifactId, BotBindingId, BotId, BotMessageId, ChannelId, ContextPackId,
-    DelegationId, DeviceId, EmailDraftId, FeedbackId, MemoryId, NotificationId, OutboxId,
-    ProjectId, ReceiptId, RunId, SubscriptionId, TaskId, ThreadId, TriggerId, WorkspaceId,
+    DelegationId, DeviceCertificateId, DeviceId, EmailDraftId, FeedbackId, MemoryId,
+    NotificationId, OutboxId, ProjectId, ReceiptId, RunId, SubscriptionId, TaskId, ThreadId,
+    TriggerId, WorkspaceId,
 };
 use crate::risk::{AutonomyLevel, NotificationCategory, Priority, RiskLevel};
 use crate::state::{ApprovalState, ChannelState, RunState, TaskState, ThreadState};
@@ -374,6 +375,22 @@ pub struct BotMessage {
     #[serde(default = "default_metadata")]
     pub metadata: Value,
     pub created_at: DateTime<Utc>,
+}
+
+/// One thread slice of a bot transcript.
+///
+/// The conversation switcher only needs the newest message per thread plus a
+/// count, so this projection is computed in the store instead of loading full
+/// transcripts. `preview` is clipped by the caller that renders it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BotThreadSummary {
+    pub thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<ChannelId>,
+    pub message_count: u64,
+    pub last_role: BotMessageRole,
+    pub preview: String,
+    pub last_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -859,6 +876,27 @@ pub struct Device {
     /// `0` means unlimited.
     #[serde(default)]
     pub max_daily_tasks: u32,
+}
+
+/// One executor client certificate issued by the Core CA.
+///
+/// The device row keeps only the current fingerprint; this record retains the
+/// serial number so revocation can be published as a CRL and rotation can
+/// revoke the certificate it replaces.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeviceCertificate {
+    pub id: DeviceCertificateId,
+    pub device_id: DeviceId,
+    pub workspace_id: WorkspaceId,
+    /// Lowercase hex of the X.509 serial number.
+    pub serial: String,
+    /// Lowercase hex SHA-256 of the DER certificate.
+    pub fingerprint: String,
+    pub certificate_pem: String,
+    pub issued_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -97,6 +97,7 @@ id_type!(RunId, "run_");
 id_type!(ApprovalId, "apr_");
 id_type!(ArtifactId, "art_");
 id_type!(DeviceId, "dev_");
+id_type!(DeviceCertificateId, "dvc_");
 id_type!(MemoryId, "mem_");
 id_type!(ProjectId, "prj_");
 id_type!(SkillId, "skl_");

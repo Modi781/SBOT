@@ -1139,6 +1139,22 @@ impl SbotClient {
         self.call(methods::BOT_BINDINGS_LIST, &params).await
     }
 
+    /// `bot.threads`: thread slices of one bot transcript.
+    pub async fn list_bot_threads(
+        &self,
+        params: BotThreadsParams,
+    ) -> Result<BotThreadsResult, ClientError> {
+        self.call(methods::BOT_THREADS, &params).await
+    }
+
+    /// `bot.delete`: permanently remove one bot and its transcript.
+    pub async fn delete_bot(
+        &self,
+        params: BotDeleteParams,
+    ) -> Result<BotDeleteResult, ClientError> {
+        self.call(methods::BOT_DELETE, &params).await
+    }
+
     /// `watchdog.status`.
     pub async fn watchdog_status(&self) -> Result<WatchdogStatusResult, ClientError> {
         self.call(methods::WATCHDOG_STATUS, &empty_params()).await

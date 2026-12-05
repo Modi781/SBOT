@@ -1,8 +1,9 @@
 //! Bot routing persistence: default selection, bindings and the inbound queue.
 
 use sbot_domain::{
-    Bot, BotBinding, BotBindingId, BotId, BotKind, Channel, ChannelId, ChannelKind, Trigger,
-    TriggerContent, TriggerDisposition, TriggerId, WorkspaceId, now,
+    Bot, BotBinding, BotBindingId, BotId, BotKind, BotMessage, BotMessageId, BotMessageRole,
+    Channel, ChannelId, ChannelKind, Mandate, Run, RunId, RunState, Task, TaskId, TaskState,
+    Trigger, TriggerContent, TriggerDisposition, TriggerId, WorkspaceId, now,
 };
 use sbot_store::{InboundJobState, Store, StoreError};
 
@@ -54,6 +55,37 @@ fn binding(
         channel_id,
         thread_id,
         created_at: now(),
+    }
+}
+
+fn task(workspace_id: WorkspaceId, bot_id: BotId) -> Task {
+    Task {
+        id: TaskId::new(),
+        workspace_id,
+        thread_id: None,
+        title: "Bot-owned work".to_owned(),
+        state: TaskState::Proposed,
+        mandate: Mandate::for_task("do the work", "user"),
+        policy_version: 1,
+        device_id: None,
+        project_id: None,
+        skill_id: None,
+        bot_id: Some(bot_id),
+        memory_mode: Default::default(),
+        created_at: now(),
+        ended_at: None,
+    }
+}
+
+fn run(task_id: TaskId) -> Run {
+    Run {
+        id: RunId::new(),
+        task_id,
+        state: RunState::Starting,
+        model: Some("test-model".to_owned()),
+        started_at: now(),
+        ended_at: None,
+        report: None,
     }
 }
 
@@ -248,4 +280,170 @@ async fn stale_claims_are_requeued() {
         .await
         .expect("reclaim");
     assert_eq!(jobs.len(), 1);
+}
+
+#[tokio::test]
+async fn bot_threads_summarise_the_newest_message_per_thread() {
+    let (store, workspace, channel_id) = setup().await;
+    let bot = store
+        .create_bot(bot(workspace, "Atlas"))
+        .await
+        .expect("bot");
+    let thread_a = store
+        .get_or_create_thread(channel_id, "thread-a", None)
+        .await
+        .expect("thread a");
+    let thread_b = store
+        .get_or_create_thread(channel_id, "thread-b", None)
+        .await
+        .expect("thread b");
+    let base = now();
+    for (thread, role, content, offset) in [
+        (thread_a.id, BotMessageRole::Event, "first event", 0),
+        (thread_a.id, BotMessageRole::Assistant, "latest reply", 20),
+        (thread_b.id, BotMessageRole::User, "other thread", 10),
+    ] {
+        store
+            .insert_bot_message(BotMessage {
+                id: BotMessageId::new(),
+                bot_id: bot.id,
+                workspace_id: workspace,
+                role,
+                content: content.to_owned(),
+                task_id: None,
+                task_state: None,
+                thread_id: Some(thread),
+                channel_id: Some(channel_id),
+                trigger_id: None,
+                dedupe_key: None,
+                metadata: serde_json::json!({}),
+                created_at: base + chrono::Duration::milliseconds(offset),
+            })
+            .await
+            .expect("message");
+    }
+    // Chat messages without a thread never create a switcher entry.
+    store
+        .insert_bot_message(BotMessage {
+            id: BotMessageId::new(),
+            bot_id: bot.id,
+            workspace_id: workspace,
+            role: BotMessageRole::User,
+            content: "main chat".to_owned(),
+            task_id: None,
+            task_state: None,
+            thread_id: None,
+            channel_id: None,
+            trigger_id: None,
+            dedupe_key: None,
+            metadata: serde_json::json!({}),
+            created_at: base + chrono::Duration::milliseconds(30),
+        })
+        .await
+        .expect("chat message");
+
+    let threads = store.list_bot_threads(bot.id, 10).await.expect("threads");
+    assert_eq!(threads.len(), 2);
+    assert_eq!(threads[0].thread_id, thread_a.id);
+    assert_eq!(threads[0].message_count, 2);
+    assert_eq!(threads[0].last_role, BotMessageRole::Assistant);
+    assert_eq!(threads[0].preview, "latest reply");
+    assert_eq!(threads[0].channel_id, Some(channel_id));
+    assert_eq!(threads[1].thread_id, thread_b.id);
+    assert_eq!(threads[1].message_count, 1);
+    assert_eq!(threads[1].last_role, BotMessageRole::User);
+
+    let limited = store.list_bot_threads(bot.id, 1).await.expect("limited");
+    assert_eq!(limited.len(), 1);
+    assert_eq!(limited[0].thread_id, thread_a.id);
+}
+
+#[tokio::test]
+async fn deleting_a_bot_promotes_the_next_default_and_detaches_tasks() {
+    let (store, workspace, channel_id) = setup().await;
+    let first = store
+        .create_bot(bot(workspace, "Atlas"))
+        .await
+        .expect("first");
+    let second = store
+        .create_bot(bot(workspace, "Borealis"))
+        .await
+        .expect("second");
+    assert!(first.is_default);
+    store
+        .create_bot_binding(binding(workspace, first.id, Some(channel_id), None))
+        .await
+        .expect("binding");
+    store
+        .insert_bot_message(BotMessage {
+            id: BotMessageId::new(),
+            bot_id: first.id,
+            workspace_id: workspace,
+            role: BotMessageRole::User,
+            content: "hello".to_owned(),
+            task_id: None,
+            task_state: None,
+            thread_id: None,
+            channel_id: None,
+            trigger_id: None,
+            dedupe_key: None,
+            metadata: serde_json::json!({}),
+            created_at: now(),
+        })
+        .await
+        .expect("message");
+    let task = task(workspace, first.id);
+    store
+        .create_task_with_run(task.clone(), run(task.id))
+        .await
+        .expect("task");
+    assert!(
+        store
+            .has_active_bot_tasks(first.id)
+            .await
+            .expect("active tasks")
+    );
+
+    let deleted = store
+        .delete_bot(first.id)
+        .await
+        .expect("delete first")
+        .expect("row");
+    assert_eq!(deleted.bot.id, first.id);
+    assert_eq!(deleted.promoted_default, Some(second.id));
+    assert!(
+        !store
+            .has_active_bot_tasks(first.id)
+            .await
+            .expect("active tasks")
+    );
+    let detached = store.get_task(task.id).await.expect("task").expect("row");
+    assert_eq!(detached.bot_id, None);
+    assert!(store.get_bot(first.id).await.expect("get").is_none());
+    assert!(
+        store
+            .list_bot_bindings(workspace, None)
+            .await
+            .expect("bindings")
+            .is_empty()
+    );
+    assert!(
+        store
+            .list_bot_messages(first.id, 10)
+            .await
+            .expect("messages")
+            .is_empty()
+    );
+    let bots = store.list_bots(workspace).await.expect("bots");
+    assert_eq!(bots.len(), 1);
+    assert_eq!(bots[0].id, second.id);
+    assert!(bots[0].is_default);
+
+    let deleted = store
+        .delete_bot(second.id)
+        .await
+        .expect("delete second")
+        .expect("row");
+    assert_eq!(deleted.promoted_default, None);
+    assert!(store.list_bots(workspace).await.expect("bots").is_empty());
 }

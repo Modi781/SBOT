@@ -88,6 +88,8 @@ event_kinds! {
     WorkspaceCreated => "workspace_created",
     BotCreated => "bot_created",
     BotUpdated => "bot_updated",
+    // A bot and its transcript were permanently removed.
+    BotDeleted => "bot_deleted",
     BotMessageCreated => "bot_message_created",
     ChannelCreated => "channel_created",
     ThreadCreated => "thread_created",

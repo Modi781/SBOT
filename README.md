@@ -89,8 +89,8 @@ flowchart LR
 3. **执行器（Worker）**：上下文隔离，挂载完整工具，独立完成单一任务；不直接对外回复，终态/待审批汇报自动回流 Bot，由 Bot 统一回复原线程。Worker 可多对多订阅 Thread。
 4. **事件驱动**：外部事件统一为 Trigger，经"程序快筛 + Bot 语义评估"两级过滤；已订阅 Thread 的后续事件直通所有活跃 Worker；上下文用 Inline & Spill 管理，支持链式召回。
 5. **全双工交互**：耗时工具改为 `start()` / `stop()` 异步模型，后台执行不阻塞前台对话。
-6. **计算、状态、环境分离**：Agent Loop 与持久化状态在 Core；真实执行环境留在用户设备，由无状态 `sbot-executor` 通过独立 mTLS 监听器出站接入。设备绑定任务只在设备侧产生副作用，断线进入 `Blocked`、重连按配额恢复。
-7. **Watchdog**：独立于主系统的控制回路，既监控进程存活，也判断任务是否有实质进展；可选 `sbot-watchdogd` 进程接管 tick，Core 在租约过期后自动回退到内置循环。
+6. **计算、状态、环境分离**：Agent Loop 与持久化状态在 Core；真实执行环境留在用户设备，由无状态 `sbot-executor` 通过独立 mTLS 监听器出站接入。设备绑定任务只在设备侧产生副作用，断线进入 `Blocked`、重连按配额恢复。设备证书支持重签轮换，吊销会发布 CRL 并拒绝后续握手；任务启动前，上下文包中的 UTF-8 文件源会先落到执行器工作区（不覆盖设备侧改动）。
+7. **Watchdog**：独立于主系统的控制回路，既监控进程存活，也判断任务是否有实质进展；可选 `sbot-watchdogd` 进程接管 tick，Core 在租约过期后自动回退到内置循环。`run.restart` / `run.terminate` 由策略决定，默认进入审批收件箱，批准后才执行。
 
 产品层将 Session 隐藏为实现细节：用户先创建 **Bot** 并与之对话，Bot 把工作拆成**任务（Task）**交给 Worker；用户仍可在收件箱处理**审批（Approval）**、查看**交付物（Artifact）**与**设备（Device）**。
 
@@ -217,6 +217,13 @@ Provider 能力目录与四协议说明见 [`docs/product/MODEL-PROVIDERS.md`](d
 ./target/release/sbot memory list
 ./target/release/sbot memory export ~/sbot-backup.sbotmem
 ./target/release/sbot memory import ~/sbot-backup.sbotmem --dry-run
+./target/release/sbot bot list
+./target/release/sbot bot create --name "研究助理" --instructions "先确认目标再派工"
+./target/release/sbot bot bind <bot_id> --thread <thread_id>
+./target/release/sbot bot threads <bot_id>
+./target/release/sbot bot delete <bot_id> --yes
+./target/release/sbot device enroll-ticket --device-id <device_id>
+./target/release/sbot device executors
 ./target/release/sbot status
 ```
 

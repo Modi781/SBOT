@@ -161,6 +161,32 @@ export interface BotMessage {
   created_at: string;
 }
 
+export interface BotBinding {
+  id: string;
+  workspace_id: string;
+  bot_id: string;
+  channel_id?: string | null;
+  thread_id?: string | null;
+  created_at: string;
+}
+
+export interface BotBindingsResult {
+  bindings: BotBinding[];
+}
+
+export interface BotThreadSummary {
+  thread_id: string;
+  channel_id?: string | null;
+  message_count: number;
+  last_role: BotMessageRole;
+  preview: string;
+  last_at: string;
+}
+
+export interface BotThreadsResult {
+  threads: BotThreadSummary[];
+}
+
 export interface BotListResult {
   bots: Bot[];
 }

@@ -6,11 +6,12 @@
 
 use std::sync::Arc;
 
+use anyhow::Context;
 use async_trait::async_trait;
 use chrono::Utc;
-use sbot_domain::{Device, DeviceId, DeviceStatus};
+use sbot_domain::{Device, DeviceCertificate, DeviceCertificateId, DeviceId, DeviceStatus};
 use sbot_engine::Engine;
-use sbot_executor::{ExecutorAuthority, ExecutorDirectory, ExecutorHub};
+use sbot_executor::{ExecutorAuthority, ExecutorDirectory, ExecutorHub, RevokedCertificate};
 use sbot_protocol::executor::{ExecutorEnroll, ExecutorHello};
 use sbot_store::{Store, StoreError};
 
@@ -74,6 +75,47 @@ impl ExecutorDirectory for StoreExecutorDirectory {
         Ok(())
     }
 
+    async fn enroll_certificate(
+        &self,
+        request: &ExecutorEnroll,
+        signed: &sbot_executor::SignedDeviceCertificate,
+    ) -> Result<(), String> {
+        self.enroll(request, &signed.fingerprint).await?;
+        // Rotation is implicit: the insert revokes the device's previous
+        // certificate, so an old key cannot be presented after re-enrollment.
+        self.store
+            .insert_device_certificate(DeviceCertificate {
+                id: DeviceCertificateId::new(),
+                device_id: request.device_id,
+                workspace_id: request.workspace_id,
+                serial: signed.serial.clone(),
+                fingerprint: signed.fingerprint.clone(),
+                certificate_pem: signed.certificate_pem.clone(),
+                issued_at: Utc::now(),
+                expires_at: signed.expires_at,
+                revoked_at: None,
+            })
+            .await
+            .map_err(store_message)?;
+        Ok(())
+    }
+
+    async fn revocations(&self) -> Vec<RevokedCertificate> {
+        match self.store.list_revoked_certificates().await {
+            Ok(entries) => entries
+                .into_iter()
+                .map(|entry| RevokedCertificate {
+                    serial: entry.serial,
+                    revoked_at: entry.revoked_at,
+                })
+                .collect(),
+            Err(error) => {
+                tracing::warn!(error = %error, "failed to read revoked certificates");
+                Vec::new()
+            }
+        }
+    }
+
     async fn heartbeat(&self, device_id: DeviceId, capabilities: &[String]) {
         if let Err(error) = self
             .store
@@ -106,17 +148,21 @@ fn store_message(error: StoreError) -> String {
     error.to_string()
 }
 
-/// Build the hub and its PKI. Hooks are attached once the engine exists.
-pub fn build_hub(
+/// Build the hub and its PKI, then publish the persisted revocation list.
+/// Hooks are attached once the engine exists.
+pub async fn build_hub(
     store: Arc<Store>,
     pki_dir: &std::path::Path,
-) -> anyhow::Result<(Arc<ExecutorHub>, Arc<ExecutorAuthority>)> {
+) -> anyhow::Result<Arc<ExecutorHub>> {
     let authority = Arc::new(ExecutorAuthority::load_or_create(pki_dir)?);
     let hub = Arc::new(
-        ExecutorHub::new(Arc::new(StoreExecutorDirectory::new(store)))
-            .with_authority(authority.clone()),
+        ExecutorHub::new(Arc::new(StoreExecutorDirectory::new(store))).with_authority(authority),
     );
-    Ok((hub, authority))
+    hub.refresh_crls()
+        .await
+        .map_err(anyhow::Error::msg)
+        .context("publishing the executor certificate revocation list")?;
+    Ok(hub)
 }
 
 /// Attach online/offline recovery to the engine.

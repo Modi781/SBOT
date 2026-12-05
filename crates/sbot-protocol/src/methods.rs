@@ -10,6 +10,8 @@ pub const WORKSPACE_PURGE: &str = "workspace.purge";
 /// Create a user-facing main agent that dispatches worker tasks.
 pub const BOT_CREATE: &str = "bot.create";
 pub const BOT_LIST: &str = "bot.list";
+/// Local-only: permanently delete one user bot and its transcript.
+pub const BOT_DELETE: &str = "bot.delete";
 /// Read one bot conversation with its workers and thinking state.
 pub const BOT_GET: &str = "bot.get";
 /// Append a user message and start one planning turn.
@@ -18,6 +20,8 @@ pub const BOT_MESSAGE: &str = "bot.message";
 pub const BOT_SET_DEFAULT: &str = "bot.set_default";
 /// List channel/thread bindings, optionally for one bot.
 pub const BOT_BINDINGS_LIST: &str = "bot.bindings.list";
+/// List the thread slices present in one bot transcript, newest first.
+pub const BOT_THREADS: &str = "bot.threads";
 /// Bind one channel or thread to a bot.
 pub const BOT_BIND: &str = "bot.bind";
 /// Remove one channel/thread binding.
@@ -268,7 +272,7 @@ pub const HEARTBEAT: &str = "heartbeat";
 pub fn push_method(kind: sbot_domain::EventKind) -> &'static str {
     use sbot_domain::EventKind::*;
     match kind {
-        BotCreated | BotMessageCreated | BotUpdated => "bot.updated",
+        BotCreated | BotMessageCreated | BotUpdated | BotDeleted => "bot.updated",
         TaskCreated | TaskStateChanged | TaskReported => "task.updated",
         RunStarted | RunStateChanged | RunDelta => "run.delta",
         ToolCallStarted | ToolCallFinished => "run.tool_call",

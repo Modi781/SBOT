@@ -117,17 +117,18 @@ async fn main() -> Result<()> {
         .pki_dir
         .clone()
         .unwrap_or_else(|| config.data_dir.join("executor"));
-    let (executors, executor_authority) = if config.executor.enabled {
-        let (hub, authority) = sbot_daemon::build_hub(store.clone(), &executor_pki)
+    let executors = if config.executor.enabled {
+        let hub = sbot_daemon::build_hub(store.clone(), &executor_pki)
+            .await
             .context("building executor hub")?;
         tracing::info!(
             bind = %config.executor.bind,
             pki = %executor_pki.display(),
             "remote executor enabled"
         );
-        (Some(hub), Some(authority))
+        Some(hub)
     } else {
-        (None, None)
+        None
     };
 
     let mut tools = ToolRegistry::builtin();
@@ -208,19 +209,16 @@ async fn main() -> Result<()> {
     engine.start().await.context("starting engine")?;
 
     let executor_cancel = CancellationToken::new();
-    if let (Some(hub), Some(authority)) = (&executors, &executor_authority) {
+    if let Some(hub) = &executors {
         sbot_daemon::wire_engine_hooks(hub, engine.clone());
         let bind: SocketAddr =
             config.executor.bind.parse().with_context(|| {
                 format!("invalid executor bind address {}", config.executor.bind)
             })?;
         let hub = hub.clone();
-        let authority = authority.clone();
         let cancel = executor_cancel.clone();
         tokio::spawn(async move {
-            if let Err(error) =
-                sbot_executor::serve_executor_listener(hub, authority, bind, cancel).await
-            {
+            if let Err(error) = sbot_executor::serve_executor_listener(hub, bind, cancel).await {
                 tracing::error!(error = %error, "executor listener stopped");
             }
         });

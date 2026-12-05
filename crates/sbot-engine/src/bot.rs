@@ -21,6 +21,8 @@ pub(crate) const BOT_HISTORY_LIMIT: usize = 40;
 pub(crate) const BOT_VIEW_MESSAGE_LIMIT: usize = 200;
 /// Worker tasks returned to a UI snapshot.
 pub(crate) const BOT_VIEW_TASK_LIMIT: usize = 50;
+/// Thread slices returned to the conversation switcher.
+pub(crate) const BOT_VIEW_THREAD_LIMIT: usize = 50;
 /// Upper bound for a user message or bot reply.
 pub(crate) const BOT_MESSAGE_MAX_CHARS: usize = 20_000;
 /// Per-message clip when rebuilding model history.

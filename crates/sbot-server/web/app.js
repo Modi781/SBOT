@@ -9011,6 +9011,7 @@ function renderBotCard(bot) {
         ? button("Set default", () => setDefaultBot(bot), { size: "sm" })
         : null,
       button("Bind", () => openBindBotDialog(bot), { size: "sm" }),
+      button("Delete", () => deleteBot(bot), { size: "sm", variant: "danger" }),
     ),
   );
 }
@@ -9032,6 +9033,7 @@ function renderBotScreen(botId) {
           ? button("Set default", () => setDefaultBot(bot))
           : null,
         bot ? button("Bind inbound", () => openBindBotDialog(bot)) : null,
+        bot ? button("Delete", () => deleteBot(bot), { variant: "danger" }) : null,
       ].filter(Boolean),
     ),
   );
@@ -9398,6 +9400,28 @@ async function removeBotBinding(binding) {
     await client.rpc("bot.unbind", { binding_id: binding.id });
     setNotice("Binding removed.");
     await loadRoute({ quiet: true });
+  } catch (error) {
+    reportError(error);
+  }
+}
+
+async function deleteBot(bot) {
+  const confirmed = await confirmDialog({
+    title: `Delete ${bot.name || bot.id}?`,
+    body: "This permanently removes the bot, its transcript and inbound bindings. Worker tasks keep their history but lose the bot link. Stop active workers first.",
+    confirmLabel: "Delete bot",
+    danger: true,
+  });
+  if (!confirmed) return;
+  try {
+    const result = await client.rpc("bot.delete", { bot_id: bot.id, confirm: true });
+    setNotice(
+      result?.promoted_default
+        ? `Bot deleted; ${result.promoted_default} is now the workspace default.`
+        : "Bot deleted.",
+    );
+    if (state.route.name === "bot" && state.route.id === bot.id) navigate("#/bots");
+    else await loadRoute({ quiet: true });
   } catch (error) {
     reportError(error);
   }

@@ -33,6 +33,15 @@ pub struct RemoteInvoke {
     pub reporter: ToolReporter,
 }
 
+/// Outcome of staging Core-side files into an executor workspace.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteMaterialization {
+    pub written: usize,
+    pub skipped: usize,
+    /// Paths the executor refused because a different local file exists.
+    pub rejected: Vec<String>,
+}
+
 /// A connected executor pool.
 #[async_trait]
 pub trait RemoteToolDispatcher: Send + Sync {
@@ -46,4 +55,22 @@ pub trait RemoteToolDispatcher: Send + Sync {
     /// Ask the executor to cancel a handle. Local accounting stays with the
     /// engine.
     async fn stop(&self, device_id: DeviceId, handle_id: &str, reason: &str);
+
+    /// Stage context files into the executor workspace before a task starts.
+    ///
+    /// Transports that cannot carry files report `Unsupported`; the engine
+    /// treats materialization as best-effort because the context block is
+    /// already part of the prompt.
+    async fn materialize(
+        &self,
+        device_id: DeviceId,
+        workspace_id: WorkspaceId,
+        task_id: TaskId,
+        files: Vec<(String, String)>,
+    ) -> Result<RemoteMaterialization, ToolError> {
+        let _ = (device_id, workspace_id, task_id, files);
+        Err(ToolError::Unsupported(
+            "workspace materialization is not supported by this dispatcher".to_owned(),
+        ))
+    }
 }

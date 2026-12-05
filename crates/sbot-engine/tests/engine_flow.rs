@@ -22,7 +22,9 @@ use sbot_domain::{
     ProjectItemKind, ProjectPolicy, ProjectStatus, Receipt, ReceiptAction, RiskLevel, Run, RunId,
     RunState, Sensitivity, Task, TaskId, TaskState, UndoState, Workspace, WorkspaceId,
 };
-use sbot_engine::{CreateTaskRequest, Engine, EngineApi, EngineConfig, EngineDeps};
+use sbot_engine::{
+    CreateBotRequest, CreateTaskRequest, Engine, EngineApi, EngineConfig, EngineDeps,
+};
 use sbot_memory::{MemoryPort, MemoryService, MemorySettings, StoreMemoryRepository};
 use sbot_model::{
     Capabilities, ChatRole, CompletionEvent, CompletionRequest, EmbeddingRequest, Gateway,
@@ -4321,4 +4323,183 @@ async fn watchdog_ask_runs_a_hidden_bot_turn() {
         bots.iter()
             .any(|bot| bot.kind == sbot_domain::BotKind::Watchdog)
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watchdog_terminate_goes_through_the_approval_inbox() {
+    let task = Task {
+        id: TaskId::new(),
+        workspace_id: WorkspaceId::new(),
+        thread_id: None,
+        title: "Stuck work".to_owned(),
+        state: TaskState::Proposed,
+        mandate: Mandate::for_task("do the work", "user"),
+        policy_version: 1,
+        device_id: None,
+        project_id: None,
+        skill_id: None,
+        bot_id: None,
+        memory_mode: Default::default(),
+        created_at: Utc::now(),
+        ended_at: None,
+    };
+    let task_id = task.id;
+    let provider = Arc::new(MockProvider::scripted(vec![
+        vec![
+            CompletionEvent::ToolCall(ToolCall {
+                id: "call-terminate".to_owned(),
+                name: "run.terminate".to_owned(),
+                arguments: json!({ "task_id": task_id }),
+            }),
+            CompletionEvent::Done,
+        ],
+        vec![
+            CompletionEvent::TextDelta("Waiting for approval.".to_owned()),
+            CompletionEvent::Done,
+        ],
+    ]));
+    let harness = build_harness_with(provider, "mock", |config| {
+        config.bot_model = Some("mock/test".to_owned());
+    })
+    .await;
+    let task = Task {
+        workspace_id: harness.workspace,
+        ..task
+    };
+    harness
+        .store
+        .create_task_with_run(
+            task.clone(),
+            Run {
+                id: RunId::new(),
+                task_id,
+                state: RunState::Starting,
+                model: Some("mock".to_owned()),
+                started_at: Utc::now(),
+                ended_at: None,
+                report: None,
+            },
+        )
+        .await
+        .expect("task");
+
+    harness
+        .engine
+        .ask_watchdog(harness.workspace, "stop the stuck task".to_owned())
+        .await
+        .expect("watchdog turn");
+
+    let mut approval = None;
+    for _ in 0..100 {
+        let pending = harness
+            .store
+            .list_approvals(harness.workspace, Some(ApprovalState::Pending))
+            .await
+            .expect("approvals");
+        if let Some(found) = pending
+            .into_iter()
+            .find(|approval| approval.action.tool == "watchdog.run.terminate")
+        {
+            approval = Some(found);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let approval = approval.expect("watchdog approval");
+    assert_eq!(approval.task_id, task_id);
+    assert_eq!(approval.risk, RiskLevel::R2);
+
+    let outcome = harness
+        .engine
+        .respond_approval(
+            approval.id,
+            ApprovalDecision::Approve,
+            Some("tester".to_owned()),
+            None,
+        )
+        .await
+        .expect("approve");
+    assert_eq!(outcome.task.state, TaskState::Cancelled);
+    let stored = harness
+        .store
+        .get_task(task_id)
+        .await
+        .expect("task")
+        .expect("row");
+    assert_eq!(stored.state, TaskState::Cancelled);
+}
+
+#[tokio::test]
+async fn deleting_a_bot_requires_terminal_workers_and_skips_system_bots() {
+    let provider = Arc::new(MockProvider::scripted(vec![]));
+    let harness = build_harness(provider, "mock").await;
+
+    let watchdog = harness
+        .store
+        .list_bots(harness.workspace)
+        .await
+        .expect("bots")
+        .into_iter()
+        .find(|bot| bot.kind == sbot_domain::BotKind::Watchdog)
+        .expect("watchdog bot");
+    assert!(matches!(
+        harness.engine.delete_bot(watchdog.id).await,
+        Err(sbot_engine::EngineError::Invalid(_))
+    ));
+
+    let bot = harness
+        .engine
+        .create_bot(CreateBotRequest {
+            workspace_id: Some(harness.workspace),
+            name: "Atlas".to_owned(),
+            instructions: String::new(),
+            model: None,
+        })
+        .await
+        .expect("bot");
+    let task = Task {
+        id: TaskId::new(),
+        workspace_id: harness.workspace,
+        thread_id: None,
+        title: "Active work".to_owned(),
+        state: TaskState::Proposed,
+        mandate: Mandate::for_task("do the work", "user"),
+        policy_version: 1,
+        device_id: None,
+        project_id: None,
+        skill_id: None,
+        bot_id: Some(bot.id),
+        memory_mode: Default::default(),
+        created_at: Utc::now(),
+        ended_at: None,
+    };
+    harness
+        .store
+        .create_task_with_run(
+            task.clone(),
+            Run {
+                id: RunId::new(),
+                task_id: task.id,
+                state: RunState::Starting,
+                model: Some("mock".to_owned()),
+                started_at: Utc::now(),
+                ended_at: None,
+                report: None,
+            },
+        )
+        .await
+        .expect("task");
+    assert!(matches!(
+        harness.engine.delete_bot(bot.id).await,
+        Err(sbot_engine::EngineError::InvalidState(_))
+    ));
+
+    harness
+        .store
+        .update_task_state(task.id, TaskState::Cancelled, Some("test cleanup"))
+        .await
+        .expect("cancel");
+    let deletion = harness.engine.delete_bot(bot.id).await.expect("delete");
+    assert_eq!(deletion.bot_id, bot.id);
+    assert!(harness.store.get_bot(bot.id).await.expect("get").is_none());
 }

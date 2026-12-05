@@ -3703,6 +3703,50 @@ async fn cmd_bot(ctx: &Ctx, command: BotCommand) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        BotCommand::Threads { bot_id } => {
+            let bot_id = parse_bot_id(&bot_id)?;
+            let result = ctx
+                .client
+                .list_bot_threads(BotThreadsParams { bot_id })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!("Threads ({})", result.threads.len());
+            for thread in &result.threads {
+                println!(
+                    "  {}  {} 条  {}  {}",
+                    thread.thread_id,
+                    thread.message_count,
+                    render::format_timestamp(thread.last_at),
+                    crate::render::truncate(&thread.preview, 60)
+                );
+            }
+            Ok(())
+        }
+        BotCommand::Delete { bot_id, yes } => {
+            if !yes {
+                bail!("deleting a bot is permanent; pass --yes to confirm");
+            }
+            let bot_id = parse_bot_id(&bot_id)?;
+            let result = ctx
+                .client
+                .delete_bot(BotDeleteParams {
+                    bot_id,
+                    confirm: true,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!("Deleted bot {}", result.bot_id);
+            if let Some(next) = result.promoted_default {
+                println!("Bot {next} is now the workspace default");
+            }
+            Ok(())
+        }
     }
 }
 

@@ -47,7 +47,7 @@ pub use mcp::{
 };
 pub use path::{WorkspacePath, resolve_workspace_path};
 pub use registry::ToolRegistry;
-pub use remote::{RemoteInvoke, RemoteToolDispatcher};
+pub use remote::{RemoteInvoke, RemoteMaterialization, RemoteToolDispatcher};
 pub use sandbox::{
     NetworkPolicy, Sandbox, SandboxLimitsMetadata, SandboxMetadata, SandboxPolicy, SandboxStatus,
     default_read_roots, default_write_roots, seatbelt_profile, system_read_roots,

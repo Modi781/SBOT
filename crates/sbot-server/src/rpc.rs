@@ -293,6 +293,7 @@ fn required_capability(method: &str) -> Option<&'static str> {
         | methods::BOT_LIST
         | methods::BOT_GET
         | methods::BOT_BINDINGS_LIST
+        | methods::BOT_THREADS
         | methods::THREADS_SUBSCRIBERS => Some("task.read"),
         methods::BOT_CREATE
         | methods::BOT_MESSAGE
@@ -442,6 +443,7 @@ fn is_local_only(method: &str) -> bool {
         method,
         methods::TASK_EXPORT
             | methods::TASK_PURGE
+            | methods::BOT_DELETE
             | methods::WORKSPACE_EXPORT
             | methods::WORKSPACE_PURGE
             | methods::APPROVAL_SECOND_CODE
@@ -718,6 +720,33 @@ async fn handle(
                 .map_err(engine_error)?;
             encode(BotListResult { bots })
         }
+        methods::BOT_DELETE => {
+            let params: BotDeleteParams = parse_params(request)?;
+            if !params.confirm {
+                return Err(RpcError::new(
+                    app_codes::BAD_PARAMS,
+                    "confirmation_required",
+                ));
+            }
+            let bot = state
+                .store
+                .get_bot(params.bot_id)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "bot_not_found"))?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, bot.workspace_id)?;
+            }
+            let deletion = state
+                .engine
+                .delete_bot(params.bot_id)
+                .await
+                .map_err(engine_error)?;
+            encode(BotDeleteResult {
+                bot_id: deletion.bot_id,
+                promoted_default: deletion.promoted_default,
+            })
+        }
         methods::BOT_GET => {
             let params: BotIdParams = parse_params(request)?;
             let view: BotView = match params.thread_id {
@@ -816,6 +845,24 @@ async fn handle(
                 .await
                 .map_err(engine_error)?;
             encode(BotBindingsResult { bindings })
+        }
+        methods::BOT_THREADS => {
+            let params: BotThreadsParams = parse_params(request)?;
+            let bot = state
+                .store
+                .get_bot(params.bot_id)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "bot_not_found"))?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, bot.workspace_id)?;
+            }
+            let threads = state
+                .engine
+                .list_bot_threads(params.bot_id)
+                .await
+                .map_err(engine_error)?;
+            encode(BotThreadsResult { threads })
         }
         methods::TASK_SUBSCRIBE => {
             let params: TaskSubscribeParams = parse_params(request)?;
@@ -3032,6 +3079,13 @@ async fn handle(
             state
                 .store
                 .update_device_status(params.device_id, DeviceStatus::Revoked)
+                .await
+                .map_err(store_error)?;
+            // Revoke every issued certificate first: the hub rebuilds its CRL
+            // from these rows while dropping the live session below.
+            state
+                .store
+                .revoke_device_certificates(params.device_id, chrono::Utc::now())
                 .await
                 .map_err(store_error)?;
             // Drop a live executor immediately; its pending remote calls fail

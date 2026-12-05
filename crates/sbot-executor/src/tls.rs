@@ -14,10 +14,11 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, Utc};
 use rcgen::string::Ia5String;
 use rcgen::{
-    BasicConstraints, Certificate, CertificateParams, CertificateSigningRequestParams, DnType,
-    ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType, date_time_ymd,
+    BasicConstraints, Certificate, CertificateParams, CertificateRevocationListParams,
+    CertificateSigningRequestParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose, RevokedCertParams, SanType, SerialNumber, date_time_ymd,
 };
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use sha2::{Digest, Sha256};
@@ -30,6 +31,8 @@ const CA_CERT_FILE: &str = "executor-ca.pem";
 const CA_KEY_FILE: &str = "executor-ca-key.pem";
 const SERVER_CERT_FILE: &str = "executor-server.pem";
 const SERVER_KEY_FILE: &str = "executor-server-key.pem";
+/// Last generated CRL; served to operators for out-of-band distribution.
+pub const CRL_FILE: &str = "executor-crl.pem";
 
 #[derive(Debug, Error)]
 pub enum ExecutorTlsError {
@@ -60,6 +63,8 @@ impl ExecutorTlsError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedDeviceCertificate {
     pub certificate_pem: String,
+    /// Lowercase hex of the X.509 serial number (used by the CRL).
+    pub serial: String,
     /// Lowercase hex SHA-256 of the DER certificate.
     pub fingerprint: String,
     pub expires_at: DateTime<Utc>,
@@ -71,6 +76,7 @@ pub struct ExecutorAuthority {
     issuer: Issuer<'static, KeyPair>,
     server_cert_pem: String,
     server_key_pem: String,
+    pki_dir: PathBuf,
 }
 
 impl std::fmt::Debug for ExecutorAuthority {
@@ -145,6 +151,7 @@ impl ExecutorAuthority {
             issuer,
             server_cert_pem,
             server_key_pem,
+            pki_dir: dir.to_path_buf(),
         })
     }
 
@@ -178,6 +185,15 @@ impl ExecutorAuthority {
             chrono::Datelike::month(&date) as u8,
             chrono::Datelike::day(&date) as u8,
         );
+        // An explicit serial lets Core publish this certificate in a CRL
+        // without parsing it again later. Keep the DER INTEGER positive.
+        let mut serial = [0u8; 20];
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut serial);
+        serial[0] &= 0x7f;
+        if serial.iter().all(|byte| *byte == 0) {
+            serial[19] = 1;
+        }
+        request.params.serial_number = Some(SerialNumber::from_slice(&serial));
         request.params.is_ca = IsCa::NoCa;
         request.params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         request.params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
@@ -206,14 +222,78 @@ impl ExecutorAuthority {
         let fingerprint = fingerprint_der(cert.der());
         Ok(SignedDeviceCertificate {
             certificate_pem,
+            serial: hex::encode(serial),
             fingerprint,
             expires_at,
         })
     }
 
+    /// Build a CRL covering the revoked serials and persist its PEM next to
+    /// the CA material for operators and external TLS terminators.
+    pub fn sign_crl(
+        &self,
+        revoked: &[(String, DateTime<Utc>)],
+    ) -> Result<Vec<u8>, ExecutorTlsError> {
+        let now = Utc::now();
+        let this_update = date_time_ymd(
+            chrono::Datelike::year(&now),
+            chrono::Datelike::month(&now) as u8,
+            chrono::Datelike::day(&now) as u8,
+        );
+        let next = now + Duration::days(30);
+        let next_update = date_time_ymd(
+            chrono::Datelike::year(&next),
+            chrono::Datelike::month(&next) as u8,
+            chrono::Datelike::day(&next) as u8,
+        );
+        let mut entries = Vec::with_capacity(revoked.len());
+        for (serial, revoked_at) in revoked {
+            let bytes = hex::decode(serial).map_err(|err| {
+                ExecutorTlsError::Certificate(format!("invalid serial `{serial}`: {err}"))
+            })?;
+            let day = revoked_at.date_naive();
+            entries.push(RevokedCertParams {
+                serial_number: SerialNumber::from_slice(&bytes),
+                revocation_time: date_time_ymd(
+                    chrono::Datelike::year(&day),
+                    chrono::Datelike::month(&day) as u8,
+                    chrono::Datelike::day(&day) as u8,
+                ),
+                // Rotation and explicit revocation share this list; omit the
+                // reason rather than claiming a compromise that was not seen.
+                reason_code: None,
+                invalidity_date: None,
+            });
+        }
+        let params = CertificateRevocationListParams {
+            this_update,
+            next_update,
+            crl_number: SerialNumber::from(now.timestamp().max(1) as u64),
+            issuing_distribution_point: None,
+            revoked_certs: entries,
+            key_identifier_method: rcgen::KeyIdMethod::Sha256,
+        };
+        let crl = params
+            .signed_by(&self.issuer)
+            .map_err(|err| ExecutorTlsError::Certificate(format!("CRL: {err}")))?;
+        let pem = crl
+            .pem()
+            .map_err(|err| ExecutorTlsError::Certificate(format!("CRL PEM: {err}")))?;
+        write_text(&self.pki_dir.join(CRL_FILE), &pem)?;
+        Ok(crl.der().to_vec())
+    }
+
     /// TLS server configuration. Client certificates are verified when
     /// present; unauthenticated connections may only enroll with a ticket.
     pub fn server_config(&self) -> Result<Arc<ServerConfig>, ExecutorTlsError> {
+        self.server_config_with_crls(&[])
+    }
+
+    /// Server configuration that rejects certificates listed in `crls`.
+    pub fn server_config_with_crls(
+        &self,
+        crls: &[CertificateRevocationListDer<'static>],
+    ) -> Result<Arc<ServerConfig>, ExecutorTlsError> {
         ensure_crypto_provider();
         let certs = parse_certs(&self.server_cert_pem)?;
         let key = parse_private_key(&self.server_key_pem)?;
@@ -221,8 +301,11 @@ impl ExecutorAuthority {
         for cert in parse_certs(&self.ca_pem)? {
             roots.add(cert)?;
         }
-        let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
-            .allow_unauthenticated()
+        let mut builder = WebPkiClientVerifier::builder(Arc::new(roots)).allow_unauthenticated();
+        if !crls.is_empty() {
+            builder = builder.with_crls(crls.to_vec());
+        }
+        let verifier = builder
             .build()
             .map_err(|err| ExecutorTlsError::Certificate(err.to_string()))?;
         let config = ServerConfig::builder()

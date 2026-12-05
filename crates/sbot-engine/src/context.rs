@@ -5,6 +5,7 @@
 //! failures become an `[source unavailable: ...]` note instead of failing the
 //! task; source bodies never reach the event log.
 
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -119,6 +120,82 @@ pub(crate) async fn resolve(pack: &ContextPack, workspace_root: &Path) -> Resolv
         source_count: pack.sources.len(),
         loaded,
     }
+}
+
+/// Collect the file sources of a pack that can be staged in an executor
+/// workspace.
+///
+/// URL sources have no file to copy. Folder sources contribute their direct
+/// UTF-8 children under the same workspace-relative prefix. The executor also
+/// caps requests; these limits mirror prompt injection so both views agree.
+pub(crate) async fn materializable(
+    pack: &ContextPack,
+    workspace_root: &Path,
+) -> Vec<(String, String)> {
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    for source in &pack.sources {
+        match source.kind {
+            ContextSourceKind::File => {
+                if let Some(text) =
+                    read_source_text(workspace_root, &source.uri, MAX_SOURCE_BYTES).await
+                    && seen.insert(source.uri.clone())
+                {
+                    files.push((source.uri.clone(), text));
+                }
+            }
+            ContextSourceKind::Folder => {
+                let relative = source.uri.trim().trim_end_matches(['/', '\\']);
+                let Ok(directory) = resolve_workspace_path(workspace_root, relative).await else {
+                    continue;
+                };
+                let Ok(mut entries) = tokio::fs::read_dir(&directory).await else {
+                    continue;
+                };
+                let mut names = Vec::new();
+                while let Ok(Some(entry)) = entries.next_entry().await {
+                    if names.len() >= MAX_FOLDER_FILES {
+                        break;
+                    }
+                    let Ok(file_type) = entry.file_type().await else {
+                        continue;
+                    };
+                    if !file_type.is_file() {
+                        continue;
+                    }
+                    let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                        continue;
+                    };
+                    names.push(name);
+                }
+                names.sort();
+                for name in names {
+                    let path = format!("{relative}/{name}");
+                    if let Some(text) =
+                        read_source_text(workspace_root, &path, MAX_FOLDER_TEXT_BYTES).await
+                        && seen.insert(path.clone())
+                    {
+                        files.push((path, text));
+                    }
+                }
+            }
+            ContextSourceKind::Url => {}
+        }
+    }
+    files
+}
+
+/// Read a UTF-8 source without the prompt-only truncation marker; a file that
+/// does not fit the cap is skipped rather than silently staged with a tail
+/// marker.
+async fn read_source_text(workspace_root: &Path, uri: &str, limit: usize) -> Option<String> {
+    let path = resolve_workspace_path(workspace_root, uri).await.ok()?;
+    let metadata = tokio::fs::metadata(&path).await.ok()?;
+    if !metadata.is_file() || metadata.len() > limit as u64 {
+        return None;
+    }
+    let bytes = tokio::fs::read(&path).await.ok()?;
+    String::from_utf8(bytes).ok()
 }
 
 async fn load_file(workspace_root: &Path, uri: &str) -> Result<String, &'static str> {
@@ -418,6 +495,45 @@ mod tests {
                 .block
                 .unwrap()
                 .contains("[source unavailable: ../outside.txt: invalid_path]")
+        );
+    }
+
+    #[tokio::test]
+    async fn materializable_collects_utf8_file_and_folder_sources() {
+        let dir = TempDir::new().expect("tempdir");
+        std::fs::create_dir(dir.path().join("docs")).expect("docs");
+        std::fs::write(dir.path().join("top.md"), "TOP").expect("top");
+        std::fs::write(dir.path().join("docs/a.txt"), "ALPHA").expect("alpha");
+        std::fs::write(dir.path().join("docs/b.bin"), [0xff, 0xfe, 0x00]).expect("binary");
+
+        let files = materializable(
+            &pack(vec![
+                ContextSource {
+                    kind: ContextSourceKind::File,
+                    uri: "top.md".to_owned(),
+                    label: None,
+                },
+                ContextSource {
+                    kind: ContextSourceKind::Folder,
+                    uri: "docs".to_owned(),
+                    label: None,
+                },
+                ContextSource {
+                    kind: ContextSourceKind::Url,
+                    uri: "https://example.com/spec".to_owned(),
+                    label: None,
+                },
+            ]),
+            dir.path(),
+        )
+        .await;
+
+        assert_eq!(
+            files,
+            vec![
+                ("top.md".to_owned(), "TOP".to_owned()),
+                ("docs/a.txt".to_owned(), "ALPHA".to_owned()),
+            ]
         );
     }
 

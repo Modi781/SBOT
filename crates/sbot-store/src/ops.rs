@@ -1,11 +1,11 @@
 //! Receipts, notifications, devices, outbox, settings, stats and audit.
 
 use chrono::{DateTime, Duration, NaiveTime, Utc};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Row, params};
 use sbot_domain::{
-    Device, DeviceId, DeviceStatus, EventKind, Notification, NotificationId, NotificationState,
-    OutboxEntry, OutboxId, OutboxState, Receipt, ReceiptAction, Task, TaskId, UndoState,
-    WorkspaceId, now, validate_device_quotas,
+    Device, DeviceCertificate, DeviceId, DeviceStatus, EventKind, Notification, NotificationId,
+    NotificationState, OutboxEntry, OutboxId, OutboxState, Receipt, ReceiptAction, Task, TaskId,
+    UndoState, WorkspaceId, now, validate_device_quotas,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -24,6 +24,31 @@ const OUTBOX_COLUMNS: &str = "id, workspace_id, channel_id, idempotency_key, pay
      state, attempts, next_attempt_at, created_at";
 const AUDIT_COLUMNS: &str =
     "id, workspace_id, ts, actor, action, target, detail_json, prev_hash, hash";
+
+/// One revoked certificate entry used to build the executor CRL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokedCertificate {
+    pub serial: String,
+    pub revoked_at: DateTime<Utc>,
+}
+
+fn device_certificate(row: &Row<'_>) -> Result<DeviceCertificate, StoreError> {
+    let id: String = row.get(0)?;
+    let device_id: String = row.get(1)?;
+    let workspace_id: String = row.get(2)?;
+    let revoked_at: Option<i64> = row.get(8)?;
+    Ok(DeviceCertificate {
+        id: codec::parse_id(&id, "device_certificate")?,
+        device_id: codec::parse_id(&device_id, "device")?,
+        workspace_id: codec::parse_id(&workspace_id, "workspace")?,
+        serial: row.get(3)?,
+        fingerprint: row.get(4)?,
+        certificate_pem: row.get(5)?,
+        issued_at: codec::time(row.get(6)?),
+        expires_at: codec::time(row.get(7)?),
+        revoked_at: revoked_at.map(codec::time),
+    })
+}
 
 fn receipt_by_task(conn: &Connection, task_id: TaskId) -> Result<Option<Receipt>, StoreError> {
     codec::query_opt(
@@ -655,6 +680,118 @@ impl Store {
                 codec::to_value(&device, "device")?,
             )?;
             Ok(device)
+        })
+        .await
+    }
+
+    /// Record one issued executor certificate and revoke the device's previous
+    /// active certificate (key rotation).
+    pub async fn insert_device_certificate(
+        &self,
+        certificate: DeviceCertificate,
+    ) -> Result<DeviceCertificate, StoreError> {
+        let issued_at = codec::truncate(certificate.issued_at);
+        let revoked_previous = issued_at;
+        self.with_write(|conn| {
+            conn.execute(
+                "UPDATE device_certificates
+                 SET revoked_at = ?2
+                 WHERE device_id = ?1 AND revoked_at IS NULL",
+                params![
+                    certificate.device_id.as_str(),
+                    codec::millis(revoked_previous)
+                ],
+            )?;
+            conn.execute(
+                "INSERT INTO device_certificates
+                     (id, device_id, workspace_id, serial, fingerprint, certificate_pem,
+                      issued_at, expires_at, revoked_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)",
+                params![
+                    certificate.id.as_str(),
+                    certificate.device_id.as_str(),
+                    certificate.workspace_id.as_str(),
+                    &certificate.serial,
+                    &certificate.fingerprint,
+                    &certificate.certificate_pem,
+                    codec::millis(issued_at),
+                    codec::millis(codec::truncate(certificate.expires_at)),
+                ],
+            )
+            .map_err(|err| {
+                codec::conflict(
+                    err,
+                    format!("device certificate exists: {}", certificate.id),
+                )
+            })?;
+            Ok(DeviceCertificate {
+                issued_at,
+                ..certificate
+            })
+        })
+        .await
+    }
+
+    /// Mark every active certificate of a device as revoked.
+    pub async fn revoke_device_certificates(
+        &self,
+        device_id: DeviceId,
+        at: DateTime<Utc>,
+    ) -> Result<u64, StoreError> {
+        self.with_write(|conn| {
+            let updated = conn.execute(
+                "UPDATE device_certificates
+                 SET revoked_at = ?2
+                 WHERE device_id = ?1 AND revoked_at IS NULL",
+                params![device_id.as_str(), codec::millis(codec::truncate(at))],
+            )?;
+            Ok(updated as u64)
+        })
+        .await
+    }
+
+    /// Certificates of one device, newest first.
+    pub async fn list_device_certificates(
+        &self,
+        device_id: DeviceId,
+        limit: usize,
+    ) -> Result<Vec<DeviceCertificate>, StoreError> {
+        let limit = codec::sql_limit(limit.min(100));
+        self.with_read(|conn| {
+            codec::query_vec(
+                conn,
+                "SELECT id, device_id, workspace_id, serial, fingerprint, certificate_pem,
+                        issued_at, expires_at, revoked_at
+                 FROM device_certificates
+                 WHERE device_id = ?1
+                 ORDER BY issued_at DESC, id DESC
+                 LIMIT ?2",
+                params![device_id.as_str(), limit],
+                device_certificate,
+            )
+        })
+        .await
+    }
+
+    /// Every revoked certificate, used to build the executor CRL.
+    pub async fn list_revoked_certificates(&self) -> Result<Vec<RevokedCertificate>, StoreError> {
+        self.with_read(|conn| {
+            codec::query_vec(
+                conn,
+                "SELECT serial, revoked_at
+                 FROM device_certificates
+                 WHERE revoked_at IS NOT NULL
+                 ORDER BY revoked_at ASC, serial ASC",
+                [],
+                |row| {
+                    let serial: String = row.get(0)?;
+                    let revoked_at: i64 = row.get(1)?;
+                    Ok(RevokedCertificate {
+                        serial,
+                        revoked_at: codec::time(revoked_at),
+                    })
+                },
+            )
         })
         .await
     }
