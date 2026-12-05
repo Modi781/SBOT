@@ -4429,6 +4429,108 @@ async fn watchdog_terminate_goes_through_the_approval_inbox() {
     assert_eq!(stored.state, TaskState::Cancelled);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watchdog_restart_approval_starts_a_fresh_task() {
+    let task = Task {
+        id: TaskId::new(),
+        workspace_id: WorkspaceId::new(),
+        thread_id: None,
+        title: "Restart me".to_owned(),
+        state: TaskState::Proposed,
+        mandate: Mandate::for_task("restart the work", "user"),
+        policy_version: 1,
+        device_id: None,
+        project_id: None,
+        skill_id: None,
+        bot_id: None,
+        memory_mode: Default::default(),
+        created_at: Utc::now(),
+        ended_at: None,
+    };
+    let task_id = task.id;
+    let provider = Arc::new(MockProvider::scripted(vec![
+        vec![
+            CompletionEvent::ToolCall(ToolCall {
+                id: "call-restart".to_owned(),
+                name: "run.restart".to_owned(),
+                arguments: json!({ "task_id": task_id }),
+            }),
+            CompletionEvent::Done,
+        ],
+        vec![
+            CompletionEvent::TextDelta("Requested a restart.".to_owned()),
+            CompletionEvent::Done,
+        ],
+    ]));
+    let harness = build_harness_with(provider, "mock", |config| {
+        config.bot_model = Some("mock/test".to_owned());
+    })
+    .await;
+    let task = Task {
+        workspace_id: harness.workspace,
+        ..task
+    };
+    harness
+        .store
+        .create_task_with_run(
+            task,
+            Run {
+                id: RunId::new(),
+                task_id,
+                state: RunState::Starting,
+                model: Some("mock".to_owned()),
+                started_at: Utc::now(),
+                ended_at: None,
+                report: None,
+            },
+        )
+        .await
+        .expect("task");
+
+    harness
+        .engine
+        .ask_watchdog(harness.workspace, "restart the stuck task".to_owned())
+        .await
+        .expect("watchdog turn");
+
+    let mut approval = None;
+    for _ in 0..100 {
+        let pending = harness
+            .store
+            .list_approvals(harness.workspace, Some(ApprovalState::Pending))
+            .await
+            .expect("approvals");
+        if let Some(found) = pending
+            .into_iter()
+            .find(|approval| approval.action.tool == "watchdog.run.restart")
+        {
+            approval = Some(found);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let approval = approval.expect("watchdog restart approval");
+    let outcome = harness
+        .engine
+        .respond_approval(
+            approval.id,
+            ApprovalDecision::Approve,
+            Some("tester".to_owned()),
+            None,
+        )
+        .await
+        .expect("approve");
+    assert_ne!(outcome.task.id, task_id);
+    assert_eq!(outcome.run.task_id, outcome.task.id);
+    let original = harness
+        .store
+        .get_task(task_id)
+        .await
+        .expect("task")
+        .expect("row");
+    assert_eq!(original.state, TaskState::Cancelled);
+}
+
 #[tokio::test]
 async fn deleting_a_bot_requires_terminal_workers_and_skips_system_bots() {
     let provider = Arc::new(MockProvider::scripted(vec![]));
