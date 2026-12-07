@@ -45,6 +45,12 @@ if [[ ! -f "$APP_DIR/nsh.json" ]]; then
   exit 1
 fi
 
+# nsh resolves bare imports from apps/mobile/node_modules.
+if [[ ! -d "$APP_DIR/node_modules/marked" ]]; then
+  echo "==> installing app dependencies (npm ci)"
+  (cd "$APP_DIR" && npm ci --no-audit --no-fund)
+fi
+
 if command -v node >/dev/null 2>&1; then
   node "$ROOT/scripts/gen-nsh-theme.mjs" >/dev/null
 fi

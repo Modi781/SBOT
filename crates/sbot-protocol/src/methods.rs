@@ -12,8 +12,12 @@ pub const BOT_CREATE: &str = "bot.create";
 pub const BOT_LIST: &str = "bot.list";
 /// Local-only: permanently delete one user bot and its transcript.
 pub const BOT_DELETE: &str = "bot.delete";
-/// Read one bot conversation with its workers and thinking state.
+/// Read one page of a bot conversation with its workers and read state.
 pub const BOT_GET: &str = "bot.get";
+/// Patch a bot's model, reasoning effort and approval preset.
+pub const BOT_UPDATE: &str = "bot.update";
+/// Advance the durable read mark of one bot conversation.
+pub const BOT_MARK_READ: &str = "bot.mark_read";
 /// Append a user message and start one planning turn.
 pub const BOT_MESSAGE: &str = "bot.message";
 /// Make one bot the workspace fallback for unbound inbound events.

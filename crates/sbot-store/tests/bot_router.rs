@@ -35,6 +35,8 @@ fn bot(workspace_id: WorkspaceId, name: &str) -> Bot {
         name: name.to_owned(),
         instructions: String::new(),
         model: None,
+        reasoning_effort: None,
+        approval_mode: sbot_domain::ApprovalMode::default(),
         is_default: false,
         kind: BotKind::User,
         created_at: now(),
@@ -446,4 +448,118 @@ async fn deleting_a_bot_promotes_the_next_default_and_detaches_tasks() {
         .expect("row");
     assert_eq!(deleted.promoted_default, None);
     assert!(store.list_bots(workspace).await.expect("bots").is_empty());
+}
+
+#[tokio::test]
+async fn transcript_pages_and_read_marks_follow_the_newest_message() {
+    use sbot_domain::{ApprovalMode, ReasoningEffort};
+
+    let (store, workspace, _) = setup().await;
+    let bot = store
+        .create_bot(bot(workspace, "Pager"))
+        .await
+        .expect("bot");
+    let base = sbot_domain::epoch_millis(now());
+    let mut ids = Vec::new();
+    for index in 0..5 {
+        let message = store
+            .insert_bot_message(BotMessage {
+                id: BotMessageId::new(),
+                bot_id: bot.id,
+                workspace_id: workspace,
+                role: if index == 4 {
+                    BotMessageRole::User
+                } else {
+                    BotMessageRole::Assistant
+                },
+                content: format!("message {index}"),
+                task_id: None,
+                task_state: None,
+                thread_id: None,
+                channel_id: None,
+                trigger_id: None,
+                dedupe_key: None,
+                metadata: serde_json::json!({}),
+                created_at: sbot_domain::from_epoch_millis(base + index * 10),
+            })
+            .await
+            .expect("message");
+        ids.push(message.id);
+    }
+
+    let (latest, has_more) = store
+        .list_bot_messages_page(bot.id, None, None, 2)
+        .await
+        .expect("latest page");
+    assert!(has_more);
+    assert_eq!(
+        latest.iter().map(|message| message.id).collect::<Vec<_>>(),
+        vec![ids[3], ids[4]]
+    );
+
+    let (older, has_more) = store
+        .list_bot_messages_page(bot.id, None, Some(ids[3]), 2)
+        .await
+        .expect("older page");
+    assert!(has_more);
+    assert_eq!(
+        older.iter().map(|message| message.id).collect::<Vec<_>>(),
+        vec![ids[1], ids[2]]
+    );
+
+    let (oldest, has_more) = store
+        .list_bot_messages_page(bot.id, None, Some(ids[1]), 2)
+        .await
+        .expect("oldest page");
+    assert!(!has_more);
+    assert_eq!(
+        oldest.iter().map(|message| message.id).collect::<Vec<_>>(),
+        vec![ids[0]]
+    );
+
+    // The user's own message never counts as unread.
+    assert_eq!(store.bot_unread_count(bot.id).await.expect("unread"), 4);
+    let conversations = store
+        .list_bot_conversations(workspace)
+        .await
+        .expect("conversations");
+    assert_eq!(conversations.len(), 1);
+    assert_eq!(conversations[0].unread, 4);
+    assert_eq!(conversations[0].preview, "message 4");
+
+    // Marking the third message read covers the first three.
+    assert_eq!(
+        store
+            .mark_bot_read(bot.id, Some(ids[2]))
+            .await
+            .expect("mark"),
+        1
+    );
+    assert_eq!(
+        store.bot_read_mark(bot.id).await.expect("mark"),
+        Some(ids[2])
+    );
+    // A stale mark never moves the watermark backwards.
+    assert_eq!(
+        store
+            .mark_bot_read(bot.id, Some(ids[0]))
+            .await
+            .expect("mark"),
+        1
+    );
+    // Marking the whole transcript clears the badge.
+    assert_eq!(store.mark_bot_read(bot.id, None).await.expect("mark"), 0);
+
+    let updated = store
+        .update_bot(Bot {
+            reasoning_effort: Some(ReasoningEffort::High),
+            approval_mode: ApprovalMode::FullAccess,
+            model: Some("provider/model".to_owned()),
+            ..store.get_bot(bot.id).await.expect("get").expect("row")
+        })
+        .await
+        .expect("update");
+    assert_eq!(updated.reasoning_effort, Some(ReasoningEffort::High));
+    assert_eq!(updated.approval_mode, ApprovalMode::FullAccess);
+    assert_eq!(updated.model.as_deref(), Some("provider/model"));
 }

@@ -15,12 +15,13 @@ pub mod skills;
 pub mod trace;
 
 pub use api::{
-    ApprovalOutcome, BotDeletion, BotView, CreateBotRequest, CreateTaskRequest, CreatedTask,
-    EngineApi, EngineError, EngineMetricsSnapshot, ExternalWatchdogReport, ExternalWatchdogView,
-    InboundEvent, InboundOutcome, ModelProbe, ModelRoleView, PolicyOverview, PolicyPreview,
-    PolicyPreviewRequest, PolicyRuleOverview, SecondCode, SourceTrust, StopAllFailure, TaskDetail,
-    TaskStopAllOutcome, UndoOutcome, WatchEvaluation, WatchdogConfigView, WatchdogRulesPatch,
-    WatchdogRulesProposal, WatchdogSnapshot, default_trust_for_source,
+    ApprovalOutcome, BotDeletion, BotReadState, BotView, CreateBotRequest, CreateTaskRequest,
+    CreatedTask, EngineApi, EngineError, EngineMetricsSnapshot, ExternalWatchdogReport,
+    ExternalWatchdogView, InboundEvent, InboundOutcome, ModelProbe, ModelRoleView, PolicyOverview,
+    PolicyPreview, PolicyPreviewRequest, PolicyRuleOverview, SecondCode, SourceTrust,
+    StopAllFailure, TaskDetail, TaskStopAllOutcome, UndoOutcome, UpdateBotRequest, WatchEvaluation,
+    WatchdogConfigView, WatchdogRulesPatch, WatchdogRulesProposal, WatchdogSnapshot,
+    default_trust_for_source,
 };
 pub use attention::{
     AttentionConfig, AttentionGate, Brief, DeliveryDecision, InboxGroupCount, InterruptionRequest,

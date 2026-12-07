@@ -141,6 +141,9 @@ impl OpenAiResponsesProvider {
         if let Some(max_tokens) = request.max_tokens {
             body["max_output_tokens"] = json!(max_tokens);
         }
+        if let Some(effort) = request.reasoning_effort {
+            body["reasoning"] = json!({ "effort": effort.as_str() });
+        }
         if request.json_mode {
             body["text"] = json!({ "format": { "type": "json_object" } });
         }

@@ -38,7 +38,7 @@ pub use documents::{
     DocxReadTool, DocxWriteTool, PdfReadTool, PdfWriteTool, PptxReadTool, PptxWriteTool,
     XlsxReadTool, XlsxWriteTool,
 };
-pub use fs::{FsListTool, FsReadTool, FsRestoreTool, FsWriteTool};
+pub use fs::{FsListTool, FsReadManyTool, FsReadTool, FsRestoreTool, FsWriteTool};
 pub use git::{GitAddTool, GitCommitTool, GitDiffTool, GitLogTool, GitShowTool, GitStatusTool};
 pub use http::HttpRequestTool;
 pub use pty::PtyExecTool;

@@ -635,7 +635,12 @@ async fn second_inbound_direct_passes_to_active_task() {
             .iter()
             .any(|event| event.kind == EventKind::RunDelta
                 && event.payload["kind"] == "user_message"
-                && event.payload["text"] == "Also check logs"),
+                && event.payload["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Also check logs"))
+                && event.payload["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("trust:"))),
         "direct-passed message must reach the active run"
     );
     assert_eq!(
@@ -785,11 +790,13 @@ async fn explicit_create_task_does_not_call_router() {
     let created = harness
         .engine
         .create_task(CreateTaskRequest {
+            scope: Vec::new(),
             workspace_id: None,
             title: "Explicit".to_owned(),
             input: "Explicit".to_owned(),
             autonomy: None,
             risk_ceiling: None,
+            approval_mode: None,
             idempotency_key: None,
             thread_id: Some(thread.id),
             context_pack_id: None,
@@ -950,11 +957,13 @@ async fn thread_direct_fans_out_to_all_active_subscribers() {
         let created = harness
             .engine
             .create_task(CreateTaskRequest {
+                scope: Vec::new(),
                 workspace_id: None,
                 title: title.to_owned(),
                 input: title.to_owned(),
                 autonomy: None,
                 risk_ceiling: None,
+                approval_mode: None,
                 idempotency_key: None,
                 thread_id: Some(thread.id),
                 context_pack_id: None,
@@ -989,7 +998,9 @@ async fn thread_direct_fans_out_to_all_active_subscribers() {
                 .iter()
                 .any(|event| event.kind == EventKind::RunDelta
                     && event.payload["kind"] == "user_message"
-                    && event.payload["text"] == "apply to both"),
+                    && event.payload["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("apply to both"))),
             "each subscriber must receive the direct-passed message"
         );
     }

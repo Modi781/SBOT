@@ -60,6 +60,12 @@ if [[ ! -f "$APP_DIR/App.tsx" ]]; then
   exit 1
 fi
 
+# nsh resolves bare imports from apps/mobile/node_modules.
+if [[ ! -d "$APP_DIR/node_modules/marked" ]]; then
+  echo "==> installing app dependencies (npm ci)"
+  (cd "$APP_DIR" && npm ci --no-audit --no-fund)
+fi
+
 if [[ ! -f "$DESKTOP_DIR/Cargo.toml" ]]; then
   echo "error: $DESKTOP_DIR/Cargo.toml is missing" >&2
   exit 1

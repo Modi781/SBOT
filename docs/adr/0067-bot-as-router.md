@@ -5,6 +5,7 @@
 | 状态 | Accepted |
 | 日期 | 2026-12-05 |
 | 关联 | ARCHITECTURE §4.3–4.4、README 核心架构 |
+| 后续 | [ADR-0075](0075-bot-is-main-agent.md)：Bot 是主 Agent（Superagent），Router 是其入站职责 |
 
 ## 背景
 

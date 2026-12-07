@@ -21,6 +21,8 @@ or `cargo test --workspace`. Its own `Cargo.lock` is committed.
   build needs no X11/Wayland/fontconfig packages.
 - `nsh` 0.8.0 on `PATH`, or via `NSH_BIN`, the first script argument, or the
   development install at `/tmp/sbot-nsh/dist/bin/nsh`.
+- Node.js 20+ with npm: `nsh` resolves bare imports (for example `marked`)
+  from `apps/mobile/node_modules`, installed from its `package-lock.json`.
 - Linux X11/Wayland libraries. Linking needs the unversioned linker names
   `libxkbcommon-x11.so` and `libxcb-xkb.so` (plus `libxkbcommon.so` on some
   distributions). Install the `libxkbcommon-dev`/`libxkbcommon-x11-dev` and
@@ -37,6 +39,7 @@ or `cargo test --workspace`. Its own `Cargo.lock` is committed.
 Windows (PowerShell or Git Bash):
 
 ```sh
+(cd apps/mobile && npm ci)
 nsh build apps/mobile/App.tsx --release -o apps/desktop/assets
 cargo build --manifest-path apps/desktop/Cargo.toml
 ```
@@ -51,10 +54,11 @@ scripts/build-desktop.sh /path/to/nsh --release
 
 The script:
 
-1. builds the shared app with `nsh build apps/mobile/App.tsx --release -o
+1. installs `apps/mobile` dependencies with `npm ci` when they are missing;
+2. builds the shared app with `nsh build apps/mobile/App.tsx --release -o
    apps/desktop/assets` (producing `assets/bundle.js`);
-2. creates the `.syslib` link names when the target libraries exist;
-3. runs `cargo build --manifest-path apps/desktop/Cargo.toml` with
+3. creates the `.syslib` link names when the target libraries exist;
+4. runs `cargo build --manifest-path apps/desktop/Cargo.toml` with
    `LIBRARY_PATH` set, forwarding extra arguments.
 
 Unit tests (token/bundle selection; no display or daemon needed):

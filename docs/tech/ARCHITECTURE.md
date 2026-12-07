@@ -14,8 +14,8 @@
 ### 1.1 目标
 
 1. **通用**：任务、工具、信道与领域解耦；编码只是其中一个域。
-2. **连续**：跨信道、跨设备、跨会话保持同一个 Agent 身份与全局记忆。
-3. **并发**：一个编排器 + 多个隔离执行器；任务互不阻塞。
+2. **连续**：每个 Bot 跨信道、跨设备、跨会话保持同一主 Agent 身份与私有记忆。
+3. **并发**：每个 Bot 一个主 Agent + 多个隔离执行器；任务互不阻塞。
 4. **主动**：事件驱动，支持程序快筛 + 模型判断 + 线程订阅直通。
 5. **持久**：Core 无头常驻；计算、状态、执行环境三层解耦；崩溃可恢复。
 6. **可控**：风险分级、审批、审计、凭据隔离、TLS 远程控制（E2EE 在 M2 提供）。
@@ -384,13 +384,15 @@ Core 在 NAT 后默认没有公网入站；每个 Source 必须显式选择接�
 - Webhook 请求必须验签、去重、限流；未验签请求直接丢弃并计数。
 - 入站事件统一归一化为 Trigger，进入幂等去重与程序快筛，不直接触发工具。
 
-### 4.4 编排层（Bot = Router）
+### 4.4 编排层（每个 Bot 是一个主 Agent / Superagent）
 
-编排层只有一个角色：**Bot 就是 Router**。每个 Bot 是一个独立 super-agent 实例，工作区可创建多个 Bot；每个 Bot 只有一个编排主 Agent，负责自己的会话、入站评估与 Worker 池，共用同一套 Task/Run/审批/记忆基础设施。
+没有全局单例 Router。每个 **Bot 就是一个独立的主 Agent（Superagent）**，内部采用“主 Agent + Worker”双层结构：主 Agent 负责自己的会话、入站评估（Router 职责）、Worker 池与记忆分区；工作区可创建多个 Bot，多个 Bot 是并列的 Superagent，共用同一套 Task/Run/审批/设备/工作区记忆基础设施，但私有会话与私有记忆互相隔离。
 
-入站绑定优先级为 **Thread > Channel > 工作区默认 Bot**；没有 Bot 时惰性创建默认 Bot。Bot 不持有任何执行工具。
+`Router` 是每个 Bot 的入站评估职责，不是跨 Bot 共享的实体，也不存在工作区级的唯一 Router。
 
-#### 4.4.1 Bot（主 Agent）
+入站绑定优先级为 **Thread > Channel > 工作区默认 Bot**；没有 Bot 时惰性创建默认 Bot。默认 Bot 只承接未绑定事件。Bot 不持有任何执行工具。
+
+#### 4.4.1 Bot（主 Agent / Superagent）
 
 ![Bot 与 Worker 双层结构](assets/bot-superagent.svg)
 
@@ -398,22 +400,40 @@ Core 在 NAT 后默认没有公网入站；每个 Source 必须显式选择接�
 
 | 对象 | 说明 |
 |---|---|
-| `Bot` | 工作区内的一个主 Agent：名称、用户指令、可选模型覆盖、是否默认、类型、创建/更新时间 |
+| `Bot` | 工作区内的一个独立主 Agent（Superagent）：名称、用户指令、可选模型覆盖、思考强度、审批模式、是否默认、类型、创建/更新时间 |
+| `bot_reads` | 每个 Bot 的已读水位 `(last_read_at, last_read_id)`；未读数只统计水位之后的入站消息 |
 | `BotBinding` | Channel 级绑定或 Thread 级覆盖；Thread 优先于 Channel |
 | `BotMessage` | Bot 会话消息：`user / assistant / report / system / event`；事件与报告携带 thread/channel/trigger 与 `dedupe_key` |
 | `Task.bot_id` | Worker 的归属主 Agent；为空表示用户或信道直接创建 |
 | 记忆 | Bot 通过 `memory.save / memory.search` 读写 `MemoryScope::Bot` 私有记忆；召回合并 Bot 私有分区与工作区共享 core |
 
+**多 Bot 语义**
+
+- 每个 Bot 是并列的独立 Superagent：会话、`MemoryScope::Bot` 记忆、`Task.bot_id` 归属、入站队列与回合锁都按 Bot 隔离。
+- 共用基础设施：Task/Run、审批、设备、策略、工作区共享 core 记忆、事件总线与审计。
+- 入站事件由绑定决定归属；默认 Bot 只是未绑定事件的兜底，不意味着“唯一主 Agent”。
+- 跨 Bot 不共享私有会话或私有记忆；需要共享的知识写入工作区 core 记忆。
+
 **Bot 回合**
 
 ```text
 用户消息 → 落库 BotMessage(user)
-        → 读取最近会话 + 当前 Worker 列表 + 长期记忆
-        → 模型（router 角色或 Bot 覆盖模型）最多 8 轮
+        → 读取最近会话 + 当前 Worker 列表 + 长期记忆（Bot 私有分区 + 工作区共享 core）
+        → 模型（router 角色或 Bot 覆盖模型，带 reasoning_effort）最多 8 轮
         → 工具：worker.dispatch / worker.list / worker.status / worker.send / worker.stop
                 memory.save / memory.search
         → 落库 BotMessage(assistant)
 ```
+
+**会话设置与阅读状态**
+
+- `bot.update` 修改名称、指令、模型、`reasoning_effort`（low/medium/high）和 `approval_mode`；模型与思考强度直接进入该 Bot 的模型请求。
+- `approval_mode` 在策略评估之后套用：`confirm` 把 R1+ 的 allow 升为 ask；`autonomous` 保持策略默认；`full_access` 跳过 R3 以下的 ask。拒绝规则、工作区风险上限和 R3 二次确认在任何模式下都保留。
+- Worker 通过 `Mandate.approval_mode` 继承派工 Bot 的模式；用户直接创建的任务默认 `autonomous`。
+- `bot.get` 支持 `before` + `limit` 游标分页，返回 `has_more` 与最新已读水位；`bot.list` 额外返回每个 Bot 的预览、最后消息时间和未读数。
+- `bot.mark_read` 单调推进已读水位；UI 只在最新消息可见时推进水位，并在会话流中保留本次进入时的“以下为新消息”分隔线。
+- 典型派工回合在模型已给出面向用户的话术且所有工具都是 dispatch/memory 写入时直接结束，不再多花一轮模型调用；失败的派工仍进入下一轮解释。
+- Bot 会话流用 `Scroll` 而不是虚拟 `List`：`List` 行内的展开按钮与可变行高在 GPUI 上交互/重测量不可靠。分页消息在上方插入时按内容高度增量修正偏移；展开消息后在底部时自动跟随到底。
 
 **Agent 工具与 Worker 工具严格分离**
 
@@ -451,9 +471,9 @@ Core 在 NAT 后默认没有公网入站；每个 Source 必须显式选择接�
   "decision": "accept",
   "task": {
     "title": "调研 AI Agent 竞品并输出文档",
-    "scope": "research",
-    "deadline": "2026-12-03T10:00:00+08:00",
-    "risk_ceiling": "R2"
+    "scope": ["research", "docs"],
+    "risk_ceiling": "R2",
+    "autonomy": "L2"
   },
   "assign": { "device": "auto", "model_role": "worker" },
   "reply": { "channel": "feishu", "thread": "om_xxx", "text": "收到，开始处理。" }
@@ -713,7 +733,8 @@ Agent → tool(cred://github/work) → Credential Broker
 
 **实现**
 
-- 当前：独立 Tokio 任务 + 每个工作区一个 `BotKind::Watchdog` 系统 Bot（会话、模型与固定 `run.*`/`device.inspect` 工具）；系统 Bot 不出现在普通 Bot 列表，也不挂载任何执行工具。告警写入其会话并触发回合。
+- 当前：独立 Tokio 任务 + 每个工作区一个 `BotKind::Watchdog` 系统 Bot（会话、模型与固定 `run.*`/`device.inspect` 工具）；系统 Bot 不出现在普通 Bot 列表，也不挂载任何执行工具。阈值告警写入其会话并标记 `requires_action`，由模型结合 `run.trace` 判断是否干预。
+- 干预边界：内置 tick 只做 `Notify` / `PromptRun`；`RestartRun` / `TerminateRun` 不直接执行，必须由 Watchdog Bot 调用 `run.restart` / `run.terminate`，再经策略与审批。无模型配置时只保留告警。
 - 独立进程：`sbot-watchdogd` 每 N 秒调用 `watchdog.tick` 驱动同一套观察逻辑，并把进程元数据写入 Core 的租约；租约在 3 个周期内有效，期间 Core 内置 tick 让位，租约过期后自动恢复本地降级模式。`watchdog.tick` 只允许本机控制器调用。
 - 告警外发：watchdogd 把 tick 返回的新告警按 `(task_id, run_id, action, at)` 去重后转发到可选 JSON webhook，不经过注意力门。
 - Core 不可达时，watchdogd 发送 `core_unreachable` webhook，并按冷却窗口执行可选的服务管理器重启命令；达到 `--max-restarts` 后停止重启并持续告警。观察范围包含设备心跳、执行器会话与设备队列（通过 tick 内的 `check_device_health`）。
@@ -1584,7 +1605,7 @@ nsh package apps/mobile --target web  # 静态站点
 
 | 场景 | 机制 |
 |---|---|
-| Core 崩溃 | 事件日志恢复；未完成运行标记并由 Watchdog 接管 |
+| Core 崩溃 | 事件日志恢复；无工具调用证据的任务新建 Run 重派，已有副作用的任务转 `Blocked` 等人工确认 |
 | 设备掉线 | 任务 `Blocked`；重连继续；幂等 |
 | `cloudflared` 退出 | 自动重启；失败告警；M1 回退 Quick/重连，M2 回退局域网/自托管 Relay |
 | 模型超时/限流 | 重试、退避、降级、切换 Provider |

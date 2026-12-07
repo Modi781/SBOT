@@ -37,6 +37,46 @@ static UNDO_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 // ---------------------------------------------------------------------------
 
 const READ_NAME: &str = "fs.read";
+const READ_MANY_NAME: &str = "fs.read_many";
+const MAX_READ_MANY_FILES: usize = 10;
+const READ_MANY_DEFAULT_BYTES: usize = 16 * 1024;
+const READ_MANY_MAX_BYTES: usize = 64 * 1024;
+
+/// Read one workspace file, returning its relative path, on-disk size, bytes
+/// (bounded by `limit`) and whether the file was cut.
+async fn read_workspace_file(
+    root: &std::path::Path,
+    path: &str,
+    limit: usize,
+) -> Result<(String, u64, Vec<u8>, bool), ToolError> {
+    let ws = resolve_workspace_path(root, path)?;
+    let metadata = tokio::fs::metadata(&ws.absolute).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            ToolError::NotFound(ws.relative.clone())
+        } else {
+            ToolError::io(ws.relative.clone(), err)
+        }
+    })?;
+    if !metadata.is_file() {
+        return Err(ToolError::invalid(
+            READ_NAME,
+            format!("not a regular file: {}", ws.relative),
+        ));
+    }
+    let file = tokio::fs::File::open(&ws.absolute)
+        .await
+        .map_err(|err| ToolError::io(ws.relative.clone(), err))?;
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|err| ToolError::io(ws.relative.clone(), err))?;
+    let truncated = bytes.len() > limit;
+    if truncated {
+        bytes.truncate(limit);
+    }
+    Ok((ws.relative, metadata.len(), bytes, truncated))
+}
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct FsReadTool;
@@ -90,48 +130,146 @@ impl Tool for FsReadTool {
 
     async fn start(&self, ctx: ToolContext, args: Value) -> Result<ToolStart, ToolError> {
         let args: ReadArgs = parse_args(READ_NAME, args)?;
-        let ws = resolve_workspace_path(&ctx.workspace_root, &args.path)?;
-        let metadata = tokio::fs::metadata(&ws.absolute).await.map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                ToolError::NotFound(ws.relative.clone())
-            } else {
-                ToolError::io(ws.relative.clone(), err)
-            }
-        })?;
-        if !metadata.is_file() {
-            return Err(ToolError::invalid(
-                READ_NAME,
-                format!("not a regular file: {}", ws.relative),
-            ));
-        }
-
         let limit = args
             .max_bytes
             .unwrap_or(DEFAULT_READ_BYTES)
             .clamp(1, MAX_READ_BYTES);
-        let file = tokio::fs::File::open(&ws.absolute)
-            .await
-            .map_err(|err| ToolError::io(ws.relative.clone(), err))?;
-        let mut bytes = Vec::new();
-        file.take(limit as u64 + 1)
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(|err| ToolError::io(ws.relative.clone(), err))?;
-        let truncated = bytes.len() > limit;
-        if truncated {
-            bytes.truncate(limit);
-        }
+        let (path, size, bytes, truncated) =
+            read_workspace_file(&ctx.workspace_root, &args.path, limit).await?;
         let (encoding, content) = encode_bytes(&bytes);
 
         Ok(ToolStart::Completed(ToolOutput {
             content,
             metadata: json!({
-                "path": ws.relative,
-                "size": metadata.len(),
+                "path": path,
+                "size": size,
                 "bytes_read": bytes.len(),
                 "sha256": sha256_hex(&bytes),
                 "encoding": encoding,
                 "truncated": truncated,
+            }),
+            affected: None,
+            preview: None,
+            reversible: false,
+            compensator: None,
+            cost_micros: 0,
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// fs.read_many
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FsReadManyTool;
+
+impl FsReadManyTool {
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ReadManyArgs {
+    paths: Vec<String>,
+    #[serde(default)]
+    max_bytes: Option<usize>,
+}
+
+/// Read several workspace files in one tool call.
+///
+/// Models otherwise spend one full round per file. The result keeps a failed
+/// path as an inline error so one bad file never hides the others.
+#[async_trait::async_trait]
+impl Tool for FsReadManyTool {
+    fn name(&self) -> &str {
+        READ_MANY_NAME
+    }
+
+    fn description(&self) -> &str {
+        "Read several files inside the workspace in one call. Prefer this over repeated fs.read calls when you already know the paths."
+    }
+
+    fn schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "paths": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "minItems": 1,
+                    "maxItems": MAX_READ_MANY_FILES,
+                    "description": "Workspace-relative paths to read."
+                },
+                "max_bytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": READ_MANY_MAX_BYTES,
+                    "description": "Maximum bytes per file; defaults to 16 KiB."
+                }
+            },
+            "required": ["paths"],
+            "additionalProperties": false
+        })
+    }
+
+    fn risk(&self, _args: &Value) -> RiskLevel {
+        RiskLevel::R0
+    }
+
+    async fn start(&self, ctx: ToolContext, args: Value) -> Result<ToolStart, ToolError> {
+        let args: ReadManyArgs = parse_args(READ_MANY_NAME, args)?;
+        if args.paths.is_empty() {
+            return Err(ToolError::invalid(
+                READ_MANY_NAME,
+                "paths must not be empty",
+            ));
+        }
+        if args.paths.len() > MAX_READ_MANY_FILES {
+            return Err(ToolError::invalid(
+                READ_MANY_NAME,
+                format!("at most {MAX_READ_MANY_FILES} files per call"),
+            ));
+        }
+        let limit = args
+            .max_bytes
+            .unwrap_or(READ_MANY_DEFAULT_BYTES)
+            .clamp(1, READ_MANY_MAX_BYTES);
+        // Reads are independent; issue them together instead of paying one
+        // filesystem round-trip per path.
+        let reads = args
+            .paths
+            .iter()
+            .map(|path| read_workspace_file(&ctx.workspace_root, path, limit));
+        let results = futures_util::future::join_all(reads).await;
+        let mut files = Vec::with_capacity(results.len());
+        for (path, result) in args.paths.iter().zip(results) {
+            match result {
+                Ok((relative, size, bytes, truncated)) => {
+                    let (encoding, content) = encode_bytes(&bytes);
+                    files.push(json!({
+                        "path": relative,
+                        "size": size,
+                        "bytes_read": bytes.len(),
+                        "encoding": encoding,
+                        "truncated": truncated,
+                        "content": content,
+                    }));
+                }
+                Err(err) => files.push(json!({
+                    "path": path,
+                    "error": err.to_string(),
+                })),
+            }
+        }
+        let content = serde_json::to_string(&json!({ "files": files }))
+            .map_err(|err| ToolError::Internal(err.to_string()))?;
+        Ok(ToolStart::Completed(ToolOutput {
+            content,
+            metadata: json!({
+                "count": files.len(),
+                "max_bytes": limit,
             }),
             affected: None,
             preview: None,

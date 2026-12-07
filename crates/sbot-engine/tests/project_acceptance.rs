@@ -120,11 +120,13 @@ fn memory_service(store: &Arc<Store>) -> MemoryService<StoreMemoryRepository> {
 
 fn request(title: &str, input: &str) -> CreateTaskRequest {
     CreateTaskRequest {
+        scope: Vec::new(),
         workspace_id: None,
         title: title.to_owned(),
         input: input.to_owned(),
         autonomy: None,
         risk_ceiling: None,
+        approval_mode: None,
         idempotency_key: None,
         thread_id: None,
         context_pack_id: None,

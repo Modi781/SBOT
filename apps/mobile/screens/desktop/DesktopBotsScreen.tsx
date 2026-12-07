@@ -3,8 +3,9 @@
 // ordinary messages in the flow; nothing is pinned over the history.
 
 import { Input } from "nsh/base";
-import { Scroll, View, effect, signal } from "nsh";
+import { Scroll, Storage, View, effect, signal } from "nsh";
 import { Icon } from "../../components/icons";
+import { Markdown, clipMarkdown, shouldCollapse } from "../../components/markdown";
 import {
   Badge,
   Button,
@@ -20,24 +21,25 @@ import { RpcClient, RpcError } from "../../lib/rpc";
 import { usePolling } from "../../lib/poll";
 import { formatAgo, stateLabel } from "../../lib/labels";
 import type {
+  ApprovalMode,
   Bot,
   BotBinding,
   BotBindingsResult,
+  BotConversationSummary,
   BotCreateResult,
   BotGetResult,
   BotListResult,
+  BotMarkReadResult,
   BotMessage,
   BotMessageResult,
   BotThreadSummary,
   BotThreadsResult,
+  BotUpdateResult,
+  ReasoningEffort,
   Task,
   TaskState,
 } from "../../lib/types";
 import { fontSize, palette, radius } from "../../theme";
-
-type ScrollHandle = {
-  scrollTo: (options: { x?: number; y?: number; animated?: boolean }) => void;
-};
 
 type ScrollProgress = {
   offset: { y: number };
@@ -45,16 +47,147 @@ type ScrollProgress = {
   contentSize: { height: number };
 };
 
+type ScrollHandle = {
+  scrollTo: (options: { x?: number; y?: number; animated?: boolean }) => void;
+};
+
+/** Messages per page. Small enough for a fast first paint, large enough that
+ *  a normal conversation needs no older-page request at all. */
+const PAGE_SIZE = 40;
+
+/** The cockpit remembers the bot the user opened last, across tab switches
+ *  and app restarts. */
+const SELECTED_BOT_KEY = "sbot.bots.selected";
+
+/** Per-conversation reading position: the message at the top of the
+ *  viewport and how far into that message the viewport starts. */
+type ReadingPosition = { id: string; delta: number };
+
+/** Reading positions for every bot/thread the user has opened. */
+const POSITION_KEY = "sbot.bots.positions";
+
+/** Restoring pages back at most this far; a deeper position falls back to
+ *  the oldest loaded row rather than replaying a whole conversation. */
+const POSITION_RESTORE_PAGES = 12;
+
+/** Keep scroll writes off the hot path: save once scrolling pauses. */
+const POSITION_SAVE_MS = 800;
+
+/** Safety bound for the "jump to unread" pager. */
+const UNREAD_JUMP_PAGES = 8;
+
+/** Read the remembered bot id; storage failing only means a default pick. */
+async function rememberedBot(): Promise<string | null> {
+  try {
+    const stored = await Storage.getItem(SELECTED_BOT_KEY);
+    return typeof stored === "string" && stored.trim() ? stored.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Read every saved reading position, dropping malformed entries. */
+async function storedPositions(): Promise<Record<string, ReadingPosition>> {
+  try {
+    const raw = await Storage.getItem(POSITION_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return {};
+    const positions: Record<string, ReadingPosition> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!value || typeof value !== "object") continue;
+      const entry = value as Record<string, unknown>;
+      if (typeof entry.id !== "string" || !entry.id) continue;
+      const delta =
+        typeof entry.delta === "number" && Number.isFinite(entry.delta)
+          ? Math.max(0, entry.delta)
+          : 0;
+      positions[key] = { id: entry.id, delta };
+    }
+    return positions;
+  } catch {
+    return {};
+  }
+}
+
+type PickerKind = "model" | "effort" | "approval";
+
+
+const APPROVAL_OPTIONS: Array<{
+  value: ApprovalMode;
+  name: string;
+  desc: string;
+}> = [
+  { value: "confirm", name: "变更前确认", desc: "每个有副作用的动作都先询问" },
+  { value: "autonomous", name: "自主模式", desc: "低风险自动执行，高风险询问" },
+  { value: "full_access", name: "完全访问", desc: "工作区内直接执行，仅破坏性操作询问" },
+];
+
+const EFFORT_OPTIONS: Array<{
+  value: ReasoningEffort | "default";
+  name: string;
+  desc: string;
+}> = [
+  { value: "default", name: "默认", desc: "由模型和 Provider 决定" },
+  { value: "low", name: "低", desc: "更快，适合简单调度" },
+  { value: "medium", name: "中", desc: "质量与速度平衡" },
+  { value: "high", name: "高", desc: "更多推理，适合复杂规划" },
+];
+
+function approvalLabel(mode: ApprovalMode | undefined): string {
+  if (mode === "confirm") return "变更前确认";
+  if (mode === "full_access") return "完全访问";
+  return "自主模式";
+}
+
+function effortLabel(effort: ReasoningEffort | null | undefined): string {
+  if (effort === "low") return "低";
+  if (effort === "medium") return "中";
+  if (effort === "high") return "高";
+  return "默认";
+}
+
+/** Merge the newest server page into the loaded transcript.
+ *
+ * Older pages stay at the front; the newest page replaces its own range. ULID
+ * message ids sort by creation time, so the oldest id of the page is the
+ * boundary between "keep my older pages" and "replace with fresh rows".
+ */
+function mergeLatest(existing: BotMessage[], latest: BotMessage[]): BotMessage[] {
+  if (!existing.length) return latest;
+  if (!latest.length) return existing;
+  const fresh = new Set(latest.map((message) => message.id));
+  const boundary = latest[0].id;
+  const older = existing.filter(
+    (message) => !fresh.has(message.id) && message.id < boundary,
+  );
+  return older.concat(latest);
+}
+
+/** Prepend an older page, dropping any overlap with the current transcript. */
+function mergeOlder(older: BotMessage[], existing: BotMessage[]): BotMessage[] {
+  const known = new Set(existing.map((message) => message.id));
+  const fresh = older.filter((message) => !known.has(message.id));
+  return fresh.concat(existing);
+}
+
+function messagesKey(messages: BotMessage[]): string {
+  return messages
+    .map((message) => `${message.id}:${message.role}:${message.content.length}`)
+    .join(",");
+}
+
+function conversationKeyFor(botId: string, threadId: string | null): string {
+  return `${botId}:${threadId ?? ""}`;
+}
+
 function botListKey(bots: Bot[]): string {
   return bots
     .map((bot) => `${bot.id}:${bot.name}:${bot.instructions}:${bot.model ?? ""}`)
     .join("|");
 }
 
-function snapshotKey(snapshot: BotGetResult): string {
-  const messages = snapshot.messages
-    .map((message) => `${message.id}:${message.role}:${message.content.length}`)
-    .join(",");
+function snapshotKey(snapshot: BotGetResult, messages: BotMessage[]): string {
   const tasks = snapshot.tasks
     .map((task) => `${task.id}:${task.state}:${task.title.length}`)
     .join(",");
@@ -63,14 +196,17 @@ function snapshotKey(snapshot: BotGetResult): string {
     snapshot.bot.name,
     snapshot.bot.instructions,
     snapshot.bot.model ?? "",
+    snapshot.bot.reasoning_effort ?? "",
+    snapshot.bot.approval_mode ?? "",
     snapshot.thinking ? "1" : "0",
-    messages,
+    snapshot.has_more ? "1" : "0",
+    messagesKey(messages),
     tasks,
   ].join("|");
 }
 
 /** Bot replies are plain text on the wire. Strip the most common Markdown
- * markers so an IM bubble does not show raw `**` or backticks. */
+ * markers for one-line previews (the bubbles render Markdown themselves). */
 function plainText(value: string): string {
   return value
     .replace(/```[a-zA-Z]*\n?/g, "")
@@ -111,8 +247,7 @@ function ConversationRail(props: {
   bots: Bot[];
   selected: string | null;
   filter: string;
-  preview: string;
-  previewTime: string;
+  summaries: Record<string, BotConversationSummary>;
   onFilter: (value: string) => void;
   onSelect: (id: string) => void;
   onCreate: () => void;
@@ -174,13 +309,19 @@ function ConversationRail(props: {
         <View style={{ gap: 4, paddingBottom: 8 }}>
           {props.bots.map((bot) => {
             const active = props.selected === bot.id;
+            const summary = props.summaries[bot.id];
+            const unread = summary?.unread ?? 0;
+            const preview = summary?.preview
+              ? plainText(summary.preview).replace(/\s+/g, " ").slice(0, 48)
+              : active
+                ? "开始一段新对话"
+                : "主 Agent · 只规划调度";
             return (
               <Pressable
-                key={bot.id}
                 testID={`bot-list-${bot.id}`}
                 role="tab"
                 selected={active}
-                label={`打开 ${bot.name}`}
+                label={`打开 ${bot.name}${unread > 0 ? `，${unread} 条未读` : ""}`}
                 onPress={() => props.onSelect(bot.id)}
                 style={{
                   minHeight: 0,
@@ -204,17 +345,41 @@ function ConversationRail(props: {
                       {bot.name}
                     </T>
                     <Mono style={{ fontSize: fontSize.micro, color: palette.text3 }}>
-                      {active ? props.previewTime : ""}
+                      {summary?.last_message_at ? formatAgo(summary.last_message_at) : ""}
                     </Mono>
                   </View>
                   <T
                     style={{ fontSize: fontSize.micro + 0.5, color: palette.text3 }}
                     numberOfLines={1}
                   >
-                    {active ? props.preview : "主 Agent · 只规划调度"}
+                    {preview}
                   </T>
                 </View>
-                {active ? <StatusDot color={palette.green} size={5} /> : null}
+                {unread > 0 ? (
+                  <View
+                    style={{
+                      minWidth: 17,
+                      height: 17,
+                      paddingHorizontal: 4,
+                      borderRadius: 9,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      backgroundColor: palette.accent,
+                    }}
+                  >
+                    <Mono
+                      style={{
+                        fontSize: fontSize.micro,
+                        fontWeight: 600,
+                        color: palette.accentInk,
+                      }}
+                    >
+                      {unread > 99 ? "99+" : String(unread)}
+                    </Mono>
+                  </View>
+                ) : active ? (
+                  <StatusDot color={palette.green} size={5} />
+                ) : null}
               </Pressable>
             );
           })}
@@ -264,44 +429,109 @@ function ConversationRail(props: {
 
 function MessageBubble(props: {
   message: BotMessage;
+  expanded: boolean;
+  showUnreadDivider: boolean;
+  onToggleExpand: () => void;
   onOpenTask: (taskId: string) => void;
 }) {
   const message = props.message;
   const timestamp = formatAgo(message.created_at);
+  const collapsible = shouldCollapse(message.content);
+  const text = collapsible && !props.expanded ? clipMarkdown(message.content) : message.content;
+  const user = message.role === "user";
+  const expandControl = collapsible ? (
+    <Pressable
+      label={props.expanded ? "收起这条消息" : "展开这条消息"}
+      onPress={props.onToggleExpand}
+      style={{
+        minHeight: 0,
+        minWidth: 0,
+        alignSelf: "flex-start",
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 4,
+        paddingVertical: 2,
+      }}
+    >
+      <T
+        style={{
+          fontSize: fontSize.micro,
+          fontWeight: 600,
+          color: user ? palette.accentInk : palette.accent,
+        }}
+      >
+        {props.expanded ? "收起" : "展开全文"}
+      </T>
+      <Icon
+        name={props.expanded ? "arrow-up" : "chevron-down"}
+        size={10}
+        color={user ? palette.accentInk : palette.accent}
+      />
+    </Pressable>
+  ) : null;
+  const divider = props.showUnreadDivider ? (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "center",
+        gap: 8,
+        paddingVertical: 2,
+      }}
+    >
+      <View style={{ flex: 1, height: 1, backgroundColor: palette.line }} />
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
+          paddingHorizontal: 8,
+          paddingVertical: 3,
+          borderRadius: 8,
+          backgroundColor: palette.accentSoft,
+        }}
+      >
+        <StatusDot color={palette.accent} size={4} />
+        <T style={{ fontSize: fontSize.micro, color: palette.accent, fontWeight: 600 }}>
+          以下为新消息
+        </T>
+      </View>
+      <View style={{ flex: 1, height: 1, backgroundColor: palette.line }} />
+    </View>
+  ) : null;
 
+  let bubble;
   if (message.role === "system") {
-    return (
+    bubble = (
       <View style={{ width: "100%", alignItems: "center", paddingVertical: 2 }}>
         <View
           style={{
-            maxWidth: "78%",
+            maxWidth: "82%",
             backgroundColor: palette.redSoft,
             borderRadius: 8,
             paddingHorizontal: 10,
             paddingVertical: 6,
+            gap: 4,
           }}
         >
-          <T style={{ fontSize: fontSize.micro, color: "#F3B0AA" }}>
-            {plainText(message.content)}
-          </T>
+          <Markdown text={text} color="#F3B0AA" size={fontSize.micro} />
+          {expandControl}
         </View>
       </View>
     );
-  }
-
-  if (message.role === "event") {
-    return (
+  } else if (message.role === "event") {
+    bubble = (
       <View style={{ width: "100%", alignItems: "center", paddingVertical: 2 }}>
         <View
           style={{
-            maxWidth: "86%",
+            maxWidth: "88%",
             backgroundColor: palette.surface3,
             borderWidth: 1,
             borderColor: palette.line,
             borderRadius: 8,
             paddingHorizontal: 10,
             paddingVertical: 6,
-            gap: 3,
+            gap: 4,
           }}
         >
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
@@ -311,16 +541,13 @@ function MessageBubble(props: {
             </T>
             <Mono style={{ fontSize: fontSize.micro, color: palette.text3 }}>{timestamp}</Mono>
           </View>
-          <T style={{ fontSize: fontSize.micro, color: palette.text2 }}>
-            {plainText(message.content)}
-          </T>
+          <Markdown text={text} color={palette.text2} size={fontSize.micro} />
+          {expandControl}
         </View>
       </View>
     );
-  }
-
-  if (message.role === "report") {
-    return (
+  } else if (message.role === "report") {
+    bubble = (
       <View
         style={{
           width: "100%",
@@ -333,7 +560,7 @@ function MessageBubble(props: {
         <View
           style={{
             flexShrink: 1,
-            maxWidth: "82%",
+            maxWidth: "84%",
             backgroundColor: palette.surface2,
             borderWidth: 1,
             borderColor: palette.line,
@@ -356,9 +583,8 @@ function MessageBubble(props: {
             ) : null}
             <Mono style={{ fontSize: fontSize.micro, color: palette.text3 }}>{timestamp}</Mono>
           </View>
-          <T style={{ fontSize: fontSize.caption, color: palette.text2 }}>
-            {plainText(message.content)}
-          </T>
+          <Markdown text={text} color={palette.text2} size={fontSize.caption} />
+          {expandControl}
           {message.task_id ? (
             <Pressable
               label={`查看任务 ${message.task_id}`}
@@ -373,50 +599,54 @@ function MessageBubble(props: {
         </View>
       </View>
     );
-  }
-
-  const user = message.role === "user";
-  return (
-    <View
-      style={{
-        width: "100%",
-        flexDirection: "row",
-        alignItems: "flex-start",
-        justifyContent: user ? "flex-end" : "flex-start",
-        gap: 8,
-      }}
-    >
-      {user ? null : <BotAvatar size={28} />}
+  } else {
+    bubble = (
       <View
         style={{
-          maxWidth: user ? "72%" : "78%",
-          backgroundColor: user ? palette.accent : palette.surface2,
-          borderWidth: user ? 0 : 1,
-          borderColor: palette.line,
-          borderRadius: 12,
-          paddingHorizontal: 12,
-          paddingVertical: 10,
-          gap: 4,
+          width: "100%",
+          flexDirection: "row",
+          alignItems: "flex-start",
+          justifyContent: user ? "flex-end" : "flex-start",
+          gap: 8,
         }}
       >
-        <T
+        {user ? null : <BotAvatar size={28} />}
+        <View
           style={{
-            fontSize: fontSize.body,
-            color: user ? palette.accentInk : palette.text,
+            maxWidth: user ? "74%" : "80%",
+            backgroundColor: user ? palette.accent : palette.surface2,
+            borderWidth: user ? 0 : 1,
+            borderColor: palette.line,
+            borderRadius: 12,
+            paddingHorizontal: 12,
+            paddingVertical: 10,
+            gap: 4,
           }}
         >
-          {plainText(message.content)}
-        </T>
-        <Mono
-          style={{
-            fontSize: fontSize.micro,
-            color: user ? palette.accentInk : palette.text3,
-            opacity: 0.65,
-          }}
-        >
-          {timestamp}
-        </Mono>
+          <Markdown
+            text={text}
+            color={user ? palette.accentInk : palette.text}
+            size={fontSize.body}
+          />
+          {expandControl}
+          <Mono
+            style={{
+              fontSize: fontSize.micro,
+              color: user ? palette.accentInk : palette.text3,
+              opacity: 0.65,
+            }}
+          >
+            {timestamp}
+          </Mono>
+        </View>
       </View>
+    );
+  }
+
+  return (
+    <View style={{ width: "100%", gap: 8 }}>
+      {divider}
+      {bubble}
     </View>
   );
 }
@@ -455,7 +685,6 @@ function Inspector(props: {
         <View style={{ gap: 8, paddingBottom: 12 }}>
           {props.tasks.map((task) => (
             <Pressable
-              key={task.id}
               label={`打开 ${task.title}`}
               onPress={() => props.onOpenTask(task.id)}
               style={{
@@ -679,7 +908,6 @@ function BotSettingsPanel(props: {
     const active = props.kind === kind;
     return (
       <Pressable
-        key={kind}
         testID={`bot-binding-kind-${kind}`}
         role="tab"
         selected={active}
@@ -765,7 +993,6 @@ function BotSettingsPanel(props: {
             </T>
             {props.bindings.map((binding) => (
               <View
-                key={binding.id}
                 style={{
                   flexDirection: "row",
                   alignItems: "center",
@@ -941,7 +1168,6 @@ function ThreadMenu(props: {
             const active = props.active === thread.thread_id;
             return (
               <Pressable
-                key={thread.thread_id}
                 testID={`bot-thread-${thread.thread_id}`}
                 role="button"
                 label={`查看线程 ${thread.thread_id}`}
@@ -990,6 +1216,245 @@ function ThreadMenu(props: {
   );
 }
 
+function SettingsChip(props: {
+  icon: "cpu" | "brain" | "shield";
+  label: string;
+  testID: string;
+  tone?: string;
+  active: boolean;
+  onPress: () => void;
+}) {
+  return (
+    <Pressable
+      role="button"
+      testID={props.testID}
+      label={props.label}
+      onPress={props.onPress}
+      style={{
+        minHeight: 0,
+        minWidth: 0,
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 5,
+        paddingHorizontal: 8,
+        paddingVertical: 4,
+        borderRadius: 7,
+        backgroundColor: props.active ? palette.surface3 : "transparent",
+        borderWidth: 1,
+        borderColor: props.active ? palette.lineStrong : palette.line,
+      }}
+      hoverStyle={{ backgroundColor: palette.surface3 }}
+    >
+      <Icon name={props.icon} size={11} color={props.tone ?? palette.text2} />
+      <T
+        style={{
+          maxWidth: 180,
+          fontSize: fontSize.micro,
+          color: props.tone ?? palette.text2,
+        }}
+        numberOfLines={1}
+      >
+        {props.label}
+      </T>
+      <Icon name="chevron-down" size={9} color={palette.text3} />
+    </Pressable>
+  );
+}
+
+function OptionRow(props: {
+  label: string;
+  detail?: string;
+  selected: boolean;
+  onPress: () => void;
+}) {
+  return (
+    <Pressable
+      role="button"
+      label={props.label}
+      onPress={props.onPress}
+      style={{
+        minHeight: 0,
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 8,
+        paddingHorizontal: 9,
+        paddingVertical: 7,
+        borderRadius: 7,
+        backgroundColor: props.selected ? palette.surface3 : "transparent",
+      }}
+      hoverStyle={{ backgroundColor: palette.surface3 }}
+    >
+      <View style={{ flex: 1, gap: 1 }}>
+        <T style={{ fontSize: fontSize.caption, fontWeight: props.selected ? 600 : 400 }}>
+          {props.label}
+        </T>
+        {props.detail ? (
+          <T style={{ fontSize: fontSize.micro, color: palette.text3 }} numberOfLines={2}>
+            {props.detail}
+          </T>
+        ) : null}
+      </View>
+      {props.selected ? <Icon name="check" size={12} color={palette.accent} /> : null}
+    </Pressable>
+  );
+}
+
+/** Model, reasoning effort and approval preset for the selected bot.
+ *
+ * These live next to the composer (like other agent cockpits) instead of a
+ * settings page: the user changes them while writing the next instruction.
+ */
+function BotControls(props: {
+  bot: Bot | null;
+  busy: boolean;
+  picker: PickerKind | null;
+  models: string[];
+  onPicker: (picker: PickerKind | null) => void;
+  onPatch: (patch: {
+    model?: string;
+    reasoning_effort?: string;
+    approval_mode?: ApprovalMode;
+  }) => void;
+}) {
+  if (!props.bot) return null;
+  const bot = props.bot;
+  const models = props.models;
+  const modelLabel = bot.model?.trim() || "默认模型";
+  const effort = bot.reasoning_effort ?? null;
+  const approval = bot.approval_mode ?? "autonomous";
+  const approvalTone =
+    approval === "confirm"
+      ? palette.accent
+      : approval === "full_access"
+        ? palette.green
+        : palette.blue;
+  return (
+    <View style={{ gap: 6 }}>
+      {props.picker ? (
+        <View
+          style={{
+            backgroundColor: palette.surface,
+            borderWidth: 1,
+            borderColor: palette.line,
+            borderRadius: radius.md,
+            padding: 6,
+          }}
+        >
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              paddingHorizontal: 6,
+              paddingBottom: 4,
+            }}
+          >
+            <T style={{ flex: 1, fontSize: fontSize.micro, color: palette.text3 }}>
+              {props.picker === "model"
+                ? "选择模型"
+                : props.picker === "effort"
+                  ? "思考强度"
+                  : "权限审批"}
+            </T>
+            <Pressable
+              role="button"
+              label="关闭选择"
+              onPress={() => props.onPicker(null)}
+              style={{ minHeight: 0, minWidth: 0, width: 20, height: 20, alignItems: "center", justifyContent: "center" }}
+            >
+              <Icon name="x" size={11} color={palette.text3} />
+            </Pressable>
+          </View>
+          <Scroll style={{ maxHeight: 230 }}>
+            <View style={{ gap: 1 }}>
+              {props.picker === "model" ? (
+                <View style={{ gap: 1 }}>
+                  <OptionRow
+                    label="跟随默认"
+                    detail="使用 Bot 角色配置的模型"
+                    selected={!bot.model}
+                    onPress={() => props.onPatch({ model: "" })}
+                  />
+                  {["router", "worker", "utility", "judge"]
+                    .filter((role) => !models.some((model) => model === role))
+                    .map((role) => (
+                      <OptionRow
+                        label={`${role} 角色`}
+                        detail="按配置解析到具体模型"
+                        selected={bot.model === role}
+                        onPress={() => props.onPatch({ model: role })}
+                      />
+                    ))}
+                  {models.map((model) => (
+                    <OptionRow
+                      label={model}
+                      selected={bot.model === model}
+                      onPress={() => props.onPatch({ model })}
+                    />
+                  ))}
+                  {!models.length ? (
+                    <T style={{ fontSize: fontSize.micro, color: palette.text3, padding: 8 }}>
+                      还没有发现已配置的 Provider 模型；可以先用角色或默认模型。
+                    </T>
+                  ) : null}
+                </View>
+              ) : props.picker === "effort" ? (
+                EFFORT_OPTIONS.map((option) => (
+                  <OptionRow
+                    label={option.name}
+                    detail={option.desc}
+                    selected={(option.value === "default" && !effort) || option.value === effort}
+                    onPress={() =>
+                      props.onPatch({
+                        reasoning_effort: option.value === "default" ? "" : option.value,
+                      })
+                    }
+                  />
+                ))
+              ) : (
+                APPROVAL_OPTIONS.map((option) => (
+                  <OptionRow
+                    label={option.name}
+                    detail={option.desc}
+                    selected={option.value === approval}
+                    onPress={() => props.onPatch({ approval_mode: option.value })}
+                  />
+                ))
+              )}
+            </View>
+          </Scroll>
+        </View>
+      ) : null}
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+        <SettingsChip
+          icon="cpu"
+          testID="bot-control-model"
+          label={modelLabel}
+          active={props.picker === "model"}
+          onPress={() => props.onPicker(props.picker === "model" ? null : "model")}
+        />
+        <SettingsChip
+          icon="brain"
+          testID="bot-control-effort"
+          label={`思考 ${effortLabel(effort)}`}
+          active={props.picker === "effort"}
+          onPress={() => props.onPicker(props.picker === "effort" ? null : "effort")}
+        />
+        <SettingsChip
+          icon="shield"
+          testID="bot-control-approval"
+          label={approvalLabel(approval)}
+          tone={approvalTone}
+          active={props.picker === "approval"}
+          onPress={() => props.onPicker(props.picker === "approval" ? null : "approval")}
+        />
+        {props.busy ? (
+          <T style={{ fontSize: fontSize.micro, color: palette.text3 }}>保存中…</T>
+        ) : null}
+      </View>
+    </View>
+  );
+}
+
 export function DesktopBotsScreen(props: {
   rpc: RpcClient;
   onOpenTask: (taskId: string) => void;
@@ -998,6 +1463,16 @@ export function DesktopBotsScreen(props: {
   const bots = signal<Bot[]>([]);
   const selected = signal<string | null>(null);
   const view = signal<BotGetResult | null>(null);
+  const messages = signal<BotMessage[]>([]);
+  const hasMore = signal(false);
+  const loadingOlder = signal(false);
+  const atBottom = signal(true);
+  const expanded = signal<Set<string>>(new Set());
+  const readMarkerId = signal<string | null>(null);
+  const summaries = signal<Record<string, BotConversationSummary>>({});
+  const picker = signal<PickerKind | null>(null);
+  const availableModels = signal<string[]>([]);
+  const settingsBusy = signal(false);
   const loading = signal(true);
   const error = signal<string | null>(null);
   const composer = signal("");
@@ -1005,7 +1480,12 @@ export function DesktopBotsScreen(props: {
   const creating = signal(false);
   const filter = signal("");
   const inspectorOpen = signal(true);
+  // New messages that arrived while the user is reading older history.
   const unread = signal(0);
+  // Server-side unread count and read watermark, for the "jump to unread"
+  // affordance; they follow polls and successful mark_read calls.
+  const serverUnread = signal(0);
+  const lastReadMark = signal<string | null>(null);
   const createName = signal("");
   const createInstructions = signal("");
   const createBusy = signal(false);
@@ -1022,13 +1502,125 @@ export function DesktopBotsScreen(props: {
   const deleteArmed = signal(false);
   let inFlight = false;
   let lastBotsKey = "";
+  let lastSummariesKey = "";
   let lastSnapshotKey = "";
+  let lastMessagesKey = "";
   let lastThreadsBot = "";
-  let lastMessageCount = -1;
-  let lastThinking = false;
-  let atBottom = true;
+  // Storage (the remembered bot and reading positions) is read once per mount.
+  let storageRestored = false;
+  let rememberedSelection = "";
+  let positions: Record<string, ReadingPosition> = {};
+  // Identity of the open conversation (`bot:thread`), so a slow response for
+  // a conversation the user already left never touches the visible stream.
+  let conversationKey = "";
+  // Incremented on every conversation switch; older-page requests compare it.
+  let loadEpoch = 0;
+  let lastMarkedReadId = "";
+  let markingRead = false;
+  let lastLatestId = "";
+  let historyScroll: ScrollHandle | undefined;
+  // Scroll is native: offsets survive re-renders. These mirror the last scroll
+  // event so prepending older pages can keep the visible message in place.
   let historyOffset = 0;
-  let historyScroll!: ScrollHandle;
+  let lastContentHeight = 0;
+  let pendingPrepend: { offset: number; height: number } | null = null;
+  // Row geometry by message id, so the reading position and jump targets can
+  // be resolved without another layout pass.
+  const rowRects = new Map<string, { y: number; height: number }>();
+  // Row the transcript must scroll to once it is measured; used for restoring
+  // a saved position and for explicit jumps. The delta is the pixel offset
+  // into that row kept above the viewport.
+  let pendingAnchorId: string | null = null;
+  let pendingAnchorDelta = 0;
+  // The position under the viewport right now, flushed to storage on pause.
+  let currentPosition: ReadingPosition | null = null;
+  let positionTimer: ReturnType<typeof setTimeout> | null = null;
+  let jumpingUnread = false;
+
+  /** Drop every per-conversation signal before loading another bot/thread. */
+  function resetConversation() {
+    // The open conversation is still the old one here: persist its position
+    // before the key is cleared.
+    flushPosition();
+    messages.set([]);
+    hasMore.set(false);
+    loadingOlder.set(false);
+    atBottom.set(true);
+    unread.set(0);
+    serverUnread.set(0);
+    lastReadMark.set(null);
+    expanded.set(new Set());
+    readMarkerId.set(null);
+    lastSnapshotKey = "";
+    lastMessagesKey = "";
+    lastMarkedReadId = "";
+    lastLatestId = "";
+    conversationKey = "";
+    currentPosition = null;
+    rowRects.clear();
+    pendingAnchorId = null;
+    pendingAnchorDelta = 0;
+    pendingPrepend = null;
+    view.set(null);
+    picker.set(null);
+  }
+
+  /** Remember the open bot, so the next visit resumes there. */
+  function rememberBot(botId: string) {
+    if (botId === rememberedSelection) return;
+    rememberedSelection = botId;
+    void Storage.setItem(SELECTED_BOT_KEY, botId).catch(() => {
+      // Remembering the open bot is a convenience; a failed write is harmless.
+    });
+  }
+
+  /** The row under the viewport's top edge, with the offset into it. */
+  function positionAt(offset: number): ReadingPosition | null {
+    for (const message of messages()) {
+      const rect = rowRects.get(message.id);
+      // Wait for every row's geometry; a partial map would point at a row
+      // that is not really at the top edge.
+      if (!rect) return null;
+      if (rect.y + rect.height > offset + 1) {
+        return { id: message.id, delta: Math.max(0, offset - rect.y) };
+      }
+    }
+    return null;
+  }
+
+  /** Write the current reading position after scrolling settles. */
+  function savePositionSoon() {
+    if (positionTimer) clearTimeout(positionTimer);
+    positionTimer = setTimeout(flushPosition, POSITION_SAVE_MS);
+  }
+
+  /** Persist the open conversation's position now (switch, unmount). */
+  function flushPosition() {
+    if (positionTimer) {
+      clearTimeout(positionTimer);
+      positionTimer = null;
+    }
+    const key = conversationKey;
+    const position = currentPosition;
+    if (!key || !position) return;
+    positions[key] = position;
+    void Storage.setItem(POSITION_KEY, JSON.stringify(positions)).catch(() => {
+      // The reading position is a convenience; a failed write is harmless.
+    });
+  }
+
+  /** Scroll to a row, or wait for its layout when it was just loaded. */
+  function jumpToRow(id: string, delta: number) {
+    // An explicit jump wins over keeping the old viewport stable.
+    pendingPrepend = null;
+    const rect = rowRects.get(id);
+    if (rect) {
+      historyScroll?.scrollTo({ y: Math.max(0, rect.y + delta), animated: true });
+      return;
+    }
+    pendingAnchorId = id;
+    pendingAnchorDelta = delta;
+  }
 
   function handleError(caught: unknown) {
     if (caught instanceof RpcError && caught.authRequired) {
@@ -1038,11 +1630,95 @@ export function DesktopBotsScreen(props: {
     error.set(caught instanceof Error ? caught.message : String(caught));
   }
 
+  /** Apply one bot.get response to the open conversation.
+   *
+   * The first page defines the stream; polling then merges the newest page
+   * into whatever older pages the user loaded. Only arrays whose visible rows
+   * changed are replaced, so Scroll keeps its offset.
+   */
+  function applySnapshot(snapshot: BotGetResult, initial: boolean) {
+    const incoming = snapshot.messages ?? [];
+    const merged = initial ? incoming : mergeLatest(messages(), incoming);
+    const mergedKey = messagesKey(merged);
+    if (initial) {
+      hasMore.set(Boolean(snapshot.has_more));
+      serverUnread.set(snapshot.unread ?? 0);
+      lastReadMark.set(snapshot.last_read_message_id ?? null);
+      // Capture where reading starts before the read mark advances. The
+      // divider stays for this visit, like an IM "new messages" separator.
+      let firstUnread: BotMessage | undefined;
+      if ((snapshot.unread ?? 0) > 0) {
+        const mark = snapshot.last_read_message_id ?? null;
+        firstUnread = incoming.find(
+          (message) => message.role !== "user" && (!mark || message.id > mark),
+        );
+      }
+      readMarkerId.set(firstUnread?.id ?? null);
+      // The saved reading position wins, read or unread: reopening returns
+      // the transcript exactly where the user left it. Without one, unread
+      // conversations still open at the first unread row, and a fully read
+      // conversation opens at the newest one.
+      const saved = positions[conversationKey];
+      if (saved && merged.some((message) => message.id === saved.id)) {
+        pendingAnchorId = saved.id;
+        pendingAnchorDelta = saved.delta;
+        atBottom.set(false);
+        unread.set(0);
+      } else if (firstUnread) {
+        pendingAnchorId = firstUnread.id;
+        pendingAnchorDelta = -12;
+        atBottom.set(false);
+        unread.set(0);
+      }
+      messages.set(merged);
+      lastMessagesKey = mergedKey;
+      if (pendingAnchorId === null) scheduleBottomAnchor();
+    } else {
+      // The watermark and unread count track the server even when polling
+      // returns the same visible rows.
+      serverUnread.set(snapshot.unread ?? 0);
+      lastReadMark.set(snapshot.last_read_message_id ?? null);
+      if (mergedKey !== lastMessagesKey) {
+        messages.set(merged);
+        lastMessagesKey = mergedKey;
+        if (merged.length <= incoming.length) {
+          hasMore.set(Boolean(snapshot.has_more));
+        }
+      }
+    }
+    const key = snapshotKey(snapshot, merged);
+    if (initial || key !== lastSnapshotKey) {
+      lastSnapshotKey = key;
+      view.set({ ...snapshot, messages: merged });
+    }
+  }
+
+  /** Re-apply the bottom anchor until the freshly loaded rows are measured. */
+  function scheduleBottomAnchor() {
+    atBottom.set(true);
+    unread.set(0);
+    const key = conversationKey;
+    for (const delay of [0, 60, 200, 500]) {
+      setTimeout(() => {
+        if (conversationKey !== key || !atBottom()) return;
+        historyScroll?.scrollTo({ y: 1_000_000, animated: false });
+      }, delay);
+    }
+  }
+
   async function load() {
     if (inFlight) return;
     inFlight = true;
     if (!bots().length) loading.set(true);
     try {
+      // On the first load the rail is still empty, so there is no selection
+      // to lose while storage is read.
+      if (!storageRestored) {
+        storageRestored = true;
+        const [botId, saved] = await Promise.all([rememberedBot(), storedPositions()]);
+        rememberedSelection = botId ?? "";
+        positions = saved;
+      }
       const list = await props.rpc.call<BotListResult>("bot.list", {});
       const items = list.bots ?? [];
       const nextBotsKey = botListKey(items);
@@ -1051,18 +1727,34 @@ export function DesktopBotsScreen(props: {
         bots.set(items);
       }
       const current = selected();
+      const preferred = current || rememberedSelection || null;
       const fallback = items.find((bot) => bot.is_default) ?? items[0];
-      const next = items.some((bot) => bot.id === current) ? current : fallback?.id ?? null;
+      const next = items.some((bot) => bot.id === preferred) ? preferred : fallback?.id ?? null;
+      const conversations = list.conversations ?? [];
+      const map: Record<string, BotConversationSummary> = {};
+      for (const conversation of conversations) map[conversation.bot_id] = conversation;
+      const summariesKey = conversations
+        .map(
+          (conversation) =>
+            `${conversation.bot_id}:${conversation.unread ?? 0}:${conversation.last_message_at ?? ""}:${(conversation.preview ?? "").length}`,
+        )
+        .sort()
+        .join("|");
+      if (summariesKey !== lastSummariesKey) {
+        lastSummariesKey = summariesKey;
+        summaries.set(map);
+      }
       if (next !== current) {
         selected.set(next);
+        if (next) rememberBot(next);
         // Bindings and a thread filter belong to one bot; a fallback switch
         // must not show a stale slice of the previous conversation.
+        resetConversation();
         threadFilter.set(null);
         threadMenuOpen.set(false);
         settingsOpen.set(false);
         threads.set([]);
         bindings.set([]);
-        lastSnapshotKey = "";
       }
       if (next) {
         if (next !== lastThreadsBot) {
@@ -1070,18 +1762,48 @@ export function DesktopBotsScreen(props: {
           void loadThreads(next);
         }
         const thread = threadFilter();
-        const params = thread ? { bot_id: next, thread_id: thread } : { bot_id: next };
-        const snapshot = await props.rpc.call<BotGetResult>("bot.get", params);
-        if (selected() === next) {
-          const key = snapshotKey(snapshot);
-          if (key !== lastSnapshotKey) {
-            lastSnapshotKey = key;
-            view.set(snapshot);
+        const key = conversationKeyFor(next, thread);
+        const initial = key !== conversationKey;
+        if (initial) {
+          conversationKey = key;
+          loadEpoch += 1;
+        }
+        const params: Record<string, unknown> = { bot_id: next, limit: PAGE_SIZE };
+        if (thread) params.thread_id = thread;
+        let snapshot = await props.rpc.call<BotGetResult>("bot.get", params);
+        // A saved position can sit above the newest page. Page back until it
+        // is loaded (bounded) so the transcript can still open there.
+        const saved = initial ? positions[key] : undefined;
+        if (
+          saved &&
+          selected() === next &&
+          conversationKey === key &&
+          !(snapshot.messages ?? []).some((message) => message.id === saved.id)
+        ) {
+          let loaded = snapshot.messages ?? [];
+          let more = Boolean(snapshot.has_more);
+          for (let page = 0; page < POSITION_RESTORE_PAGES && more; page += 1) {
+            const oldest = loaded[0]?.id;
+            if (!oldest) break;
+            const olderParams: Record<string, unknown> = {
+              bot_id: next,
+              before: oldest,
+              limit: PAGE_SIZE,
+            };
+            if (thread) olderParams.thread_id = thread;
+            const older = await props.rpc.call<BotGetResult>("bot.get", olderParams);
+            if (selected() !== next || conversationKey !== key) return;
+            loaded = mergeOlder(older.messages ?? [], loaded);
+            more = Boolean(older.has_more);
+            if (loaded.some((message) => message.id === saved.id)) break;
           }
+          snapshot = { ...snapshot, messages: loaded, has_more: more };
+        }
+        if (selected() === next && conversationKey === key) {
+          applySnapshot(snapshot, initial);
         }
       } else if (view() !== null) {
-        lastSnapshotKey = "";
-        view.set(null);
+        resetConversation();
       }
       error.set(null);
     } catch (caught) {
@@ -1089,6 +1811,122 @@ export function DesktopBotsScreen(props: {
     } finally {
       inFlight = false;
       loading.set(false);
+    }
+  }
+
+  /** Page one older slice in when the list approaches the top. */
+  async function loadOlder() {
+    const botId = selected();
+    const current = messages();
+    if (!botId || loadingOlder() || !hasMore() || !current.length) return;
+    loadingOlder.set(true);
+    const epoch = loadEpoch;
+    try {
+      const params: Record<string, unknown> = {
+        bot_id: botId,
+        before: current[0].id,
+        limit: PAGE_SIZE,
+      };
+      const thread = threadFilter();
+      if (thread) params.thread_id = thread;
+      const page = await props.rpc.call<BotGetResult>("bot.get", params);
+      if (epoch !== loadEpoch || selected() !== botId) return;
+      const merged = mergeOlder(page.messages ?? [], messages());
+      // Older rows are inserted above the viewport; remember where we were so
+      // the first visible message stays put after the content grows.
+      pendingPrepend = { offset: historyOffset, height: lastContentHeight };
+      messages.set(merged);
+      lastMessagesKey = messagesKey(merged);
+      hasMore.set(Boolean(page.has_more));
+      const snapshot = view();
+      if (snapshot) {
+        view.set({ ...snapshot, messages: merged, has_more: Boolean(page.has_more) });
+      }
+    } catch (caught) {
+      handleError(caught);
+    } finally {
+      loadingOlder.set(false);
+    }
+  }
+
+  /** Persist model / effort / approval changes from the composer chips. */
+  async function patchBot(patch: {
+    model?: string;
+    reasoning_effort?: string;
+    approval_mode?: ApprovalMode;
+  }) {
+    const botId = selected();
+    if (!botId || settingsBusy()) return;
+    settingsBusy.set(true);
+    picker.set(null);
+    try {
+      const result = await props.rpc.call<BotUpdateResult>("bot.update", {
+        bot_id: botId,
+        ...patch,
+      });
+      const snapshot = view();
+      if (snapshot && snapshot.bot.id === result.bot.id) {
+        view.set({ ...snapshot, bot: result.bot });
+      }
+      bots.set(bots().map((bot) => (bot.id === result.bot.id ? result.bot : bot)));
+      lastBotsKey = botListKey(bots());
+      lastSnapshotKey = "";
+    } catch (caught) {
+      handleError(caught);
+    } finally {
+      settingsBusy.set(false);
+    }
+  }
+
+  /** Discover configured provider models the first time the picker opens. */
+  async function loadModels() {
+    if (availableModels().length) return;
+    try {
+      const result = await props.rpc.call<{ settings: Record<string, unknown> }>(
+        "settings.get",
+        {},
+      );
+      const settings = result.settings ?? {};
+      const found = new Set<string>();
+      const collect = (provider: unknown) => {
+        if (!provider || typeof provider !== "object") return;
+        const value = provider as Record<string, unknown>;
+        const providerId = typeof value.id === "string" ? value.id.trim() : "";
+        const push = (modelId: unknown) => {
+          if (typeof modelId !== "string" || !modelId.trim()) return;
+          // A provider-qualified reference is unambiguous when two providers
+          // expose the same model id.
+          found.add(providerId ? `${providerId}/${modelId.trim()}` : modelId.trim());
+        };
+        for (const model of Array.isArray(value.models) ? value.models : []) {
+          const id =
+            typeof model === "string"
+              ? model
+              : model && typeof model === "object"
+                ? (model as Record<string, unknown>).id
+                : null;
+          push(id);
+        }
+        push(value.model);
+      };
+      for (const provider of Array.isArray(settings.providers) ? settings.providers : []) {
+        collect(provider);
+      }
+      collect(settings.provider_config);
+      for (const model of Array.isArray(settings.models) ? settings.models : []) {
+        const id =
+          typeof model === "string"
+            ? model
+            : model && typeof model === "object"
+              ? (model as Record<string, unknown>).id
+              : null;
+        if (typeof id === "string" && id.trim()) found.add(id);
+      }
+      const current = view()?.bot.model;
+      if (current) found.add(current);
+      availableModels.set([...found]);
+    } catch {
+      // Settings discovery is optional; the role presets remain usable.
     }
   }
 
@@ -1136,14 +1974,8 @@ export function DesktopBotsScreen(props: {
 
   function selectThread(threadId: string | null) {
     threadMenuOpen.set(false);
+    resetConversation();
     threadFilter.set(threadId);
-    lastSnapshotKey = "";
-    lastMessageCount = -1;
-    lastThinking = false;
-    atBottom = true;
-    unread.set(0);
-    historyOffset = 0;
-    view.set(null);
     void load();
   }
 
@@ -1214,9 +2046,7 @@ export function DesktopBotsScreen(props: {
       threads.set([]);
       bindings.set([]);
       selected.set(null);
-      lastSnapshotKey = "";
-      lastMessageCount = -1;
-      view.set(null);
+      resetConversation();
       await load();
     } catch (caught) {
       if (caught instanceof RpcError && caught.authRequired) {
@@ -1250,43 +2080,124 @@ export function DesktopBotsScreen(props: {
   }
 
   function scrollToBottom(animated: boolean) {
-    atBottom = true;
+    atBottom.set(true);
     unread.set(0);
-    // Text wrapping changes the content height after the first layout pass.
-    // Re-apply the bottom anchor once the message list has settled; otherwise
-    // the newest bubble can remain just below the viewport.
-    for (const delay of [0, 200, 600, 1200]) {
+    historyScroll?.scrollTo({ y: 1_000_000, animated });
+    // The content height settles after the first layout pass (wrapping,
+    // images); re-apply unless the user has already scrolled away.
+    for (const delay of [60, 240]) {
       setTimeout(() => {
-        if (!atBottom) return;
-        historyScroll?.scrollTo({ y: 1_000_000, animated: delay === 0 ? animated : false });
+        if (atBottom()) {
+          historyScroll?.scrollTo({ y: 1_000_000, animated: false });
+        }
       }, delay);
     }
   }
 
-  // New messages always append at the bottom. If the user is at the bottom we
-  // follow them; if they are reading older history we keep the offset and show
-  // an inline "new messages" affordance instead of snapping the list.
+  // Count arrivals while the user is reading older history. Scroll keeps its
+  // offset, so this only drives the affordance.
   effect(() => {
-    const current = view();
-    const count = current?.messages.length ?? 0;
-    const thinking = current?.thinking ?? false;
-    const previous = lastMessageCount;
-    const first = previous < 0;
-    const countChanged = count !== previous;
-    const thinkingStarted = thinking && !lastThinking;
-    if (!countChanged && !thinkingStarted) return;
-    lastMessageCount = count;
-    lastThinking = thinking;
-    if (countChanged && !first && !atBottom) {
-      const added = Math.max(0, count - previous);
-      if (added > 0) unread.set(unread() + added);
-      const restore = historyOffset;
-      setTimeout(() => {
-        historyScroll?.scrollTo({ y: restore, animated: false });
-      }, 30);
+    const list = messages();
+    const last = list.length ? list[list.length - 1].id : "";
+    if (!last) return;
+    const previous = lastLatestId;
+    lastLatestId = last;
+    if (!previous || last === previous) return;
+    if (atBottom()) {
+      scrollToBottom(false);
       return;
     }
-    if (atBottom || first) scrollToBottom(!first);
+    const added = list.filter(
+      (message) => message.id > previous && message.role !== "user",
+    ).length;
+    if (added > 0) unread.set(unread() + added);
+  });
+
+  function toggleExpanded(id: string) {
+    const next = new Set(expanded());
+    const opening = !next.has(id);
+    if (opening) next.add(id);
+    else next.delete(id);
+    expanded.set(next);
+    // Expanding at the bottom grows the bubble downward; follow it so the
+    // newly revealed lines are actually visible.
+    if (opening && atBottom()) {
+      for (const delay of [0, 60, 200]) {
+        setTimeout(() => {
+          if (atBottom()) {
+            historyScroll?.scrollTo({ y: 1_000_000, animated: false });
+          }
+        }, delay);
+      }
+    }
+  }
+
+  // Advance the durable read mark only while the newest row is visible. The
+  // rail badge for this bot clears, while the in-stream divider stays put.
+  function markReadIfNeeded() {
+    const latest = messages()[messages().length - 1];
+    if (!latest || !atBottom()) return;
+    if (latest.id === lastMarkedReadId || markingRead) return;
+    const botId = selected();
+    if (!botId) return;
+    markingRead = true;
+    const marked = latest.id;
+    void props.rpc
+      .call<BotMarkReadResult>("bot.mark_read", { bot_id: botId, message_id: marked })
+      .then((result) => {
+        lastMarkedReadId = marked;
+        lastReadMark.set(result.last_read_message_id ?? marked);
+        serverUnread.set(result.unread);
+        const map = { ...summaries() };
+        const summary = map[botId];
+        if (summary) map[botId] = { ...summary, unread: result.unread };
+        summaries.set(map);
+      })
+      .catch(() => {
+        // A failed mark retries on the next visible arrival.
+      })
+      .finally(() => {
+        markingRead = false;
+      });
+  }
+
+  /** Scroll to the oldest unread row, paging back when it predates the
+   *  loaded history. */
+  async function jumpToOldestUnread() {
+    if (jumpingUnread) return;
+    const botId = selected();
+    if (!botId) return;
+    const mark = lastReadMark();
+    const firstUnread = (list: BotMessage[]) =>
+      list.find((message) => message.role !== "user" && (!mark || message.id > mark));
+    let target = firstUnread(messages());
+    if (!target) {
+      jumpingUnread = true;
+      try {
+        const epoch = loadEpoch;
+        for (let page = 0; page < UNREAD_JUMP_PAGES && hasMore(); page += 1) {
+          const loaded = messages().length;
+          await loadOlder();
+          if (epoch !== loadEpoch || selected() !== botId) return;
+          target = firstUnread(messages());
+          if (target || messages().length === loaded) break;
+        }
+      } finally {
+        jumpingUnread = false;
+      }
+    }
+    if (target) jumpToRow(target.id, -12);
+  }
+
+  effect(() => {
+    const latest = messages()[messages().length - 1];
+    if (latest && atBottom()) markReadIfNeeded();
+  });
+
+  // A tab switch unmounts the screen: persist the position without waiting
+  // for the scroll debounce.
+  effect(() => {
+    return () => flushPosition();
   });
 
   async function createBot() {
@@ -1306,14 +2217,13 @@ export function DesktopBotsScreen(props: {
       createName.set("");
       createInstructions.set("");
       selected.set(result.bot.id);
+      rememberBot(result.bot.id);
       threadFilter.set(null);
       threadMenuOpen.set(false);
       settingsOpen.set(false);
       threads.set([]);
       bindings.set([]);
-      lastSnapshotKey = "";
-      lastMessageCount = -1;
-      atBottom = true;
+      resetConversation();
       await load();
     } catch (caught) {
       if (caught instanceof RpcError && caught.authRequired) {
@@ -1335,8 +2245,6 @@ export function DesktopBotsScreen(props: {
     try {
       await props.rpc.call<BotMessageResult>("bot.message", { bot_id: botId, content: text });
       composer.set("");
-      atBottom = true;
-      unread.set(0);
       await load();
       void loadThreads(botId);
       scrollToBottom(true);
@@ -1350,21 +2258,20 @@ export function DesktopBotsScreen(props: {
   const snapshot = () => view();
   const currentBot = () =>
     view()?.bot ?? bots().find((item) => item.id === selected()) ?? null;
+  // IM ordering: newest conversation activity first, then creation order for
+  // agents that never spoke.
   const visibleBots = () => {
     const query = filter().trim().toLowerCase();
-    if (!query) return bots();
-    return bots().filter((bot) => bot.name.toLowerCase().includes(query));
+    const map = summaries();
+    const sorted = [...bots()].sort((left, right) => {
+      const leftAt = map[left.id]?.last_message_at ?? "";
+      const rightAt = map[right.id]?.last_message_at ?? "";
+      if (leftAt === rightAt) return left.created_at.localeCompare(right.created_at);
+      return rightAt.localeCompare(leftAt);
+    });
+    if (!query) return sorted;
+    return sorted.filter((bot) => bot.name.toLowerCase().includes(query));
   };
-  const lastMessage = () => {
-    const messages = view()?.messages ?? [];
-    return messages.length ? messages[messages.length - 1] : null;
-  };
-  const preview = () => {
-    const message = lastMessage();
-    if (!message) return "开始一段新对话";
-    return plainText(message.content).replace(/\s+/g, " ").slice(0, 42);
-  };
-  const previewTime = () => formatAgo(lastMessage()?.created_at);
   const workerCount = () => snapshot()?.tasks.length ?? 0;
 
   return (
@@ -1373,12 +2280,13 @@ export function DesktopBotsScreen(props: {
         bots={visibleBots()}
         selected={selected()}
         filter={filter()}
-        preview={preview()}
-        previewTime={previewTime()}
+        summaries={summaries()}
         onFilter={filter.set}
         onSelect={(id) => {
           creating.set(false);
           selected.set(id);
+          rememberBot(id);
+          resetConversation();
           threadFilter.set(null);
           threadMenuOpen.set(false);
           settingsOpen.set(false);
@@ -1387,13 +2295,6 @@ export function DesktopBotsScreen(props: {
           bindingError.set(null);
           bindingValue.set("");
           deleteArmed.set(false);
-          lastSnapshotKey = "";
-          lastMessageCount = -1;
-          lastThinking = false;
-          atBottom = true;
-          unread.set(0);
-          historyOffset = 0;
-          view.set(null);
           void load();
         }}
         onCreate={() => {
@@ -1469,6 +2370,32 @@ export function DesktopBotsScreen(props: {
                   </T>
                 </View>
               </View>
+              {Math.max(serverUnread(), unread()) > 0 ? (
+                <Pressable
+                  testID="bot-jump-unread"
+                  role="button"
+                  label={`跳到最老未读消息，${Math.max(serverUnread(), unread())} 条未读`}
+                  onPress={() => void jumpToOldestUnread()}
+                  style={{
+                    minHeight: 0,
+                    minWidth: 0,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 6,
+                    paddingHorizontal: 8,
+                    paddingVertical: 5,
+                    borderRadius: 7,
+                    backgroundColor: palette.accentSoft,
+                    borderWidth: 1,
+                    borderColor: "#4A3A1A",
+                  }}
+                >
+                  <Icon name="arrow-up" size={13} color={palette.accent} />
+                  <T style={{ fontSize: fontSize.micro, color: palette.accent }}>
+                    {`未读 ${Math.max(serverUnread(), unread()) > 99 ? "99+" : Math.max(serverUnread(), unread())}`}
+                  </T>
+                </Pressable>
+              ) : null}
               <Pressable
                 testID="bot-thread-menu-toggle"
                 role="button"
@@ -1603,18 +2530,50 @@ export function DesktopBotsScreen(props: {
               </View>
             ) : null}
             <Scroll
-              ref={historyScroll}
+              testID="bot-message-list"
+              ref={(node: ScrollHandle) => {
+                historyScroll = node;
+              }}
               scrollEventThrottle={100}
               onScroll={(event: ScrollProgress) => {
                 historyOffset = event.offset.y;
                 const bottom =
-                  event.offset.y + event.size.height >= event.contentSize.height - 24;
-                atBottom = bottom;
-                if (bottom && unread() > 0) unread.set(0);
+                  event.offset.y + event.size.height >= event.contentSize.height - 32;
+                if (bottom !== atBottom()) atBottom.set(bottom);
+                if (bottom) {
+                  if (unread() > 0) unread.set(0);
+                  markReadIfNeeded();
+                }
+                // Track the row at the viewport's top edge: it is the position
+                // restored on the next visit, whether it is read or not.
+                const position = positionAt(event.offset.y);
+                if (position) {
+                  currentPosition = position;
+                  savePositionSoon();
+                }
+                // Near the top: page in the previous slice. The loading flag
+                // makes repeated scroll events harmless.
+                if (event.offset.y < 120) void loadOlder();
               }}
               style={{ flex: 1 }}
             >
               <View
+                onLayout={(event: { bounds: { size: { height: number } } }) => {
+                  const height = event.bounds.size.height;
+                  // Prepending older messages grows the content above the
+                  // viewport; shift the offset by exactly that amount.
+                  if (pendingPrepend) {
+                    const delta = height - pendingPrepend.height;
+                    if (delta > 0) {
+                      historyScroll?.scrollTo({
+                        y: pendingPrepend.offset + delta,
+                        animated: false,
+                      });
+                    }
+                    pendingPrepend = null;
+                  }
+                  lastContentHeight = height;
+                }}
                 style={{
                   paddingHorizontal: 24,
                   paddingTop: 14,
@@ -1626,33 +2585,68 @@ export function DesktopBotsScreen(props: {
               >
                 <View
                   style={{
-                    flexDirection: "row",
                     alignItems: "center",
                     justifyContent: "center",
-                    gap: 10,
+                    paddingVertical: 4,
                   }}
                 >
-                  <View style={{ width: 38, height: 1, backgroundColor: palette.line }} />
                   <Mono style={{ fontSize: fontSize.micro, color: palette.text3 }}>
-                    今天
+                    {loadingOlder()
+                      ? "正在加载更早消息…"
+                      : hasMore()
+                        ? "向上滚动加载更早消息"
+                        : "已到会话开头"}
                   </Mono>
-                  <View style={{ width: 38, height: 1, backgroundColor: palette.line }} />
                 </View>
-                {(snapshot()?.messages ?? []).map((message) => (
-                  <MessageBubble
-                    key={message.id}
-                    message={message}
-                    onOpenTask={props.onOpenTask}
-                  />
+                {messages().map((message) => (
+                  <View
+                    testID={`bot-message-${message.id}`}
+                    onLayout={(event: {
+                      bounds: { origin: { y: number }; size: { height: number } };
+                    }) => {
+                      const y = event.bounds.origin.y;
+                      rowRects.set(message.id, {
+                        y,
+                        height: event.bounds.size.height,
+                      });
+                      // A pending restore/jump anchors here once measured.
+                      if (pendingAnchorId !== message.id) return;
+                      pendingAnchorId = null;
+                      // A saved offset comes from a previous layout; keep the
+                      // row itself visible even if its height changed.
+                      const delta = Math.max(
+                        0,
+                        Math.min(pendingAnchorDelta, event.bounds.size.height - 1),
+                      );
+                      historyScroll?.scrollTo({
+                        y: Math.max(0, y + delta),
+                        animated: false,
+                      });
+                      pendingAnchorDelta = 0;
+                    }}
+                    style={{ width: "100%", gap: 8 }}
+                  >
+                    {expanded().has(message.id) ? (
+                      <MessageBubble
+                        message={message}
+                        expanded
+                        showUnreadDivider={readMarkerId() === message.id}
+                        onToggleExpand={() => toggleExpanded(message.id)}
+                        onOpenTask={props.onOpenTask}
+                      />
+                    ) : (
+                      <MessageBubble
+                        message={message}
+                        expanded={false}
+                        showUnreadDivider={readMarkerId() === message.id}
+                        onToggleExpand={() => toggleExpanded(message.id)}
+                        onOpenTask={props.onOpenTask}
+                      />
+                    )}
+                  </View>
                 ))}
                 {snapshot()?.thinking || sending() ? (
-                  <View
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 8,
-                    }}
-                  >
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                     <BotAvatar size={28} />
                     <View
                       style={{
@@ -1669,7 +2663,7 @@ export function DesktopBotsScreen(props: {
                     >
                       <StatusDot color={palette.accent} size={5} />
                       <T style={{ fontSize: fontSize.micro, color: palette.text3 }}>
-                        首席助理正在输入…
+                        {currentBot()?.name ?? "主 Agent"}正在输入…
                       </T>
                     </View>
                   </View>
@@ -1731,9 +2725,20 @@ export function DesktopBotsScreen(props: {
                 paddingHorizontal: 20,
                 paddingTop: 11,
                 paddingBottom: 9,
-                gap: 5,
+                gap: 6,
               }}
             >
+              <BotControls
+                bot={currentBot()}
+                busy={settingsBusy()}
+                picker={picker()}
+                models={availableModels()}
+                onPicker={(next) => {
+                  picker.set(next);
+                  if (next === "model") void loadModels();
+                }}
+                onPatch={(patch) => void patchBot(patch)}
+              />
               <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 9 }}>
                 <View
                   style={{
@@ -1798,7 +2803,7 @@ export function DesktopBotsScreen(props: {
                 </Pressable>
               </View>
               <T style={{ fontSize: fontSize.micro, color: palette.text3 }}>
-                Bot 只会派工与汇总，不会直接执行 · 长文本可换行
+                Bot 负责规划派工 · 支持 Markdown · 长消息可展开
               </T>
             </View>
             )}

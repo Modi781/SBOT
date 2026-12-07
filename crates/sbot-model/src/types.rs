@@ -3,6 +3,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use sbot_domain::ReasoningEffort;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -196,6 +197,9 @@ pub struct CompletionRequest {
     pub temperature: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
+    /// Requested reasoning effort. Adapters without an effort knob ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(default)]
     pub json_mode: bool,
 }
@@ -225,6 +229,11 @@ impl CompletionRequest {
 
     pub fn with_max_tokens(mut self, max_tokens: u32) -> Self {
         self.max_tokens = Some(max_tokens);
+        self
+    }
+
+    pub fn with_reasoning_effort(mut self, effort: ReasoningEffort) -> Self {
+        self.reasoning_effort = Some(effort);
         self
     }
 

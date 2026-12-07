@@ -9,11 +9,11 @@ SBOT 不是"更聪明的聊天框"，而是数字环境中的常驻协作者：�
 
 ## 一句话定位
 
-**把电脑、手机与云端连成同一个 Agent：执行留在数据所在处，控制权始终在你手里。**
+**把电脑、手机与云端连成同一个 Superagent 系统：执行留在数据所在处，控制权始终在你手里。**
 
 - **通用**：不只写代码。信息筛选、研究写作、文档处理、日程邮件、自动化值守、软件研发都是它的工作场景。
-- **连续**：跨 IM、邮件、GitHub、桌面与手机保持同一个"它"，不需要你记住哪个 Session 里有哪段上下文。
-- **并发**：一个常驻编排器 + 多个隔离执行器，多项任务同时推进、互不阻塞。
+- **连续**：每个 Bot 跨 IM、邮件、GitHub、桌面与手机保持同一个"它"，不需要你记住哪个 Session 里有哪段上下文。
+- **并发**：每个 Bot 一个常驻主 Agent + 多个隔离执行器，多项任务同时推进、互不阻塞。
 - **主动**：由环境事件（消息、邮件、评论、CI、定时器、文件变化）驱动，而不只是等你输入。
 - **持久**：核心与 UI 分离，桌面窗口关闭后仍在运行；支持本地常驻与云端常驻两种形态。
 - **可控**：风险分级、审批、审计、凭据隔离、TLS 远程控制（E2EE 在 M2 提供），自治程度由你设定。
@@ -49,7 +49,7 @@ flowchart LR
   end
 
   subgraph Core["Rust Agent Core（无头）"]
-    R["编排器 Router"]
+    R["Bot = 主 Agent<br/>每个 Bot 一个 Superagent"]
     W["执行器 Workers"]
     E["事件与调度"]
     P["策略与审批"]
@@ -82,17 +82,17 @@ flowchart LR
 
 ## 核心架构（摘要）
 
-采用 DeepSeek 提出的 Super-agent 双层结构。**Bot 就是 Router**：每个 Bot 是一个独立 super-agent 实例，工作区可以创建多个 Bot；每个 Bot 只有一个编排主 Agent，负责它自己的会话、入站评估与 Worker 池。
+采用 DeepSeek 提出的 Super-agent 双层结构。**Bot 就是主 Agent，也就是一个独立的 Superagent**：工作区可以创建多个 Bot，每个 Bot 都是并列的主 Agent，拥有自己的会话、入站评估（Router 职责）、Worker 池、记忆分区与模型配置。`Router` 不是全局单例或独立层，而是每个 Bot 的入站评估职责。
 
-1. **主 Agent（Bot = Router）**：用户创建并长期对话的常驻会话，同时承担飞书、邮件、Webhook 等入站事件的两级过滤与语义评估；只做评估、规划、派工、跟踪和汇总，不挂载任何执行工具。入站绑定优先级为 Thread > Channel > 工作区默认 Bot。
+1. **主 Agent（Bot / Superagent）**：用户创建并长期对话的常驻会话，同时承担飞书、邮件、Webhook 等入站事件的两级过滤与语义评估；只做评估、规划、派工、跟踪和汇总，不挂载任何执行工具。派工可指定 scope、risk_ceiling、autonomy、model 与 memory_mode，风险/自治只能收紧、不能越过工作区上限。多个 Bot 各自独立；入站绑定优先级为 Thread > Channel > 工作区默认 Bot，默认 Bot 只承接未绑定事件。
 2. **入站事件队列**：非直通事件先持久化为 `pending` Trigger 并进入所属 Bot 的队列，按批窗口合并后由同一个 Bot 决策 `accept / stop / ignore`；Webhook 不再等待模型调用，进程重启后可恢复未决事件。被接受、忽略、直通和停止的事件都会写入 Bot 会话。
 3. **执行器（Worker）**：上下文隔离，挂载完整工具，独立完成单一任务；不直接对外回复，终态/待审批汇报自动回流 Bot，由 Bot 统一回复原线程。Worker 可多对多订阅 Thread。
 4. **事件驱动**：外部事件统一为 Trigger，经"程序快筛 + Bot 语义评估"两级过滤；已订阅 Thread 的后续事件直通所有活跃 Worker；上下文用 Inline & Spill 管理，支持链式召回。
 5. **全双工交互**：耗时工具改为 `start()` / `stop()` 异步模型，后台执行不阻塞前台对话。
 6. **计算、状态、环境分离**：Agent Loop 与持久化状态在 Core；真实执行环境留在用户设备，由无状态 `sbot-executor` 通过独立 mTLS 监听器出站接入。设备绑定任务只在设备侧产生副作用，断线进入 `Blocked`、重连按配额恢复。设备证书支持重签轮换，吊销会发布 CRL 并拒绝后续握手；任务启动前，上下文包中的 UTF-8 文件源会先落到执行器工作区（不覆盖设备侧改动）。
-7. **Watchdog**：独立于主系统的控制回路，既监控进程存活，也判断任务是否有实质进展；可选 `sbot-watchdogd` 进程接管 tick，Core 在租约过期后自动回退到内置循环。`run.restart` / `run.terminate` 由策略决定，默认进入审批收件箱，批准后才执行。
+7. **Watchdog**：独立于主系统的控制回路，既监控进程存活，也判断任务是否有实质进展；可选 `sbot-watchdogd` 进程接管 tick，Core 在租约过期后自动回退到内置循环。阈值检测只产生告警，由隐藏 Watchdog Bot 结合运行轨迹判断是否需要干预；`run.restart` / `run.terminate` 由策略决定，默认进入审批收件箱，批准后才执行，内置 tick 不再直接杀任务。
 
-产品层将 Session 隐藏为实现细节：用户先创建 **Bot** 并与之对话，Bot 把工作拆成**任务（Task）**交给 Worker；用户仍可在收件箱处理**审批（Approval）**、查看**交付物（Artifact）**与**设备（Device）**。
+产品层将 Session 隐藏为实现细节：用户先创建 **Bot（主 Agent / Superagent）** 并与之对话，Bot 把工作拆成**任务（Task）**交给 Worker；用户仍可在收件箱处理**审批（Approval）**、查看**交付物（Artifact）**与**设备（Device）**。
 
 ---
 
@@ -255,6 +255,7 @@ CLI 按 `--token` / `SBOT_TOKEN` → `$SBOT_DATA_DIR/local.token` → `~/.sbot/l
 
 ```bash
 # 需要 nsh 0.8：curl -fsSL https://nsh.dev/install.sh | sh
+(cd apps/mobile && npm ci)             # NSH 会从 node_modules 解析 marked 等依赖
 ./scripts/build-mobile-web.sh          # 产物：apps/mobile/dist
 ./target/release/sbotd --workspace-root ~/sbot-workspace \
   --mobile-web-dir "$PWD/apps/mobile/dist"
@@ -279,6 +280,7 @@ CLI 按 `--token` / `SBOT_TOKEN` → `$SBOT_DATA_DIR/local.token` → `~/.sbot/l
 ```bash
 # Windows（PowerShell 或 Git Bash）
 powershell -c "irm https://nsh.dev/install.ps1 | iex"
+(cd apps/mobile && npm ci)
 nsh build apps/mobile/App.tsx --release -o apps/desktop/assets
 cargo build --manifest-path apps/desktop/Cargo.toml
 SBOT_TOKEN=... SBOT_DESKTOP_URL=http://127.0.0.1:8787 ./apps/desktop/target/debug/sbot-desktop.exe
@@ -317,7 +319,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 (cd crates/sbot-server/web && node --test logic.test.mjs)
-(cd apps/mobile && nsh test)
+(cd apps/mobile && npm ci && nsh test)
 node scripts/gen-nsh-theme.mjs --check
 ```
 
@@ -348,7 +350,7 @@ node scripts/gen-nsh-theme.mjs --check
 | systemd/launchd/Windows 服务模板 | ✅（签名安装包/自动更新后续） |
 | GPUI/NSH 桌面壳、原生移动端、E2EE、云端常驻 | ⏳ M2 |
 
-已知限制：Router 模型 Eval 与线程直通已接入入站路径，但批量合并/策略失效重排仍为简化实现；
+已知限制：Router 模型 Eval 与线程直通已接入入站路径，策略失效重排仍为简化实现；启动恢复采用安全策略，只自动重派没有工具调用证据的任务，已有副作用的转 `Blocked` 等人工确认，且不恢复旧 Run 的模型上下文；
 向量默认使用确定性离线 hash（非 e5/Qwen 语义权重），ANN/真实模型下载待接入；shell 在 Linux
 使用 Landlock（文件系统 + ABI>=4 的 TCP 限制）、macOS 使用 Seatbelt，Windows 暂无可用的
 OS 沙箱（明确报告 unsupported），域名级网络白名单不可表达；PTY 仅支持 Unix 一次性执行

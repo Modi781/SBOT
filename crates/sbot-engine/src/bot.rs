@@ -6,9 +6,12 @@
 
 use std::time::Duration;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
-use sbot_domain::{Bot, BotMessage, BotMessageRole, Task, TaskReport, TaskState};
+use sbot_domain::{
+    Bot, BotMessage, BotMessageId, BotMessageRole, ChannelId, Task, TaskReport, TaskState,
+    ThreadId, TriggerId,
+};
 use sbot_model::{ChatMessage, ToolDefinition};
 
 /// Wall-clock budget for one bot planning turn.
@@ -27,28 +30,199 @@ pub(crate) const BOT_VIEW_THREAD_LIMIT: usize = 50;
 pub(crate) const BOT_MESSAGE_MAX_CHARS: usize = 20_000;
 /// Per-message clip when rebuilding model history.
 const BOT_HISTORY_CLIP_CHARS: usize = 4_000;
+/// Assistant metadata key for the last transcript id covered by a turn.
+pub(crate) const BOT_CONTEXT_THROUGH_KEY: &str = "context_through";
+
+/// One external conversation a bot answer must be delivered to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeliveryGroup {
+    pub thread_id: ThreadId,
+    pub channel_id: Option<ChannelId>,
+    pub trigger_id: Option<TriggerId>,
+}
+
+/// Messages that should wake a bot turn.
+///
+/// Worker reports, user input and local failures always count. Inbound events
+/// only count when the producer explicitly marks them as actionable, so a
+/// user-facing bot does not answer every informational channel event.
+fn is_actionable(message: &BotMessage) -> bool {
+    match message.role {
+        BotMessageRole::User | BotMessageRole::Report | BotMessageRole::System => true,
+        BotMessageRole::Event => message
+            .metadata
+            .get("requires_action")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        BotMessageRole::Assistant => false,
+    }
+}
+
+/// Most recent assistant watermark that covered part of the transcript.
+fn latest_context_through(messages: &[BotMessage]) -> Option<BotMessageId> {
+    messages.iter().rev().find_map(|message| {
+        if message.role != BotMessageRole::Assistant {
+            return None;
+        }
+        message
+            .metadata
+            .get(BOT_CONTEXT_THROUGH_KEY)
+            .and_then(Value::as_str)
+            .and_then(|value| value.parse::<BotMessageId>().ok())
+    })
+}
+
+/// Locate the watermark's position in the loaded transcript.
+///
+/// Returns `(has_watermark, index)`. A watermark whose message fell out of the
+/// `BOT_HISTORY_LIMIT` window has `index = None`; callers then treat the whole
+/// loaded window conservatively.
+fn context_boundary(messages: &[BotMessage]) -> (bool, Option<usize>) {
+    match latest_context_through(messages) {
+        Some(id) => (true, messages.iter().position(|message| message.id == id)),
+        None => (false, None),
+    }
+}
+
+/// Whether a queued turn still has input that no assistant turn covered.
+///
+/// A report can arrive while an earlier turn is already inside its model call.
+/// The earlier turn finishes and writes an assistant row after the report, so
+/// checking only the newest role would silently skip the report. The persisted
+/// watermark lets the queued turn see that gap.
+pub(crate) fn has_unhandled(messages: &[BotMessage]) -> bool {
+    let Some(last) = messages.last() else {
+        return false;
+    };
+    let (has_watermark, boundary) = context_boundary(messages);
+    if has_watermark {
+        return match boundary {
+            Some(index) => messages[index + 1..].iter().any(is_actionable),
+            // The watermark fell out of the loaded window. Be conservative:
+            // any actionable message in the window may be new.
+            None => messages.iter().any(is_actionable),
+        };
+    }
+    // Older transcripts have no watermark; preserve the previous behavior
+    // and only inspect the newest message.
+    is_actionable(last)
+}
+
+/// Group the unhandled report/event messages by conversation so one turn can
+/// answer every thread that produced work.
+pub(crate) fn delivery_groups(messages: &[BotMessage]) -> Vec<DeliveryGroup> {
+    let Some(last) = messages.last() else {
+        return Vec::new();
+    };
+    // A chat or local failure reply stays inside the bot transcript.
+    if matches!(last.role, BotMessageRole::User | BotMessageRole::System) {
+        return Vec::new();
+    }
+
+    let (has_watermark, boundary) = context_boundary(messages);
+    let start = if has_watermark {
+        boundary.map(|index| index + 1).unwrap_or(0)
+    } else {
+        // Without a watermark only the newest report/event is trustworthy;
+        // replaying the whole legacy transcript would duplicate old replies.
+        messages.len().saturating_sub(1)
+    };
+    let mut groups: Vec<DeliveryGroup> = Vec::new();
+    for message in &messages[start..] {
+        if !matches!(message.role, BotMessageRole::Report | BotMessageRole::Event) {
+            continue;
+        }
+        let Some(thread_id) = message.thread_id else {
+            continue;
+        };
+        if let Some(group) = groups.iter_mut().find(|group| group.thread_id == thread_id) {
+            if message.channel_id.is_some() {
+                group.channel_id = message.channel_id;
+            }
+            if message.trigger_id.is_some() {
+                group.trigger_id = message.trigger_id;
+            }
+        } else {
+            groups.push(DeliveryGroup {
+                thread_id,
+                channel_id: message.channel_id,
+                trigger_id: message.trigger_id,
+            });
+        }
+    }
+    groups
+}
+
+/// One line describing what the selected approval preset means for workers.
+fn approval_guidance(bot: &Bot) -> &'static str {
+    match bot.approval_mode {
+        sbot_domain::ApprovalMode::Confirm => {
+            "confirm: workers ask before every action with side effects (file writes, shell, \
+             network mutations). Plan around fewer, larger batches so the user is not interrupted \
+             repeatedly."
+        }
+        sbot_domain::ApprovalMode::Autonomous => {
+            "autonomous: low-risk work runs automatically; risky actions ask. This is the default \
+             balance."
+        }
+        sbot_domain::ApprovalMode::FullAccess => {
+            "full access: work inside the workspace runs without interruption; only destructive R3 \
+             actions ask. Say plainly when a task may need one."
+        }
+    }
+}
 
 /// The bot's fixed operating instructions.
+///
+/// The shape follows the agent prompts that work well in practice: identity,
+/// a short operating loop, hard tool rules, then communication style. It stays
+/// compact because every token here is paid on every turn.
 pub(crate) fn system_prompt(bot: &Bot, memory_block: Option<&str>, workers: &[Task]) -> String {
     let mut prompt = format!(
-        "You are {name}, the user's main agent (Bot) in SBOT.\n\
-         You plan, schedule, dispatch and aggregate work. You NEVER execute work yourself:\n\
-         - You have no shell, file, browser, mail, calendar or code-execution tools.\n\
-         - Any real-world action MUST be delegated to an isolated worker with worker.dispatch.\n\
-         - Workers run in the background and report back automatically. A report appears in this\n\
-           conversation as a [worker report] message. Use worker.status or worker.list when you\n\
-           need the current state before deciding.\n\
-         - Never claim a worker finished unless a report or worker.status confirms it.\n\
-         - You may answer questions, explain a plan, ask clarifying questions and summarize\n\
-           reports directly; that is not execution.\n\
-         - Reply in the user's language. Be concise and concrete.\n\
-         - Use memory.save when the user asks you to remember something or states a durable\n\
-           preference, constraint or decision. Use memory.search when past context matters.\n\
-         - Do not dispatch a worker for a purely conversational request.\n",
-        name = bot.name
+        "You are {name}, the user's main agent in SBOT.\n\
+         You are the single point of contact: you understand the request, keep the context and \
+         turn real work into isolated worker tasks. You are the planner, dispatcher and \
+         editor-in-chief; workers do the work.\n\
+         \n\
+         Operating loop:\n\
+         1. Read the newest message or [worker report] and the current worker list.\n\
+         2. If the request is conversational (question, explanation, plan, clarification, \
+            summary of a report), answer it directly. Do not dispatch for conversation.\n\
+         3. If it needs real-world action, write one or more self-contained worker briefs and \
+            dispatch them with worker.dispatch. A worker cannot see this conversation.\n\
+         4. After dispatching, tell the user what was delegated and what will come back. Do not \
+            poll, wait or narrate progress; reports arrive automatically.\n\
+         5. When a report arrives, aggregate it: outcome, key evidence, open questions, and the \
+            decision the user must make (if any). Never claim a worker finished without a report \
+            or a confirmed worker.status.\n\
+         \n\
+         Tool rules:\n\
+         - Batch independent dispatches in ONE response. Never serialize unrelated work.\n\
+         - One worker per coherent deliverable. Do not split a single outcome into micro-tasks.\n\
+         - Do not call worker.status immediately after dispatch; it only confirms what the \
+           dispatch result already said. Inspect a worker only when the user asks or a report \
+           leaves a real ambiguity.\n\
+         - Every worker goal must include the context the worker needs: paths, constraints, \
+           acceptance criteria and the expected output shape.\n\
+         - risk_ceiling, autonomy, model and memory_mode are optional; omit them to inherit \
+           workspace defaults. Request them only when the task clearly needs it.\n\
+         - Use memory.save for durable preferences, constraints and decisions. Use memory.search \
+           only when past context actually matters.\n\
+         \n\
+         Approval mode: {approval}\n\
+         \n\
+         Communication style:\n\
+         - Reply in the user's language. Concise and concrete: what you did, what is running, \
+           what needs the user.\n\
+         - Short paragraphs or flat bullets. No headings, no process narration, no invented \
+           results.\n\
+         - Ask at most one clarifying question; otherwise make a reasonable assumption and state \
+           it.\n",
+        name = bot.name,
+        approval = approval_guidance(bot)
     );
     if !bot.instructions.trim().is_empty() {
-        prompt.push_str("\nUser instructions for this bot:\n");
+        prompt.push_str("\nUser instructions for this bot (highest priority):\n");
         prompt.push_str(bot.instructions.trim());
         prompt.push('\n');
     }
@@ -71,15 +245,6 @@ pub(crate) fn system_prompt(bot: &Bot, memory_block: Option<&str>, workers: &[Ta
             ));
         }
     }
-    prompt.push_str(
-        "\nTool rules:\n\
-         1. worker.dispatch creates one isolated worker. Give it a self-contained goal; the worker\n\
-            cannot see this conversation.\n\
-         2. Dispatch independent work in separate calls; do not serialize unrelated tasks.\n\
-         3. After dispatching, tell the user what was delegated and that reports will follow.\n\
-         4. When a worker report arrives, aggregate it: state the result, key evidence, open\n\
-            questions and whether anything still needs the user's decision.\n",
-    );
     prompt
 }
 
@@ -95,6 +260,19 @@ pub(crate) fn tools() -> Vec<ToolDefinition> {
                 "properties": {
                     "title": { "type": "string", "description": "Short worker task title (max 120 chars)." },
                     "goal": { "type": "string", "description": "Self-contained instructions for the worker. It cannot see the chat history." },
+                    "scope": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional scope labels injected into the worker prompt (max 20)."
+                    },
+                    "risk_ceiling": { "type": "string", "enum": ["R0", "R1", "R2", "R3"], "description": "Optional risk ceiling; clamped to the workspace ceiling." },
+                    "autonomy": { "type": "string", "enum": ["L0", "L1", "L2", "L3", "L4"], "description": "Optional autonomy level; clamped to the workspace default." },
+                    "model": { "type": "string", "description": "Optional worker model role or provider/model." },
+                    "memory_mode": {
+                        "type": "string",
+                        "enum": ["inherit", "read_only", "off", "ephemeral"],
+                        "description": "Optional per-task memory policy."
+                    },
                     "thread_id": { "type": "string", "description": "Optional primary thread id; defaults to the inbound thread that woke this turn." },
                     "subscribe_threads": {
                         "type": "array",
@@ -246,15 +424,23 @@ pub(crate) fn history(messages: &[BotMessage]) -> Vec<ChatMessage> {
                 BotMessageRole::User => Some(ChatMessage::user(content)),
                 BotMessageRole::Assistant => Some(ChatMessage::assistant(content)),
                 BotMessageRole::Report => Some(ChatMessage::user(format!(
-                    "[worker report from {}]\n{content}",
+                    "[worker report from {}{}]\n{content}",
                     message
                         .task_id
                         .map(|id| id.to_string())
-                        .unwrap_or_else(|| "a worker".to_owned())
+                        .unwrap_or_else(|| "a worker".to_owned()),
+                    message
+                        .thread_id
+                        .map(|id| format!(" on thread {id}"))
+                        .unwrap_or_default()
                 ))),
-                BotMessageRole::Event => {
-                    Some(ChatMessage::user(format!("[inbound event]\n{content}")))
-                }
+                BotMessageRole::Event => Some(ChatMessage::user(format!(
+                    "[inbound event{}]\n{content}",
+                    message
+                        .thread_id
+                        .map(|id| format!(" on thread {id}"))
+                        .unwrap_or_default()
+                ))),
                 // Local turn failures are for the user, not planning context.
                 BotMessageRole::System => None,
             }
@@ -457,5 +643,97 @@ impl TaskToolBuilder {
                 "additionalProperties": false
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sbot_domain::{BotId, ChannelId, WorkspaceId, now};
+    use serde_json::json;
+
+    fn message(role: BotMessageRole, metadata: Value) -> BotMessage {
+        BotMessage {
+            id: BotMessageId::new(),
+            bot_id: BotId::new(),
+            workspace_id: WorkspaceId::new(),
+            role,
+            content: "content".to_owned(),
+            task_id: None,
+            task_state: None,
+            thread_id: None,
+            channel_id: None,
+            trigger_id: None,
+            dedupe_key: None,
+            metadata,
+            created_at: now(),
+        }
+    }
+
+    fn assistant_with_watermark(through: BotMessageId) -> BotMessage {
+        message(
+            BotMessageRole::Assistant,
+            json!({ BOT_CONTEXT_THROUGH_KEY: through }),
+        )
+    }
+
+    #[test]
+    fn report_after_watermark_is_unhandled() {
+        let user = message(BotMessageRole::User, json!({}));
+        let watermark = assistant_with_watermark(user.id);
+        let report = message(BotMessageRole::Report, json!({}));
+        assert!(has_unhandled(&[user, watermark, report]));
+    }
+
+    #[test]
+    fn report_covered_by_watermark_is_handled() {
+        let user = message(BotMessageRole::User, json!({}));
+        let report = message(BotMessageRole::Report, json!({}));
+        let watermark = assistant_with_watermark(report.id);
+        assert!(!has_unhandled(&[user, report, watermark]));
+    }
+
+    #[test]
+    fn actionable_event_wakes_a_watchdog_turn() {
+        let event = message(
+            BotMessageRole::Event,
+            json!({ "requires_action": true, "kind": "watchdog_alert" }),
+        );
+        assert!(has_unhandled(&[event]));
+    }
+
+    #[test]
+    fn passive_event_does_not_wake_a_turn() {
+        let event = message(BotMessageRole::Event, json!({ "kind": "inbound" }));
+        assert!(!has_unhandled(&[event]));
+    }
+
+    #[test]
+    fn delivery_groups_dedupe_by_thread_and_keep_latest_channel() {
+        let user = message(BotMessageRole::User, json!({}));
+        let watermark = assistant_with_watermark(user.id);
+        let mut first = message(BotMessageRole::Report, json!({}));
+        first.thread_id = Some(ThreadId::new());
+        first.channel_id = Some(ChannelId::new());
+        let mut second = message(BotMessageRole::Report, json!({}));
+        second.thread_id = first.thread_id;
+        second.channel_id = Some(ChannelId::new());
+
+        let groups = delivery_groups(&[user, watermark, first, second]);
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].channel_id.is_some());
+    }
+
+    #[test]
+    fn delivery_groups_split_distinct_threads() {
+        let user = message(BotMessageRole::User, json!({}));
+        let watermark = assistant_with_watermark(user.id);
+        let mut first = message(BotMessageRole::Report, json!({}));
+        first.thread_id = Some(ThreadId::new());
+        let mut second = message(BotMessageRole::Report, json!({}));
+        second.thread_id = Some(ThreadId::new());
+
+        let groups = delivery_groups(&[user, watermark, first, second]);
+        assert_eq!(groups.len(), 2);
     }
 }

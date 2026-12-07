@@ -1105,6 +1105,22 @@ impl SbotClient {
         self.call(methods::BOT_GET, &params).await
     }
 
+    /// `bot.update`: patch model, reasoning effort, approval mode or text.
+    pub async fn update_bot(
+        &self,
+        params: BotUpdateParams,
+    ) -> Result<BotUpdateResult, ClientError> {
+        self.call(methods::BOT_UPDATE, &params).await
+    }
+
+    /// `bot.mark_read`: advance the conversation read watermark.
+    pub async fn mark_bot_read(
+        &self,
+        params: BotMarkReadParams,
+    ) -> Result<BotMarkReadResult, ClientError> {
+        self.call(methods::BOT_MARK_READ, &params).await
+    }
+
     /// `bot.message`: append a user message and start one planning turn.
     pub async fn send_bot_message(
         &self,

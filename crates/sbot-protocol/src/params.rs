@@ -5,14 +5,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use sbot_domain::{
-    Approval, ApprovalDecision, ApprovalDelegation, Artifact, AutonomyLevel, BotBinding,
-    BotBindingId, ChannelId, ChannelKind, ContextPack, ContextPackId, ContextSource, DelegationId,
-    DelegationScope, EventEnvelope, Feedback, FeedbackId, FeedbackKind, FeedbackState, MemberRole,
-    Memory, Notification, Project, ProjectId, ProjectItem, ProjectItemKind, ProjectPolicy,
-    ProjectStatus, Receipt, RiskLevel, Run, RunState, Skill, SkillId, SkillPermissions, SkillState,
-    SkillStep, Subscription, SubscriptionId, SubscriptionKind, SubscriptionState, Task, TaskId,
-    TaskState, Thread, ThreadId, Trigger, TriggerId, Watch, WatchAction, WatchCondition,
-    WatchFeedback, WatchHit, WatchHitId, WatchId, Workspace, WorkspaceId, WorkspaceMember,
+    Approval, ApprovalDecision, ApprovalDelegation, ApprovalMode, Artifact, AutonomyLevel,
+    BotBinding, BotBindingId, BotMessageId, ChannelId, ChannelKind, ContextPack, ContextPackId,
+    ContextSource, DelegationId, DelegationScope, EventEnvelope, Feedback, FeedbackId,
+    FeedbackKind, FeedbackState, MemberRole, Memory, Notification, Project, ProjectId, ProjectItem,
+    ProjectItemKind, ProjectPolicy, ProjectStatus, Receipt, RiskLevel, Run, RunState, Skill,
+    SkillId, SkillPermissions, SkillState, SkillStep, Subscription, SubscriptionId,
+    SubscriptionKind, SubscriptionState, Task, TaskId, TaskState, Thread, ThreadId, Trigger,
+    TriggerId, Watch, WatchAction, WatchCondition, WatchFeedback, WatchHit, WatchHitId, WatchId,
+    Workspace, WorkspaceId, WorkspaceMember,
 };
 
 fn default_limit() -> usize {
@@ -145,6 +146,8 @@ pub struct TaskCreateParams {
     pub autonomy: Option<AutonomyLevel>,
     #[serde(default)]
     pub risk_ceiling: Option<RiskLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_mode: Option<ApprovalMode>,
     #[serde(default)]
     pub idempotency_key: Option<String>,
     /// Optional context pack to attach and inject into the run.
@@ -326,6 +329,9 @@ pub struct BotListParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotListResult {
     pub bots: Vec<sbot_domain::Bot>,
+    /// Conversation rail rows with previews and unread counts.
+    #[serde(default)]
+    pub conversations: Vec<sbot_domain::BotConversationSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -334,6 +340,49 @@ pub struct BotIdParams {
     /// Optional transcript filter for a bot that owns multiple threads.
     #[serde(default)]
     pub thread_id: Option<ThreadId>,
+    /// Return messages older than this id. Absent loads the newest page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<BotMessageId>,
+    /// Page size, clamped by the daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotUpdateParams {
+    pub bot_id: sbot_domain::BotId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    /// Empty string clears the override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Empty string or `default` clears the effort override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_mode: Option<ApprovalMode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotUpdateResult {
+    pub bot: sbot_domain::Bot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotMarkReadParams {
+    pub bot_id: sbot_domain::BotId,
+    /// Mark through this message. Absent marks the whole transcript read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<BotMessageId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotMarkReadResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_read_message_id: Option<BotMessageId>,
+    pub unread: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -444,6 +493,13 @@ pub struct BotGetResult {
     pub messages: Vec<sbot_domain::BotMessage>,
     pub tasks: Vec<Task>,
     pub thinking: bool,
+    /// Whether older messages can still be paged in.
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_read_message_id: Option<BotMessageId>,
+    #[serde(default)]
+    pub unread: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

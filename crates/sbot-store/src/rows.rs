@@ -84,6 +84,14 @@ pub(crate) fn bot(row: &Row<'_>) -> Result<Bot, StoreError> {
         name: row.get("name")?,
         instructions: row.get("instructions")?,
         model: row.get("model")?,
+        reasoning_effort: row
+            .get::<_, Option<String>>("reasoning_effort")?
+            .map(|value| codec::decode_wire(&value, "bot.reasoning_effort"))
+            .transpose()?,
+        approval_mode: codec::decode_wire(
+            &row.get::<_, String>("approval_mode")?,
+            "bot.approval_mode",
+        )?,
         is_default: row.get::<_, i64>("is_default")? != 0,
         kind: codec::decode_wire(&kind, "bot.kind")?,
         created_at: codec::time(row.get("created_at")?),

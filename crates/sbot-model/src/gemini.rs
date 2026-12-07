@@ -144,6 +144,15 @@ impl GeminiProvider {
         if let Some(max_tokens) = request.max_tokens {
             generation.insert("maxOutputTokens".into(), json!(max_tokens));
         }
+        if let Some(effort) = request.reasoning_effort {
+            // Gemini exposes a token budget instead of named effort levels.
+            let budget = match effort {
+                sbot_domain::ReasoningEffort::Low => 1024,
+                sbot_domain::ReasoningEffort::Medium => 4096,
+                sbot_domain::ReasoningEffort::High => 8192,
+            };
+            generation.insert("thinkingConfig".into(), json!({ "thinkingBudget": budget }));
+        }
         if request.json_mode {
             generation.insert("responseMimeType".into(), json!("application/json"));
         }

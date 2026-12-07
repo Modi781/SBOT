@@ -347,6 +347,7 @@ async fn cmd_run(
         input: prompt,
         autonomy,
         risk_ceiling: risk,
+        approval_mode: None,
         idempotency_key: Some(new_idempotency_key()),
         context_pack_id: None,
         project_id,
@@ -3470,6 +3471,8 @@ async fn wait_for_bot_reply(
             .get_bot(BotIdParams {
                 bot_id,
                 thread_id: None,
+                before: None,
+                limit: None,
             })
             .await
             .ctx(&ctx.server)?;
@@ -3555,7 +3558,12 @@ async fn cmd_bot(ctx: &Ctx, command: BotCommand) -> anyhow::Result<()> {
             let thread_id = thread.as_deref().map(parse_thread_id).transpose()?;
             let result = ctx
                 .client
-                .get_bot(BotIdParams { bot_id, thread_id })
+                .get_bot(BotIdParams {
+                    bot_id,
+                    thread_id,
+                    before: None,
+                    limit: None,
+                })
                 .await
                 .ctx(&ctx.server)?;
             if ctx.out.json {

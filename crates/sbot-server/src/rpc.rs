@@ -30,7 +30,7 @@ use sbot_domain::{
 };
 use sbot_engine::{
     AttentionGate, BotView, CreateBotRequest, CreateTaskRequest, EngineError, TaskDetail,
-    build_brief, group_inbox,
+    UpdateBotRequest, build_brief, group_inbox,
 };
 use sbot_memory::archive::{
     ArchiveError, ExportOptions, ImportMode, ImportOptions, MemoryArchiveService,
@@ -298,6 +298,8 @@ fn required_capability(method: &str) -> Option<&'static str> {
         methods::BOT_CREATE
         | methods::BOT_MESSAGE
         | methods::BOT_SET_DEFAULT
+        | methods::BOT_UPDATE
+        | methods::BOT_MARK_READ
         | methods::BOT_BIND
         | methods::BOT_UNBIND
         | methods::TASK_SUBSCRIBE
@@ -359,6 +361,7 @@ fn requires_controller(method: &str) -> bool {
         methods::BOT_CREATE
             | methods::BOT_MESSAGE
             | methods::BOT_SET_DEFAULT
+            | methods::BOT_UPDATE
             | methods::BOT_BIND
             | methods::BOT_UNBIND
             | methods::TASK_SUBSCRIBE
@@ -718,7 +721,61 @@ async fn handle(
                 .list_bots(Some(workspace_id))
                 .await
                 .map_err(engine_error)?;
-            encode(BotListResult { bots })
+            let conversations = state
+                .engine
+                .list_bot_conversations(Some(workspace_id))
+                .await
+                .map_err(engine_error)?;
+            encode(BotListResult {
+                bots,
+                conversations,
+            })
+        }
+        methods::BOT_UPDATE => {
+            let params: BotUpdateParams = parse_params(request)?;
+            let bot = state
+                .store
+                .get_bot(params.bot_id)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "bot_not_found"))?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, bot.workspace_id)?;
+            }
+            let bot = state
+                .engine
+                .update_bot(UpdateBotRequest {
+                    bot_id: params.bot_id,
+                    name: params.name,
+                    instructions: params.instructions,
+                    model: params.model,
+                    reasoning_effort: params.reasoning_effort,
+                    approval_mode: params.approval_mode,
+                })
+                .await
+                .map_err(engine_error)?;
+            encode(BotUpdateResult { bot })
+        }
+        methods::BOT_MARK_READ => {
+            let params: BotMarkReadParams = parse_params(request)?;
+            let bot = state
+                .store
+                .get_bot(params.bot_id)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| RpcError::new(app_codes::NOT_FOUND, "bot_not_found"))?;
+            if let Some(bound) = context.workspace_id {
+                ensure_workspace_scope(bound, bot.workspace_id)?;
+            }
+            let read_state = state
+                .engine
+                .mark_bot_read(params.bot_id, params.message_id)
+                .await
+                .map_err(engine_error)?;
+            encode(BotMarkReadResult {
+                last_read_message_id: read_state.last_read_message_id,
+                unread: read_state.unread,
+            })
         }
         methods::BOT_DELETE => {
             let params: BotDeleteParams = parse_params(request)?;
@@ -749,23 +806,22 @@ async fn handle(
         }
         methods::BOT_GET => {
             let params: BotIdParams = parse_params(request)?;
-            let view: BotView = match params.thread_id {
-                Some(thread_id) => state
-                    .engine
-                    .get_bot_thread(params.bot_id, thread_id)
-                    .await
-                    .map_err(engine_error)?,
-                None => state
-                    .engine
-                    .get_bot(params.bot_id)
-                    .await
-                    .map_err(engine_error)?,
-            };
+            let limit = params
+                .limit
+                .map(|limit| (limit as usize).clamp(1, sbot_store::BOT_MESSAGE_LIMIT_MAX));
+            let view: BotView = state
+                .engine
+                .get_bot_page(params.bot_id, params.thread_id, params.before, limit)
+                .await
+                .map_err(engine_error)?;
             encode(BotGetResult {
                 bot: view.bot,
                 messages: view.messages,
                 tasks: view.tasks,
                 thinking: view.thinking,
+                has_more: view.has_more,
+                last_read_message_id: view.last_read_message_id,
+                unread: view.unread,
             })
         }
         methods::BOT_MESSAGE => {
@@ -975,11 +1031,13 @@ async fn handle(
             let created = state
                 .engine
                 .create_task(CreateTaskRequest {
+                    scope: Vec::new(),
                     workspace_id: Some(workspace_id),
                     title: params.title,
                     input: params.input,
                     autonomy: params.autonomy,
                     risk_ceiling: params.risk_ceiling,
+                    approval_mode: params.approval_mode,
                     idempotency_key: Some(
                         params
                             .idempotency_key

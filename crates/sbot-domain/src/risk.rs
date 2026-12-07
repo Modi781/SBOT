@@ -72,6 +72,85 @@ impl std::fmt::Display for AutonomyLevel {
     }
 }
 
+/// How much a main agent asks before letting its workers change things.
+///
+/// This is a user-facing preset over the policy engine. Deny rules and the
+/// workspace risk ceiling always win; `FullAccess` only skips approvals below
+/// R3, which keeps the second-confirmation path for destructive actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalMode {
+    /// Ask before every action with a side effect (R1 and above).
+    Confirm,
+    /// Follow the policy: low-risk work runs, risky work asks.
+    #[default]
+    Autonomous,
+    /// Run everything inside the ceiling; only hard R3 actions still ask.
+    FullAccess,
+}
+
+impl ApprovalMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirm => "confirm",
+            Self::Autonomous => "autonomous",
+            Self::FullAccess => "full_access",
+        }
+    }
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Some(match value {
+            "confirm" => Self::Confirm,
+            "autonomous" => Self::Autonomous,
+            "full_access" => Self::FullAccess,
+            _ => return None,
+        })
+    }
+}
+
+impl std::fmt::Display for ApprovalMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Requested model reasoning effort for one completion.
+///
+/// Providers that have no effort knob ignore it; adapters that do map it to
+/// their own field (for example `reasoning_effort` or a thinking budget).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    Low,
+    Medium,
+    High,
+}
+
+impl ReasoningEffort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Some(match value {
+            "low" => Self::Low,
+            "medium" => Self::Medium,
+            "high" => Self::High,
+            _ => return None,
+        })
+    }
+}
+
+impl std::fmt::Display for ReasoningEffort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Priority {

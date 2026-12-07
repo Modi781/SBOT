@@ -570,11 +570,13 @@ async fn bench_approval_e2e(budget_ms: u64) -> Result<ScenarioReport> {
 
 fn bench_request(title: &str, input: &str) -> CreateTaskRequest {
     CreateTaskRequest {
+        scope: Vec::new(),
         workspace_id: None,
         title: title.to_owned(),
         input: input.to_owned(),
         autonomy: None,
         risk_ceiling: None,
+        approval_mode: None,
         idempotency_key: None,
         thread_id: None,
         context_pack_id: None,

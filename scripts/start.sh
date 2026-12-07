@@ -134,6 +134,11 @@ if [[ $BUILD -eq 1 ]]; then
   echo "==> building sbotd ($PROFILE)"
   cargo build -p sbot-daemon --bin sbotd ${cargo_args[@]+"${cargo_args[@]}"}
 
+  if [[ ! -d "$ROOT/apps/mobile/node_modules/marked" ]]; then
+    echo "==> installing mobile app dependencies (npm ci)"
+    (cd "$ROOT/apps/mobile" && npm ci --no-audit --no-fund)
+  fi
+
   if [[ $WEB -eq 1 ]]; then
     echo "==> building the /m/ mobile web bundle"
     "$ROOT/scripts/build-mobile-web.sh" "$NSH"

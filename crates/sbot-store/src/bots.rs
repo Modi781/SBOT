@@ -7,16 +7,16 @@
 
 use rusqlite::params;
 use sbot_domain::{
-    Bot, BotId, BotKind, BotMessage, BotThreadSummary, EventKind, Task, TaskId, TaskState,
-    ThreadId, WorkspaceId, now,
+    Bot, BotConversationSummary, BotId, BotKind, BotMessage, BotMessageId, BotThreadSummary,
+    EventKind, Task, TaskId, TaskState, ThreadId, WorkspaceId, now,
 };
 
 use crate::codec;
 use crate::rows;
 use crate::{Store, StoreError, append_event_tx};
 
-pub(crate) const BOT_COLUMNS: &str = "id, workspace_id, name, instructions, model, is_default, kind, \
-                           created_at, updated_at";
+pub(crate) const BOT_COLUMNS: &str = "id, workspace_id, name, instructions, model, reasoning_effort, \
+                           approval_mode, is_default, kind, created_at, updated_at";
 const BOT_MESSAGE_COLUMNS: &str = "id, bot_id, workspace_id, role, content, task_id, task_state, \
                                   thread_id, channel_id, trigger_id, dedupe_key, \
                                   metadata_json, created_at";
@@ -61,15 +61,19 @@ impl Store {
             }
             conn.execute(
                 "INSERT INTO bots
-                     (id, workspace_id, name, instructions, model, is_default, kind,
-                      created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                     (id, workspace_id, name, instructions, model, reasoning_effort,
+                      approval_mode, is_default, kind, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     bot.id.as_str(),
                     bot.workspace_id.as_str(),
                     &bot.name,
                     &bot.instructions,
                     &bot.model,
+                    bot.reasoning_effort
+                        .map(|effort| codec::wire(&effort))
+                        .transpose()?,
+                    codec::wire(&bot.approval_mode)?,
                     i64::from(bot.is_default),
                     codec::wire(&bot.kind)?,
                     codec::millis(bot.created_at),
@@ -81,6 +85,50 @@ impl Store {
                 conn,
                 bot.workspace_id,
                 EventKind::BotCreated,
+                bot.id.as_str(),
+                codec::to_value(&bot, "bot")?,
+            )?;
+            Ok(bot)
+        })
+        .await
+    }
+
+    /// Replace one bot's user-editable configuration and emit `bot_updated`.
+    ///
+    /// Identity, workspace, default flag and kind are fixed by the caller's
+    /// row; only the cockpit fields (name, instructions, model, reasoning
+    /// effort and approval mode) are written here.
+    pub async fn update_bot(&self, bot: Bot) -> Result<Bot, StoreError> {
+        let updated_at = codec::truncate(now());
+        self.with_write(|conn| {
+            let changed = conn.execute(
+                "UPDATE bots
+                 SET name = ?2, instructions = ?3, model = ?4, reasoning_effort = ?5,
+                     approval_mode = ?6, updated_at = ?7
+                 WHERE id = ?1",
+                params![
+                    bot.id.as_str(),
+                    &bot.name,
+                    &bot.instructions,
+                    &bot.model,
+                    bot.reasoning_effort
+                        .map(|effort| codec::wire(&effort))
+                        .transpose()?,
+                    codec::wire(&bot.approval_mode)?,
+                    codec::millis(updated_at),
+                ],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::NotFound {
+                    kind: "bot",
+                    id: bot.id.to_string(),
+                });
+            }
+            let bot = Bot { updated_at, ..bot };
+            append_event_tx(
+                conn,
+                bot.workspace_id,
+                EventKind::BotUpdated,
                 bot.id.as_str(),
                 codec::to_value(&bot, "bot")?,
             )?;
@@ -244,6 +292,227 @@ impl Store {
                 params![bot_id.as_str(), thread_id.as_str(), limit],
                 rows::bot_message,
             )
+        })
+        .await
+    }
+
+    /// One page of a bot transcript, newest page first.
+    ///
+    /// `before` is the oldest message the client already holds; the result is
+    /// the `limit` messages immediately older than it, returned in
+    /// chronological order. `has_more` reports whether even older messages
+    /// exist, so the client can stop when it reaches the start of the thread.
+    pub async fn list_bot_messages_page(
+        &self,
+        bot_id: BotId,
+        thread_id: Option<ThreadId>,
+        before: Option<BotMessageId>,
+        limit: usize,
+    ) -> Result<(Vec<BotMessage>, bool), StoreError> {
+        let limit = codec::sql_limit(limit.min(BOT_MESSAGE_LIMIT_MAX));
+        let before = before.map(|id| id.to_string());
+        let thread_id = thread_id.map(|id| id.to_string());
+        // Fetch one extra row to learn whether the transcript continues.
+        let fetch = limit.saturating_add(1);
+        let mut messages = self
+            .with_read(|conn| {
+                codec::query_vec(
+                    conn,
+                    &format!(
+                        "WITH anchor AS (
+                             SELECT created_at FROM bot_messages
+                             WHERE id = ?2 AND bot_id = ?1
+                         )
+                         SELECT * FROM (
+                             SELECT {BOT_MESSAGE_COLUMNS} FROM bot_messages
+                             WHERE bot_id = ?1
+                               AND (?3 IS NULL OR thread_id = ?3)
+                               AND (
+                                   ?2 IS NULL
+                                   OR created_at < (SELECT created_at FROM anchor)
+                                   OR (
+                                       created_at = (SELECT created_at FROM anchor)
+                                       AND id < ?2
+                                   )
+                               )
+                             ORDER BY created_at DESC, id DESC
+                             LIMIT ?4
+                         )
+                         ORDER BY created_at ASC, id ASC"
+                    ),
+                    params![bot_id.as_str(), before, thread_id, fetch],
+                    rows::bot_message,
+                )
+            })
+            .await?;
+        let has_more = messages.len() > limit as usize;
+        if has_more {
+            // The extra oldest row only proves older history exists.
+            messages.remove(0);
+        }
+        Ok((messages, has_more))
+    }
+
+    /// The newest message id in a bot transcript, if any.
+    pub async fn latest_bot_message_id(
+        &self,
+        bot_id: BotId,
+    ) -> Result<Option<BotMessageId>, StoreError> {
+        self.with_read(|conn| {
+            codec::query_opt(
+                conn,
+                "SELECT id FROM bot_messages
+                 WHERE bot_id = ?1
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT 1",
+                params![bot_id.as_str()],
+                |row| {
+                    let id: String = row.get(0)?;
+                    codec::parse_id(&id, "bot_message")
+                },
+            )
+        })
+        .await
+    }
+
+    /// Read the durable read watermark for one bot transcript.
+    ///
+    /// The returned id is the newest message the user has seen; `None` means
+    /// nothing has been read yet.
+    pub async fn bot_read_mark(&self, bot_id: BotId) -> Result<Option<BotMessageId>, StoreError> {
+        self.with_read(|conn| {
+            codec::query_opt(
+                conn,
+                "SELECT last_read_id FROM bot_reads
+                 WHERE bot_id = ?1 AND last_read_id <> ''",
+                params![bot_id.as_str()],
+                |row| {
+                    let id: String = row.get(0)?;
+                    codec::parse_id(&id, "bot_message")
+                },
+            )
+        })
+        .await
+    }
+
+    /// Advance one bot's read mark and return the remaining unread count.
+    ///
+    /// `message_id = None` marks the whole transcript read. The update is
+    /// monotonic: a stale or older mark never moves the watermark backwards.
+    pub async fn mark_bot_read(
+        &self,
+        bot_id: BotId,
+        message_id: Option<BotMessageId>,
+    ) -> Result<u64, StoreError> {
+        self.with_write(|conn| {
+            let target = match message_id {
+                Some(id) => codec::query_opt(
+                    conn,
+                    "SELECT created_at, id FROM bot_messages
+                     WHERE id = ?1 AND bot_id = ?2",
+                    params![id.as_str(), bot_id.as_str()],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                )?,
+                None => codec::query_opt(
+                    conn,
+                    "SELECT created_at, id FROM bot_messages
+                     WHERE bot_id = ?1
+                     ORDER BY created_at DESC, id DESC
+                     LIMIT 1",
+                    params![bot_id.as_str()],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                )?,
+            };
+            if let Some((read_at, read_id)) = target {
+                conn.execute(
+                    "INSERT INTO bot_reads (bot_id, last_read_at, last_read_id, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (bot_id) DO UPDATE SET
+                         last_read_at = excluded.last_read_at,
+                         last_read_id = excluded.last_read_id,
+                         updated_at = excluded.updated_at
+                     WHERE excluded.last_read_at > bot_reads.last_read_at
+                        OR (
+                            excluded.last_read_at = bot_reads.last_read_at
+                            AND excluded.last_read_id > bot_reads.last_read_id
+                        )",
+                    params![
+                        bot_id.as_str(),
+                        read_at,
+                        read_id,
+                        codec::millis(codec::truncate(now())),
+                    ],
+                )?;
+            }
+            bot_unread_count(conn, bot_id)
+        })
+        .await
+    }
+
+    /// Incoming messages after the read watermark for one bot.
+    pub async fn bot_unread_count(&self, bot_id: BotId) -> Result<u64, StoreError> {
+        self.with_read(|conn| bot_unread_count(conn, bot_id)).await
+    }
+
+    /// Conversation-list rows for one workspace, newest activity first.
+    ///
+    /// The preview and unread count come from indexed scalar subqueries; no
+    /// transcript body is loaded and the result is bounded by the bot count.
+    pub async fn list_bot_conversations(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Vec<BotConversationSummary>, StoreError> {
+        self.with_read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT b.id, m.created_at, m.role, m.content,
+                        (SELECT COUNT(*) FROM bot_messages u
+                         WHERE u.bot_id = b.id AND u.role <> 'user'
+                           AND (
+                               u.created_at > COALESCE(r.last_read_at, 0)
+                               OR (
+                                   u.created_at = COALESCE(r.last_read_at, 0)
+                                   AND u.id > COALESCE(r.last_read_id, '')
+                               )
+                           )) AS unread
+                 FROM bots b
+                 LEFT JOIN bot_reads r ON r.bot_id = b.id
+                 LEFT JOIN bot_messages m ON m.id = (
+                     SELECT x.id FROM bot_messages x
+                     WHERE x.bot_id = b.id
+                     ORDER BY x.created_at DESC, x.id DESC
+                     LIMIT 1
+                 )
+                 WHERE b.workspace_id = ?1 AND b.kind = ?2
+                 ORDER BY m.created_at DESC, b.created_at ASC",
+            )?;
+            let rows = statement.query_map(
+                params![workspace_id.as_str(), codec::wire(&BotKind::User)?],
+                |row| {
+                    let bot_id: String = row.get(0)?;
+                    let last_at: Option<i64> = row.get(1)?;
+                    let role: Option<String> = row.get(2)?;
+                    let content: Option<String> = row.get(3)?;
+                    let unread: i64 = row.get(4)?;
+                    Ok((bot_id, last_at, role, content, unread.max(0) as u64))
+                },
+            )?;
+            let mut summaries = Vec::new();
+            for row in rows {
+                let (bot_id, last_at, role, content, unread) = row?;
+                summaries.push(BotConversationSummary {
+                    bot_id: codec::parse_id(&bot_id, "bot")?,
+                    last_message_at: last_at.map(codec::time),
+                    last_role: role
+                        .as_deref()
+                        .map(|value| codec::decode_wire(value, "bot_message.role"))
+                        .transpose()?,
+                    preview: content
+                        .map(|text| text.replace(['\n', '\r'], " ").trim().to_owned())
+                        .unwrap_or_default(),
+                    unread,
+                });
+            }
+            Ok(summaries)
         })
         .await
     }
@@ -420,4 +689,26 @@ impl Store {
         })
         .await
     }
+}
+
+/// Count incoming messages newer than the bot's durable read watermark.
+///
+/// The caller's own user messages never count as unread, mirroring an IM
+/// conversation: only messages the agent or a worker produced need attention.
+fn bot_unread_count(conn: &rusqlite::Connection, bot_id: BotId) -> Result<u64, StoreError> {
+    let mark = codec::query_opt(
+        conn,
+        "SELECT last_read_at, last_read_id FROM bot_reads WHERE bot_id = ?1",
+        params![bot_id.as_str()],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+    )?
+    .unwrap_or((0, String::new()));
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM bot_messages
+         WHERE bot_id = ?1 AND role <> 'user'
+           AND (created_at > ?2 OR (created_at = ?2 AND id > ?3))",
+        params![bot_id.as_str(), mark.0, mark.1],
+        |row| row.get(0),
+    )?;
+    Ok(count.max(0) as u64)
 }

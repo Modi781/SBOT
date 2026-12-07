@@ -11,7 +11,9 @@ use crate::ids::{
     NotificationId, OutboxId, ProjectId, ReceiptId, RunId, SubscriptionId, TaskId, ThreadId,
     TriggerId, WorkspaceId,
 };
-use crate::risk::{AutonomyLevel, NotificationCategory, Priority, RiskLevel};
+use crate::risk::{
+    ApprovalMode, AutonomyLevel, NotificationCategory, Priority, ReasoningEffort, RiskLevel,
+};
 use crate::state::{ApprovalState, ChannelState, RunState, TaskState, ThreadState};
 
 fn default_true() -> bool {
@@ -186,6 +188,9 @@ pub struct Mandate {
     pub risk_ceiling: RiskLevel,
     #[serde(default)]
     pub autonomy: AutonomyLevel,
+    /// Approval preset inherited from the dispatching bot (or the creator).
+    #[serde(default)]
+    pub approval_mode: ApprovalMode,
     pub created_by: String,
     pub source: String,
     #[serde(default)]
@@ -199,6 +204,7 @@ impl Mandate {
             scope: Vec::new(),
             risk_ceiling: RiskLevel::R2,
             autonomy: AutonomyLevel::default(),
+            approval_mode: ApprovalMode::default(),
             created_by: created_by.into(),
             source: "user".to_owned(),
             notes: None,
@@ -286,6 +292,12 @@ pub struct Bot {
     /// engine's configured bot role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Requested model reasoning effort. `None` lets the provider decide.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// How the bot's workers ask before changing things.
+    #[serde(default)]
+    pub approval_mode: ApprovalMode,
     /// Whether this bot is the workspace fallback for unbound inbound events.
     #[serde(default)]
     pub is_default: bool,
@@ -391,6 +403,24 @@ pub struct BotThreadSummary {
     pub last_role: BotMessageRole,
     pub preview: String,
     pub last_at: DateTime<Utc>,
+}
+
+/// One row of the IM-style conversation list.
+///
+/// Kept separate from [`Bot`] so the rail can show a preview and an unread
+/// badge for every bot without loading its transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotConversationSummary {
+    pub bot_id: BotId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub last_role: Option<BotMessageRole>,
+    #[serde(default)]
+    pub preview: String,
+    /// Incoming messages (assistant/report/event/system) after the read mark.
+    #[serde(default)]
+    pub unread: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

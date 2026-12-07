@@ -17,8 +17,8 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use sbot_domain::{
-    ChannelKind, Device, DeviceId, DeviceStatus, Mandate, NotificationCategory, Run, RunId,
-    RunState, Task, TaskId, TaskState, WorkspaceId,
+    ChannelKind, Device, DeviceId, DeviceStatus, EventKind, Mandate, Run, RunId, RunState, Task,
+    TaskId, TaskState, WorkspaceId,
 };
 use sbot_engine::{CreateTaskRequest, Engine, EngineApi, EngineConfig, EngineDeps, InboundEvent};
 use sbot_memory::{MemoryPort, MemoryService, MemorySettings, StoreMemoryRepository};
@@ -122,11 +122,13 @@ async fn build_harness_full(
 
 fn request(title: &str, input: &str) -> CreateTaskRequest {
     CreateTaskRequest {
+        scope: Vec::new(),
         workspace_id: None,
         title: title.to_owned(),
         input: input.to_owned(),
         autonomy: None,
         risk_ceiling: None,
+        approval_mode: None,
         idempotency_key: None,
         thread_id: None,
         context_pack_id: None,
@@ -192,12 +194,13 @@ async fn wait_task_settled(store: &Store, task_id: TaskId) -> (Task, Vec<Run>) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn core_crash_recovery_cancels_interrupted_work() {
+async fn core_crash_recovery_resumes_safe_work() {
     let provider = Arc::new(MockProvider::new("mock"));
     let harness = build_harness(provider, "mock").await;
 
     // Simulate rows left behind by a killed daemon: a task and run persisted
-    // as running, with no in-process worker owning them.
+    // as running, with no in-process worker owning them. No tool call has
+    // started, so replaying from the goal is safe.
     let task = Task {
         id: TaskId::new(),
         workspace_id: harness.workspace,
@@ -230,9 +233,9 @@ async fn core_crash_recovery_cancels_interrupted_work() {
         .expect("seed interrupted task");
 
     let report = harness.engine.recover_interrupted_runs().await;
-    assert_eq!(report.cancelled_runs, 1, "{report:?}");
-    assert_eq!(report.cancelled_tasks, 1, "{report:?}");
-    assert_eq!(report.notifications, 1, "{report:?}");
+    assert_eq!(report.resumed_tasks, 1, "{report:?}");
+    assert_eq!(report.blocked_tasks, 0, "{report:?}");
+    assert_eq!(report.notifications, 0, "{report:?}");
 
     let recovered = harness
         .store
@@ -240,40 +243,24 @@ async fn core_crash_recovery_cancels_interrupted_work() {
         .await
         .expect("task")
         .expect("task exists");
-    assert_eq!(recovered.state, TaskState::Cancelled);
-    assert!(recovered.ended_at.is_some());
-    let recovered_run = harness
+    assert_eq!(recovered.state, TaskState::Running);
+    assert!(recovered.ended_at.is_none());
+    let old_run = harness
         .store
         .get_run(run.id)
         .await
         .expect("run")
         .expect("run exists");
-    assert_eq!(recovered_run.state, RunState::Cancelled);
-
-    let notifications = harness
-        .store
-        .list_notifications(harness.workspace, true)
-        .await
-        .expect("notifications");
-    let recovery_notification = notifications
-        .iter()
-        .find(|notification| {
-            notification.category == NotificationCategory::Anomaly
-                && notification
-                    .payload
-                    .get("task_id")
-                    .and_then(|id| id.as_str().map(str::to_owned))
-                    == Some(task.id.to_string())
-        })
-        .expect("recovery notification for the interrupted task");
-    assert!(recovery_notification.body.contains("daemon restarted"));
-    assert_eq!(
-        recovery_notification
-            .payload
-            .get("recovery")
-            .and_then(|v| v.as_str()),
-        Some("startup")
+    assert_eq!(old_run.state, RunState::Cancelled);
+    let runs = harness.store.list_runs(task.id).await.expect("runs");
+    assert_eq!(runs.len(), 2, "recovery must append a fresh run");
+    assert!(
+        runs.iter()
+            .any(|candidate| candidate.id != run.id && !candidate.state.is_terminal())
     );
+
+    // The replacement worker runs in-process and finishes the mock task.
+    wait_task_state(&harness.store, task.id, TaskState::Done).await;
 
     let audit = harness
         .store
@@ -282,9 +269,8 @@ async fn core_crash_recovery_cancels_interrupted_work() {
         .expect("audit");
     let entry = audit
         .iter()
-        .find(|entry| entry.action == "recovery.interrupt")
+        .find(|entry| entry.action == "recovery.resume")
         .expect("recovery audit entry");
-    assert_eq!(entry.actor, "watchdog");
     assert_eq!(
         entry
             .detail
@@ -295,15 +281,280 @@ async fn core_crash_recovery_cancels_interrupted_work() {
     assert_eq!(
         entry
             .detail
-            .get("reason")
-            .and_then(|reason| reason.as_str()),
-        Some("daemon restarted before completion")
+            .get("old_run_id")
+            .and_then(|id| id.as_str().map(str::to_owned)),
+        Some(run.id.to_string())
     );
 
-    // A second recovery pass must not re-cancel or re-notify terminal work.
+    // A second recovery pass must not append another run.
     let repeated = harness.engine.recover_interrupted_runs().await;
-    assert_eq!(repeated.cancelled_runs, 0, "{repeated:?}");
-    assert_eq!(repeated.cancelled_tasks, 0, "{repeated:?}");
+    assert_eq!(repeated.resumed_tasks, 0, "{repeated:?}");
+    assert_eq!(
+        harness.store.list_runs(task.id).await.expect("runs").len(),
+        2
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn core_crash_recovery_blocks_a_task_after_a_tool_started() {
+    let provider = Arc::new(MockProvider::new("mock"));
+    let harness = build_harness(provider, "mock").await;
+
+    let task = Task {
+        id: TaskId::new(),
+        workspace_id: harness.workspace,
+        thread_id: None,
+        title: "Interrupted side effect".to_owned(),
+        state: TaskState::Running,
+        mandate: Mandate::for_task("send the report", "user"),
+        policy_version: 1,
+        device_id: None,
+        project_id: None,
+        skill_id: None,
+        bot_id: None,
+        memory_mode: Default::default(),
+        created_at: Utc::now(),
+        ended_at: None,
+    };
+    let run = Run {
+        id: RunId::new(),
+        task_id: task.id,
+        state: RunState::Running,
+        model: Some("mock/test".to_owned()),
+        started_at: Utc::now(),
+        ended_at: None,
+        report: None,
+    };
+    let (task, run) = harness
+        .store
+        .create_task_with_run(task, run)
+        .await
+        .expect("seed interrupted task");
+    harness
+        .store
+        .append_event(
+            harness.workspace,
+            EventKind::ToolCallStarted,
+            "call-1",
+            json!({
+                "task_id": task.id,
+                "run_id": run.id,
+                "call_id": "call-1",
+                "tool": "email.send",
+            }),
+        )
+        .await
+        .expect("tool start event");
+
+    let report = harness.engine.recover_interrupted_runs().await;
+    assert_eq!(report.blocked_tasks, 1, "{report:?}");
+    assert_eq!(report.resumed_tasks, 0, "{report:?}");
+    assert_eq!(report.notifications, 1, "{report:?}");
+
+    let stored = harness
+        .store
+        .get_task(task.id)
+        .await
+        .expect("task")
+        .expect("task exists");
+    assert_eq!(stored.state, TaskState::Blocked);
+    let stored_run = harness
+        .store
+        .get_run(run.id)
+        .await
+        .expect("run")
+        .expect("run exists");
+    assert_eq!(stored_run.state, RunState::Failed);
+    assert_eq!(
+        harness.store.list_runs(task.id).await.expect("runs").len(),
+        1,
+        "a side-effecting task must not be replayed"
+    );
+
+    let notifications = harness
+        .store
+        .list_notifications(harness.workspace, true)
+        .await
+        .expect("notifications");
+    assert!(notifications.iter().any(|notification| {
+        notification.payload["task_id"] == json!(task.id)
+            && notification.body.contains("side effect")
+    }));
+    let audit = harness
+        .store
+        .list_audit(harness.workspace, 200)
+        .await
+        .expect("audit");
+    assert!(
+        audit
+            .iter()
+            .any(|entry| entry.action == "recovery.blocked" && entry.target == task.id.to_string())
+    );
+
+    // A repeated pass must not notify or append a run again.
+    let repeated = harness.engine.recover_interrupted_runs().await;
+    assert_eq!(repeated.blocked_tasks, 0, "{repeated:?}");
+    assert_eq!(
+        harness
+            .store
+            .list_notifications(harness.workspace, true)
+            .await
+            .expect("notifications")
+            .len(),
+        notifications.len()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_defers_paused_work_and_resume_starts_a_new_run() {
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::TextDelta("resumed".to_owned()),
+        CompletionEvent::Done,
+    ]]));
+    let harness = build_harness(provider, "mock").await;
+    let task = Task {
+        id: TaskId::new(),
+        workspace_id: harness.workspace,
+        thread_id: None,
+        title: "Paused work".to_owned(),
+        state: TaskState::Paused,
+        mandate: Mandate::for_task("finish paused work", "user"),
+        policy_version: 1,
+        device_id: None,
+        project_id: None,
+        skill_id: None,
+        bot_id: None,
+        memory_mode: Default::default(),
+        created_at: Utc::now(),
+        ended_at: None,
+    };
+    let run = Run {
+        id: RunId::new(),
+        task_id: task.id,
+        state: RunState::Paused,
+        model: Some("mock/test".to_owned()),
+        started_at: Utc::now(),
+        ended_at: None,
+        report: None,
+    };
+    let (task, run) = harness
+        .store
+        .create_task_with_run(task, run)
+        .await
+        .expect("task");
+
+    let report = harness.engine.recover_interrupted_runs().await;
+    assert_eq!(report.deferred_tasks, 1, "{report:?}");
+    assert_eq!(report.resumed_tasks, 0, "{report:?}");
+    let paused = harness
+        .store
+        .get_task(task.id)
+        .await
+        .expect("task")
+        .expect("task exists");
+    assert_eq!(paused.state, TaskState::Paused);
+    assert_eq!(
+        harness.store.list_runs(task.id).await.expect("runs").len(),
+        1
+    );
+
+    let resumed = harness.engine.resume_task(task.id).await.expect("resume");
+    assert_eq!(resumed.state, TaskState::Running);
+    let runs = harness.store.list_runs(task.id).await.expect("runs");
+    assert_eq!(runs.len(), 2, "resume after restart appends a run");
+    let old = runs
+        .iter()
+        .find(|candidate| candidate.id == run.id)
+        .unwrap();
+    assert_eq!(old.state, RunState::Cancelled);
+    wait_task_state(&harness.store, task.id, TaskState::Done).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_keeps_device_blocked_work_for_the_queue() {
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::TextDelta("resumed".to_owned()),
+        CompletionEvent::Done,
+    ]]));
+    let harness = build_harness(provider, "mock").await;
+    let device = Device {
+        id: DeviceId::new(),
+        workspace_id: harness.workspace,
+        name: "recovery-device".to_owned(),
+        platform: "linux".to_owned(),
+        public_key: String::new(),
+        capabilities: Vec::new(),
+        status: DeviceStatus::Offline,
+        last_seen_at: None,
+        max_concurrent_tasks: 1,
+        max_daily_tasks: 0,
+    };
+    harness
+        .store
+        .register_device(device.clone())
+        .await
+        .expect("device");
+    let task = Task {
+        id: TaskId::new(),
+        workspace_id: harness.workspace,
+        thread_id: None,
+        title: "Device recovered".to_owned(),
+        state: TaskState::Blocked,
+        mandate: Mandate::for_task("run on the device", "user"),
+        policy_version: 1,
+        device_id: Some(device.id),
+        project_id: None,
+        skill_id: None,
+        bot_id: None,
+        memory_mode: Default::default(),
+        created_at: Utc::now(),
+        ended_at: None,
+    };
+    let run = Run {
+        id: RunId::new(),
+        task_id: task.id,
+        state: RunState::Starting,
+        model: Some("mock/test".to_owned()),
+        started_at: Utc::now(),
+        ended_at: None,
+        report: None,
+    };
+    let (task, run) = harness
+        .store
+        .create_task_with_run(task, run)
+        .await
+        .expect("task");
+
+    let report = harness.engine.recover_interrupted_runs().await;
+    assert_eq!(report.requeued_device_tasks, 1, "{report:?}");
+    assert_eq!(report.resumed_tasks, 0, "{report:?}");
+    let stored = harness
+        .store
+        .get_task(task.id)
+        .await
+        .expect("task")
+        .expect("task exists");
+    assert_eq!(stored.state, TaskState::Blocked);
+    let old = harness
+        .store
+        .get_run(run.id)
+        .await
+        .expect("run")
+        .expect("run exists");
+    assert_eq!(old.state, RunState::Cancelled);
+
+    harness
+        .store
+        .touch_device(device.id, DeviceStatus::Online, Utc::now(), None)
+        .await
+        .expect("heartbeat");
+    let resumed = harness
+        .engine
+        .resume_device_tasks(device.id)
+        .await
+        .expect("resume");
+    assert_eq!(resumed, vec![task.id]);
+    wait_task_state(&harness.store, task.id, TaskState::Done).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

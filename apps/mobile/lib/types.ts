@@ -134,16 +134,32 @@ export interface TaskCreateResult {
 
 export type BotMessageRole = "user" | "assistant" | "report" | "system" | "event";
 
+/** User-facing approval preset for the bot's workers. */
+export type ApprovalMode = "confirm" | "autonomous" | "full_access";
+/** Requested model reasoning effort. */
+export type ReasoningEffort = "low" | "medium" | "high";
+
 export interface Bot {
   id: string;
   workspace_id: string;
   name: string;
   instructions: string;
   model?: string | null;
+  reasoning_effort?: ReasoningEffort | null;
+  approval_mode?: ApprovalMode;
   is_default?: boolean;
   kind?: "user" | "watchdog";
   created_at: string;
   updated_at: string;
+}
+
+/** One conversation-rail row with its unread badge. */
+export interface BotConversationSummary {
+  bot_id: string;
+  last_message_at?: string | null;
+  last_role?: BotMessageRole | null;
+  preview?: string;
+  unread?: number;
 }
 
 export interface BotMessage {
@@ -189,6 +205,7 @@ export interface BotThreadsResult {
 
 export interface BotListResult {
   bots: Bot[];
+  conversations?: BotConversationSummary[];
 }
 
 export interface BotCreateResult {
@@ -200,6 +217,33 @@ export interface BotGetResult {
   messages: BotMessage[];
   tasks: Task[];
   thinking: boolean;
+  has_more?: boolean;
+  last_read_message_id?: string | null;
+  unread?: number;
+}
+
+/** Patch payload for `bot.update`; absent fields stay unchanged. */
+export interface BotUpdateParams {
+  bot_id: string;
+  name?: string;
+  instructions?: string;
+  model?: string;
+  reasoning_effort?: string;
+  approval_mode?: ApprovalMode;
+}
+
+export interface BotUpdateResult {
+  bot: Bot;
+}
+
+export interface BotMarkReadParams {
+  bot_id: string;
+  message_id?: string;
+}
+
+export interface BotMarkReadResult {
+  last_read_message_id?: string | null;
+  unread: number;
 }
 
 export interface BotMessageResult {

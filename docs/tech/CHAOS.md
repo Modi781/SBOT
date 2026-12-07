@@ -14,7 +14,7 @@
 
 | 故障 | 注入方式 | 测试 | 关键断言 |
 |---|---|---|---|
-| Core 崩溃 | 直接写入 `running` 的 Task/Run，模拟上次进程遗留 | `crates/sbot-engine/tests/chaos.rs::core_crash_recovery_cancels_interrupted_work` | `RecoveryReport` 计数、Task/Run 变为 `Cancelled`、`recovery.interrupt` 审计、`Anomaly` 通知、重复恢复幂等 |
+| Core 崩溃 | 直接写入 `running` 的 Task/Run，模拟上次进程遗留 | `crates/sbot-engine/tests/chaos.rs::core_crash_recovery_resumes_safe_work`、`core_crash_recovery_blocks_a_task_after_a_tool_started` | 无工具调用证据的任务新建 Run 重派；已有 `ToolCallStarted` 的任务转 `Blocked` 并通知；重复恢复幂等 |
 | 设备掉线 | 设备先注册为 `offline`，任务绑定该设备 | `crates/sbot-engine/tests/chaos.rs::device_offline_blocks_then_heartbeat_resumes`；既有 `engine_flow.rs::offline_device_blocks_then_heartbeat_resumes_the_task` | 任务 `Blocked`、通知存在；心跳 + `resume_device_tasks` 后追加新 Run 并 `Done` |
 | 隧道断开 | 假 `cloudflared` 可执行脚本主动退出 / 健康检查失败 | `crates/sbot-server/tests/tunnel_named.rs::exited_named_child_is_restarted_with_backoff`、`health_failures_trigger_restart` | 监督器按退避重启子进程，状态与日志可观测 |
 | 模型 429 | Provider 首次返回 `ModelError::RateLimited`，Gateway 重试配置为 2 次 | `crates/sbot-engine/tests/chaos.rs::model_rate_limit_retries_then_completes` | 调用次数 ≥2、任务 `Done`、引擎 `model_errors == 0`（重试被 Gateway 吸收） |
@@ -29,12 +29,14 @@
 
 ### 2.1 Core 崩溃
 
-`Engine::start()` 在 spawn worker 之前执行一次
-`Engine::recover_interrupted_runs()`。恢复扫描全部非终态 Run/Task，把 Run 与 Task
-迁到 `Cancelled`（reason=`daemon restarted before completion`），为每个受影响任务
-写入 `Anomaly` 通知和 `actor=watchdog, action=recovery.interrupt` 审计。测试直接
-用 `Store::create_task_with_run` 种入 `Running` 行，再显式调用恢复方法，避免依赖
-真实进程 kill。恢复后再次调用必须为 0 计数，保证启动幂等。
+`Engine::start()` 在 spawn worker 之前启动汇报监听，再执行一次
+`Engine::recover_interrupted_runs()`。恢复按任务分类：`Proposed/Running` 且当前 Run
+没有 `ToolCallStarted` 的任务创建新 Run 重派；存在工具调用证据的任务标记
+`Blocked` 并写 `Anomaly` 通知，避免重复 shell/邮件/文件副作用；`WaitingApproval`
+的 pending approval 过期并转 `WaitingInput`；`WaitingInput/Paused` 保持原状态；
+绑定设备且设备离线的任务留给 `resume_device_tasks`。测试直接用
+`Store::create_task_with_run` 种入 `Running` 行，再显式调用恢复方法，避免依赖
+真实进程 kill。恢复后再次调用不得追加 Run 或重复通知，保证启动幂等。
 
 关联实现：`crates/sbot-engine/src/engine.rs` 的 `recover_interrupted_runs`；
 数据完整性由 `Store::integrity_check()` 覆盖

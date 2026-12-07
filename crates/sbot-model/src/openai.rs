@@ -119,6 +119,9 @@ impl OpenAiCompatProvider {
         if let Some(max_tokens) = request.max_tokens {
             body["max_tokens"] = json!(max_tokens);
         }
+        if let Some(effort) = request.reasoning_effort {
+            body["reasoning_effort"] = json!(effort.as_str());
+        }
         if request.json_mode {
             body["response_format"] = json!({ "type": "json_object" });
         }
@@ -654,6 +657,16 @@ mod tests {
         assert_eq!(body["temperature"], 0.5);
         assert_eq!(body["max_tokens"], 256);
         assert_eq!(body["response_format"]["type"], "json_object");
+    }
+
+    #[test]
+    fn request_body_maps_reasoning_effort() {
+        let provider = OpenAiCompatProvider::new("test", "https://api.test/v1", None)
+            .with_default_model("test-model");
+        let request = CompletionRequest::new(vec![ChatMessage::user("plan")])
+            .with_reasoning_effort(sbot_domain::ReasoningEffort::High);
+        let body = provider.request_body(&request).expect("body");
+        assert_eq!(body["reasoning_effort"], "high");
     }
 
     #[test]

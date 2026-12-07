@@ -1,0 +1,12 @@
+{
+  "name": "@sbot/mobile",
+  "private": true,
+  "type": "module",
+  "description": "SBOT NSH app: the phone remote page and the desktop cockpit share this tree.",
+  "scripts": {
+    "test": "nsh test"
+  },
+  "dependencies": {
+    "marked": "12.0.2"
+  }
+}

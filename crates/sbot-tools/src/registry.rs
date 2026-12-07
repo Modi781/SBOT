@@ -11,10 +11,11 @@ use sbot_domain::RiskLevel;
 use crate::builtin::{
     BrowserClickTool, BrowserExtractTool, BrowserNavigateTool, BrowserScreenshotTool,
     CalendarDeleteTool, CalendarReadTool, CalendarUpcomingTool, CalendarWriteTool, DeviceTools,
-    DocxReadTool, DocxWriteTool, FsListTool, FsReadTool, FsRestoreTool, FsWriteTool, GitAddTool,
-    GitCommitTool, GitDiffTool, GitLogTool, GitShowTool, GitStatusTool, HttpRequestTool,
-    PdfReadTool, PdfWriteTool, PptxReadTool, PptxWriteTool, PtyExecTool, ReadObjectTool,
-    ShellExecTool, TimerCancelTool, TimerCreateTool, TimerListTool, XlsxReadTool, XlsxWriteTool,
+    DocxReadTool, DocxWriteTool, FsListTool, FsReadManyTool, FsReadTool, FsRestoreTool,
+    FsWriteTool, GitAddTool, GitCommitTool, GitDiffTool, GitLogTool, GitShowTool, GitStatusTool,
+    HttpRequestTool, PdfReadTool, PdfWriteTool, PptxReadTool, PptxWriteTool, PtyExecTool,
+    ReadObjectTool, ShellExecTool, TimerCancelTool, TimerCreateTool, TimerListTool, XlsxReadTool,
+    XlsxWriteTool,
 };
 use crate::context::ToolContext;
 use crate::error::ToolError;
@@ -41,6 +42,7 @@ impl ToolRegistry {
         let mut registry = Self::new();
         registry
             .register(FsReadTool)
+            .register(FsReadManyTool)
             .register(FsWriteTool)
             .register(FsListTool)
             .register(FsRestoreTool)

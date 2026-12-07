@@ -49,7 +49,7 @@ mod workspaces;
 mod tests;
 
 pub use bot_router::{INBOUND_BATCH_MAX, INBOUND_JOB_MAX_ATTEMPTS, InboundJob, InboundJobState};
-pub use bots::DeletedBot;
+pub use bots::{BOT_MESSAGE_LIMIT_MAX, DeletedBot};
 pub use maintenance::{IntegrityReport, ProjectionRebuildReport};
 pub use speculative::SpeculativeTask;
 pub use tasks::{SubscribedTask, ThreadTaskSubscription};
@@ -77,13 +77,14 @@ const MIGRATION_0020: &str = include_str!("../../../migrations/sqlite/0020_specu
 const MIGRATION_0021: &str = include_str!("../../../migrations/sqlite/0021_app_settings.sql");
 const MIGRATION_0022: &str =
     include_str!("../../../migrations/sqlite/0022_device_certificates.sql");
+const MIGRATION_0023: &str = include_str!("../../../migrations/sqlite/0023_bot_cockpit.sql");
 
 /// Highest SQLite migration version embedded in this build.
 ///
 /// Bump this whenever a new `migrations/sqlite/NNNN_*.sql` file is added. The
 /// migration table below uses it as its array length, so adding an entry
 /// without updating this constant is a compile error.
-pub const LATEST_SCHEMA_VERSION: i64 = 22;
+pub const LATEST_SCHEMA_VERSION: i64 = 23;
 
 const MIGRATIONS: [(i64, &str); LATEST_SCHEMA_VERSION as usize] = [
     (1, MIGRATION_0001),
@@ -108,6 +109,7 @@ const MIGRATIONS: [(i64, &str); LATEST_SCHEMA_VERSION as usize] = [
     (20, MIGRATION_0020),
     (21, MIGRATION_0021),
     (22, MIGRATION_0022),
+    (23, MIGRATION_0023),
 ];
 
 /// Upper bound for embedding dimensions accepted by the store.

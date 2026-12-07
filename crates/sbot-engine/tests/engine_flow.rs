@@ -15,15 +15,17 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use sbot_domain::{
-    Approval, ApprovalDecision, ApprovalState, Artifact, ArtifactId, AutonomyLevel, ContextPack,
-    ContextPackId, ContextPackState, ContextSource, ContextSourceKind, Device, DeviceId,
-    DeviceStatus, EventKind, Mandate, Memory, MemoryId, MemoryKind, MemoryScope, MemorySource,
-    MemoryState, MemoryTier, Notification, NotificationCategory, Project, ProjectId,
-    ProjectItemKind, ProjectPolicy, ProjectStatus, Receipt, ReceiptAction, RiskLevel, Run, RunId,
-    RunState, Sensitivity, Task, TaskId, TaskState, UndoState, Workspace, WorkspaceId,
+    Approval, ApprovalDecision, ApprovalMode, ApprovalState, Artifact, ArtifactId, AutonomyLevel,
+    BotMessage, BotMessageId, BotMessageRole, ContextPack, ContextPackId, ContextPackState,
+    ContextSource, ContextSourceKind, Device, DeviceId, DeviceStatus, EventKind, Mandate, Memory,
+    MemoryId, MemoryKind, MemoryScope, MemorySessionMode, MemorySource, MemoryState, MemoryTier,
+    Notification, NotificationCategory, Project, ProjectId, ProjectItemKind, ProjectPolicy,
+    ProjectStatus, ReasoningEffort, Receipt, ReceiptAction, RiskLevel, Run, RunId, RunState,
+    Sensitivity, Task, TaskId, TaskState, UndoState, Workspace, WorkspaceId,
 };
 use sbot_engine::{
     CreateBotRequest, CreateTaskRequest, Engine, EngineApi, EngineConfig, EngineDeps,
+    UpdateBotRequest,
 };
 use sbot_memory::{MemoryPort, MemoryService, MemorySettings, StoreMemoryRepository};
 use sbot_model::{
@@ -148,11 +150,13 @@ async fn build_harness_full_with_tools(
 
 fn request(title: &str, input: &str) -> CreateTaskRequest {
     CreateTaskRequest {
+        scope: Vec::new(),
         workspace_id: None,
         title: title.to_owned(),
         input: input.to_owned(),
         autonomy: None,
         risk_ceiling: None,
+        approval_mode: None,
         idempotency_key: None,
         thread_id: None,
         context_pack_id: None,
@@ -2726,6 +2730,391 @@ async fn memory_injection_reaches_the_system_prompt() {
     );
 }
 
+/// One pinned core memory in a bot's private partition.
+fn bot_private_memory(workspace: WorkspaceId, bot_id: sbot_domain::BotId, content: &str) -> Memory {
+    let at = Utc::now();
+    Memory {
+        id: MemoryId::new(),
+        workspace_id: workspace,
+        project_id: None,
+        scope: MemoryScope::Bot,
+        scope_id: bot_id.to_string(),
+        tier: MemoryTier::Core,
+        kind: MemoryKind::Preference,
+        title: "bot preference".to_owned(),
+        content: content.to_owned(),
+        source: MemorySource::User,
+        source_ref: Some(format!("test:bot:{bot_id}")),
+        confidence: 0.9,
+        sensitivity: Sensitivity::Internal,
+        state: MemoryState::Active,
+        pinned: true,
+        superseded_by: None,
+        valid_from: Some(at),
+        valid_to: None,
+        created_at: at,
+        updated_at: at,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_turn_recalls_own_private_memory_only() {
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::TextDelta("noted".to_owned()),
+        CompletionEvent::Done,
+    ]]));
+    let harness = build_harness_with(provider.clone(), "mock", |config| {
+        config.bot_model = Some("mock/test".to_owned());
+    })
+    .await;
+    let atlas = harness
+        .engine
+        .create_bot(CreateBotRequest {
+            workspace_id: Some(harness.workspace),
+            name: "Atlas".to_owned(),
+            instructions: String::new(),
+            model: None,
+        })
+        .await
+        .expect("atlas");
+    let beta = harness
+        .engine
+        .create_bot(CreateBotRequest {
+            workspace_id: Some(harness.workspace),
+            name: "Beta".to_owned(),
+            instructions: String::new(),
+            model: None,
+        })
+        .await
+        .expect("beta");
+
+    for memory in [
+        bot_private_memory(harness.workspace, atlas.id, "ATLAS-PRIVATE-PREFERENCE"),
+        bot_private_memory(harness.workspace, beta.id, "BETA-PRIVATE-SECRET"),
+    ] {
+        harness
+            .store
+            .insert_memory(memory)
+            .await
+            .expect("bot memory");
+    }
+    let at = Utc::now();
+    harness
+        .store
+        .insert_memory(Memory {
+            id: MemoryId::new(),
+            workspace_id: harness.workspace,
+            project_id: None,
+            scope: MemoryScope::Workspace,
+            scope_id: harness.workspace.to_string(),
+            tier: MemoryTier::Core,
+            kind: MemoryKind::Fact,
+            title: "shared".to_owned(),
+            content: "SHARED-WORKSPACE-FACT".to_owned(),
+            source: MemorySource::User,
+            source_ref: Some("test:workspace".to_owned()),
+            confidence: 0.9,
+            sensitivity: Sensitivity::Internal,
+            state: MemoryState::Active,
+            pinned: true,
+            superseded_by: None,
+            valid_from: Some(at),
+            valid_to: None,
+            created_at: at,
+            updated_at: at,
+        })
+        .await
+        .expect("workspace memory");
+
+    harness
+        .engine
+        .send_bot_message(atlas.id, "What do you remember?".to_owned())
+        .await
+        .expect("message");
+
+    let mut replied = false;
+    for _ in 0..100 {
+        let messages = harness
+            .store
+            .list_bot_messages(atlas.id, 20)
+            .await
+            .expect("messages");
+        if messages.iter().any(|message| {
+            message.role == sbot_domain::BotMessageRole::Assistant && message.content == "noted"
+        }) {
+            replied = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(replied, "bot turn must answer");
+    let beta_messages = harness
+        .store
+        .list_bot_messages(beta.id, 20)
+        .await
+        .expect("beta messages");
+    assert!(
+        beta_messages
+            .iter()
+            .all(|message| message.role != sbot_domain::BotMessageRole::User),
+        "a chat message must stay in its own bot session"
+    );
+
+    let requests = provider.requests();
+    let system = requests
+        .iter()
+        .flat_map(|request| request.messages.iter())
+        .find(|message| {
+            message.role == ChatRole::System && message.content_text().contains("You are Atlas")
+        })
+        .expect("Atlas system prompt")
+        .content_text();
+    assert!(system.contains("ATLAS-PRIVATE-PREFERENCE"), "{system}");
+    assert!(system.contains("SHARED-WORKSPACE-FACT"), "{system}");
+    assert!(
+        !system.contains("BETA-PRIVATE-SECRET"),
+        "one bot must not see another bot's private memory: {system}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_dispatch_applies_and_clamps_the_task_mandate() {
+    let provider = Arc::new(MockProvider::scripted(vec![
+        vec![
+            CompletionEvent::ToolCall(ToolCall {
+                id: "call-dispatch".to_owned(),
+                name: "worker.dispatch".to_owned(),
+                arguments: json!({
+                    "title": "Research",
+                    "goal": "research the market",
+                    "scope": ["research", "docs", "research"],
+                    "risk_ceiling": "R3",
+                    "autonomy": "L4",
+                    "model": "mock/test",
+                    "memory_mode": "read_only"
+                }),
+            }),
+            CompletionEvent::Done,
+        ],
+        vec![
+            CompletionEvent::TextDelta("dispatched".to_owned()),
+            CompletionEvent::Done,
+        ],
+        vec![
+            CompletionEvent::TextDelta("worker done".to_owned()),
+            CompletionEvent::Done,
+        ],
+    ]));
+    let harness = build_harness_with(provider, "mock", |config| {
+        config.bot_model = Some("mock/test".to_owned());
+        config.risk_ceiling = RiskLevel::R1;
+        config.autonomy = AutonomyLevel::L1;
+    })
+    .await;
+    let bot = harness
+        .engine
+        .create_bot(CreateBotRequest {
+            workspace_id: Some(harness.workspace),
+            name: "Atlas".to_owned(),
+            instructions: String::new(),
+            model: None,
+        })
+        .await
+        .expect("bot");
+
+    harness
+        .engine
+        .send_bot_message(bot.id, "delegate the research".to_owned())
+        .await
+        .expect("message");
+
+    let mut task = None;
+    for _ in 0..100 {
+        if let Some(found) = harness
+            .store
+            .list_bot_tasks(bot.id, 10)
+            .await
+            .expect("tasks")
+            .into_iter()
+            .next()
+        {
+            task = Some(found);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let task = task.expect("worker task");
+    assert_eq!(
+        task.mandate.scope,
+        vec!["research".to_owned(), "docs".to_owned()]
+    );
+    assert_eq!(task.mandate.risk_ceiling, RiskLevel::R1);
+    assert_eq!(task.mandate.autonomy, AutonomyLevel::L1);
+    assert_eq!(task.memory_mode, MemorySessionMode::ReadOnly);
+    let runs = harness.store.list_runs(task.id).await.expect("runs");
+    assert_eq!(runs[0].model.as_deref(), Some("mock/test"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_replies_once_per_report_thread() {
+    let provider = Arc::new(MockProvider::scripted(vec![
+        vec![
+            CompletionEvent::TextDelta("summary".to_owned()),
+            CompletionEvent::Done,
+        ],
+        vec![
+            CompletionEvent::TextDelta("summary".to_owned()),
+            CompletionEvent::Done,
+        ],
+    ]));
+    let harness = build_harness_with(provider, "mock", |config| {
+        config.bot_model = Some("mock/test".to_owned());
+    })
+    .await;
+    let bot = harness
+        .engine
+        .create_bot(CreateBotRequest {
+            workspace_id: Some(harness.workspace),
+            name: "Atlas".to_owned(),
+            instructions: String::new(),
+            model: None,
+        })
+        .await
+        .expect("bot");
+    let channel = harness
+        .store
+        .ensure_channel(sbot_domain::Channel {
+            id: sbot_domain::ChannelId::new(),
+            workspace_id: harness.workspace,
+            kind: sbot_domain::ChannelKind::Web,
+            config: json!({}),
+            enabled: true,
+            read_position: None,
+            created_at: Utc::now(),
+        })
+        .await
+        .expect("channel");
+    let first_thread = harness
+        .store
+        .get_or_create_thread(channel.id, "thread-a", Some("A"))
+        .await
+        .expect("thread a");
+    let second_thread = harness
+        .store
+        .get_or_create_thread(channel.id, "thread-b", Some("B"))
+        .await
+        .expect("thread b");
+
+    // Seed a covered watermark so the first report turn may group every
+    // thread instead of taking the legacy no-watermark single-target path.
+    let watermark_source = sbot_domain::BotMessage {
+        id: sbot_domain::BotMessageId::new(),
+        bot_id: bot.id,
+        workspace_id: harness.workspace,
+        role: sbot_domain::BotMessageRole::User,
+        content: "ready".to_owned(),
+        task_id: None,
+        task_state: None,
+        thread_id: None,
+        channel_id: None,
+        trigger_id: None,
+        dedupe_key: None,
+        metadata: json!({}),
+        created_at: Utc::now(),
+    };
+    let watermark_source = harness
+        .store
+        .insert_bot_message(watermark_source)
+        .await
+        .expect("watermark source");
+    harness
+        .store
+        .insert_bot_message(sbot_domain::BotMessage {
+            id: sbot_domain::BotMessageId::new(),
+            bot_id: bot.id,
+            workspace_id: harness.workspace,
+            role: sbot_domain::BotMessageRole::Assistant,
+            content: "ready".to_owned(),
+            task_id: None,
+            task_state: None,
+            thread_id: None,
+            channel_id: None,
+            trigger_id: None,
+            dedupe_key: None,
+            metadata: json!({ "context_through": watermark_source.id }),
+            created_at: Utc::now(),
+        })
+        .await
+        .expect("watermark assistant");
+
+    for (thread, title) in [(&first_thread, "First"), (&second_thread, "Second")] {
+        let task = Task {
+            id: TaskId::new(),
+            workspace_id: harness.workspace,
+            thread_id: Some(thread.id),
+            title: title.to_owned(),
+            state: TaskState::Running,
+            mandate: Mandate::for_task(title.to_owned(), "bot:Atlas"),
+            policy_version: 1,
+            device_id: None,
+            project_id: None,
+            skill_id: None,
+            bot_id: Some(bot.id),
+            memory_mode: Default::default(),
+            created_at: Utc::now(),
+            ended_at: None,
+        };
+        let run = Run {
+            id: RunId::new(),
+            task_id: task.id,
+            state: RunState::Running,
+            model: Some("mock/test".to_owned()),
+            started_at: Utc::now(),
+            ended_at: None,
+            report: None,
+        };
+        let (task, _run) = harness
+            .store
+            .create_task_with_run(task, run)
+            .await
+            .expect("task");
+        harness
+            .store
+            .update_task_state(task.id, TaskState::Done, Some("done"))
+            .await
+            .expect("done");
+    }
+
+    let mut assistant_threads = Vec::new();
+    for _ in 0..100 {
+        let messages = harness
+            .store
+            .list_bot_messages(bot.id, 50)
+            .await
+            .expect("messages");
+        assistant_threads = messages
+            .iter()
+            .filter(|message| {
+                message.role == sbot_domain::BotMessageRole::Assistant
+                    && message.thread_id.is_some()
+            })
+            .filter_map(|message| message.thread_id)
+            .collect();
+        if assistant_threads.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        assistant_threads.contains(&first_thread.id),
+        "first thread needs a reply: {assistant_threads:?}"
+    );
+    assert!(
+        assistant_threads.contains(&second_thread.id),
+        "second thread needs a reply: {assistant_threads:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn memory_off_disables_recall_and_extraction() {
     let provider = Arc::new(MockProvider::scripted(vec![vec![
@@ -3520,18 +3909,12 @@ fn watchdog_alert_actions(notifications: &[Notification]) -> Vec<String> {
 static WATCHDOG_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn watchdog_prompts_and_restarts_a_stalled_tool_run() {
+async fn watchdog_alerts_but_does_not_restart_without_model_approval() {
     let _watchdog_guard = WATCHDOG_TEST_LOCK.lock().await;
-    let provider = Arc::new(MockProvider::scripted(vec![
-        vec![
-            CompletionEvent::ToolCall(shell_call("stall", "sleep 10")),
-            CompletionEvent::Done,
-        ],
-        vec![
-            CompletionEvent::TextDelta("restarted".to_owned()),
-            CompletionEvent::Done,
-        ],
-    ]));
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::ToolCall(shell_call("stall", "sleep 10")),
+        CompletionEvent::Done,
+    ]]));
     let harness = build_harness_with(provider, "mock", |config| {
         config.watchdog = watchdog_config(
             Duration::from_millis(100),
@@ -3564,47 +3947,62 @@ async fn watchdog_prompts_and_restarts_a_stalled_tool_run() {
         .await
         .expect("notifications");
     let actions = watchdog_alert_actions(&notifications);
-    // Thresholds are zero in this fixture, so the ladder may escalate straight
-    // to restart; the watchdog unit tests cover the notify/prompt steps.
     assert!(
         actions.contains(&"restart_run".to_owned()),
         "actions: {actions:?}"
     );
 
+    // The tick loop only raises an actionable alert. It must not kill or
+    // replace the run before the watchdog agent (and policy) decides.
     let runs = harness
         .store
         .list_runs(created.task.id)
         .await
         .expect("runs");
-    assert_eq!(runs.len(), 2, "restart must append a run for the same task");
-    let old = runs
-        .iter()
-        .find(|run| run.id == created.run.id)
-        .expect("old run");
-    assert_eq!(old.state, RunState::Failed);
-    let new = runs
-        .iter()
-        .find(|run| run.id != created.run.id)
-        .expect("new run");
-    assert_eq!(new.task_id, created.task.id);
-    assert!(new.model.is_some(), "new run inherits the model");
-
+    assert_eq!(runs.len(), 1, "tick must not append a replacement run");
+    assert_eq!(runs[0].state, RunState::Running);
+    let task = harness
+        .store
+        .get_task(created.task.id)
+        .await
+        .expect("task")
+        .expect("task");
+    assert_eq!(task.state, TaskState::Running);
     let audit = harness
         .store
         .list_audit(harness.workspace, 200)
         .await
         .expect("audit");
-    assert!(audit.iter().any(|entry| {
-        entry.action == "watchdog_restart"
-            && entry.target == created.task.id.to_string()
-            && entry.detail["old_run_id"] == json!(created.run.id)
-    }));
+    assert!(
+        !audit.iter().any(|entry| entry.action == "watchdog_restart"),
+        "tick must not restart without the watchdog agent"
+    );
 
-    wait_task_state(&harness.store, created.task.id, TaskState::Done).await;
+    // The hidden watchdog agent receives an actionable event for its turn.
+    let watchdog = harness
+        .store
+        .list_bots(harness.workspace)
+        .await
+        .expect("bots")
+        .into_iter()
+        .find(|bot| bot.kind == sbot_domain::BotKind::Watchdog)
+        .expect("watchdog bot");
+    let messages = harness
+        .store
+        .list_bot_messages(watchdog.id, 20)
+        .await
+        .expect("watchdog messages");
+    assert!(
+        messages.iter().any(|message| {
+            message.role == sbot_domain::BotMessageRole::Event
+                && message.metadata["requires_action"] == json!(true)
+        }),
+        "watchdog alert must be actionable"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn watchdog_terminates_a_stuck_run() {
+async fn watchdog_alerts_but_does_not_terminate_without_model_approval() {
     let _watchdog_guard = WATCHDOG_TEST_LOCK.lock().await;
     let provider = Arc::new(MockProvider::scripted(vec![vec![
         CompletionEvent::ToolCall(shell_call("stuck", "sleep 10")),
@@ -3637,14 +4035,14 @@ async fn watchdog_terminates_a_stuck_run() {
         .await
         .expect("task")
         .expect("exists");
-    assert_eq!(task.state, TaskState::Cancelled);
+    assert_eq!(task.state, TaskState::Running);
     let runs = harness
         .store
         .list_runs(created.task.id)
         .await
         .expect("runs");
-    assert_eq!(runs.len(), 1, "terminate must not spawn a replacement run");
-    assert_eq!(runs[0].state, RunState::Failed);
+    assert_eq!(runs.len(), 1, "terminate must wait for the watchdog agent");
+    assert_eq!(runs[0].state, RunState::Running);
 
     let notifications = harness
         .store
@@ -3660,9 +4058,12 @@ async fn watchdog_terminates_a_stuck_run() {
         .list_audit(harness.workspace, 200)
         .await
         .expect("audit");
-    assert!(audit.iter().any(|entry| {
-        entry.action == "watchdog_terminate" && entry.target == created.task.id.to_string()
-    }));
+    assert!(
+        !audit
+            .iter()
+            .any(|entry| entry.action == "watchdog_terminate"),
+        "tick must not terminate without the watchdog agent"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4430,7 +4831,7 @@ async fn watchdog_terminate_goes_through_the_approval_inbox() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn watchdog_restart_approval_starts_a_fresh_task() {
+async fn watchdog_restart_approval_restarts_the_same_task() {
     let task = Task {
         id: TaskId::new(),
         workspace_id: WorkspaceId::new(),
@@ -4520,15 +4921,30 @@ async fn watchdog_restart_approval_starts_a_fresh_task() {
         )
         .await
         .expect("approve");
-    assert_ne!(outcome.task.id, task_id);
-    assert_eq!(outcome.run.task_id, outcome.task.id);
-    let original = harness
+    assert_eq!(outcome.task.id, task_id);
+    assert_eq!(outcome.run.task_id, task_id);
+    let current = harness
         .store
         .get_task(task_id)
         .await
         .expect("task")
         .expect("row");
-    assert_eq!(original.state, TaskState::Cancelled);
+    assert_ne!(current.state, TaskState::Cancelled);
+    let runs = harness.store.list_runs(task_id).await.expect("runs");
+    assert_eq!(runs.len(), 2, "restart appends a run for the same task");
+    let old = runs
+        .iter()
+        .find(|run| run.id != outcome.run.id)
+        .expect("old run");
+    assert_eq!(old.state, RunState::Cancelled);
+    let audit = harness
+        .store
+        .list_audit(harness.workspace, 200)
+        .await
+        .expect("audit");
+    assert!(audit.iter().any(|entry| {
+        entry.action == "watchdog_restart" && entry.target == task_id.to_string()
+    }));
 }
 
 #[tokio::test]
@@ -4604,4 +5020,175 @@ async fn deleting_a_bot_requires_terminal_workers_and_skips_system_bots() {
     let deletion = harness.engine.delete_bot(bot.id).await.expect("delete");
     assert_eq!(deletion.bot_id, bot.id);
     assert!(harness.store.get_bot(bot.id).await.expect("get").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_cockpit_updates_settings_pages_and_marks_read() {
+    let provider = Arc::new(MockProvider::scripted(vec![]));
+    let harness = build_harness(provider, "mock").await;
+    let bot = harness
+        .engine
+        .create_bot(CreateBotRequest {
+            workspace_id: Some(harness.workspace),
+            name: "Cockpit".to_owned(),
+            instructions: String::new(),
+            model: None,
+        })
+        .await
+        .expect("bot");
+
+    let updated = harness
+        .engine
+        .update_bot(UpdateBotRequest {
+            bot_id: bot.id,
+            name: None,
+            instructions: None,
+            model: Some("mock/test".to_owned()),
+            reasoning_effort: Some("high".to_owned()),
+            approval_mode: Some(ApprovalMode::Confirm),
+        })
+        .await
+        .expect("update");
+    assert_eq!(updated.model.as_deref(), Some("mock/test"));
+    assert_eq!(updated.reasoning_effort, Some(ReasoningEffort::High));
+    assert_eq!(updated.approval_mode, ApprovalMode::Confirm);
+
+    let base = Utc::now();
+    let mut ids = Vec::new();
+    for index in 0..5 {
+        let message = harness
+            .store
+            .insert_bot_message(BotMessage {
+                id: BotMessageId::new(),
+                bot_id: bot.id,
+                workspace_id: harness.workspace,
+                role: BotMessageRole::Assistant,
+                content: format!("message {index}"),
+                task_id: None,
+                task_state: None,
+                thread_id: None,
+                channel_id: None,
+                trigger_id: None,
+                dedupe_key: None,
+                metadata: json!({}),
+                created_at: base + chrono::Duration::milliseconds(index * 10),
+            })
+            .await
+            .expect("message");
+        ids.push(message.id);
+    }
+
+    let latest = harness
+        .engine
+        .get_bot_page(bot.id, None, None, Some(2))
+        .await
+        .expect("latest page");
+    assert!(latest.has_more);
+    assert_eq!(
+        latest
+            .messages
+            .iter()
+            .map(|message| message.id)
+            .collect::<Vec<_>>(),
+        vec![ids[3], ids[4]]
+    );
+    // The greeting is already read; the five test messages are unread.
+    assert_eq!(latest.unread, 5);
+
+    let older = harness
+        .engine
+        .get_bot_page(bot.id, None, Some(ids[3]), Some(2))
+        .await
+        .expect("older page");
+    assert_eq!(
+        older
+            .messages
+            .iter()
+            .map(|message| message.id)
+            .collect::<Vec<_>>(),
+        vec![ids[1], ids[2]]
+    );
+
+    let read = harness
+        .engine
+        .mark_bot_read(bot.id, Some(ids[2]))
+        .await
+        .expect("mark read");
+    assert_eq!(read.last_read_message_id, Some(ids[2]));
+    assert_eq!(read.unread, 2);
+
+    let all_read = harness
+        .engine
+        .mark_bot_read(bot.id, None)
+        .await
+        .expect("mark all read");
+    assert_eq!(all_read.unread, 0);
+
+    let conversations = harness
+        .engine
+        .list_bot_conversations(Some(harness.workspace))
+        .await
+        .expect("conversations");
+    assert_eq!(conversations.len(), 1);
+    assert_eq!(conversations[0].unread, 0);
+    assert_eq!(conversations[0].preview, "message 4");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dispatch_only_bot_turn_finishes_without_an_extra_model_round() {
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::TextDelta("已记住这条偏好。".to_owned()),
+        CompletionEvent::ToolCall(ToolCall {
+            id: "call-save".to_owned(),
+            name: "memory.save".to_owned(),
+            arguments: json!({
+                "title": "偏好",
+                "content": "汇报要简短",
+                "kind": "preference",
+            }),
+        }),
+        CompletionEvent::Done,
+    ]]));
+    let harness = build_harness_with(provider.clone(), "mock", |config| {
+        config.bot_model = Some("mock/test".to_owned());
+    })
+    .await;
+    let bot = harness
+        .engine
+        .create_bot(CreateBotRequest {
+            workspace_id: Some(harness.workspace),
+            name: "Brief".to_owned(),
+            instructions: String::new(),
+            model: None,
+        })
+        .await
+        .expect("bot");
+
+    harness
+        .engine
+        .send_bot_message(bot.id, "记住：汇报要简短".to_owned())
+        .await
+        .expect("message");
+
+    let mut replied = false;
+    for _ in 0..100 {
+        let messages = harness
+            .store
+            .list_bot_messages(bot.id, 20)
+            .await
+            .expect("messages");
+        if messages.iter().any(|message| {
+            message.role == BotMessageRole::Assistant && message.content == "已记住这条偏好。"
+        }) {
+            replied = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(replied, "the bot must reply with the dispatch-round text");
+    assert_eq!(
+        provider.requests().len(),
+        1,
+        "a side-effect-only round with user-facing text must not call the model again"
+    );
 }

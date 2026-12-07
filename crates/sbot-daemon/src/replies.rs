@@ -1106,6 +1106,8 @@ mod bot_reply_tests {
                 name: "Atlas".to_owned(),
                 instructions: String::new(),
                 model: None,
+                reasoning_effort: None,
+                approval_mode: sbot_domain::ApprovalMode::default(),
                 is_default: true,
                 kind: BotKind::User,
                 created_at: now,
@@ -1184,6 +1186,73 @@ mod bot_reply_tests {
         assert_eq!(
             queued[0].payload["message"]["text"],
             json!("Deploy finished.")
+        );
+    }
+
+    #[tokio::test]
+    async fn assistant_messages_for_two_threads_enqueue_two_outbox_rows() {
+        let (store, workspace_id, channel_id, first_thread, bot_id) = bot_fixture().await;
+        let second_thread = store
+            .get_or_create_thread(channel_id, "oc_second", Some("Second"))
+            .await
+            .expect("second thread");
+        let dispatcher = ReplyDispatcher::new(Arc::clone(&store));
+        for (index, thread_id) in [first_thread, second_thread.id].into_iter().enumerate() {
+            let trigger = Trigger {
+                id: TriggerId::new(),
+                workspace_id,
+                channel_id,
+                thread_id,
+                external_id: Some(format!("om_{index}")),
+                actor: Some("alice".to_owned()),
+                content: TriggerContent::text("deploy"),
+                disposition: TriggerDisposition::Accepted,
+                received_at: Utc::now(),
+            };
+            store
+                .insert_trigger(trigger.clone())
+                .await
+                .expect("trigger");
+            let message = BotMessage {
+                id: BotMessageId::new(),
+                bot_id,
+                workspace_id,
+                role: BotMessageRole::Assistant,
+                content: format!("reply {index}"),
+                task_id: None,
+                task_state: None,
+                thread_id: Some(thread_id),
+                channel_id: Some(channel_id),
+                trigger_id: Some(trigger.id),
+                dedupe_key: Some(format!("test:bot-reply:{index}")),
+                metadata: json!({}),
+                created_at: Utc::now(),
+            };
+            let event = EventEnvelope::new(
+                workspace_id,
+                index as u64 + 1,
+                EventKind::BotMessageCreated,
+                message.id.to_string(),
+                serde_json::to_value(&message).expect("payload"),
+            );
+            dispatcher
+                .handle_event(&event)
+                .await
+                .expect("dispatch")
+                .expect("queued");
+        }
+        let queued = store
+            .list_pending_outbox(workspace_id, 10)
+            .await
+            .expect("outbox");
+        assert_eq!(queued.len(), 2);
+        assert_eq!(
+            queued[0].payload["message"]["metadata"]["reply_to_message_id"],
+            json!("om_0")
+        );
+        assert_eq!(
+            queued[1].payload["message"]["metadata"]["reply_to_message_id"],
+            json!("om_1")
         );
     }
 

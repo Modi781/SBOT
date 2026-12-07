@@ -12,10 +12,10 @@ use thiserror::Error;
 use tokio::sync::broadcast;
 
 use sbot_domain::{
-    Approval, ApprovalDecision, ApprovalId, Artifact, AutonomyLevel, Bot, BotBinding, BotBindingId,
-    BotId, BotMessage, BotThreadSummary, ChannelId, ChannelKind, ContextPackId, EventEnvelope,
-    Receipt, RiskLevel, Run, Skill, Task, TaskId, ThreadId, WatchAction, WatchId, WatchOutcome,
-    WorkspaceId,
+    Approval, ApprovalDecision, ApprovalId, ApprovalMode, Artifact, AutonomyLevel, Bot, BotBinding,
+    BotBindingId, BotConversationSummary, BotId, BotMessage, BotMessageId, BotThreadSummary,
+    ChannelId, ChannelKind, ContextPackId, EventEnvelope, Receipt, RiskLevel, Run, Skill, Task,
+    TaskId, ThreadId, WatchAction, WatchId, WatchOutcome, WorkspaceId,
 };
 
 use crate::latency::LatencySnapshot;
@@ -26,10 +26,18 @@ pub struct CreateTaskRequest {
     pub workspace_id: Option<WorkspaceId>,
     pub title: String,
     pub input: String,
+    /// Prompt-level scope labels for this worker. Policy does not match on
+    /// them yet; they are injected into the worker's system prompt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scope: Vec<String>,
     #[serde(default)]
     pub autonomy: Option<AutonomyLevel>,
     #[serde(default)]
     pub risk_ceiling: Option<RiskLevel>,
+    /// Approval preset for this task's tools. Absent inherits the dispatching
+    /// bot's mode, else the policy default (autonomous).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_mode: Option<ApprovalMode>,
     /// Client-supplied idempotency key. The server/CLI generates one when absent.
     #[serde(default)]
     pub idempotency_key: Option<String>,
@@ -414,6 +422,33 @@ pub struct CreateBotRequest {
     pub model: Option<String>,
 }
 
+/// Patch one bot's cockpit settings.
+///
+/// Absent fields stay unchanged; an empty `model` / `reasoning_effort` string
+/// clears the override and returns to the configured default.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct UpdateBotRequest {
+    pub bot_id: BotId,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub approval_mode: Option<ApprovalMode>,
+}
+
+/// Read state after advancing one bot's watermark.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotReadState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_read_message_id: Option<BotMessageId>,
+    pub unread: u64,
+}
+
 /// One bot conversation snapshot: the bot, its transcript and its workers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotView {
@@ -422,6 +457,15 @@ pub struct BotView {
     pub tasks: Vec<Task>,
     /// True while a model turn is running for this bot.
     pub thinking: bool,
+    /// Whether messages older than the returned page exist.
+    #[serde(default)]
+    pub has_more: bool,
+    /// Newest message covered by the durable read mark, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_read_message_id: Option<BotMessageId>,
+    /// Incoming messages after the read mark, workspace-wide for this bot.
+    #[serde(default)]
+    pub unread: u64,
 }
 
 /// Outcome of deleting one bot.
@@ -531,8 +575,25 @@ pub trait EngineApi: Send + Sync {
             "bots are not supported by this engine".to_owned(),
         ))
     }
+    /// Patch one bot's cockpit settings.
+    async fn update_bot(&self, request: UpdateBotRequest) -> Result<Bot, EngineError> {
+        let _ = request;
+        Err(EngineError::Invalid(
+            "bots are not supported by this engine".to_owned(),
+        ))
+    }
     /// List a workspace's bots.
     async fn list_bots(&self, workspace_id: Option<WorkspaceId>) -> Result<Vec<Bot>, EngineError> {
+        let _ = workspace_id;
+        Err(EngineError::Invalid(
+            "bots are not supported by this engine".to_owned(),
+        ))
+    }
+    /// Conversation-list rows with previews and unread counts.
+    async fn list_bot_conversations(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+    ) -> Result<Vec<BotConversationSummary>, EngineError> {
         let _ = workspace_id;
         Err(EngineError::Invalid(
             "bots are not supported by this engine".to_owned(),
@@ -541,6 +602,30 @@ pub trait EngineApi: Send + Sync {
     /// Read one bot conversation with its workers.
     async fn get_bot(&self, bot_id: BotId) -> Result<BotView, EngineError> {
         let _ = bot_id;
+        Err(EngineError::Invalid(
+            "bots are not supported by this engine".to_owned(),
+        ))
+    }
+    /// Read one page of a bot conversation, newest page first.
+    async fn get_bot_page(
+        &self,
+        bot_id: BotId,
+        thread_id: Option<ThreadId>,
+        before: Option<BotMessageId>,
+        limit: Option<usize>,
+    ) -> Result<BotView, EngineError> {
+        let _ = (bot_id, thread_id, before, limit);
+        Err(EngineError::Invalid(
+            "bots are not supported by this engine".to_owned(),
+        ))
+    }
+    /// Advance one bot's read watermark and return the remaining unread count.
+    async fn mark_bot_read(
+        &self,
+        bot_id: BotId,
+        message_id: Option<BotMessageId>,
+    ) -> Result<BotReadState, EngineError> {
+        let _ = (bot_id, message_id);
         Err(EngineError::Invalid(
             "bots are not supported by this engine".to_owned(),
         ))

@@ -40,6 +40,10 @@ jobs:
         with:
           node-version: 24
 
+      - name: Install app dependencies
+        working-directory: apps/mobile
+        run: npm ci
+
       - name: Install NSH v0.8.0
         env:
           NSH_VERSION: "v0.8.0"
@@ -85,6 +89,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+
+      - name: Install app dependencies
+        working-directory: apps/mobile
+        run: npm ci
 
       - name: Install NSH v0.8.0
         shell: pwsh
