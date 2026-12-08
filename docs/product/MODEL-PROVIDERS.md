@@ -172,7 +172,7 @@ Go 订阅与按量付费使用不同的 Base URL：Go 为 `https://opencode.ai/i
 
 鉴权：`Authorization: Bearer $OPENCODE_API_KEY`。
 
-文本请求还必须携带稳定的会话 ID（`x-opencode-session`），并使用客户端自己的 User-Agent；缺失会话 ID 时 Go 端点直接返回 `400 MissingSessionID`。SBOT 自动发送 `sbot/<version>` User-Agent 和 `x-opencode-session`：对话/任务使用 `bot-<id>` / `task-<id>`，其他调用回退到进程内稳定 ID。Embedding 与 Decision 请求不需要会话头。
+文本请求还必须携带稳定的会话 ID（`x-opencode-session`），并使用客户端自己的 User-Agent；缺失会话 ID 时 Go 端点直接返回 `400 MissingSessionID`。SBOT 通过通用的 `ProviderConfig.session_header` / `ProviderConfig.user_agent` 字段发送：`opencode-go` 预设预填 `x-opencode-session` 和 `sbot/<version>`，对话/任务使用 `bot-<id>` / `task-<id>`，其他调用回退到进程内稳定 ID。未配置这两个字段的 Provider 不会发送额外头。Embedding 与 Decision 请求不需要会话头。
 
 免费 Chat 模型只允许在 OpenCode 内调用，其他客户端（包括 SBOT）会收到 `403`；预设目录因此只包含付费模型。
 
@@ -297,6 +297,8 @@ base_url = "https://opencode.ai/inference/go/openai/v1"
 auth = "bearer"
 api_key_env = "OPENCODE_API_KEY"
 timeout_secs = 120
+session_header = "x-opencode-session"   # 可选：文本请求携带会话 ID 的头名
+user_agent = "sbot/0.1.0"               # 可选：网关要求客户端标识时设置
 
 [[providers.models]]
 id = "deepseek-v4.1-flash"
