@@ -431,13 +431,20 @@ export function ModelProviderScreen(props: {
                     placeholder="例如 OpenCode Go"
                   />
                 </FormField>
-                <FormField label="Provider ID" flex={1} hint="唯一标识；创建后建议保持不变">
-                  <TextInput
-                    value={current.id}
-                    onChange={(value) => update({ id: value.trim() })}
-                    label="Provider ID"
-                    mono
-                  />
+                <FormField label="Provider ID" flex={1} hint="唯一标识；创建后不可修改">
+                  <View
+                    style={{
+                      height: 32,
+                      justifyContent: "center",
+                      paddingHorizontal: 9,
+                      borderRadius: radius.sm,
+                      borderWidth: 1,
+                      borderColor: palette.line,
+                      backgroundColor: palette.surface2,
+                    }}
+                  >
+                    <Mono style={{ fontSize: 9, color: palette.text2 }}>{current.id}</Mono>
+                  </View>
                 </FormField>
                 <FormField label="超时（秒）" flex={0.6}>
                   <NumberInput
