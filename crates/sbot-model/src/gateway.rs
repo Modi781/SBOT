@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -12,7 +12,6 @@ use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::ModelProvider;
 use crate::anthropic::AnthropicProvider;
 use crate::config::{
     Capabilities, CircuitBreakerConfig, ConfigError, DEFAULT_PER_PROVIDER_CONCURRENCY,
@@ -23,6 +22,7 @@ use crate::gemini::GeminiProvider;
 use crate::openai::OpenAiCompatProvider;
 use crate::responses::OpenAiResponsesProvider;
 use crate::types::{Completion, CompletionEvent, CompletionRequest, EmbeddingRequest, Role, Usage};
+use crate::{ModelProvider, RemoteModel};
 
 /// A model resolved from a role or a `provider/model` reference.
 #[derive(Debug, Clone, PartialEq)]
@@ -42,7 +42,26 @@ impl ResolvedModel {
 }
 
 /// Gateway holding providers, a default model, role routing and the catalog.
+///
+/// The routing state is replaceable at runtime: a prepared configuration can
+/// be installed atomically while in-flight calls keep the provider handles
+/// they already resolved. Reads only take a short read lock; no configuration
+/// parsing happens on the request path.
 pub struct Gateway {
+    state: RwLock<GatewayState>,
+    semaphores: Mutex<SemaphoreRegistry>,
+    breakers: Mutex<BTreeMap<String, BreakerState>>,
+}
+
+/// Prepared routing state that has passed validation and adapter construction.
+///
+/// Building this value cannot mutate a live gateway. Callers persist the
+/// matching configuration first, then [`Gateway::install`] swaps it in.
+pub struct PreparedGateway {
+    state: GatewayState,
+}
+
+struct GatewayState {
     providers: BTreeMap<String, Arc<dyn ModelProvider>>,
     catalog: BTreeMap<(String, String), ModelSpec>,
     default_model: Option<String>,
@@ -51,8 +70,21 @@ pub struct Gateway {
     fallbacks: BTreeMap<String, Vec<String>>,
     per_provider_concurrency: usize,
     circuit_breaker: CircuitBreakerConfig,
-    semaphores: Mutex<SemaphoreRegistry>,
-    breakers: Mutex<BTreeMap<String, BreakerState>>,
+}
+
+impl Default for GatewayState {
+    fn default() -> Self {
+        Self {
+            providers: BTreeMap::new(),
+            catalog: BTreeMap::new(),
+            default_model: None,
+            roles: BTreeMap::new(),
+            retry: RetryConfig::default(),
+            fallbacks: BTreeMap::new(),
+            per_provider_concurrency: DEFAULT_PER_PROVIDER_CONCURRENCY,
+            circuit_breaker: CircuitBreakerConfig::default(),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -128,30 +160,39 @@ impl futures_util::Stream for PermitStream {
 impl Gateway {
     pub fn empty() -> Self {
         Self {
-            providers: BTreeMap::new(),
-            catalog: BTreeMap::new(),
-            default_model: None,
-            roles: BTreeMap::new(),
-            retry: RetryConfig::default(),
-            fallbacks: BTreeMap::new(),
-            per_provider_concurrency: DEFAULT_PER_PROVIDER_CONCURRENCY,
-            circuit_breaker: CircuitBreakerConfig::default(),
+            state: RwLock::new(GatewayState::default()),
             semaphores: Mutex::new(SemaphoreRegistry::default()),
             breakers: Mutex::new(BTreeMap::new()),
         }
     }
 
-    /// Build providers from configuration.
-    pub fn new(config: GatewayConfig) -> Result<Self, ConfigError> {
-        config.validate()?;
-        let mut gateway = Self::empty();
-        gateway.default_model = config.default_model.clone();
-        gateway.retry = config.retry;
-        gateway.fallbacks = config.fallbacks.clone();
-        gateway.per_provider_concurrency = config.per_provider_concurrency;
-        gateway.circuit_breaker = config.circuit_breaker;
+    fn read_state(&self) -> RwLockReadGuard<'_, GatewayState> {
+        self.state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
-        for provider_config in &config.providers {
+    fn write_state(&self) -> RwLockWriteGuard<'_, GatewayState> {
+        self.state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Validate `config` and build every provider adapter without touching a
+    /// live gateway. Disabled providers and models are left out of the runtime
+    /// routing state but stay in the persisted configuration.
+    pub fn prepare(config: GatewayConfig) -> Result<PreparedGateway, ConfigError> {
+        config.validate()?;
+        let mut state = GatewayState {
+            default_model: config.default_model.clone(),
+            retry: config.retry,
+            fallbacks: config.fallbacks.clone(),
+            per_provider_concurrency: config.per_provider_concurrency,
+            circuit_breaker: config.circuit_breaker,
+            ..GatewayState::default()
+        };
+
+        for provider_config in config.providers.iter().filter(|provider| provider.enabled) {
             let provider: Arc<dyn ModelProvider> = match provider_config.protocol {
                 Protocol::OpenAiChat => {
                     Arc::new(OpenAiCompatProvider::from_config(provider_config)?)
@@ -162,18 +203,50 @@ impl Gateway {
                 }
                 Protocol::Gemini => Arc::new(GeminiProvider::from_config(provider_config)?),
             };
-            gateway
-                .providers
-                .insert(provider_config.id.clone(), provider);
-            for spec in &provider_config.models {
-                gateway
+            state.providers.insert(provider_config.id.clone(), provider);
+            for spec in provider_config.models.iter().filter(|spec| spec.enabled) {
+                state
                     .catalog
                     .insert((provider_config.id.clone(), spec.id.clone()), spec.clone());
             }
         }
 
-        gateway.roles = config.role_map()?;
+        state.roles = config.role_map()?;
+        Ok(PreparedGateway { state })
+    }
+
+    /// Build providers from configuration.
+    pub fn new(config: GatewayConfig) -> Result<Self, ConfigError> {
+        let gateway = Self::empty();
+        gateway.install(Self::prepare(config)?);
         Ok(gateway)
+    }
+
+    /// Atomically replace the routing state. In-flight calls keep the provider
+    /// handles they already hold; new calls use the installed state.
+    pub fn install(&self, prepared: PreparedGateway) {
+        let provider_ids = prepared
+            .state
+            .providers
+            .keys()
+            .cloned()
+            .collect::<HashSet<_>>();
+        *self.write_state() = prepared.state;
+
+        let mut breakers = lock(&self.breakers);
+        breakers.retain(|id, _| provider_ids.contains(id));
+        drop(breakers);
+
+        let mut semaphores = lock(&self.semaphores);
+        semaphores
+            .semaphores
+            .retain(|id, _| provider_ids.contains(id));
+    }
+
+    /// Validate and install a new configuration in one step.
+    pub fn reload(&self, config: GatewayConfig) -> Result<(), ConfigError> {
+        self.install(Self::prepare(config)?);
+        Ok(())
     }
 
     pub fn from_toml_str(text: &str) -> Result<Self, ConfigError> {
@@ -189,153 +262,96 @@ impl Gateway {
     }
 
     pub fn register_provider(&mut self, provider: Arc<dyn ModelProvider>) -> &mut Self {
-        self.providers.insert(provider.id().to_owned(), provider);
+        self.write_state()
+            .providers
+            .insert(provider.id().to_owned(), provider);
         self
     }
 
     pub fn register_model(&mut self, provider_id: impl Into<String>, spec: ModelSpec) -> &mut Self {
-        self.catalog
+        self.write_state()
+            .catalog
             .insert((provider_id.into(), spec.id.clone()), spec);
         self
     }
 
     pub fn set_default_model(&mut self, model: impl Into<String>) -> &mut Self {
-        self.default_model = Some(model.into());
+        self.write_state().default_model = Some(model.into());
         self
     }
 
     pub fn set_role_model(&mut self, role: Role, model: impl Into<String>) -> &mut Self {
-        self.roles.insert(role, model.into());
+        self.write_state().roles.insert(role, model.into());
         self
     }
 
     pub fn retry_config(&self) -> RetryConfig {
-        self.retry
+        self.read_state().retry
     }
 
     pub fn set_retry_config(&mut self, retry: RetryConfig) -> &mut Self {
-        self.retry = retry;
+        self.write_state().retry = retry;
         self
     }
 
     pub fn circuit_breaker_config(&self) -> CircuitBreakerConfig {
-        self.circuit_breaker
+        self.read_state().circuit_breaker
     }
 
     pub fn set_circuit_breaker_config(&mut self, config: CircuitBreakerConfig) -> &mut Self {
-        self.circuit_breaker = config;
+        self.write_state().circuit_breaker = config;
         self
     }
 
     pub fn per_provider_concurrency(&self) -> usize {
-        self.per_provider_concurrency
+        self.read_state().per_provider_concurrency
     }
 
     /// Set the maximum concurrent stream opens per provider. `0` disables the
     /// limit. In-flight streams keep the permit they already acquired.
     pub fn set_per_provider_concurrency(&mut self, limit: usize) -> &mut Self {
-        self.per_provider_concurrency = limit;
+        self.write_state().per_provider_concurrency = limit;
         self
     }
 
-    pub fn fallbacks(&self) -> &BTreeMap<String, Vec<String>> {
-        &self.fallbacks
+    pub fn fallbacks(&self) -> BTreeMap<String, Vec<String>> {
+        self.read_state().fallbacks.clone()
     }
 
     pub fn set_fallbacks(&mut self, fallbacks: BTreeMap<String, Vec<String>>) -> &mut Self {
-        self.fallbacks = fallbacks;
+        self.write_state().fallbacks = fallbacks;
         self
     }
 
-    pub fn default_model(&self) -> Option<&str> {
-        self.default_model.as_deref()
+    pub fn default_model(&self) -> Option<String> {
+        self.read_state().default_model.clone()
     }
 
-    pub fn role_model(&self, role: Role) -> Option<&str> {
-        self.roles.get(&role).map(String::as_str)
+    pub fn role_model(&self, role: Role) -> Option<String> {
+        self.read_state().roles.get(&role).cloned()
     }
 
-    pub fn provider_ids(&self) -> Vec<&str> {
-        self.providers.keys().map(String::as_str).collect()
+    pub fn provider_ids(&self) -> Vec<String> {
+        self.read_state().providers.keys().cloned().collect()
     }
 
-    pub fn model_spec(&self, provider_id: &str, model_id: &str) -> Option<&ModelSpec> {
-        self.catalog
+    pub fn model_spec(&self, provider_id: &str, model_id: &str) -> Option<ModelSpec> {
+        self.read_state()
+            .catalog
             .get(&(provider_id.to_owned(), model_id.to_owned()))
+            .cloned()
+    }
+
+    /// List models advertised by one configured provider.
+    pub async fn list_models(&self, provider_id: &str) -> Result<Vec<RemoteModel>, ModelError> {
+        let provider = self.provider(provider_id)?;
+        provider.list_models().await
     }
 
     /// Resolve a role name, an empty string (default model) or a model
     /// reference. `provider/model` splits on the first slash only.
     pub fn resolve(&self, role_or_model: &str) -> Result<ResolvedModel, ModelError> {
-        let target = role_or_model.trim();
-        if target.is_empty() {
-            let default = self.default_model.as_deref().ok_or_else(|| {
-                ModelError::invalid_request("no model specified and no default_model configured")
-            })?;
-            return self.resolve_reference(default);
-        }
-        if let Some(role) = Role::parse(target) {
-            let mapped = self.roles.get(&role).ok_or_else(|| {
-                ModelError::invalid_request(format!("model role '{role}' is not configured"))
-            })?;
-            return self.resolve_reference(mapped);
-        }
-        self.resolve_reference(target)
-    }
-
-    fn resolve_reference(&self, reference: &str) -> Result<ResolvedModel, ModelError> {
-        if let Some((provider_id, model_id)) = reference.split_once('/') {
-            if provider_id.is_empty() || model_id.is_empty() {
-                return Err(ModelError::invalid_request(format!(
-                    "invalid model reference '{reference}'; expected provider/model"
-                )));
-            }
-            if !self.providers.contains_key(provider_id) {
-                return Err(ModelError::invalid_request(format!(
-                    "unknown model provider '{provider_id}'"
-                )));
-            }
-            let spec = self
-                .catalog
-                .get(&(provider_id.to_owned(), model_id.to_owned()))
-                .cloned();
-            let known = spec.is_some();
-            return Ok(ResolvedModel {
-                provider_id: provider_id.to_owned(),
-                model_id: model_id.to_owned(),
-                spec: spec.unwrap_or_else(|| conservative_spec(model_id)),
-                known,
-            });
-        }
-
-        let matches: Vec<(&(String, String), &ModelSpec)> = self
-            .catalog
-            .iter()
-            .filter(|((provider_id, model_id), _)| {
-                model_id == reference && self.providers.contains_key(provider_id)
-            })
-            .collect();
-        match matches.as_slice() {
-            [] => Err(ModelError::invalid_request(format!(
-                "unknown model '{reference}'"
-            ))),
-            [(key, spec)] => Ok(ResolvedModel {
-                provider_id: key.0.clone(),
-                model_id: key.1.clone(),
-                spec: (*spec).clone(),
-                known: true,
-            }),
-            many => {
-                let names = many
-                    .iter()
-                    .map(|(key, _)| format!("{}/{}", key.0, key.1))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                Err(ModelError::invalid_request(format!(
-                    "model '{reference}' is ambiguous; use provider/model (matches: {names})"
-                )))
-            }
-        }
+        self.read_state().resolve(role_or_model)
     }
 
     /// Resolve and validate in one step; `stream` uses this internally.
@@ -387,9 +403,13 @@ impl Gateway {
     }
 
     fn provider(&self, provider_id: &str) -> Result<Arc<dyn ModelProvider>, ModelError> {
-        self.providers.get(provider_id).cloned().ok_or_else(|| {
-            ModelError::invalid_request(format!("unknown model provider '{provider_id}'"))
-        })
+        self.read_state()
+            .providers
+            .get(provider_id)
+            .cloned()
+            .ok_or_else(|| {
+                ModelError::invalid_request(format!("unknown model provider '{provider_id}'"))
+            })
     }
 
     /// Resolve the primary target and its configured fallbacks.
@@ -426,13 +446,14 @@ impl Gateway {
     /// references configured under the primary's canonical `provider/model`.
     fn fallback_references(&self, target: &str, primary: &ResolvedModel) -> Vec<String> {
         let target = target.trim();
+        let fallbacks = self.fallbacks();
         let mut references = Vec::new();
-        if let Some(chain) = self.fallbacks.get(target) {
+        if let Some(chain) = fallbacks.get(target) {
             references.extend(chain.iter().cloned());
         }
         let primary_reference = primary.reference();
         if primary_reference != target
-            && let Some(chain) = self.fallbacks.get(&primary_reference)
+            && let Some(chain) = fallbacks.get(&primary_reference)
         {
             references.extend(chain.iter().cloned());
         }
@@ -544,7 +565,7 @@ impl Gateway {
         let mut request = request.clone();
         request.model = Some(resolved.model_id.clone());
         let reference = resolved.reference();
-        let max_attempts = self.retry.max_attempts.max(1);
+        let max_attempts = self.retry_config().max_attempts.max(1);
         let mut last_error = None;
 
         for attempt in 1..=max_attempts {
@@ -596,23 +617,20 @@ impl Gateway {
     /// `max_backoff_ms`. A provider `retry_after` replaces the computed delay
     /// and is capped by the same bound.
     fn retry_delay(&self, attempt: u32, error: &ModelError, reference: &str) -> Duration {
+        let retry = self.retry_config();
         let delay_ms = match error.retry_after_ms() {
             Some(retry_after) => retry_after,
             None => {
                 let exponent = attempt.saturating_sub(1).min(32);
-                let backoff = self.retry.base_backoff_ms.saturating_mul(1u64 << exponent);
-                backoff.saturating_add(deterministic_jitter(
-                    self.retry.jitter_ms,
-                    attempt,
-                    reference,
-                ))
+                let backoff = retry.base_backoff_ms.saturating_mul(1u64 << exponent);
+                backoff.saturating_add(deterministic_jitter(retry.jitter_ms, attempt, reference))
             }
         };
-        Duration::from_millis(delay_ms.min(self.retry.max_backoff_ms))
+        Duration::from_millis(delay_ms.min(retry.max_backoff_ms))
     }
 
     fn semaphore_for(&self, provider_id: &str) -> Option<Arc<Semaphore>> {
-        let limit = self.per_provider_concurrency;
+        let limit = self.per_provider_concurrency();
         if limit == 0 {
             return None;
         }
@@ -645,7 +663,8 @@ impl Gateway {
     }
 
     fn breaker_check(&self, provider_id: &str) -> BreakerDecision {
-        if self.circuit_breaker.failure_threshold == 0 {
+        let config = self.circuit_breaker_config();
+        if config.failure_threshold == 0 {
             return BreakerDecision::Allowed;
         }
         let mut breakers = lock(&self.breakers);
@@ -664,7 +683,7 @@ impl Gateway {
     }
 
     fn breaker_is_open(&self, provider_id: &str) -> bool {
-        if self.circuit_breaker.failure_threshold == 0 {
+        if self.circuit_breaker_config().failure_threshold == 0 {
             return false;
         }
         let breakers = lock(&self.breakers);
@@ -685,20 +704,18 @@ impl Gateway {
     }
 
     fn breaker_record_failure(&self, provider_id: &str) {
-        if self.circuit_breaker.failure_threshold == 0 {
+        let config = self.circuit_breaker_config();
+        if config.failure_threshold == 0 {
             return;
         }
         let mut breakers = lock(&self.breakers);
         let state = breakers.entry(provider_id.to_owned()).or_default();
         state.consecutive_failures = state.consecutive_failures.saturating_add(1);
-        let should_open =
-            state.probing || state.consecutive_failures >= self.circuit_breaker.failure_threshold;
+        let should_open = state.probing || state.consecutive_failures >= config.failure_threshold;
         state.probing = false;
         if should_open {
-            state.open_until = Some(
-                tokio::time::Instant::now()
-                    + Duration::from_secs(self.circuit_breaker.cooldown_secs),
-            );
+            state.open_until =
+                Some(tokio::time::Instant::now() + Duration::from_secs(config.cooldown_secs));
         }
     }
 
@@ -766,20 +783,96 @@ impl Gateway {
             .map(|pricing| pricing.cost_micros(usage))
     }
 
-    fn spec_for_cost(&self, model: &str) -> Option<&ModelSpec> {
+    fn spec_for_cost(&self, model: &str) -> Option<ModelSpec> {
         let model = model.trim();
+        let state = self.read_state();
         if let Some(role) = Role::parse(model) {
-            let mapped = self.roles.get(&role)?;
-            return self.spec_for_reference(mapped);
+            let mapped = state.roles.get(&role)?;
+            return state.spec_for_reference(mapped);
         }
-        self.spec_for_reference(model)
+        state.spec_for_reference(model)
+    }
+}
+
+impl GatewayState {
+    fn resolve(&self, role_or_model: &str) -> Result<ResolvedModel, ModelError> {
+        let target = role_or_model.trim();
+        if target.is_empty() {
+            let default = self.default_model.as_deref().ok_or_else(|| {
+                ModelError::invalid_request("no model specified and no default_model configured")
+            })?;
+            return self.resolve_reference(default);
+        }
+        if let Some(role) = Role::parse(target) {
+            let mapped = self.roles.get(&role).ok_or_else(|| {
+                ModelError::invalid_request(format!("model role '{role}' is not configured"))
+            })?;
+            return self.resolve_reference(mapped);
+        }
+        self.resolve_reference(target)
     }
 
-    fn spec_for_reference(&self, reference: &str) -> Option<&ModelSpec> {
+    fn resolve_reference(&self, reference: &str) -> Result<ResolvedModel, ModelError> {
+        if let Some((provider_id, model_id)) = reference.split_once('/') {
+            if provider_id.is_empty() || model_id.is_empty() {
+                return Err(ModelError::invalid_request(format!(
+                    "invalid model reference '{reference}'; expected provider/model"
+                )));
+            }
+            if !self.providers.contains_key(provider_id) {
+                return Err(ModelError::invalid_request(format!(
+                    "unknown model provider '{provider_id}'"
+                )));
+            }
+            let spec = self
+                .catalog
+                .get(&(provider_id.to_owned(), model_id.to_owned()))
+                .cloned();
+            let known = spec.is_some();
+            return Ok(ResolvedModel {
+                provider_id: provider_id.to_owned(),
+                model_id: model_id.to_owned(),
+                spec: spec.unwrap_or_else(|| conservative_spec(model_id)),
+                known,
+            });
+        }
+
+        let matches: Vec<(&(String, String), &ModelSpec)> = self
+            .catalog
+            .iter()
+            .filter(|((provider_id, model_id), _)| {
+                model_id == reference && self.providers.contains_key(provider_id)
+            })
+            .collect();
+        match matches.as_slice() {
+            [] => Err(ModelError::invalid_request(format!(
+                "unknown model '{reference}'"
+            ))),
+            [(key, spec)] => Ok(ResolvedModel {
+                provider_id: key.0.clone(),
+                model_id: key.1.clone(),
+                spec: (*spec).clone(),
+                known: true,
+            }),
+            many => {
+                let names = many
+                    .iter()
+                    .map(|(key, _)| format!("{}/{}", key.0, key.1))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(ModelError::invalid_request(format!(
+                    "model '{reference}' is ambiguous; use provider/model (matches: {names})"
+                )))
+            }
+        }
+    }
+
+    fn spec_for_reference(&self, reference: &str) -> Option<ModelSpec> {
         if let Some((provider_id, model_id)) = reference.split_once('/') {
             return self
                 .catalog
-                .get(&(provider_id.to_owned(), model_id.to_owned()));
+                .get(&(provider_id.to_owned(), model_id.to_owned()))
+                .cloned();
         }
         let mut matches = self
             .catalog
@@ -792,7 +885,7 @@ impl Gateway {
         if matches.next().is_some() {
             return None;
         }
-        Some(first)
+        Some(first.clone())
     }
 }
 
@@ -841,15 +934,16 @@ fn with_permit(
 
 impl fmt::Debug for Gateway {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = self.read_state();
         f.debug_struct("Gateway")
-            .field("providers", &self.providers.keys().collect::<Vec<_>>())
-            .field("default_model", &self.default_model)
-            .field("roles", &self.roles)
-            .field("models", &self.catalog.len())
-            .field("retry", &self.retry)
-            .field("fallbacks", &self.fallbacks)
-            .field("per_provider_concurrency", &self.per_provider_concurrency)
-            .field("circuit_breaker", &self.circuit_breaker)
+            .field("providers", &state.providers.keys().collect::<Vec<_>>())
+            .field("default_model", &state.default_model)
+            .field("roles", &state.roles)
+            .field("models", &state.catalog.len())
+            .field("retry", &state.retry)
+            .field("fallbacks", &state.fallbacks)
+            .field("per_provider_concurrency", &state.per_provider_concurrency)
+            .field("circuit_breaker", &state.circuit_breaker)
             .finish()
     }
 }
@@ -860,6 +954,7 @@ fn conservative_spec(model_id: &str) -> ModelSpec {
         display_name: model_id.to_owned(),
         context_window: 0,
         max_output_tokens: 0,
+        enabled: true,
         capabilities: Capabilities::default(),
         pricing: None,
     }
@@ -868,7 +963,7 @@ fn conservative_spec(model_id: &str) -> ModelSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Pricing, ProviderConfig, RetryConfig};
+    use crate::config::{GatewayConfig, Pricing, Protocol, ProviderConfig, RetryConfig};
     use crate::mock::MockProvider;
     use crate::types::{ChatMessage, ToolCall, ToolDefinition};
     use futures_util::Stream;
@@ -889,6 +984,7 @@ mod tests {
             display_name: id.into(),
             context_window,
             max_output_tokens: 4_096,
+            enabled: true,
             capabilities: Capabilities {
                 streaming: true,
                 tool_calls,
@@ -1262,6 +1358,80 @@ mod tests {
             .expect("embed");
         assert_eq!(vectors.len(), 1);
         assert_eq!(vectors[0].len(), 8);
+    }
+
+    #[test]
+    fn reload_atomically_swaps_routing_state() {
+        fn provider(id: &str, model: &str) -> ProviderConfig {
+            let mut config =
+                ProviderConfig::new(id, Protocol::OpenAiChat, "https://test.invalid/v1");
+            config
+                .models
+                .push(spec(model, 1_000, true, true, false, None));
+            config
+        }
+
+        let gateway = Gateway::empty();
+        gateway
+            .reload(GatewayConfig {
+                providers: vec![provider("alpha", "a")],
+                ..GatewayConfig::default()
+            })
+            .expect("first install");
+        assert_eq!(gateway.provider_ids(), vec!["alpha"]);
+        assert!(gateway.resolve("alpha/a").expect("alpha").known);
+
+        gateway
+            .reload(GatewayConfig {
+                providers: vec![provider("beta", "b")],
+                ..GatewayConfig::default()
+            })
+            .expect("second install");
+        assert_eq!(gateway.provider_ids(), vec!["beta"]);
+        assert!(gateway.resolve("alpha/a").is_err());
+
+        let invalid = GatewayConfig {
+            providers: vec![ProviderConfig::new("bad", Protocol::OpenAiChat, "")],
+            ..GatewayConfig::default()
+        };
+        assert!(gateway.reload(invalid).is_err());
+        assert_eq!(
+            gateway.provider_ids(),
+            vec!["beta"],
+            "failed prepare must keep the previous routing state"
+        );
+    }
+
+    #[test]
+    fn disabled_providers_and_models_never_reach_the_gateway() {
+        let mut provider =
+            ProviderConfig::new("alpha", Protocol::OpenAiChat, "https://test.invalid/v1");
+        provider
+            .models
+            .push(spec("a", 1_000, true, true, false, None));
+        provider.enabled = false;
+        let gateway = Gateway::empty();
+        gateway
+            .reload(GatewayConfig {
+                providers: vec![provider],
+                ..GatewayConfig::default()
+            })
+            .expect("disabled provider");
+        assert!(gateway.provider_ids().is_empty());
+
+        let mut provider =
+            ProviderConfig::new("alpha", Protocol::OpenAiChat, "https://test.invalid/v1");
+        let mut model = spec("a", 1_000, true, true, false, None);
+        model.enabled = false;
+        provider.models.push(model);
+        gateway
+            .reload(GatewayConfig {
+                providers: vec![provider],
+                ..GatewayConfig::default()
+            })
+            .expect("disabled model");
+        assert_eq!(gateway.provider_ids(), vec!["alpha"]);
+        assert!(!gateway.resolve("alpha/a").expect("provider exists").known);
     }
 
     #[test]

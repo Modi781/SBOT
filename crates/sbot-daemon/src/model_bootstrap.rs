@@ -16,8 +16,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sbot_model::{
-    AuthKind, Capabilities, Gateway, GatewayConfig, MockProvider, ModelSpec, ProviderConfig, Role,
+    AuthKind, Capabilities, Gateway, GatewayConfig, MODEL_GATEWAY_SETTING_KEY, MockProvider,
+    ModelGatewayRecord, ModelSpec, ProviderConfig, Role,
 };
+use sbot_store::Store;
 
 use crate::config::{ModelConfig, expand_tilde};
 
@@ -31,11 +33,15 @@ pub struct ModelBootstrap {
     pub mock: bool,
     /// Where the provider catalog came from. Safe to log (no secrets).
     pub source: ModelSource,
+    /// Sanitized global gateway document backing this gateway.
+    pub record: ModelGatewayRecord,
 }
 
 /// Provider-configuration origin, reported at startup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelSource {
+    /// A global document persisted in `app_settings`.
+    Stored,
     /// A provider registry loaded from this path.
     ConfigFile(PathBuf),
     /// Built-in P0 presets, filtered to providers with credentials.
@@ -47,6 +53,7 @@ pub enum ModelSource {
 impl fmt::Display for ModelSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Stored => f.write_str("stored"),
             Self::ConfigFile(path) => write!(f, "config:{}", path.display()),
             Self::Defaults => f.write_str("defaults"),
             Self::Mock => f.write_str("mock"),
@@ -81,6 +88,76 @@ pub fn build_gateway(config: &ModelConfig) -> Result<ModelBootstrap, ModelBootst
         &|provider| provider.resolved_api_key(),
         path.as_deref(),
     )
+}
+
+/// Build the gateway from the persisted global document when present.
+///
+/// A stored document wins over provider files and `[model]` overrides; the UI
+/// is the source of truth after the first save. Without one, the existing file
+/// or built-in selection runs unchanged.
+pub async fn build_gateway_with_store(
+    config: &ModelConfig,
+    store: &Store,
+) -> Result<ModelBootstrap, ModelBootstrapError> {
+    let stored = store
+        .get_app_setting(MODEL_GATEWAY_SETTING_KEY)
+        .await
+        .map_err(|error| ModelBootstrapError::Config(format!("reading stored gateway: {error}")))?;
+    let Some(value) = stored else {
+        return build_gateway(config);
+    };
+    let record: ModelGatewayRecord = serde_json::from_value(value).map_err(|error| {
+        ModelBootstrapError::Config(format!("invalid stored gateway document: {error}"))
+    })?;
+    if config.default_model.trim() != MOCK_MODEL || config.router_model.is_some() {
+        tracing::warn!("stored model gateway document overrides [model] default/role settings");
+    }
+    build_from_record(config, record)
+}
+
+fn build_from_record(
+    config: &ModelConfig,
+    record: ModelGatewayRecord,
+) -> Result<ModelBootstrap, ModelBootstrapError> {
+    record
+        .validate()
+        .map_err(|error| ModelBootstrapError::Config(error.to_string()))?;
+    let runtime = record.runtime_config();
+    let has_enabled_provider = runtime.providers.iter().any(|provider| provider.enabled);
+    if !has_enabled_provider {
+        if config.mock_if_missing {
+            return Ok(mock_bootstrap());
+        }
+        return Err(ModelBootstrapError::NoProvider(
+            "stored model gateway has no enabled provider".to_owned(),
+        ));
+    }
+    let gateway = Gateway::new(runtime.clone())
+        .map_err(|error| ModelBootstrapError::Config(error.to_string()))?;
+    let model = runtime
+        .default_model
+        .clone()
+        .or_else(|| {
+            runtime
+                .providers
+                .iter()
+                .filter(|provider| provider.enabled)
+                .find_map(|provider| {
+                    provider
+                        .models
+                        .iter()
+                        .find(|spec| spec.enabled)
+                        .map(|spec| format!("{}/{}", provider.id, spec.id))
+                })
+        })
+        .unwrap_or_else(|| MOCK_MODEL.to_owned());
+    Ok(ModelBootstrap {
+        gateway: Arc::new(gateway),
+        model,
+        mock: false,
+        source: ModelSource::Stored,
+        record,
+    })
 }
 
 /// Provider registry candidates, in priority order.
@@ -198,6 +275,7 @@ fn build_gateway_from(
         .default_model
         .clone()
         .unwrap_or_else(|| config.default_model.clone());
+    let record = ModelGatewayRecord::new(gateway_config.clone());
     let gateway = Gateway::new(gateway_config)
         .map_err(|error| ModelBootstrapError::Config(error.to_string()))?;
     Ok(ModelBootstrap {
@@ -205,6 +283,7 @@ fn build_gateway_from(
         model,
         mock: false,
         source,
+        record,
     })
 }
 
@@ -402,6 +481,7 @@ pub fn mock_bootstrap() -> ModelBootstrap {
             display_name: "Offline echo".to_owned(),
             context_window: 128_000,
             max_output_tokens: 8_192,
+            enabled: true,
             capabilities: Capabilities {
                 streaming: true,
                 tool_calls: true,
@@ -423,6 +503,7 @@ pub fn mock_bootstrap() -> ModelBootstrap {
         model: MOCK_MODEL.to_owned(),
         mock: true,
         source: ModelSource::Mock,
+        record: ModelGatewayRecord::default(),
     }
 }
 
@@ -454,17 +535,17 @@ mod tests {
         assert_eq!(bootstrap.source, ModelSource::Defaults);
         assert_eq!(bootstrap.model, "openai/gpt-6.1-sol");
         assert_eq!(
-            bootstrap.gateway.default_model(),
+            bootstrap.gateway.default_model().as_deref(),
             Some("openai/gpt-6.1-sol")
         );
         for role in [Role::Router, Role::Worker, Role::Utility, Role::Judge] {
             assert_eq!(
-                bootstrap.gateway.role_model(role),
+                bootstrap.gateway.role_model(role).as_deref(),
                 Some("openai/gpt-6.1-sol")
             );
             assert!(bootstrap.gateway.resolve(role.as_str()).is_ok());
         }
-        assert_eq!(bootstrap.gateway.provider_ids(), vec!["openai"]);
+        assert_eq!(bootstrap.gateway.provider_ids(), vec!["openai".to_owned()]);
     }
 
     #[test]
@@ -475,11 +556,14 @@ mod tests {
         assert_eq!(bootstrap.model, "deepseek/deepseek-flash");
         for role in [Role::Router, Role::Worker, Role::Utility, Role::Judge] {
             assert_eq!(
-                bootstrap.gateway.role_model(role),
+                bootstrap.gateway.role_model(role).as_deref(),
                 Some("deepseek/deepseek-flash")
             );
         }
-        assert_eq!(bootstrap.gateway.provider_ids(), vec!["deepseek"]);
+        assert_eq!(
+            bootstrap.gateway.provider_ids(),
+            vec!["deepseek".to_owned()]
+        );
     }
 
     #[test]
@@ -531,11 +615,11 @@ mod tests {
         assert!(!bootstrap.mock);
         assert_eq!(bootstrap.model, "deepseek/deepseek-v4-pro");
         assert_eq!(
-            bootstrap.gateway.default_model(),
+            bootstrap.gateway.default_model().as_deref(),
             Some("deepseek/deepseek-v4-pro")
         );
         assert_eq!(
-            bootstrap.gateway.role_model(Role::Worker),
+            bootstrap.gateway.role_model(Role::Worker).as_deref(),
             Some("deepseek/deepseek-flash")
         );
     }
@@ -609,6 +693,68 @@ display_name = "Local Test"
                 .iter()
                 .any(|path| path.ends_with(".sbot/providers.toml")),
             "{candidates:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stored_document_wins_and_uses_local_credentials() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path().join("models.db")).expect("store");
+
+        let mut provider = ProviderConfig::new(
+            "local",
+            sbot_model::Protocol::OpenAiChat,
+            "https://local.test/v1",
+        );
+        provider.api_key_env = None;
+        provider.models.push(ModelSpec {
+            id: "test".to_owned(),
+            display_name: "Local Test".to_owned(),
+            enabled: true,
+            context_window: 8_000,
+            max_output_tokens: 1_000,
+            capabilities: Capabilities::default(),
+            pricing: None,
+        });
+        let mut config = GatewayConfig::default();
+        config.default_model = Some("local/test".to_owned());
+        config
+            .roles
+            .insert("worker".to_owned(), "local/test".to_owned());
+        config.providers.push(provider);
+
+        let mut record = ModelGatewayRecord::new(config);
+        record.set_credential("local", "sk-local-test");
+        store
+            .set_app_setting(
+                MODEL_GATEWAY_SETTING_KEY,
+                serde_json::to_value(&record).expect("record json"),
+            )
+            .await
+            .expect("persist record");
+
+        let bootstrap = build_gateway_with_store(
+            &ModelConfig {
+                mock_if_missing: false,
+                ..ModelConfig::default()
+            },
+            &store,
+        )
+        .await
+        .expect("stored gateway");
+
+        assert_eq!(bootstrap.source, ModelSource::Stored);
+        assert_eq!(bootstrap.model, "local/test");
+        assert!(bootstrap.gateway.resolve("worker").is_ok());
+        assert_eq!(bootstrap.record.credential("local"), Some("sk-local-test"));
+        assert_eq!(
+            bootstrap
+                .record
+                .runtime_config()
+                .provider("local")
+                .and_then(|provider| provider.api_key.as_deref()),
+            Some("sk-local-test"),
+            "local credentials must be merged into the runtime config"
         );
     }
 }

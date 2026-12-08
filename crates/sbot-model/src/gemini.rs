@@ -17,7 +17,6 @@ use futures_util::stream::{BoxStream, StreamExt};
 use reqwest::header::HeaderMap;
 use serde_json::{Value, json};
 
-use crate::ModelProvider;
 use crate::config::{AuthKind, ConfigError, Protocol, ProviderConfig};
 use crate::error::{ModelError, sanitize_error_text};
 use crate::http::{ensure_success, header_map_from, network_error};
@@ -25,6 +24,7 @@ use crate::types::{
     ChatMessage, ChatRole, CompletionEvent, CompletionRequest, EmbeddingRequest, ToolCall,
     ToolDefinition, Usage,
 };
+use crate::{ModelProvider, RemoteModel};
 
 /// Provider speaking the Gemini native protocol.
 pub struct GeminiProvider {
@@ -500,6 +500,70 @@ impl ModelProvider for GeminiProvider {
             .map_err(|error| network_error(error, self.api_key.as_deref()))?;
         let events = parse_response_json(&text, self.api_key.as_deref())?;
         Ok(futures_util::stream::iter(events.into_iter().map(Ok)).boxed())
+    }
+
+    async fn list_models(&self) -> Result<Vec<RemoteModel>, ModelError> {
+        let base = self.base_url.trim_end_matches('/');
+        let base = base.strip_suffix("/models").unwrap_or(base);
+        let mut request = reqwest::Client::new()
+            .get(format!("{base}/models"))
+            .timeout(self.timeout);
+        for (name, value) in &self.headers {
+            request = request.header(name, value);
+        }
+        request = match self.auth {
+            AuthKind::Bearer => {
+                if let Some(key) = &self.api_key {
+                    request.bearer_auth(key)
+                } else {
+                    request
+                }
+            }
+            AuthKind::XApiKey => {
+                if let Some(key) = &self.api_key {
+                    request.header("x-goog-api-key", key)
+                } else {
+                    request
+                }
+            }
+            AuthKind::None => request,
+        };
+        let response = request
+            .send()
+            .await
+            .map_err(|error| network_error(error, self.api_key.as_deref()))?;
+        let response = ensure_success(response, self.api_key.as_deref()).await?;
+        let value: Value = response.json().await.map_err(|error| {
+            ModelError::parse(format!(
+                "invalid Gemini model list response: {}",
+                sanitize_error_text(&error.to_string(), self.api_key.as_deref())
+            ))
+        })?;
+        Ok(value
+            .get("models")
+            .and_then(Value::as_array)
+            .map(|models| {
+                models
+                    .iter()
+                    .filter_map(|model| {
+                        let name = model.get("name").and_then(Value::as_str)?.trim();
+                        if name.is_empty() {
+                            return None;
+                        }
+                        let id = name.trim_start_matches("models/");
+                        let display_name = model
+                            .get("displayName")
+                            .and_then(Value::as_str)
+                            .filter(|name| !name.trim().is_empty())
+                            .map(str::to_owned);
+                        Some(RemoteModel {
+                            id: id.to_owned(),
+                            display_name,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     async fn embed(&self, request: EmbeddingRequest) -> Result<Vec<Vec<f32>>, ModelError> {

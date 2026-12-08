@@ -19,15 +19,15 @@ use futures_util::stream::{BoxStream, Stream, StreamExt};
 use reqwest::header::{CONTENT_TYPE, HeaderMap};
 use serde_json::{Value, json};
 
-use crate::ModelProvider;
 use crate::config::{AuthKind, ConfigError, Protocol, ProviderConfig};
 use crate::error::{ModelError, sanitize_error_text};
-use crate::http::{ensure_success, header_map_from, join_url, network_error};
+use crate::http::{ensure_success, header_map_from, join_url, network_error, with_auth};
 use crate::sse::SseDecoder;
 use crate::types::{
     ChatMessage, ChatRole, CompletionEvent, CompletionRequest, EmbeddingRequest, ToolCall,
     ToolDefinition, Usage,
 };
+use crate::{ModelProvider, RemoteModel};
 
 /// Provider speaking the OpenAI Responses protocol.
 pub struct OpenAiResponsesProvider {
@@ -917,6 +917,51 @@ impl ModelProvider for OpenAiResponsesProvider {
         Ok(Box::pin(
             ResponsesEventStream::new(bytes.boxed()).with_secret(self.api_key.clone()),
         ))
+    }
+
+    async fn list_models(&self) -> Result<Vec<RemoteModel>, ModelError> {
+        let mut request = reqwest::Client::new()
+            .get(join_url(&self.base_url, "models"))
+            .timeout(self.timeout);
+        for (name, value) in &self.headers {
+            request = request.header(name, value);
+        }
+        request = with_auth(request, self.auth, self.api_key.as_deref());
+        let response = request
+            .send()
+            .await
+            .map_err(|error| network_error(error, self.api_key.as_deref()))?;
+        let response = ensure_success(response, self.api_key.as_deref()).await?;
+        let value: Value = response.json().await.map_err(|error| {
+            ModelError::parse(format!(
+                "invalid model list response: {}",
+                sanitize_error_text(&error.to_string(), self.api_key.as_deref())
+            ))
+        })?;
+        Ok(value
+            .get("data")
+            .and_then(Value::as_array)
+            .map(|models| {
+                models
+                    .iter()
+                    .filter_map(|model| {
+                        let id = model.get("id").and_then(Value::as_str)?.trim();
+                        if id.is_empty() {
+                            return None;
+                        }
+                        let display_name = model
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|name| !name.trim().is_empty())
+                            .map(str::to_owned);
+                        Some(RemoteModel {
+                            id: id.to_owned(),
+                            display_name,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     async fn embed(&self, request: EmbeddingRequest) -> Result<Vec<Vec<f32>>, ModelError> {

@@ -26,7 +26,9 @@ pub use doctor::{DoctorCheck, DoctorReport, diagnose};
 pub use executor::{StoreExecutorDirectory, build_hub, wire_engine_hooks};
 pub use feishu::spawn_feishu_long_connection;
 pub use maintenance::{BackupSummary, MaintenanceError, RestoreSummary, backup, restore, run_cli};
-pub use model_bootstrap::{ModelBootstrap, build_gateway, mock_bootstrap};
+pub use model_bootstrap::{
+    ModelBootstrap, ModelSource, build_gateway, build_gateway_with_store, mock_bootstrap,
+};
 pub use outbox::{build_channel_registry, spawn_outbox_worker};
 pub use replies::{
     EngineEvent, FEISHU_REPLY_MAX_WORDS, ReplyDispatcher, ReplyError, spawn_reply_dispatcher,

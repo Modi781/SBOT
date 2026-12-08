@@ -158,6 +158,10 @@ impl Default for Capabilities {
 pub struct ModelSpec {
     pub id: String,
     pub display_name: String,
+    /// Disabled models stay in the local catalog but are not registered with
+    /// the runtime gateway, so roles and tasks cannot select them.
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
     pub context_window: u32,
     pub max_output_tokens: u32,
     pub capabilities: Capabilities,
@@ -178,6 +182,16 @@ impl ModelSpec {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderConfig {
     pub id: String,
+    /// Name shown by the model gateway UI. Empty falls back to `id`.
+    #[serde(default)]
+    pub display_name: String,
+    /// Built-in preset this provider was created from, when any.
+    #[serde(default)]
+    pub template_id: Option<String>,
+    /// Disabled providers are kept in local settings but are not registered
+    /// with the runtime gateway.
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
     pub protocol: Protocol,
     pub base_url: String,
     #[serde(default)]
@@ -199,10 +213,17 @@ fn default_timeout_secs() -> u64 {
     120
 }
 
+fn default_enabled() -> bool {
+    true
+}
+
 impl ProviderConfig {
     pub fn new(id: impl Into<String>, protocol: Protocol, base_url: impl Into<String>) -> Self {
         Self {
             id: id.into(),
+            display_name: String::new(),
+            template_id: None,
+            enabled: true,
             protocol,
             base_url: base_url.into(),
             auth: AuthKind::default(),
@@ -211,6 +232,15 @@ impl ProviderConfig {
             headers: BTreeMap::new(),
             timeout_secs: default_timeout_secs(),
             models: Vec::new(),
+        }
+    }
+
+    /// Display name with an id fallback for older provider files.
+    pub fn display_name(&self) -> &str {
+        if self.display_name.is_empty() {
+            &self.id
+        } else {
+            &self.display_name
         }
     }
 
@@ -303,6 +333,9 @@ impl fmt::Debug for ProviderConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ProviderConfig")
             .field("id", &self.id)
+            .field("display_name", &self.display_name)
+            .field("template_id", &self.template_id)
+            .field("enabled", &self.enabled)
             .field("protocol", &self.protocol)
             .field("base_url", &self.base_url)
             .field("auth", &self.auth)
@@ -713,6 +746,24 @@ impl Preset {
         }
     }
 
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::OpencodeGo => "OpenCode Go",
+            Self::OpencodeGoResponses => "OpenCode Go (Responses)",
+            Self::Deepseek => "DeepSeek",
+            Self::OpenAi => "OpenAI",
+            Self::Anthropic => "Anthropic",
+            Self::Gemini => "Google Gemini",
+            Self::OpenRouter => "OpenRouter",
+            Self::Ollama => "Ollama",
+            Self::Qwen => "通义千问",
+            Self::Moonshot => "Moonshot / Kimi",
+            Self::Zhipu => "智谱 GLM",
+            Self::SiliconFlow => "SiliconFlow",
+            Self::Volcengine => "火山方舟",
+        }
+    }
+
     pub fn protocol(self) -> Protocol {
         match self {
             Self::OpencodeGo
@@ -789,6 +840,9 @@ impl Preset {
     pub fn provider_config(self) -> ProviderConfig {
         ProviderConfig {
             id: self.id().to_owned(),
+            display_name: self.display_name().to_owned(),
+            template_id: Some(self.id().to_owned()),
+            enabled: true,
             protocol: self.protocol(),
             base_url: self.base_url().to_owned(),
             auth: self.auth(),
@@ -809,6 +863,7 @@ impl Preset {
                     display_name: "DeepSeek V4.1 Flash".into(),
                     context_window: 1_000_000,
                     max_output_tokens: 128_000,
+                    enabled: true,
                     capabilities: capabilities(true, true, true, true, true),
                     pricing: None,
                 },
@@ -817,6 +872,7 @@ impl Preset {
                     display_name: "Kimi K3".into(),
                     context_window: 512_000,
                     max_output_tokens: 32_768,
+                    enabled: true,
                     capabilities: capabilities(true, true, true, true, true),
                     pricing: None,
                 },
@@ -825,6 +881,7 @@ impl Preset {
                     display_name: "MiniMax M3.1 Flash (free)".into(),
                     context_window: 200_000,
                     max_output_tokens: 16_384,
+                    enabled: true,
                     capabilities: capabilities(true, true, false, false, true),
                     pricing: None,
                 },
@@ -835,6 +892,7 @@ impl Preset {
                     display_name: "DeepSeek Flash".into(),
                     context_window: 128_000,
                     max_output_tokens: 8_192,
+                    enabled: true,
                     capabilities: capabilities(true, true, false, true, true),
                     pricing: None,
                 },
@@ -843,6 +901,7 @@ impl Preset {
                     display_name: "DeepSeek V4 Pro".into(),
                     context_window: 256_000,
                     max_output_tokens: 64_000,
+                    enabled: true,
                     capabilities: capabilities(true, true, false, true, true),
                     pricing: None,
                 },
@@ -853,6 +912,7 @@ impl Preset {
                     display_name: "GPT-6.1 Sol".into(),
                     context_window: 400_000,
                     max_output_tokens: 128_000,
+                    enabled: true,
                     capabilities: capabilities(true, true, true, true, true),
                     pricing: None,
                 },
@@ -861,6 +921,7 @@ impl Preset {
                     display_name: "GPT-5.5".into(),
                     context_window: 400_000,
                     max_output_tokens: 128_000,
+                    enabled: true,
                     capabilities: capabilities(true, true, true, true, true),
                     pricing: None,
                 },
@@ -869,6 +930,7 @@ impl Preset {
                     display_name: "Text Embedding 3 Small".into(),
                     context_window: 8_191,
                     max_output_tokens: 0,
+                    enabled: true,
                     capabilities: Capabilities {
                         streaming: false,
                         embeddings: true,
@@ -883,6 +945,7 @@ impl Preset {
                     display_name: "Claude Sonnet 4.5".into(),
                     context_window: 200_000,
                     max_output_tokens: 64_000,
+                    enabled: true,
                     capabilities: capabilities(true, true, true, true, true),
                     pricing: None,
                 },
@@ -891,6 +954,7 @@ impl Preset {
                     display_name: "Claude Opus 4.1".into(),
                     context_window: 200_000,
                     max_output_tokens: 32_000,
+                    enabled: true,
                     capabilities: capabilities(true, true, true, true, true),
                     pricing: None,
                 },
@@ -901,6 +965,7 @@ impl Preset {
                     display_name: "Gemini 2.5 Pro".into(),
                     context_window: 1_048_576,
                     max_output_tokens: 65_536,
+                    enabled: true,
                     capabilities: capabilities(true, true, true, true, true),
                     pricing: None,
                 },
@@ -909,6 +974,7 @@ impl Preset {
                     display_name: "Gemini 2.5 Flash".into(),
                     context_window: 1_048_576,
                     max_output_tokens: 65_536,
+                    enabled: true,
                     capabilities: capabilities(true, true, true, true, true),
                     pricing: None,
                 },
@@ -919,6 +985,7 @@ impl Preset {
                     display_name: "GPT-5.5 (OpenRouter)".into(),
                     context_window: 400_000,
                     max_output_tokens: 128_000,
+                    enabled: true,
                     capabilities: capabilities(true, true, true, true, true),
                     pricing: None,
                 },
@@ -927,6 +994,7 @@ impl Preset {
                     display_name: "Claude Sonnet 4.5 (OpenRouter)".into(),
                     context_window: 200_000,
                     max_output_tokens: 64_000,
+                    enabled: true,
                     capabilities: capabilities(true, true, true, true, true),
                     pricing: None,
                 },
@@ -935,6 +1003,7 @@ impl Preset {
                     display_name: "DeepSeek V4 Pro (OpenRouter)".into(),
                     context_window: 256_000,
                     max_output_tokens: 64_000,
+                    enabled: true,
                     capabilities: capabilities(true, true, false, true, true),
                     pricing: None,
                 },
@@ -945,6 +1014,7 @@ impl Preset {
                     display_name: "Qwen3 8B (Ollama)".into(),
                     context_window: 32_768,
                     max_output_tokens: 8_192,
+                    enabled: true,
                     capabilities: capabilities(true, false, false, false, true),
                     pricing: None,
                 },
@@ -953,6 +1023,7 @@ impl Preset {
                     display_name: "Llama 3.3 70B (Ollama)".into(),
                     context_window: 131_072,
                     max_output_tokens: 8_192,
+                    enabled: true,
                     capabilities: capabilities(true, false, false, false, true),
                     pricing: None,
                 },
@@ -963,6 +1034,7 @@ impl Preset {
                     display_name: "Qwen3 Max".into(),
                     context_window: 262_144,
                     max_output_tokens: 32_768,
+                    enabled: true,
                     capabilities: capabilities(true, false, false, true, true),
                     pricing: None,
                 },
@@ -971,6 +1043,7 @@ impl Preset {
                     display_name: "Qwen Plus".into(),
                     context_window: 131_072,
                     max_output_tokens: 16_384,
+                    enabled: true,
                     capabilities: capabilities(true, false, false, false, true),
                     pricing: None,
                 },
@@ -981,6 +1054,7 @@ impl Preset {
                     display_name: "Kimi K3".into(),
                     context_window: 256_000,
                     max_output_tokens: 32_768,
+                    enabled: true,
                     capabilities: capabilities(true, false, false, true, true),
                     pricing: None,
                 },
@@ -989,6 +1063,7 @@ impl Preset {
                     display_name: "Moonshot V1 128K".into(),
                     context_window: 128_000,
                     max_output_tokens: 8_192,
+                    enabled: true,
                     capabilities: capabilities(true, false, false, false, true),
                     pricing: None,
                 },
@@ -998,6 +1073,7 @@ impl Preset {
                 display_name: "GLM-4.6".into(),
                 context_window: 200_000,
                 max_output_tokens: 65_536,
+                enabled: true,
                 capabilities: capabilities(true, false, false, true, true),
                 pricing: None,
             }],
@@ -1006,6 +1082,7 @@ impl Preset {
                 display_name: "DeepSeek V3 (SiliconFlow)".into(),
                 context_window: 128_000,
                 max_output_tokens: 8_192,
+                enabled: true,
                 capabilities: capabilities(true, false, false, false, true),
                 pricing: None,
             }],
@@ -1014,6 +1091,7 @@ impl Preset {
                 display_name: "Doubao Seed 1.6".into(),
                 context_window: 256_000,
                 max_output_tokens: 32_768,
+                enabled: true,
                 capabilities: capabilities(true, false, true, true, true),
                 pricing: None,
             }],

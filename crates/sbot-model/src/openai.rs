@@ -12,15 +12,15 @@ use futures_util::stream::{BoxStream, Stream, StreamExt};
 use reqwest::header::HeaderMap;
 use serde_json::{Value, json};
 
-use crate::ModelProvider;
 use crate::config::{AuthKind, ConfigError, Protocol, ProviderConfig};
 use crate::error::{ModelError, sanitize_error_text};
-use crate::http::{ensure_success, header_map_from, join_url, network_error};
+use crate::http::{ensure_success, header_map_from, join_url, network_error, with_auth};
 use crate::sse::SseDecoder;
 use crate::types::{
     ChatMessage, ChatRole, CompletionEvent, CompletionRequest, EmbeddingRequest, ToolCall,
     ToolDefinition, Usage,
 };
+use crate::{ModelProvider, RemoteModel};
 
 /// Provider speaking the OpenAI Chat Completions protocol.
 pub struct OpenAiCompatProvider {
@@ -567,6 +567,51 @@ impl ModelProvider for OpenAiCompatProvider {
         ))
     }
 
+    async fn list_models(&self) -> Result<Vec<RemoteModel>, ModelError> {
+        let mut request = reqwest::Client::new()
+            .get(join_url(&self.base_url, "models"))
+            .timeout(self.timeout);
+        for (name, value) in &self.headers {
+            request = request.header(name, value);
+        }
+        request = with_auth(request, self.auth, self.api_key.as_deref());
+        let response = request
+            .send()
+            .await
+            .map_err(|error| network_error(error, self.api_key.as_deref()))?;
+        let response = ensure_success(response, self.api_key.as_deref()).await?;
+        let value: Value = response.json().await.map_err(|error| {
+            ModelError::parse(format!(
+                "invalid model list response: {}",
+                sanitize_error_text(&error.to_string(), self.api_key.as_deref())
+            ))
+        })?;
+        Ok(value
+            .get("data")
+            .and_then(Value::as_array)
+            .map(|models| {
+                models
+                    .iter()
+                    .filter_map(|model| {
+                        let id = model.get("id").and_then(Value::as_str)?.trim();
+                        if id.is_empty() {
+                            return None;
+                        }
+                        let display_name = model
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|name| !name.trim().is_empty())
+                            .map(str::to_owned);
+                        Some(RemoteModel {
+                            id: id.to_owned(),
+                            display_name,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
     async fn embed(&self, request: EmbeddingRequest) -> Result<Vec<Vec<f32>>, ModelError> {
         let model = request
             .model
@@ -719,6 +764,45 @@ mod tests {
             events.push(event);
         }
         events
+    }
+
+    #[tokio::test]
+    async fn list_models_fetches_ids_with_bearer_auth() {
+        use axum::Router;
+        use axum::routing::get;
+
+        async fn models(headers: axum::http::HeaderMap) -> axum::Json<Value> {
+            assert_eq!(
+                headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok()),
+                Some("Bearer test-key")
+            );
+            axum::Json(json!({
+                "data": [
+                    { "id": "model-a", "name": "Model A" },
+                    { "id": "model-b" }
+                ]
+            }))
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let app = Router::new().route("/v1/models", get(models));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let provider =
+            OpenAiCompatProvider::new("test", format!("http://{addr}/v1"), Some("test-key".into()));
+        let models = provider.list_models().await.expect("model list");
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "model-a");
+        assert_eq!(models[0].display_name.as_deref(), Some("Model A"));
+        assert_eq!(models[1].id, "model-b");
+        assert_eq!(models[1].display_name, None);
     }
 
     #[tokio::test]

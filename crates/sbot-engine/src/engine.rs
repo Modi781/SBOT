@@ -1986,7 +1986,7 @@ impl Engine {
             return Some(self.canonical_model(value));
         }
         if let Some(value) = self.deps.gateway.role_model(Role::Worker) {
-            return Some(self.canonical_model(value));
+            return Some(self.canonical_model(&value));
         }
         self.deps
             .gateway
@@ -2014,7 +2014,7 @@ impl Engine {
                 .deps
                 .gateway
                 .default_model()
-                .map(|value| self.canonical_model(value)),
+                .map(|value| self.canonical_model(&value)),
         });
         for role in Role::ALL {
             let model = if role == Role::Worker {
@@ -2023,7 +2023,7 @@ impl Engine {
                 self.deps
                     .gateway
                     .role_model(role)
-                    .map(|value| self.canonical_model(value))
+                    .map(|value| self.canonical_model(&value))
             };
             roles.push(ModelRoleView {
                 role: role.as_str().to_owned(),
@@ -11370,6 +11370,7 @@ mod skill_extraction_tests {
             display_name: "Test".to_owned(),
             context_window: 200_000,
             max_output_tokens: 8_192,
+            enabled: true,
             capabilities: Capabilities {
                 streaming: true,
                 tool_calls: true,

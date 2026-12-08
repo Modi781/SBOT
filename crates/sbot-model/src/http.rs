@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use reqwest::Response;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 
-use crate::config::ConfigError;
+use crate::config::{AuthKind, ConfigError};
 use crate::error::{ModelError, http_error, sanitize_error_text};
 
 /// Append a path to a base URL without duplicating slashes.
@@ -15,6 +15,28 @@ pub(crate) fn join_url(base_url: &str, path: &str) -> String {
         base_url.trim_end_matches('/'),
         path.trim_start_matches('/')
     )
+}
+
+/// Apply the configured authentication scheme to an outgoing request.
+pub(crate) fn with_auth(
+    mut request: reqwest::RequestBuilder,
+    auth: AuthKind,
+    api_key: Option<&str>,
+) -> reqwest::RequestBuilder {
+    match auth {
+        AuthKind::Bearer => {
+            if let Some(key) = api_key {
+                request = request.bearer_auth(key);
+            }
+        }
+        AuthKind::XApiKey => {
+            if let Some(key) = api_key {
+                request = request.header("x-api-key", key);
+            }
+        }
+        AuthKind::None => {}
+    }
+    request
 }
 
 pub(crate) fn header_map_from(

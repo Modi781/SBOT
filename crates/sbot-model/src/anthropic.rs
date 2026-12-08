@@ -13,14 +13,14 @@ use futures_util::stream::{BoxStream, StreamExt};
 use reqwest::header::HeaderMap;
 use serde_json::{Value, json};
 
-use crate::ModelProvider;
 use crate::config::{AuthKind, ConfigError, Protocol, ProviderConfig};
 use crate::error::{ModelError, sanitize_error_text};
-use crate::http::{ensure_success, header_map_from, network_error};
+use crate::http::{ensure_success, header_map_from, network_error, with_auth};
 use crate::types::{
     ChatMessage, ChatRole, CompletionEvent, CompletionRequest, EmbeddingRequest, ToolCall,
     ToolDefinition, Usage,
 };
+use crate::{ModelProvider, RemoteModel};
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const DEFAULT_MAX_TOKENS: u32 = 4_096;
@@ -111,6 +111,19 @@ impl AnthropicProvider {
             format!("{base}/messages")
         } else {
             format!("{base}/v1/messages")
+        }
+    }
+
+    /// Model listing endpoint, tolerating a base URL that already ends in
+    /// `/v1` or `/v1/models`.
+    pub fn models_url(&self) -> String {
+        let base = self.base_url.trim_end_matches('/');
+        if base.ends_with("/v1/models") {
+            base.to_owned()
+        } else if base.ends_with("/v1") {
+            format!("{base}/models")
+        } else {
+            format!("{base}/v1/models")
         }
     }
 
@@ -402,6 +415,52 @@ impl ModelProvider for AnthropicProvider {
         })?;
         let events = events_from_response(&value, self.api_key.as_deref())?;
         Ok(futures_util::stream::iter(events.into_iter().map(Ok)).boxed())
+    }
+
+    async fn list_models(&self) -> Result<Vec<RemoteModel>, ModelError> {
+        let mut request = reqwest::Client::new()
+            .get(self.models_url())
+            .timeout(self.timeout)
+            .header("anthropic-version", &self.anthropic_version);
+        for (name, value) in &self.headers {
+            request = request.header(name, value);
+        }
+        request = with_auth(request, self.auth, self.api_key.as_deref());
+        let response = request
+            .send()
+            .await
+            .map_err(|error| network_error(error, self.api_key.as_deref()))?;
+        let response = ensure_success(response, self.api_key.as_deref()).await?;
+        let value: Value = response.json().await.map_err(|error| {
+            ModelError::parse(format!(
+                "invalid Anthropic model list response: {}",
+                sanitize_error_text(&error.to_string(), self.api_key.as_deref())
+            ))
+        })?;
+        Ok(value
+            .get("data")
+            .and_then(Value::as_array)
+            .map(|models| {
+                models
+                    .iter()
+                    .filter_map(|model| {
+                        let id = model.get("id").and_then(Value::as_str)?.trim();
+                        if id.is_empty() {
+                            return None;
+                        }
+                        let display_name = model
+                            .get("display_name")
+                            .and_then(Value::as_str)
+                            .filter(|name| !name.trim().is_empty())
+                            .map(str::to_owned);
+                        Some(RemoteModel {
+                            id: id.to_owned(),
+                            display_name,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     async fn embed(&self, _request: EmbeddingRequest) -> Result<Vec<Vec<f32>>, ModelError> {

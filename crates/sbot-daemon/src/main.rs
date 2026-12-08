@@ -100,7 +100,9 @@ async fn main() -> Result<()> {
     let model = if args.mock {
         sbot_daemon::mock_bootstrap()
     } else {
-        sbot_daemon::build_gateway(&config.model).context("building model gateway")?
+        sbot_daemon::build_gateway_with_store(&config.model, &store)
+            .await
+            .context("building model gateway")?
     };
     tracing::info!(
         model = %model.model,

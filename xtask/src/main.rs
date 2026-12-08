@@ -278,6 +278,7 @@ fn bench_spec() -> ModelSpec {
         display_name: "Load bench".to_owned(),
         context_window: 200_000,
         max_output_tokens: 8_192,
+        enabled: true,
         capabilities: Capabilities {
             streaming: true,
             tool_calls: true,
