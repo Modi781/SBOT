@@ -292,6 +292,17 @@ impl ProviderConfig {
         self.models.iter().find(|spec| spec.id == model_id)
     }
 
+    /// Whether this provider belongs to the OpenCode Go family.
+    ///
+    /// Presets set `template_id`; hand-written provider files may only carry
+    /// the conventional id, so both are accepted.
+    pub(crate) fn is_opencode_go(&self) -> bool {
+        matches!(
+            self.template_id.as_deref(),
+            Some("opencode-go" | "opencode-go-responses")
+        ) || matches!(self.id.as_str(), "opencode-go" | "opencode-go-responses")
+    }
+
     /// Built-in preset by id or documented alias (see [`Preset::parse`]).
     pub fn preset(name: &str) -> Option<Self> {
         Preset::parse(name).map(Preset::provider_config)

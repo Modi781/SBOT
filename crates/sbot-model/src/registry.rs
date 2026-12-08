@@ -29,6 +29,13 @@ pub const OPENCODE_GO_BASE_URL: &str = "https://opencode.ai/inference/go/openai/
 /// Old preset URL, which serves pay-as-you-go keys rather than a Go plan.
 const LEGACY_OPENCODE_GO_BASE_URL: &str = "https://opencode.ai/inference/openai/v1";
 
+/// Known incorrect OpenCode Go endpoints seen in earlier builds.
+const LEGACY_OPENCODE_GO_BASE_URLS: [&str; 3] = [
+    LEGACY_OPENCODE_GO_BASE_URL,
+    "https://opencode.ai/zen/go/v1",
+    "https://opencode.ai/inference/go/v1",
+];
+
 /// Free chat models only work inside OpenCode; external harnesses receive 403.
 const LEGACY_OPENCODE_GO_FREE_MODEL: &str = "minimax-m3.1-flash-free";
 
@@ -80,14 +87,10 @@ impl ModelGatewayRecord {
         let mut changed = false;
         let mut renamed_providers = Vec::new();
         for provider in &mut self.config.providers {
-            let is_opencode_go = matches!(
-                provider.template_id.as_deref(),
-                Some("opencode-go" | "opencode-go-responses")
-            );
-            if !is_opencode_go {
+            if !provider.is_opencode_go() {
                 continue;
             }
-            if provider.base_url.trim_end_matches('/') == LEGACY_OPENCODE_GO_BASE_URL {
+            if LEGACY_OPENCODE_GO_BASE_URLS.contains(&provider.base_url.trim_end_matches('/')) {
                 provider.base_url = OPENCODE_GO_BASE_URL.to_owned();
                 changed = true;
             }
@@ -269,7 +272,7 @@ impl ModelGatewayRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ModelSpec;
+    use crate::config::{ModelSpec, Protocol};
 
     fn legacy_record() -> ModelGatewayRecord {
         let mut config = GatewayConfig::defaults();
@@ -335,6 +338,31 @@ mod tests {
     }
 
     #[test]
+    fn normalizes_known_go_endpoints_by_id_or_template() {
+        for url in LEGACY_OPENCODE_GO_BASE_URLS {
+            let mut config = GatewayConfig::defaults();
+            let provider = config
+                .providers
+                .iter_mut()
+                .find(|provider| provider.id == "opencode-go")
+                .expect("opencode-go preset");
+            provider.base_url = url.to_owned();
+            provider.template_id = None;
+
+            let mut record = ModelGatewayRecord::new(config);
+            assert!(record.migrate(), "legacy url must migrate: {url}");
+            assert_eq!(
+                record
+                    .config
+                    .provider("opencode-go")
+                    .expect("provider")
+                    .base_url,
+                OPENCODE_GO_BASE_URL
+            );
+        }
+    }
+
+    #[test]
     fn migration_drops_a_free_model_when_the_paid_one_already_exists() {
         let mut record = legacy_record();
         record
@@ -373,22 +401,16 @@ mod tests {
     #[test]
     fn leaves_custom_providers_on_the_pay_as_you_go_url() {
         let mut config = GatewayConfig::defaults();
-        let provider = config
-            .providers
-            .iter_mut()
-            .find(|provider| provider.id == "opencode-go")
-            .expect("opencode-go preset");
-        provider.base_url = LEGACY_OPENCODE_GO_BASE_URL.to_owned();
-        provider.template_id = None;
+        config.providers.push(ProviderConfig::new(
+            "custom",
+            Protocol::OpenAiChat,
+            LEGACY_OPENCODE_GO_BASE_URL,
+        ));
 
         let mut record = ModelGatewayRecord::new(config);
         assert!(!record.migrate());
         assert_eq!(
-            record
-                .config
-                .provider("opencode-go")
-                .expect("provider")
-                .base_url,
+            record.config.provider("custom").expect("provider").base_url,
             LEGACY_OPENCODE_GO_BASE_URL
         );
     }

@@ -267,10 +267,7 @@ fn provider_processors(
     config: &ProviderConfig,
 ) -> Result<Vec<Arc<dyn RequestProcessor>>, ConfigError> {
     let mut processors: Vec<Arc<dyn RequestProcessor>> = Vec::new();
-    if matches!(
-        config.template_id.as_deref(),
-        Some("opencode-go" | "opencode-go-responses")
-    ) {
+    if config.is_opencode_go() {
         // Older documents may predate the generic fields; the Go preset still
         // requires both headers, so fill them here.
         if config
@@ -366,6 +363,8 @@ mod tests {
     #[test]
     fn provider_specific_defaults_fill_go_headers() {
         let mut config = ProviderConfig::preset("opencode-go").expect("go preset");
+        // Hand-written provider files may only carry the conventional id.
+        config.template_id = None;
         config.session_header = None;
         config.user_agent = None;
         let pipeline = RequestPipeline::from_config(&config, "x-api-key").expect("pipeline");
