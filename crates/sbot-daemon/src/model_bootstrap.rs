@@ -117,12 +117,12 @@ pub async fn build_gateway_with_store(
 
 fn build_from_record(
     config: &ModelConfig,
-    record: ModelGatewayRecord,
+    mut record: ModelGatewayRecord,
 ) -> Result<ModelBootstrap, ModelBootstrapError> {
     record
         .validate()
         .map_err(|error| ModelBootstrapError::Config(error.to_string()))?;
-    let runtime = record.runtime_config();
+    let mut runtime = record.runtime_config();
     let has_enabled_provider = runtime.providers.iter().any(|provider| provider.enabled);
     if !has_enabled_provider {
         if config.mock_if_missing {
@@ -131,6 +131,23 @@ fn build_from_record(
         return Err(ModelBootstrapError::NoProvider(
             "stored model gateway has no enabled provider".to_owned(),
         ));
+    }
+    // A stored document may predate role binding (or a UI save may have only
+    // added one provider). Point the runtime default at its first model so
+    // tasks can run before the operator binds roles.
+    if runtime.default_model.is_none() && runtime.roles.is_empty() {
+        runtime.default_model = runtime
+            .providers
+            .iter()
+            .filter(|provider| provider.enabled)
+            .find_map(|provider| {
+                provider
+                    .models
+                    .iter()
+                    .find(|spec| spec.enabled)
+                    .map(|spec| format!("{}/{}", provider.id, spec.id))
+            });
+        record.config.default_model = runtime.default_model.clone();
     }
     let gateway = Gateway::new(runtime.clone())
         .map_err(|error| ModelBootstrapError::Config(error.to_string()))?;

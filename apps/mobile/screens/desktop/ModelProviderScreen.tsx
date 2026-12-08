@@ -355,7 +355,7 @@ export function ModelProviderScreen(props: {
     );
   }
 
-  const current = draft();
+  const current = () => draft();
   const usedBy = rolesUsing();
 
   return (
@@ -373,24 +373,24 @@ export function ModelProviderScreen(props: {
             </Pressable>
             <Icon name="chevron-right" size={9} color={palette.text3} />
             <T style={{ fontSize: 8.5, color: palette.text2, numberOfLines: 1 }}>
-              {providerLabel(current)}
+              {providerLabel(current())}
             </T>
           </View>
           <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 12 }}>
             <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                 <T role="header" style={{ fontSize: 25, fontWeight: 600, letterSpacing: -0.5 }}>
-                  {providerLabel(current)}
+                  {providerLabel(current())}
                 </T>
-                <Badge label={protocolLongLabel(current.protocol)} />
+                <Badge label={protocolLongLabel(current().protocol)} />
               </View>
               <T style={{ fontSize: 11.5, color: palette.text2, numberOfLines: 2 }}>
-                {current.base_url}
+                {current().base_url}
               </T>
             </View>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
               <Toggle
-                value={current.enabled}
+                value={current().enabled}
                 onChange={(value) => update({ enabled: value })}
                 label="启用 Provider"
               />
@@ -425,7 +425,7 @@ export function ModelProviderScreen(props: {
               <View style={{ flexDirection: "row", gap: 8 }}>
                 <FormField label="显示名" flex={1.2}>
                   <TextInput
-                    value={current.display_name}
+                    value={current().display_name}
                     onChange={(value) => update({ display_name: value })}
                     label="显示名"
                     placeholder="例如 OpenCode Go"
@@ -443,12 +443,12 @@ export function ModelProviderScreen(props: {
                       backgroundColor: palette.surface2,
                     }}
                   >
-                    <Mono style={{ fontSize: 9, color: palette.text2 }}>{current.id}</Mono>
+                    <Mono style={{ fontSize: 9, color: palette.text2 }}>{current().id}</Mono>
                   </View>
                 </FormField>
                 <FormField label="超时（秒）" flex={0.6}>
                   <NumberInput
-                    value={String(current.timeout_secs)}
+                    value={String(current().timeout_secs)}
                     onChange={(value) => update({ timeout_secs: Number(value) || 120 })}
                     label="请求超时"
                   />
@@ -470,9 +470,9 @@ export function ModelProviderScreen(props: {
                       borderRadius: radius.sm,
                       borderWidth: 1,
                       borderColor:
-                        current.protocol === option.id ? palette.lineStrong : palette.line,
+                        current().protocol === option.id ? palette.lineStrong : palette.line,
                       backgroundColor:
-                        current.protocol === option.id ? palette.surface3 : "transparent",
+                        current().protocol === option.id ? palette.surface3 : "transparent",
                     }}
                   >
                     <T style={{ fontSize: 8, color: palette.text2 }}>{option.short}</T>
@@ -482,7 +482,7 @@ export function ModelProviderScreen(props: {
 
               <FormField label="Base URL *" hint="可覆盖预设；代理或区域端点可自定义">
                 <TextInput
-                  value={current.base_url}
+                  value={current().base_url}
                   onChange={(value) => update({ base_url: value })}
                   label="Base URL"
                   placeholder="https://api.example.com/v1"
@@ -497,12 +497,12 @@ export function ModelProviderScreen(props: {
                     onChange={setKeyInputValue}
                     testID="model-provider-key"
                     label="API Key"
-                    placeholder={current.has_key ? "已配置，输入新值可替换" : "输入 API Key"}
+                    placeholder={current().has_key ? "已配置，输入新值可替换" : "输入 API Key"}
                   />
                 </FormField>
                 <FormField label="环境变量" flex={1} hint="可选；本地密钥优先">
                   <TextInput
-                    value={current.api_key_env ?? ""}
+                    value={current().api_key_env ?? ""}
                     onChange={(value) => update({ api_key_env: value.trim() || null })}
                     label="API Key 环境变量"
                     placeholder="OPENCODE_API_KEY"
@@ -514,11 +514,11 @@ export function ModelProviderScreen(props: {
                 <Icon
                   name="key-round"
                   size={11}
-                  color={current.has_key && !clearKey() ? palette.green : palette.text3}
+                  color={current().has_key && !clearKey() ? palette.green : palette.text3}
                 />
                 <T style={{ flex: 1, fontSize: 7.5, color: palette.text3 }}>
-                  {current.has_key && !clearKey()
-                    ? `密钥来源：${keySourceLabel(current.key_source)}`
+                  {current().has_key && !clearKey()
+                    ? `密钥来源：${keySourceLabel(current().key_source)}`
                     : "尚未配置本地密钥"}
                 </T>
                 <Pressable
@@ -537,7 +537,7 @@ export function ModelProviderScreen(props: {
                   label={testing() ? "测试中…" : "测试连接"}
                   kind="secondary"
                   size="sm"
-                  disabled={testing() || !current.enabled}
+                  disabled={testing() || !current().enabled}
                   onPress={() => void test()}
                 />
               </View>
@@ -555,9 +555,9 @@ export function ModelProviderScreen(props: {
                       justifyContent: "center",
                       borderRadius: radius.sm,
                       borderWidth: 1,
-                      borderColor: current.auth === option.id ? palette.lineStrong : palette.line,
+                      borderColor: current().auth === option.id ? palette.lineStrong : palette.line,
                       backgroundColor:
-                        current.auth === option.id ? palette.surface3 : "transparent",
+                        current().auth === option.id ? palette.surface3 : "transparent",
                     }}
                   >
                     <T style={{ fontSize: 7.5, color: palette.text2 }}>{option.label}</T>
@@ -573,7 +573,7 @@ export function ModelProviderScreen(props: {
             </Card>
 
             <Card
-              title={`模型目录 (${current.models.length})`}
+              title={`模型目录 (${current().models.length})`}
               note="拖动左侧手柄或使用箭头排序；能力不满足时在请求前快速失败"
               right={
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
@@ -630,7 +630,7 @@ export function ModelProviderScreen(props: {
                 </View>
               ) : null}
 
-              {current.models.length ? (
+              {current().models.length ? (
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingBottom: 1 }}>
                   <T style={{ width: 42, fontSize: 7, color: palette.text3 }} />
                   <T style={{ flex: 1.6, fontSize: 7, color: palette.text3 }}>模型</T>
@@ -652,8 +652,8 @@ export function ModelProviderScreen(props: {
                   </T>
                 </View>
               ) : null}
-              {current.models.length ? (
-                current.models.map((model, index) => (
+              {current().models.length ? (
+                current().models.map((model, index) => (
                   <View
                     style={{
                       flexDirection: "row",
@@ -738,7 +738,7 @@ export function ModelProviderScreen(props: {
                         <Icon
                           name="chevron-down"
                           size={10}
-                          color={index < current.models.length - 1 ? palette.text3 : palette.line}
+                          color={index < current().models.length - 1 ? palette.text3 : palette.line}
                         />
                       </Pressable>
                       <Pressable
@@ -785,7 +785,7 @@ export function ModelProviderScreen(props: {
             <Card title="危险操作" note="删除会同时解除引用该 Provider 的角色">
               {confirmDelete() ? (
                 <ConfirmButtons
-                  label={`确认删除 ${providerLabel(current)}？`}
+                  label={`确认删除 ${providerLabel(current())}？`}
                   busy={deleting()}
                   onCancel={() => confirmDelete.set(false)}
                   onConfirm={() => void removeProvider()}

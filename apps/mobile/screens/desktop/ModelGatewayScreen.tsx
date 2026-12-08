@@ -23,7 +23,6 @@ import {
   fetchGateway,
   formatTokens,
   keySourceLabel,
-  modelRef,
   protocolLabel,
   providerLabel,
   providerStatus,
@@ -39,7 +38,6 @@ import {
   Notice,
   ProviderStatusDot,
   ScrollList,
-  TextInput,
 } from "./ModelGatewayParts";
 
 const ROLE_ROWS = [

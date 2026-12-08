@@ -86,6 +86,11 @@ async fn saves_provider_binds_roles_and_hot_installs() {
         fixture.gateway.resolve("local/chat").is_ok(),
         "new provider is usable without restarting"
     );
+    assert_eq!(view.default_model.as_deref(), Some("local/chat"));
+    assert!(
+        fixture.gateway.resolve("").is_ok(),
+        "the first provider becomes the default when no role was bound"
+    );
 
     let view = fixture
         .service

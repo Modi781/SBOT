@@ -218,6 +218,18 @@ impl ModelGatewayService {
             next.set_credential(&id, key);
         }
 
+        // A first provider with no explicit routing should still be usable.
+        // Tasks fall back to `default_model`, so fill it when nobody chose one.
+        if next.config.default_model.is_none() && next.config.roles.is_empty() {
+            if let Some(provider) = next.config.provider(&id) {
+                if provider.enabled {
+                    if let Some(model) = provider.models.iter().find(|model| model.enabled) {
+                        next.config.default_model = Some(format!("{id}/{}", model.id));
+                    }
+                }
+            }
+        }
+
         self.commit(gateway, next).await
     }
 
