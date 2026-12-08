@@ -76,7 +76,7 @@ impl ModelGatewayRecord {
     /// document is loaded. Returns `true` when anything changed.
     pub fn migrate(&mut self) -> bool {
         let mut changed = false;
-        let mut free_model_renamed = false;
+        let mut renamed_providers = Vec::new();
         for provider in &mut self.config.providers {
             let is_opencode_go = matches!(
                 provider.template_id.as_deref(),
@@ -89,18 +89,33 @@ impl ModelGatewayRecord {
                 provider.base_url = OPENCODE_GO_BASE_URL.to_owned();
                 changed = true;
             }
-            for model in &mut provider.models {
-                if model.id == LEGACY_OPENCODE_GO_FREE_MODEL {
-                    model.id = OPENCODE_GO_UTILITY_MODEL.to_owned();
-                    model.display_name = "MiniMax M3.1 Flash".to_owned();
-                    changed = true;
-                    free_model_renamed = true;
+            let mut index = 0;
+            while index < provider.models.len() {
+                if provider.models[index].id != LEGACY_OPENCODE_GO_FREE_MODEL {
+                    index += 1;
+                    continue;
+                }
+                renamed_providers.push(provider.id.clone());
+                changed = true;
+                // A paid model may already be configured; drop the free
+                // duplicate instead of producing two models with one id.
+                if provider
+                    .models
+                    .iter()
+                    .enumerate()
+                    .any(|(other, model)| other != index && model.id == OPENCODE_GO_UTILITY_MODEL)
+                {
+                    provider.models.remove(index);
+                } else {
+                    provider.models[index].id = OPENCODE_GO_UTILITY_MODEL.to_owned();
+                    provider.models[index].display_name = "MiniMax M3.1 Flash".to_owned();
+                    index += 1;
                 }
             }
         }
-        if free_model_renamed {
-            let legacy = format!("opencode-go/{LEGACY_OPENCODE_GO_FREE_MODEL}");
-            let replacement = format!("opencode-go/{OPENCODE_GO_UTILITY_MODEL}");
+        for provider_id in renamed_providers {
+            let legacy = format!("{provider_id}/{LEGACY_OPENCODE_GO_FREE_MODEL}");
+            let replacement = format!("{provider_id}/{OPENCODE_GO_UTILITY_MODEL}");
             for value in self.config.roles.values_mut() {
                 if value == &legacy {
                     *value = replacement.clone();
@@ -291,6 +306,42 @@ mod tests {
             Some("opencode-go/minimax-m3.1-flash")
         );
         assert!(!record.migrate(), "migration must be idempotent");
+        record.validate().expect("migrated record validates");
+    }
+
+    #[test]
+    fn migration_drops_a_free_model_when_the_paid_one_already_exists() {
+        let mut record = legacy_record();
+        record
+            .config
+            .providers
+            .iter_mut()
+            .find(|provider| provider.id == "opencode-go")
+            .expect("provider")
+            .models
+            .push(ModelSpec {
+                id: OPENCODE_GO_UTILITY_MODEL.to_owned(),
+                display_name: "MiniMax M3.1 Flash".to_owned(),
+                enabled: true,
+                ..ModelSpec::default()
+            });
+
+        assert!(record.migrate());
+        let provider = record.config.provider("opencode-go").expect("provider");
+        assert_eq!(
+            provider
+                .models
+                .iter()
+                .filter(|model| model.id == OPENCODE_GO_UTILITY_MODEL)
+                .count(),
+            1
+        );
+        assert!(
+            !provider
+                .models
+                .iter()
+                .any(|model| model.id == LEGACY_OPENCODE_GO_FREE_MODEL)
+        );
         record.validate().expect("migrated record validates");
     }
 
