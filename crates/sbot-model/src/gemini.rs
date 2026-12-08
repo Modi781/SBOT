@@ -14,30 +14,28 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::stream::{BoxStream, StreamExt};
-use reqwest::header::HeaderMap;
 use serde_json::{Value, json};
 
 use crate::config::{AuthKind, ConfigError, Protocol, ProviderConfig};
 use crate::error::{ModelError, sanitize_error_text};
-use crate::http::{ensure_success, header_map_from, network_error, with_provider_headers};
+use crate::http::{ensure_success, network_error};
+use crate::pipeline::{RequestContext, RequestKind, RequestPipeline};
 use crate::types::{
     ChatMessage, ChatRole, CompletionEvent, CompletionRequest, EmbeddingRequest, ToolCall,
     ToolDefinition, Usage,
 };
 use crate::{ModelProvider, RemoteModel};
 
+const X_API_KEY_HEADER: &str = "x-goog-api-key";
+
 /// Provider speaking the Gemini native protocol.
 pub struct GeminiProvider {
     id: String,
     base_url: String,
     api_key: Option<String>,
-    auth: AuthKind,
-    headers: HeaderMap,
     timeout: Duration,
     default_model: Option<String>,
-    /// Optional provider-configured session header and user agent.
-    session_header: Option<String>,
-    user_agent: Option<String>,
+    pipeline: RequestPipeline,
 }
 
 impl GeminiProvider {
@@ -46,16 +44,15 @@ impl GeminiProvider {
         base_url: impl Into<String>,
         api_key: Option<String>,
     ) -> Self {
+        let pipeline =
+            RequestPipeline::with_auth(AuthKind::XApiKey, api_key.clone(), X_API_KEY_HEADER);
         Self {
             id: id.into(),
             base_url: base_url.into(),
             api_key,
-            auth: AuthKind::XApiKey,
-            headers: HeaderMap::new(),
             timeout: Duration::from_secs(120),
             default_model: None,
-            session_header: None,
-            user_agent: None,
+            pipeline,
         }
     }
 
@@ -71,12 +68,9 @@ impl GeminiProvider {
             id: config.id.clone(),
             base_url: config.base_url.clone(),
             api_key: config.resolved_api_key(),
-            auth: config.auth,
-            headers: header_map_from(&config.headers)?,
             timeout: Duration::from_secs(config.timeout_secs.max(1)),
             default_model: config.models.first().map(|model| model.id.clone()),
-            session_header: config.session_header.clone(),
-            user_agent: config.user_agent.clone(),
+            pipeline: RequestPipeline::from_config(config, X_API_KEY_HEADER)?,
         })
     }
 
@@ -88,16 +82,6 @@ impl GeminiProvider {
     pub fn with_default_model(mut self, model: impl Into<String>) -> Self {
         self.default_model = Some(model.into());
         self
-    }
-
-    pub fn with_auth(mut self, auth: AuthKind) -> Self {
-        self.auth = auth;
-        self
-    }
-
-    pub fn with_headers(mut self, headers: &BTreeMap<String, String>) -> Result<Self, ConfigError> {
-        self.headers = header_map_from(headers)?;
-        Ok(self)
     }
 
     /// `GET`-style model method URL, e.g.
@@ -173,38 +157,19 @@ impl GeminiProvider {
         &self,
         url: &str,
         body: &Value,
+        kind: RequestKind,
         session_id: Option<&str>,
-        include_session: bool,
     ) -> Result<reqwest::Response, ModelError> {
-        let mut request = reqwest::Client::new()
+        let request = reqwest::Client::new()
             .post(url)
             .timeout(self.timeout)
             .json(body);
-        for (name, value) in &self.headers {
-            request = request.header(name, value);
-        }
-        request = with_provider_headers(
-            request,
-            &self.headers,
-            self.session_header.as_deref(),
-            self.user_agent.as_deref(),
+        let context = RequestContext {
+            provider_id: &self.id,
+            kind,
             session_id,
-            &self.id,
-            include_session,
-        );
-        match self.auth {
-            AuthKind::Bearer => {
-                if let Some(key) = &self.api_key {
-                    request = request.bearer_auth(key);
-                }
-            }
-            AuthKind::XApiKey => {
-                if let Some(key) = &self.api_key {
-                    request = request.header("x-goog-api-key", key);
-                }
-            }
-            AuthKind::None => {}
-        }
+        };
+        let request = self.pipeline.apply(request, &context);
         let response = request
             .send()
             .await
@@ -219,19 +184,9 @@ impl fmt::Debug for GeminiProvider {
             .field("id", &self.id)
             .field("base_url", &self.base_url)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
-            .field("auth", &self.auth)
-            .field(
-                "headers",
-                &self
-                    .headers
-                    .keys()
-                    .map(|key| key.as_str())
-                    .collect::<Vec<_>>(),
-            )
             .field("timeout", &self.timeout)
             .field("default_model", &self.default_model)
-            .field("session_header", &self.session_header)
-            .field("user_agent", &self.user_agent)
+            .field("pipeline", &self.pipeline)
             .finish()
     }
 }
@@ -521,8 +476,8 @@ impl ModelProvider for GeminiProvider {
             .post(
                 &self.generate_content_url(&model),
                 &body,
+                RequestKind::Chat,
                 request.session_id.as_deref(),
-                true,
             )
             .await?;
         let text = response
@@ -536,30 +491,17 @@ impl ModelProvider for GeminiProvider {
     async fn list_models(&self) -> Result<Vec<RemoteModel>, ModelError> {
         let base = self.base_url.trim_end_matches('/');
         let base = base.strip_suffix("/models").unwrap_or(base);
-        let mut request = reqwest::Client::new()
+        let request = reqwest::Client::new()
             .get(format!("{base}/models"))
             .timeout(self.timeout);
-        for (name, value) in &self.headers {
-            request = request.header(name, value);
-        }
-        request = match self.auth {
-            AuthKind::Bearer => {
-                if let Some(key) = &self.api_key {
-                    request.bearer_auth(key)
-                } else {
-                    request
-                }
-            }
-            AuthKind::XApiKey => {
-                if let Some(key) = &self.api_key {
-                    request.header("x-goog-api-key", key)
-                } else {
-                    request
-                }
-            }
-            AuthKind::None => request,
+        let context = RequestContext {
+            provider_id: &self.id,
+            kind: RequestKind::Models,
+            session_id: None,
         };
-        let response = request
+        let response = self
+            .pipeline
+            .apply(request, &context)
             .send()
             .await
             .map_err(|error| network_error(error, self.api_key.as_deref()))?;
@@ -622,8 +564,8 @@ impl ModelProvider for GeminiProvider {
             .post(
                 &self.model_url(model, "batchEmbedContents"),
                 &body,
+                RequestKind::Embeddings,
                 None,
-                false,
             )
             .await?;
         let value: Value = response.json().await.map_err(|error| {

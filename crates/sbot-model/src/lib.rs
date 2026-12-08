@@ -12,6 +12,7 @@ pub mod gemini;
 mod http;
 pub mod mock;
 pub mod openai;
+pub mod pipeline;
 pub mod registry;
 pub mod responses;
 mod sse;
@@ -29,6 +30,7 @@ pub use gateway::{Gateway, PreparedGateway, ResolvedModel};
 pub use gemini::GeminiProvider;
 pub use mock::MockProvider;
 pub use openai::OpenAiCompatProvider;
+pub use pipeline::{RequestContext, RequestKind, RequestPipeline, RequestProcessor};
 pub use registry::{
     KeySource, MODEL_GATEWAY_SETTING_KEY, MODEL_GATEWAY_VERSION, ModelGatewayRecord,
 };

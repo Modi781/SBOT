@@ -4,20 +4,17 @@
 //! replays the parsed content blocks through the same streaming trait, so the
 //! gateway exposes one event model for every protocol.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::stream::{BoxStream, StreamExt};
-use reqwest::header::HeaderMap;
 use serde_json::{Value, json};
 
 use crate::config::{AuthKind, ConfigError, Protocol, ProviderConfig};
 use crate::error::{ModelError, sanitize_error_text};
-use crate::http::{
-    ensure_success, header_map_from, network_error, with_auth, with_provider_headers,
-};
+use crate::http::{ensure_success, network_error};
+use crate::pipeline::{RequestContext, RequestKind, RequestPipeline};
 use crate::types::{
     ChatMessage, ChatRole, CompletionEvent, CompletionRequest, EmbeddingRequest, ToolCall,
     ToolDefinition, Usage,
@@ -26,21 +23,18 @@ use crate::{ModelProvider, RemoteModel};
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const DEFAULT_MAX_TOKENS: u32 = 4_096;
+const X_API_KEY_HEADER: &str = "x-api-key";
 
 /// Provider speaking the Anthropic Messages protocol.
 pub struct AnthropicProvider {
     id: String,
     base_url: String,
     api_key: Option<String>,
-    auth: AuthKind,
     anthropic_version: String,
-    headers: HeaderMap,
     timeout: Duration,
     default_model: Option<String>,
     default_max_tokens: u32,
-    /// Optional provider-configured session header and user agent.
-    session_header: Option<String>,
-    user_agent: Option<String>,
+    pipeline: RequestPipeline,
 }
 
 impl AnthropicProvider {
@@ -49,18 +43,17 @@ impl AnthropicProvider {
         base_url: impl Into<String>,
         api_key: Option<String>,
     ) -> Self {
+        let pipeline =
+            RequestPipeline::with_auth(AuthKind::XApiKey, api_key.clone(), X_API_KEY_HEADER);
         Self {
             id: id.into(),
             base_url: base_url.into(),
             api_key,
-            auth: AuthKind::XApiKey,
             anthropic_version: ANTHROPIC_VERSION.to_owned(),
-            headers: HeaderMap::new(),
             timeout: Duration::from_secs(120),
             default_model: None,
             default_max_tokens: DEFAULT_MAX_TOKENS,
-            session_header: None,
-            user_agent: None,
+            pipeline,
         }
     }
 
@@ -75,14 +68,11 @@ impl AnthropicProvider {
             id: config.id.clone(),
             base_url: config.base_url.clone(),
             api_key: config.resolved_api_key(),
-            auth: config.auth,
             anthropic_version: ANTHROPIC_VERSION.to_owned(),
-            headers: header_map_from(&config.headers)?,
             timeout: Duration::from_secs(config.timeout_secs.max(1)),
             default_model: config.models.first().map(|model| model.id.clone()),
             default_max_tokens: DEFAULT_MAX_TOKENS,
-            session_header: config.session_header.clone(),
-            user_agent: config.user_agent.clone(),
+            pipeline: RequestPipeline::from_config(config, X_API_KEY_HEADER)?,
         })
     }
 
@@ -99,16 +89,6 @@ impl AnthropicProvider {
     pub fn with_default_max_tokens(mut self, max_tokens: u32) -> Self {
         self.default_max_tokens = max_tokens;
         self
-    }
-
-    pub fn with_auth(mut self, auth: AuthKind) -> Self {
-        self.auth = auth;
-        self
-    }
-
-    pub fn with_headers(mut self, headers: &BTreeMap<String, String>) -> Result<Self, ConfigError> {
-        self.headers = header_map_from(headers)?;
-        Ok(self)
     }
 
     /// Messages endpoint, tolerating a base URL that already ends in `/v1`.
@@ -174,36 +154,17 @@ impl AnthropicProvider {
         body: &Value,
         session_id: Option<&str>,
     ) -> Result<reqwest::Response, ModelError> {
-        let mut request = reqwest::Client::new()
+        let request = reqwest::Client::new()
             .post(self.messages_url())
             .timeout(self.timeout)
             .header("anthropic-version", &self.anthropic_version)
             .json(body);
-        for (name, value) in &self.headers {
-            request = request.header(name, value);
-        }
-        request = with_provider_headers(
-            request,
-            &self.headers,
-            self.session_header.as_deref(),
-            self.user_agent.as_deref(),
+        let context = RequestContext {
+            provider_id: &self.id,
+            kind: RequestKind::Chat,
             session_id,
-            &self.id,
-            true,
-        );
-        match self.auth {
-            AuthKind::Bearer => {
-                if let Some(key) = &self.api_key {
-                    request = request.bearer_auth(key);
-                }
-            }
-            AuthKind::XApiKey => {
-                if let Some(key) = &self.api_key {
-                    request = request.header("x-api-key", key);
-                }
-            }
-            AuthKind::None => {}
-        }
+        };
+        let request = self.pipeline.apply(request, &context);
         let response = request
             .send()
             .await
@@ -218,21 +179,11 @@ impl fmt::Debug for AnthropicProvider {
             .field("id", &self.id)
             .field("base_url", &self.base_url)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
-            .field("auth", &self.auth)
             .field("anthropic_version", &self.anthropic_version)
-            .field(
-                "headers",
-                &self
-                    .headers
-                    .keys()
-                    .map(|key| key.as_str())
-                    .collect::<Vec<_>>(),
-            )
             .field("timeout", &self.timeout)
             .field("default_model", &self.default_model)
             .field("default_max_tokens", &self.default_max_tokens)
-            .field("session_header", &self.session_header)
-            .field("user_agent", &self.user_agent)
+            .field("pipeline", &self.pipeline)
             .finish()
     }
 }
@@ -442,15 +393,18 @@ impl ModelProvider for AnthropicProvider {
     }
 
     async fn list_models(&self) -> Result<Vec<RemoteModel>, ModelError> {
-        let mut request = reqwest::Client::new()
+        let request = reqwest::Client::new()
             .get(self.models_url())
             .timeout(self.timeout)
             .header("anthropic-version", &self.anthropic_version);
-        for (name, value) in &self.headers {
-            request = request.header(name, value);
-        }
-        request = with_auth(request, self.auth, self.api_key.as_deref());
-        let response = request
+        let context = RequestContext {
+            provider_id: &self.id,
+            kind: RequestKind::Models,
+            session_id: None,
+        };
+        let response = self
+            .pipeline
+            .apply(request, &context)
             .send()
             .await
             .map_err(|error| network_error(error, self.api_key.as_deref()))?;

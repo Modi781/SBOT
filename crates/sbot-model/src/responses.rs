@@ -16,14 +16,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::stream::{BoxStream, Stream, StreamExt};
-use reqwest::header::{CONTENT_TYPE, HeaderMap};
+use reqwest::header::CONTENT_TYPE;
 use serde_json::{Value, json};
 
 use crate::config::{AuthKind, ConfigError, Protocol, ProviderConfig};
 use crate::error::{ModelError, sanitize_error_text};
-use crate::http::{
-    ensure_success, header_map_from, join_url, network_error, with_auth, with_provider_headers,
-};
+use crate::http::{ensure_success, join_url, network_error};
+use crate::pipeline::{RequestContext, RequestKind, RequestPipeline};
 use crate::sse::SseDecoder;
 use crate::types::{
     ChatMessage, ChatRole, CompletionEvent, CompletionRequest, EmbeddingRequest, ToolCall,
@@ -31,18 +30,16 @@ use crate::types::{
 };
 use crate::{ModelProvider, RemoteModel};
 
+const X_API_KEY_HEADER: &str = "x-api-key";
+
 /// Provider speaking the OpenAI Responses protocol.
 pub struct OpenAiResponsesProvider {
     id: String,
     base_url: String,
     api_key: Option<String>,
-    auth: AuthKind,
-    headers: HeaderMap,
     timeout: Duration,
     default_model: Option<String>,
-    /// Optional provider-configured session header and user agent.
-    session_header: Option<String>,
-    user_agent: Option<String>,
+    pipeline: RequestPipeline,
 }
 
 impl OpenAiResponsesProvider {
@@ -51,16 +48,15 @@ impl OpenAiResponsesProvider {
         base_url: impl Into<String>,
         api_key: Option<String>,
     ) -> Self {
+        let pipeline =
+            RequestPipeline::with_auth(AuthKind::Bearer, api_key.clone(), X_API_KEY_HEADER);
         Self {
             id: id.into(),
             base_url: base_url.into(),
             api_key,
-            auth: AuthKind::Bearer,
-            headers: HeaderMap::new(),
             timeout: Duration::from_secs(120),
             default_model: None,
-            session_header: None,
-            user_agent: None,
+            pipeline,
         }
     }
 
@@ -76,12 +72,9 @@ impl OpenAiResponsesProvider {
             id: config.id.clone(),
             base_url: config.base_url.clone(),
             api_key: config.resolved_api_key(),
-            auth: config.auth,
-            headers: header_map_from(&config.headers)?,
             timeout: Duration::from_secs(config.timeout_secs.max(1)),
             default_model: config.models.first().map(|model| model.id.clone()),
-            session_header: config.session_header.clone(),
-            user_agent: config.user_agent.clone(),
+            pipeline: RequestPipeline::from_config(config, X_API_KEY_HEADER)?,
         })
     }
 
@@ -93,16 +86,6 @@ impl OpenAiResponsesProvider {
     pub fn with_default_model(mut self, model: impl Into<String>) -> Self {
         self.default_model = Some(model.into());
         self
-    }
-
-    pub fn with_auth(mut self, auth: AuthKind) -> Self {
-        self.auth = auth;
-        self
-    }
-
-    pub fn with_headers(mut self, headers: &BTreeMap<String, String>) -> Result<Self, ConfigError> {
-        self.headers = header_map_from(headers)?;
-        Ok(self)
     }
 
     /// Responses endpoint, tolerating a base URL that already ends in
@@ -163,38 +146,19 @@ impl OpenAiResponsesProvider {
         &self,
         url: &str,
         body: &Value,
+        kind: RequestKind,
         session_id: Option<&str>,
-        include_session: bool,
     ) -> Result<reqwest::Response, ModelError> {
-        let mut request = reqwest::Client::new()
+        let request = reqwest::Client::new()
             .post(url)
             .timeout(self.timeout)
             .json(body);
-        for (name, value) in &self.headers {
-            request = request.header(name, value);
-        }
-        request = with_provider_headers(
-            request,
-            &self.headers,
-            self.session_header.as_deref(),
-            self.user_agent.as_deref(),
+        let context = RequestContext {
+            provider_id: &self.id,
+            kind,
             session_id,
-            &self.id,
-            include_session,
-        );
-        match self.auth {
-            AuthKind::Bearer => {
-                if let Some(key) = &self.api_key {
-                    request = request.bearer_auth(key);
-                }
-            }
-            AuthKind::XApiKey => {
-                if let Some(key) = &self.api_key {
-                    request = request.header("x-api-key", key);
-                }
-            }
-            AuthKind::None => {}
-        }
+        };
+        let request = self.pipeline.apply(request, &context);
         let response = request
             .send()
             .await
@@ -209,19 +173,9 @@ impl fmt::Debug for OpenAiResponsesProvider {
             .field("id", &self.id)
             .field("base_url", &self.base_url)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
-            .field("auth", &self.auth)
-            .field(
-                "headers",
-                &self
-                    .headers
-                    .keys()
-                    .map(|key| key.as_str())
-                    .collect::<Vec<_>>(),
-            )
             .field("timeout", &self.timeout)
             .field("default_model", &self.default_model)
-            .field("session_header", &self.session_header)
-            .field("user_agent", &self.user_agent)
+            .field("pipeline", &self.pipeline)
             .finish()
     }
 }
@@ -904,8 +858,8 @@ impl ModelProvider for OpenAiResponsesProvider {
             .post(
                 &self.responses_url(),
                 &body,
+                RequestKind::Chat,
                 request.session_id.as_deref(),
-                true,
             )
             .await?;
         let secret = self.api_key.clone();
@@ -953,14 +907,17 @@ impl ModelProvider for OpenAiResponsesProvider {
     }
 
     async fn list_models(&self) -> Result<Vec<RemoteModel>, ModelError> {
-        let mut request = reqwest::Client::new()
+        let request = reqwest::Client::new()
             .get(join_url(&self.base_url, "models"))
             .timeout(self.timeout);
-        for (name, value) in &self.headers {
-            request = request.header(name, value);
-        }
-        request = with_auth(request, self.auth, self.api_key.as_deref());
-        let response = request
+        let context = RequestContext {
+            provider_id: &self.id,
+            kind: RequestKind::Models,
+            session_id: None,
+        };
+        let response = self
+            .pipeline
+            .apply(request, &context)
             .send()
             .await
             .map_err(|error| network_error(error, self.api_key.as_deref()))?;
@@ -1008,7 +965,7 @@ impl ModelProvider for OpenAiResponsesProvider {
         }
         let body = json!({ "model": model, "input": request.input });
         let response = self
-            .post(&self.embeddings_url(), &body, None, false)
+            .post(&self.embeddings_url(), &body, RequestKind::Embeddings, None)
             .await?;
         let value: Value = response.json().await.map_err(|error| {
             ModelError::parse(format!(
