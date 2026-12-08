@@ -176,6 +176,8 @@ Go 订阅与按量付费使用不同的 Base URL：Go 为 `https://opencode.ai/i
 
 所有出站请求（Chat、Embeddings、模型列表）都会经过 Provider 的 `RequestPipeline`，按顺序执行静态 Headers、鉴权、会话头、User-Agent 以及 Provider 特定阶段。新增渠道如果需要签名、租户头等特殊处理，实现 `RequestProcessor` 并在 `provider_processors` 注册即可，不需要修改协议适配器。
 
+历史配置中的 `https://opencode.ai/inference/openai/v1`、`https://opencode.ai/zen/go/v1`、`https://opencode.ai/inference/go/v1` 会在 daemon 启动时归一化到 Go Base URL，并持久化迁移结果；只带 id `opencode-go` 的 provider 配置文件也按 Go 处理。
+
 免费 Chat 模型只允许在 OpenCode 内调用，其他客户端（包括 SBOT）会收到 `403`；预设目录因此只包含付费模型。
 
 产品判断：

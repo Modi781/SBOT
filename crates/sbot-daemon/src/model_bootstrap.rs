@@ -106,9 +106,30 @@ pub async fn build_gateway_with_store(
     let Some(value) = stored else {
         return build_gateway(config);
     };
-    let record: ModelGatewayRecord = serde_json::from_value(value).map_err(|error| {
+    let mut record: ModelGatewayRecord = serde_json::from_value(value).map_err(|error| {
         ModelBootstrapError::Config(format!("invalid stored gateway document: {error}"))
     })?;
+    // Persist the migration once so later restarts and direct readers see the
+    // normalized document, not just the in-memory copy.
+    if record.migrate() {
+        match serde_json::to_value(&record) {
+            Ok(value) => {
+                if let Err(error) = store
+                    .set_app_setting(MODEL_GATEWAY_SETTING_KEY, value)
+                    .await
+                {
+                    tracing::warn!(
+                        error = %error,
+                        "failed to persist migrated model gateway document"
+                    );
+                }
+            }
+            Err(error) => tracing::warn!(
+                error = %error,
+                "failed to serialize migrated model gateway document"
+            ),
+        }
+    }
     if config.default_model.trim() != MOCK_MODEL || config.router_model.is_some() {
         tracing::warn!("stored model gateway document overrides [model] default/role settings");
     }
@@ -119,7 +140,6 @@ fn build_from_record(
     config: &ModelConfig,
     mut record: ModelGatewayRecord,
 ) -> Result<ModelBootstrap, ModelBootstrapError> {
-    record.migrate();
     record
         .validate()
         .map_err(|error| ModelBootstrapError::Config(error.to_string()))?;
@@ -773,6 +793,67 @@ display_name = "Local Test"
                 .and_then(|provider| provider.api_key.as_deref()),
             Some("sk-local-test"),
             "local credentials must be merged into the runtime config"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_persists_the_legacy_gateway_migration() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path().join("migrate.db")).expect("store");
+
+        let mut config = GatewayConfig::default();
+        let mut provider = ProviderConfig::preset("opencode-go").expect("go preset");
+        provider.base_url = "https://opencode.ai/zen/go/v1".to_owned();
+        provider.session_header = None;
+        provider.user_agent = None;
+        config.default_model = Some("opencode-go/deepseek-v4.1-flash".to_owned());
+        config.providers.push(provider);
+
+        let mut record = ModelGatewayRecord::new(config);
+        record.set_credential("opencode-go", "sk-local-test");
+        store
+            .set_app_setting(
+                MODEL_GATEWAY_SETTING_KEY,
+                serde_json::to_value(&record).expect("record json"),
+            )
+            .await
+            .expect("persist record");
+
+        let bootstrap = build_gateway_with_store(
+            &ModelConfig {
+                mock_if_missing: false,
+                ..ModelConfig::default()
+            },
+            &store,
+        )
+        .await
+        .expect("stored gateway");
+        assert_eq!(
+            bootstrap
+                .record
+                .config
+                .provider("opencode-go")
+                .expect("provider")
+                .base_url,
+            sbot_model::registry::OPENCODE_GO_BASE_URL
+        );
+
+        let stored = store
+            .get_app_setting(MODEL_GATEWAY_SETTING_KEY)
+            .await
+            .expect("read setting")
+            .expect("setting");
+        let provider = &stored["config"]["providers"][0];
+        assert_eq!(
+            provider["base_url"],
+            sbot_model::registry::OPENCODE_GO_BASE_URL
+        );
+        assert_eq!(provider["session_header"], "x-opencode-session");
+        assert!(
+            provider["user_agent"]
+                .as_str()
+                .is_some_and(|value| value.starts_with("sbot/")),
+            "user agent must be persisted: {provider}"
         );
     }
 }
