@@ -15,6 +15,10 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT_WIN=""
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) ROOT_WIN="$(cygpath -w "$ROOT" 2>/dev/null || printf '%s' "$ROOT")" ;;
+esac
 DEV_DIR="${SBOT_DEV_DIR:-$ROOT/.dev}"
 DATA_DIR="${SBOT_DATA_DIR:-$DEV_DIR/data}"
 WORKSPACE_ROOT="${SBOT_WORKSPACE_ROOT:-$DEV_DIR/workspace}"
@@ -114,12 +118,70 @@ to_native_path() {
   esac
 }
 
+# Stop daemon and desktop instances started from this checkout. Running
+# binaries lock their executable files on Windows and also keep the daemon
+# port busy, so they must be gone before building or launching a new run.
+stop_existing_instances() {
+  local stopped=0
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+      local winpid command
+      while IFS=$'\t' read -r winpid command; do
+        case "$command" in
+          *sbotd*|*sbot-desktop*) ;;
+          *) continue ;;
+        esac
+        if [[ "$command" != *"/target/"* && "$command" != *"\\target\\"* ]]; then
+          continue
+        fi
+        if [[ "$command" == *"$ROOT"* ]] || [[ -n "$ROOT_WIN" && "$command" == *"$ROOT_WIN"* ]]; then
+          echo "==> stopping old SBOT instance (pid $winpid)"
+          taskkill //T //F //PID "$winpid" >/dev/null 2>&1 || true
+          stopped=1
+        fi
+      done < <(ps -W 2>/dev/null | awk 'NF >= 8 { winpid=$4; cmd=$8; for (i=9;i<=NF;i++) cmd=cmd" "$i; print winpid "\t" cmd }')
+      ;;
+    *)
+      local pid args
+      while read -r pid args; do
+        case "$args" in
+          "$ROOT"/target/*/sbotd*|"$ROOT"/apps/desktop/target/*/sbot-desktop*) ;;
+          *) continue ;;
+        esac
+        echo "==> stopping old SBOT instance (pid $pid)"
+        if command -v pgrep >/dev/null 2>&1; then
+          local child
+          for child in $(pgrep -P "$pid" 2>/dev/null || true); do
+            kill "$child" 2>/dev/null || true
+          done
+        fi
+        kill "$pid" 2>/dev/null || true
+        stopped=1
+      done < <(ps -eo pid=,args= 2>/dev/null)
+      ;;
+  esac
+
+  if [[ $stopped -eq 1 ]]; then
+    # Let the OS release executable handles before cargo tries to relink.
+    for _ in $(seq 1 20); do
+      if command -v curl >/dev/null 2>&1 &&
+        ! curl -fsS --max-time 1 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
+        break
+      fi
+      sleep 0.1
+    done
+    sleep 0.3
+  fi
+}
+
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*) EXE_SUFFIX=".exe" ;;
   *) EXE_SUFFIX="" ;;
 esac
 DAEMON_BIN="$ROOT/target/$PROFILE/sbotd$EXE_SUFFIX"
 DESKTOP_BIN="$ROOT/apps/desktop/target/$PROFILE/sbot-desktop$EXE_SUFFIX"
+
+stop_existing_instances
 
 if [[ $BUILD -eq 1 ]]; then
   if [[ $WEB -eq 1 || $DESKTOP -eq 1 ]]; then
