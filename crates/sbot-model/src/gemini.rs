@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use crate::config::{AuthKind, ConfigError, Protocol, ProviderConfig};
 use crate::error::{ModelError, sanitize_error_text};
 use crate::http::{
-    client, ensure_success, header_map_from, network_error, session_header, with_session,
+    ensure_success, header_map_from, network_error, session_header, with_opencode_go_headers,
 };
 use crate::types::{
     ChatMessage, ChatRole, CompletionEvent, CompletionRequest, EmbeddingRequest, ToolCall,
@@ -174,11 +174,14 @@ impl GeminiProvider {
         body: &Value,
         session_id: Option<&str>,
     ) -> Result<reqwest::Response, ModelError> {
-        let mut request = client().post(url).timeout(self.timeout).json(body);
+        let mut request = reqwest::Client::new()
+            .post(url)
+            .timeout(self.timeout)
+            .json(body);
         for (name, value) in &self.headers {
             request = request.header(name, value);
         }
-        request = with_session(
+        request = with_opencode_go_headers(
             request,
             &self.headers,
             self.session_header,
@@ -526,7 +529,9 @@ impl ModelProvider for GeminiProvider {
     async fn list_models(&self) -> Result<Vec<RemoteModel>, ModelError> {
         let base = self.base_url.trim_end_matches('/');
         let base = base.strip_suffix("/models").unwrap_or(base);
-        let mut request = client().get(format!("{base}/models")).timeout(self.timeout);
+        let mut request = reqwest::Client::new()
+            .get(format!("{base}/models"))
+            .timeout(self.timeout);
         for (name, value) in &self.headers {
             request = request.header(name, value);
         }

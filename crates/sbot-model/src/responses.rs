@@ -22,8 +22,8 @@ use serde_json::{Value, json};
 use crate::config::{AuthKind, ConfigError, Protocol, ProviderConfig};
 use crate::error::{ModelError, sanitize_error_text};
 use crate::http::{
-    client, ensure_success, header_map_from, join_url, network_error, session_header, with_auth,
-    with_session,
+    ensure_success, header_map_from, join_url, network_error, session_header, with_auth,
+    with_opencode_go_headers,
 };
 use crate::sse::SseDecoder;
 use crate::types::{
@@ -163,11 +163,14 @@ impl OpenAiResponsesProvider {
         body: &Value,
         session_id: Option<&str>,
     ) -> Result<reqwest::Response, ModelError> {
-        let mut request = client().post(url).timeout(self.timeout).json(body);
+        let mut request = reqwest::Client::new()
+            .post(url)
+            .timeout(self.timeout)
+            .json(body);
         for (name, value) in &self.headers {
             request = request.header(name, value);
         }
-        request = with_session(
+        request = with_opencode_go_headers(
             request,
             &self.headers,
             self.session_header,
@@ -938,7 +941,7 @@ impl ModelProvider for OpenAiResponsesProvider {
     }
 
     async fn list_models(&self) -> Result<Vec<RemoteModel>, ModelError> {
-        let mut request = client()
+        let mut request = reqwest::Client::new()
             .get(join_url(&self.base_url, "models"))
             .timeout(self.timeout);
         for (name, value) in &self.headers {

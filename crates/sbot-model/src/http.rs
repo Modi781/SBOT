@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use reqwest::Response;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER, USER_AGENT};
 
 use crate::config::{AuthKind, ConfigError, ProviderConfig};
 use crate::error::{ModelError, http_error, sanitize_error_text};
@@ -12,17 +12,9 @@ use crate::error::{ModelError, http_error, sanitize_error_text};
 /// Session header required by OpenCode Go text requests.
 pub(crate) const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
 
-/// Shared client so providers reuse one connection pool and identify SBOT with
-/// its own user agent. OpenCode Go rejects generic HTTP-library user agents.
-pub(crate) fn client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .user_agent(concat!("sbot/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    })
-}
+/// OpenCode Go rejects generic HTTP-library user agents but does not require
+/// one from any other provider.
+pub(crate) const OPENCODE_GO_USER_AGENT: &str = concat!("sbot/", env!("CARGO_PKG_VERSION"));
 
 /// Header name carrying the conversation id for providers that route by
 /// session. OpenCode Go requires `x-opencode-session` on text requests.
@@ -34,12 +26,13 @@ pub(crate) fn session_header(config: &ProviderConfig) -> Option<&'static str> {
     opencode_go.then_some(OPENCODE_SESSION_HEADER)
 }
 
-/// Attach the session header unless the provider pinned it explicitly.
+/// Attach the OpenCode Go session and user-agent headers unless the provider
+/// pinned them explicitly. Non-Go providers return unchanged.
 ///
 /// A missing per-conversation id falls back to a process-stable id so the
 /// mandatory OpenCode Go header is always present.
-pub(crate) fn with_session(
-    request: reqwest::RequestBuilder,
+pub(crate) fn with_opencode_go_headers(
+    mut request: reqwest::RequestBuilder,
     headers: &HeaderMap,
     header: Option<&str>,
     session_id: Option<&str>,
@@ -48,13 +41,17 @@ pub(crate) fn with_session(
     let Some(name) = header else {
         return request;
     };
+    if !headers.contains_key(USER_AGENT) {
+        request = request.header(USER_AGENT, OPENCODE_GO_USER_AGENT);
+    }
     if headers.contains_key(name) {
         return request;
     }
-    match session_id.filter(|id| !id.trim().is_empty()) {
-        Some(id) => request.header(name, id),
-        None => request.header(name, default_session_id(provider_id)),
-    }
+    let session_id = match session_id.filter(|id| !id.trim().is_empty()) {
+        Some(id) => id.to_owned(),
+        None => default_session_id(provider_id),
+    };
+    request.header(name, session_id)
 }
 
 /// Stable per-process session id used when a caller has no conversation id.

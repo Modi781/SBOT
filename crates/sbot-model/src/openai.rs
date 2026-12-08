@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 use crate::config::{AuthKind, ConfigError, Protocol, ProviderConfig};
 use crate::error::{ModelError, sanitize_error_text};
 use crate::http::{
-    client, ensure_success, header_map_from, join_url, network_error, session_header, with_auth,
-    with_session,
+    ensure_success, header_map_from, join_url, network_error, session_header, with_auth,
+    with_opencode_go_headers,
 };
 use crate::sse::SseDecoder;
 use crate::types::{
@@ -142,11 +142,14 @@ impl OpenAiCompatProvider {
         session_id: Option<&str>,
     ) -> Result<reqwest::Response, ModelError> {
         let url = join_url(&self.base_url, path);
-        let mut request = client().post(url).timeout(self.timeout).json(body);
+        let mut request = reqwest::Client::new()
+            .post(url)
+            .timeout(self.timeout)
+            .json(body);
         for (name, value) in &self.headers {
             request = request.header(name, value);
         }
-        request = with_session(
+        request = with_opencode_go_headers(
             request,
             &self.headers,
             self.session_header,
@@ -586,7 +589,7 @@ impl ModelProvider for OpenAiCompatProvider {
     }
 
     async fn list_models(&self) -> Result<Vec<RemoteModel>, ModelError> {
-        let mut request = client()
+        let mut request = reqwest::Client::new()
             .get(join_url(&self.base_url, "models"))
             .timeout(self.timeout);
         for (name, value) in &self.headers {
@@ -899,6 +902,20 @@ mod tests {
             session.starts_with("sbot-"),
             "unexpected session: {session}"
         );
+
+        // Other OpenAI-compatible providers keep the original request headers.
+        let mut config =
+            ProviderConfig::new("custom", Protocol::OpenAiChat, format!("http://{addr}/v1"));
+        config.api_key = Some("test-key".to_owned());
+        let provider = OpenAiCompatProvider::from_config(&config).expect("provider");
+        let request = CompletionRequest::new(vec![ChatMessage::user("hi")]).with_model("m");
+        let mut stream = provider.stream(request).await.expect("stream");
+        while let Some(event) = stream.next().await {
+            event.expect("event");
+        }
+        let (session, user_agent) = rx.recv().await.expect("captured headers");
+        assert_eq!(session, None);
+        assert_eq!(user_agent, None);
     }
 
     #[tokio::test]

@@ -16,7 +16,8 @@ use serde_json::{Value, json};
 use crate::config::{AuthKind, ConfigError, Protocol, ProviderConfig};
 use crate::error::{ModelError, sanitize_error_text};
 use crate::http::{
-    client, ensure_success, header_map_from, network_error, session_header, with_auth, with_session,
+    ensure_success, header_map_from, network_error, session_header, with_auth,
+    with_opencode_go_headers,
 };
 use crate::types::{
     ChatMessage, ChatRole, CompletionEvent, CompletionRequest, EmbeddingRequest, ToolCall,
@@ -171,7 +172,7 @@ impl AnthropicProvider {
         body: &Value,
         session_id: Option<&str>,
     ) -> Result<reqwest::Response, ModelError> {
-        let mut request = client()
+        let mut request = reqwest::Client::new()
             .post(self.messages_url())
             .timeout(self.timeout)
             .header("anthropic-version", &self.anthropic_version)
@@ -179,7 +180,7 @@ impl AnthropicProvider {
         for (name, value) in &self.headers {
             request = request.header(name, value);
         }
-        request = with_session(
+        request = with_opencode_go_headers(
             request,
             &self.headers,
             self.session_header,
@@ -435,7 +436,7 @@ impl ModelProvider for AnthropicProvider {
     }
 
     async fn list_models(&self) -> Result<Vec<RemoteModel>, ModelError> {
-        let mut request = client()
+        let mut request = reqwest::Client::new()
             .get(self.models_url())
             .timeout(self.timeout)
             .header("anthropic-version", &self.anthropic_version);
