@@ -152,6 +152,8 @@ export function ModelProviderAddScreen(props: {
           enabled: enabled(),
           timeout_secs: 120,
           headers: {},
+          session_header: selected()?.session_header ?? null,
+          user_agent: selected()?.user_agent ?? null,
           models: models(),
         },
         api_key: apiKey().trim() || null,

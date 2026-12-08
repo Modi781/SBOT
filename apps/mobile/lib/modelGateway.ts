@@ -45,6 +45,8 @@ export interface ModelProvider {
   key_source: string;
   api_key_env?: string | null;
   timeout_secs: number;
+  session_header?: string | null;
+  user_agent?: string | null;
   models: ModelSpec[];
 }
 
@@ -74,6 +76,8 @@ export interface ModelProviderInput {
   enabled: boolean;
   timeout_secs?: number;
   headers: Record<string, string>;
+  session_header?: string | null;
+  user_agent?: string | null;
   models: ModelSpec[];
 }
 
@@ -99,6 +103,8 @@ export interface ProviderPreset {
   base_url: string;
   auth: string;
   api_key_env?: string;
+  session_header?: string;
+  user_agent?: string;
   models: string[];
 }
 
@@ -115,6 +121,9 @@ export const AUTH_OPTIONS: Array<{ id: string; label: string }> = [
   { id: "none", label: "无需鉴权" },
 ];
 
+/** User agent sent by providers that require a client identity. */
+const SBOT_USER_AGENT = "sbot/0.1.0";
+
 export const PROVIDER_PRESETS: ProviderPreset[] = [
   {
     id: "opencode-go",
@@ -124,6 +133,8 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
     base_url: "https://opencode.ai/inference/go/openai/v1",
     auth: "bearer",
     api_key_env: "OPENCODE_API_KEY",
+    session_header: "x-opencode-session",
+    user_agent: SBOT_USER_AGENT,
     models: ["deepseek-v4.1-flash", "kimi-k3", "minimax-m3.1-flash"],
   },
   {
@@ -243,6 +254,8 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
     base_url: "https://opencode.ai/inference/go/openai/v1",
     auth: "bearer",
     api_key_env: "OPENCODE_API_KEY",
+    session_header: "x-opencode-session",
+    user_agent: SBOT_USER_AGENT,
     models: ["deepseek-v4.1-flash", "kimi-k3"],
   },
 ];
@@ -392,6 +405,8 @@ export function toProviderInput(provider: ModelProvider): ModelProviderInput {
     enabled: provider.enabled,
     timeout_secs: provider.timeout_secs,
     headers: {},
+    session_header: provider.session_header ?? null,
+    user_agent: provider.user_agent ?? null,
     models: provider.models.map((model) => ({
       ...model,
       capabilities: { ...model.capabilities },

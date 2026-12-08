@@ -491,6 +491,27 @@ export function ModelProviderScreen(props: {
               </FormField>
 
               <View style={{ flexDirection: "row", gap: 8 }}>
+                <FormField label="会话头（可选）" flex={1} hint="文本请求携带会话 ID 的头名">
+                  <TextInput
+                    value={current().session_header ?? ""}
+                    onChange={(value) => update({ session_header: value || null })}
+                    label="会话头"
+                    placeholder="x-opencode-session"
+                    mono
+                  />
+                </FormField>
+                <FormField label="User-Agent（可选）" flex={1} hint="部分网关要求客户端标识">
+                  <TextInput
+                    value={current().user_agent ?? ""}
+                    onChange={(value) => update({ user_agent: value || null })}
+                    label="User-Agent"
+                    placeholder="sbot/0.1.0"
+                    mono
+                  />
+                </FormField>
+              </View>
+
+              <View style={{ flexDirection: "row", gap: 8 }}>
                 <FormField label="API Key" flex={1.5} hint="留空保持不变；写-only，不会回显">
                   <TextInput
                     value={keyInput()}

@@ -150,6 +150,8 @@ function gatewayWithProvider(): Record<string, unknown> {
         has_key: false,
         key_source: "none",
         timeout_secs: 120,
+        session_header: "x-conversation-id",
+        user_agent: "agent/1.0",
         models: [
           {
             id: "chat",
@@ -1084,6 +1086,44 @@ test("model gateway adds a provider, saves a local key and binds a role", async 
   expect(app.texts()).toContain("角色模型已更新");
 });
 
+test("opencode go preset fills the generic compatibility headers", async () => {
+  const state: MockState = {
+    calls: [],
+    tasks: [],
+    approvals: [],
+    gateway: emptyGateway(),
+  };
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 900,
+    platform: "windows",
+    storage: { "sbot.mobile.token": "test-token" },
+    network: {
+      "POST http://127.0.0.1:8787/rpc": rpcHandler(state),
+    },
+  });
+  await app.waitFor("id:nav-settings");
+  await app.press("id:nav-settings");
+  await app.waitFor("设置");
+  await app.press("label:模型网关");
+  await app.waitFor("id:model-gateway-screen");
+  await app.press("id:model-provider-add-empty");
+  await app.waitFor("id:model-provider-add-screen");
+  await app.press("id:model-preset-opencode-go");
+  await app.waitFor("id:model-provider-new-key");
+  await app.type("id:model-provider-new-key", "sk-go");
+  await app.press("id:model-provider-create");
+  await app.waitUntil(() =>
+    state.calls.some((call) => call.method === "model.provider.save"),
+  );
+
+  const saved = state.calls.find((call) => call.method === "model.provider.save");
+  const provider = saved?.params?.provider as Record<string, unknown> | undefined;
+  expect(provider?.base_url).toBe("https://opencode.ai/inference/go/openai/v1");
+  expect(provider?.session_header).toBe("x-opencode-session");
+  expect(provider?.user_agent).toBe("sbot/0.1.0");
+});
+
 test("model provider detail saves a key, fetches models and tests", async () => {
   const state: MockState = {
     calls: [],
@@ -1115,7 +1155,10 @@ test("model provider detail saves a key, fetches models and tests", async () => 
   );
   const saved = state.calls.find((call) => call.method === "model.provider.save");
   expect(saved?.params?.api_key).toBe("sk-detail");
-  expect((saved?.params?.provider as Record<string, unknown> | undefined)?.id).toBe("local");
+  const savedProvider = saved?.params?.provider as Record<string, unknown> | undefined;
+  expect(savedProvider?.id).toBe("local");
+  expect(savedProvider?.session_header).toBe("x-conversation-id");
+  expect(savedProvider?.user_agent).toBe("agent/1.0");
 
   await app.press("id:model-catalog-fetch");
   await app.waitUntil(() =>
