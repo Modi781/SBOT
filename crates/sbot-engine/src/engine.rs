@@ -1077,7 +1077,8 @@ impl Engine {
         let request =
             CompletionRequest::new(vec![ChatMessage::system(prompt), ChatMessage::user(batch)])
                 .with_temperature(0.0)
-                .with_max_tokens(self.config.bot_route_max_tokens);
+                .with_max_tokens(self.config.bot_route_max_tokens)
+                .with_session_id(format!("bot-{}", bot.id));
         let reply = tokio::time::timeout(
             self.config.bot_route_timeout,
             self.deps.gateway.complete(&model, request),

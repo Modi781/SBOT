@@ -2878,6 +2878,14 @@ async fn bot_turn_recalls_own_private_memory_only() {
         !system.contains("BETA-PRIVATE-SECRET"),
         "one bot must not see another bot's private memory: {system}"
     );
+    let atlas_session = format!("bot-{}", atlas.id);
+    assert!(
+        !requests.is_empty()
+            && requests
+                .iter()
+                .all(|request| { request.session_id.as_deref() == Some(atlas_session.as_str()) }),
+        "one bot must use one stable session id for every request"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

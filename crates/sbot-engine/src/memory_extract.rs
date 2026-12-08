@@ -69,6 +69,12 @@ pub async fn extract_with_model(
         ChatMessage::system(SYSTEM_PROMPT),
         ChatMessage::user(text),
     ]);
+    // Extraction belongs to a bot conversation when available; standalone
+    // extraction gets a stable id per source so retries reuse the session.
+    let request = match bot_id {
+        Some(bot_id) => request.with_session_id(format!("bot-{bot_id}")),
+        None => request.with_session_id(format!("memory-{source_ref}")),
+    };
     let parsed =
         match tokio::time::timeout(EXTRACTION_TIMEOUT, gateway.complete(&model, request)).await {
             Ok(Ok(completion)) => parse_candidates(&completion.text, &source_ref),

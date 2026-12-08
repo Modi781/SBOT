@@ -468,7 +468,8 @@ async fn model_summary(
     let request = CompletionRequest::new(vec![
         ChatMessage::system(MODEL_SYSTEM_PROMPT),
         ChatMessage::user(user),
-    ]);
+    ])
+    .with_session_id(format!("task-{}", diagnosis.task_id));
     match tokio::time::timeout(DIAGNOSIS_TIMEOUT, gateway.complete(model_name, request)).await {
         Ok(Ok(completion)) => {
             let text = completion.text.trim();

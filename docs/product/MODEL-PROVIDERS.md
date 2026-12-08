@@ -172,7 +172,7 @@ Go 订阅与按量付费使用不同的 Base URL：Go 为 `https://opencode.ai/i
 
 鉴权：`Authorization: Bearer $OPENCODE_API_KEY`。
 
-文本请求还必须携带稳定的会话 ID（`x-opencode-session`），并使用客户端自己的 User-Agent；缺失会话 ID 时 Go 端点直接返回 `400 MissingSessionID`。SBOT 通过通用的 `ProviderConfig.session_header` / `ProviderConfig.user_agent` 字段发送：`opencode-go` 预设预填 `x-opencode-session` 和 `sbot/<version>`，对话/任务使用 `bot-<id>` / `task-<id>`，其他调用回退到进程内稳定 ID。未配置这两个字段的 Provider 不会发送额外头。Embedding 与 Decision 请求不需要会话头。
+文本请求还必须携带稳定的会话 ID（`x-opencode-session`），并使用客户端自己的 User-Agent；缺失会话 ID 时 Go 端点直接返回 `400 MissingSessionID`。SBOT 通过通用的 `ProviderConfig.session_header` / `ProviderConfig.user_agent` 字段发送：`opencode-go` 预设预填 `x-opencode-session` 和 `sbot/<version>`。同一个 bot（router）的所有请求共用 `bot-<bot-id>`；任务执行使用 `task-<task-id>`；探活等无会话调用回退到进程内稳定的 Provider ID，不是每次请求随机。未配置这两个字段的 Provider 不会发送额外头。Embedding 与 Decision 请求不需要会话头。
 
 所有出站请求（Chat、Embeddings、模型列表）都会经过 Provider 的 `RequestPipeline`，按顺序执行静态 Headers、鉴权、会话头、User-Agent 以及 Provider 特定阶段。新增渠道如果需要签名、租户头等特殊处理，实现 `RequestProcessor` 并在 `provider_processors` 注册即可，不需要修改协议适配器。
 
