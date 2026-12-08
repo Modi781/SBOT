@@ -310,8 +310,8 @@ ZCode 是智谱推出的桌面 Agent 开发环境（ADE），支持 Goal 长程�
 
 | 项 | OpenCode Go | DeepSeek 官方 |
 |---|---|---|
-| OpenAI Chat | `https://opencode.ai/inference/go/openai/v1/chat/completions` | `https://api.deepseek.com/chat/completions` |
-| OpenAI Responses | `https://opencode.ai/inference/go/openai/v1/responses` | 文档未表明支持 |
+| OpenAI Chat | `https://opencode.ai/zen/go/v1/chat/completions` | `https://api.deepseek.com/chat/completions` |
+| OpenAI Responses | `https://opencode.ai/zen/go/v1/responses` | 文档未表明支持 |
 | Anthropic Messages | `https://opencode.ai/inference/go/anthropic/v1/messages` | `https://api.deepseek.com/anthropic` + `/v1/messages` |
 | Gemini 原生 | `https://opencode.ai/inference/go/google/v1beta/models/{model}` | — |
 | Embeddings | `https://opencode.ai/inference/go/openai/v1/embeddings` | — |

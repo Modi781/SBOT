@@ -841,9 +841,7 @@ impl Preset {
     /// Documented base URL (verify against vendor docs before release).
     pub fn base_url(self) -> &'static str {
         match self {
-            Self::OpencodeGo | Self::OpencodeGoResponses => {
-                "https://opencode.ai/inference/go/openai/v1"
-            }
+            Self::OpencodeGo | Self::OpencodeGoResponses => "https://opencode.ai/zen/go/v1",
             Self::Deepseek => "https://api.deepseek.com",
             Self::OpenAi => "https://api.openai.com/v1",
             Self::Anthropic => "https://api.anthropic.com",
@@ -1202,7 +1200,7 @@ default_model = "opencode-go/deepseek-v4.1-flash"
 [[providers]]
 id = "opencode-go"
 protocol = "openai_chat"
-base_url = "https://opencode.ai/inference/go/openai/v1"
+base_url = "https://opencode.ai/zen/go/v1"
 auth = "bearer"
 api_key_env = "OPENCODE_API_KEY"
 timeout_secs = 90
@@ -1300,7 +1298,7 @@ captain = "x/y"
 [[providers]]
 id = "responses"
 protocol = "openai_responses"
-base_url = "https://opencode.ai/inference/go/openai/v1"
+base_url = "https://opencode.ai/zen/go/v1"
 
 [[providers]]
 id = "gemini"
@@ -1330,15 +1328,12 @@ auth = "x_api_key"
         assert_eq!(responses.id, "opencode-go-responses");
         assert_eq!(responses.protocol, Protocol::OpenAiResponses);
         assert_eq!(responses.auth, AuthKind::Bearer);
-        assert_eq!(
-            responses.base_url,
-            "https://opencode.ai/inference/go/openai/v1"
-        );
+        assert_eq!(responses.base_url, "https://opencode.ai/zen/go/v1");
         assert_eq!(responses.api_key_env.as_deref(), Some("OPENCODE_API_KEY"));
         assert_eq!(responses.models.len(), 3);
         assert_eq!(
             ProviderConfig::preset("opencode-go").unwrap().base_url,
-            "https://opencode.ai/inference/go/openai/v1"
+            "https://opencode.ai/zen/go/v1"
         );
         let go = ProviderConfig::preset("opencode-go").expect("open code go preset");
         assert_eq!(go.session_header.as_deref(), Some(OPENCODE_SESSION_HEADER));

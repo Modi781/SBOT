@@ -1119,7 +1119,7 @@ test("opencode go preset fills the generic compatibility headers", async () => {
 
   const saved = state.calls.find((call) => call.method === "model.provider.save");
   const provider = saved?.params?.provider as Record<string, unknown> | undefined;
-  expect(provider?.base_url).toBe("https://opencode.ai/inference/go/openai/v1");
+  expect(provider?.base_url).toBe("https://opencode.ai/zen/go/v1");
   expect(provider?.session_header).toBe("x-opencode-session");
   expect(provider?.user_agent).toBe("sbot/0.1.0");
 });

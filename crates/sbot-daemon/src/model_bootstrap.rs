@@ -828,7 +828,7 @@ display_name = "Local Test"
 
         let mut config = GatewayConfig::default();
         let mut provider = ProviderConfig::preset("opencode-go").expect("go preset");
-        provider.base_url = "https://opencode.ai/zen/go/v1".to_owned();
+        provider.base_url = "https://opencode.ai/inference/openai/v1".to_owned();
         provider.session_header = None;
         provider.user_agent = None;
         config.default_model = Some("opencode-go/deepseek-v4.1-flash".to_owned());

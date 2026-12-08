@@ -22,19 +22,12 @@ pub const MODEL_GATEWAY_SETTING_KEY: &str = "model.gateway";
 /// Current persisted document version.
 pub const MODEL_GATEWAY_VERSION: u32 = 1;
 
-/// OpenCode Go subscription endpoint. Pay-as-you-go keys use a different URL,
-/// and Go rejects text requests without `x-opencode-session`.
-pub const OPENCODE_GO_BASE_URL: &str = "https://opencode.ai/inference/go/openai/v1";
+/// OpenCode Go subscription endpoint used by the presets. Go rejects text
+/// requests without `x-opencode-session`.
+pub const OPENCODE_GO_BASE_URL: &str = "https://opencode.ai/zen/go/v1";
 
 /// Old preset URL, which serves pay-as-you-go keys rather than a Go plan.
 const LEGACY_OPENCODE_GO_BASE_URL: &str = "https://opencode.ai/inference/openai/v1";
-
-/// Known incorrect OpenCode Go endpoints seen in earlier builds.
-const LEGACY_OPENCODE_GO_BASE_URLS: [&str; 3] = [
-    LEGACY_OPENCODE_GO_BASE_URL,
-    "https://opencode.ai/zen/go/v1",
-    "https://opencode.ai/inference/go/v1",
-];
 
 /// Free chat models only work inside OpenCode; external harnesses receive 403.
 const LEGACY_OPENCODE_GO_FREE_MODEL: &str = "minimax-m3.1-flash-free";
@@ -90,7 +83,7 @@ impl ModelGatewayRecord {
             if !provider.is_opencode_go() {
                 continue;
             }
-            if LEGACY_OPENCODE_GO_BASE_URLS.contains(&provider.base_url.trim_end_matches('/')) {
+            if provider.base_url.trim_end_matches('/') == LEGACY_OPENCODE_GO_BASE_URL {
                 provider.base_url = OPENCODE_GO_BASE_URL.to_owned();
                 changed = true;
             }
@@ -338,28 +331,26 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_known_go_endpoints_by_id_or_template() {
-        for url in LEGACY_OPENCODE_GO_BASE_URLS {
-            let mut config = GatewayConfig::defaults();
-            let provider = config
-                .providers
-                .iter_mut()
-                .find(|provider| provider.id == "opencode-go")
-                .expect("opencode-go preset");
-            provider.base_url = url.to_owned();
-            provider.template_id = None;
+    fn normalizes_the_pay_as_you_go_url_by_id_or_template() {
+        let mut config = GatewayConfig::defaults();
+        let provider = config
+            .providers
+            .iter_mut()
+            .find(|provider| provider.id == "opencode-go")
+            .expect("opencode-go preset");
+        provider.base_url = LEGACY_OPENCODE_GO_BASE_URL.to_owned();
+        provider.template_id = None;
 
-            let mut record = ModelGatewayRecord::new(config);
-            assert!(record.migrate(), "legacy url must migrate: {url}");
-            assert_eq!(
-                record
-                    .config
-                    .provider("opencode-go")
-                    .expect("provider")
-                    .base_url,
-                OPENCODE_GO_BASE_URL
-            );
-        }
+        let mut record = ModelGatewayRecord::new(config);
+        assert!(record.migrate(), "pay-as-you-go url must migrate");
+        assert_eq!(
+            record
+                .config
+                .provider("opencode-go")
+                .expect("provider")
+                .base_url,
+            OPENCODE_GO_BASE_URL
+        );
     }
 
     #[test]

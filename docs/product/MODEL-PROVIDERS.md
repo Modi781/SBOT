@@ -90,8 +90,8 @@ flowchart LR
 
 | preset id | Provider | 协议 | Base URL | Key 环境变量 |
 |---|---|---|---|---|
-| `opencode-go`（`opencode`） | OpenCode Go | OpenAI Chat | `https://opencode.ai/inference/go/openai/v1` | `OPENCODE_API_KEY` |
-| `opencode-go-responses`（`opencode-responses`） | OpenCode Go | OpenAI Responses | `https://opencode.ai/inference/go/openai/v1` | `OPENCODE_API_KEY` |
+| `opencode-go`（`opencode`） | OpenCode Go | OpenAI Chat | `https://opencode.ai/zen/go/v1` | `OPENCODE_API_KEY` |
+| `opencode-go-responses`（`opencode-responses`） | OpenCode Go | OpenAI Responses | `https://opencode.ai/zen/go/v1` | `OPENCODE_API_KEY` |
 | `deepseek` | DeepSeek 官方 | OpenAI Chat | `https://api.deepseek.com` | `DEEPSEEK_API_KEY` |
 | `openai` | OpenAI | OpenAI Chat | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
 | `anthropic`（`claude`） | Anthropic | Anthropic Messages | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` |
@@ -159,13 +159,13 @@ flowchart LR
 
 ### 4.1 OpenCode Go（已核实，2026-12-08）
 
-Go 订阅与按量付费使用不同的 Base URL：Go 为 `https://opencode.ai/inference/go`，按量付费为 `https://opencode.ai/inference`。SBOT 的 `opencode-go` 预设指向 Go 订阅端点。
+Go 订阅与按量付费使用不同的 Base URL。SBOT 的 `opencode-go` 预设默认使用 `https://opencode.ai/zen/go/v1`（Chat / Responses / 模型列表已验证）；OpenCode 官方同时提供等价的 `https://opencode.ai/inference/go` 入口。按量付费仍使用 `https://opencode.ai/inference`。
 
 | 能力 | 端点 |
 |---|---|
-| 模型列表 | `GET https://opencode.ai/inference/go/v1/models` |
-| OpenAI Chat | `https://opencode.ai/inference/go/openai/v1/chat/completions` |
-| OpenAI Responses | `https://opencode.ai/inference/go/openai/v1/responses` |
+| 模型列表 | `GET https://opencode.ai/zen/go/v1/models` |
+| OpenAI Chat | `https://opencode.ai/zen/go/v1/chat/completions` |
+| OpenAI Responses | `https://opencode.ai/zen/go/v1/responses` |
 | Anthropic Messages | `https://opencode.ai/inference/go/anthropic/v1/messages` |
 | Gemini 原生 | `https://opencode.ai/inference/go/google/v1beta/models/{model-id}` |
 | Embeddings | `https://opencode.ai/inference/go/openai/v1/embeddings` |
@@ -176,7 +176,7 @@ Go 订阅与按量付费使用不同的 Base URL：Go 为 `https://opencode.ai/i
 
 所有出站请求（Chat、Embeddings、模型列表）都会经过 Provider 的 `RequestPipeline`，按顺序执行静态 Headers、鉴权、会话头、User-Agent 以及 Provider 特定阶段。新增渠道如果需要签名、租户头等特殊处理，实现 `RequestProcessor` 并在 `provider_processors` 注册即可，不需要修改协议适配器。
 
-历史配置中的 `https://opencode.ai/inference/openai/v1`、`https://opencode.ai/zen/go/v1`、`https://opencode.ai/inference/go/v1` 会在 daemon 启动时归一化到 Go Base URL，并持久化迁移结果；只带 id `opencode-go` 的 provider 配置文件也按 Go 处理。
+历史配置中的按量付费 URL `https://opencode.ai/inference/openai/v1` 会在 daemon 启动时归一化到 `https://opencode.ai/zen/go/v1`，并持久化迁移结果；`https://opencode.ai/zen/go/v1` 与 `https://opencode.ai/inference/go/openai/v1` 都是有效 Go 入口，不做互相改写。只带 id `opencode-go` 的 provider 配置文件也按 Go 处理。
 
 免费 Chat 模型只允许在 OpenCode 内调用，其他客户端（包括 SBOT）会收到 `403`；预设目录因此只包含付费模型。
 
@@ -297,7 +297,7 @@ default_model = "opencode-go/deepseek-v4.1-flash"
 [[providers]]
 id = "opencode-go"
 protocol = "openai_chat"          # openai_chat | openai_responses | anthropic | gemini
-base_url = "https://opencode.ai/inference/go/openai/v1"
+base_url = "https://opencode.ai/zen/go/v1"
 auth = "bearer"
 api_key_env = "OPENCODE_API_KEY"
 timeout_secs = 120
