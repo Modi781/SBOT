@@ -3722,6 +3722,7 @@ impl Engine {
         let request = CompletionRequest {
             messages: messages.to_vec(),
             tools: tools.to_vec(),
+            session_id: Some(format!("task-{}", task.id)),
             ..Default::default()
         };
         let mut stream = tokio::select! {
@@ -7594,7 +7595,8 @@ impl Engine {
             let mut request = CompletionRequest::new(chat.clone())
                 .with_tools(tools.clone())
                 .with_temperature(0.2)
-                .with_max_tokens(4096);
+                .with_max_tokens(4096)
+                .with_session_id(format!("bot-{}", bot.id));
             if let Some(effort) = bot.reasoning_effort {
                 request = request.with_reasoning_effort(effort);
             }

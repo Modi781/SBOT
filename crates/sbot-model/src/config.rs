@@ -513,7 +513,7 @@ impl GatewayConfig {
         );
         roles.insert(
             "utility".to_owned(),
-            "opencode-go/minimax-m3.1-flash-free".to_owned(),
+            "opencode-go/minimax-m3.1-flash".to_owned(),
         );
         roles.insert("judge".to_owned(), "deepseek/deepseek-v4-pro".to_owned());
 
@@ -786,7 +786,7 @@ impl Preset {
     pub fn base_url(self) -> &'static str {
         match self {
             Self::OpencodeGo | Self::OpencodeGoResponses => {
-                "https://opencode.ai/inference/openai/v1"
+                "https://opencode.ai/inference/go/openai/v1"
             }
             Self::Deepseek => "https://api.deepseek.com",
             Self::OpenAi => "https://api.openai.com/v1",
@@ -877,8 +877,8 @@ impl Preset {
                     pricing: None,
                 },
                 ModelSpec {
-                    id: "minimax-m3.1-flash-free".into(),
-                    display_name: "MiniMax M3.1 Flash (free)".into(),
+                    id: "minimax-m3.1-flash".into(),
+                    display_name: "MiniMax M3.1 Flash".into(),
                     context_window: 200_000,
                     max_output_tokens: 16_384,
                     enabled: true,
@@ -1128,7 +1128,7 @@ default_model = "opencode-go/deepseek-v4.1-flash"
 [[providers]]
 id = "opencode-go"
 protocol = "openai_chat"
-base_url = "https://opencode.ai/inference/openai/v1"
+base_url = "https://opencode.ai/inference/go/openai/v1"
 auth = "bearer"
 api_key_env = "OPENCODE_API_KEY"
 timeout_secs = 90
@@ -1219,7 +1219,7 @@ captain = "x/y"
 [[providers]]
 id = "responses"
 protocol = "openai_responses"
-base_url = "https://opencode.ai/inference/openai/v1"
+base_url = "https://opencode.ai/inference/go/openai/v1"
 
 [[providers]]
 id = "gemini"
@@ -1251,13 +1251,23 @@ auth = "x_api_key"
         assert_eq!(responses.auth, AuthKind::Bearer);
         assert_eq!(
             responses.base_url,
-            "https://opencode.ai/inference/openai/v1"
+            "https://opencode.ai/inference/go/openai/v1"
         );
         assert_eq!(responses.api_key_env.as_deref(), Some("OPENCODE_API_KEY"));
         assert_eq!(responses.models.len(), 3);
         assert_eq!(
             ProviderConfig::preset("opencode-go").unwrap().base_url,
-            "https://opencode.ai/inference/openai/v1"
+            "https://opencode.ai/inference/go/openai/v1"
+        );
+        let go = ProviderConfig::preset("opencode-go").expect("open code go preset");
+        assert!(
+            go.models
+                .iter()
+                .any(|model| model.id == "minimax-m3.1-flash")
+        );
+        assert!(
+            !go.models.iter().any(|model| model.id.ends_with("-free")),
+            "free chat models are rejected outside OpenCode"
         );
         assert_eq!(
             ProviderConfig::preset("deepseek").unwrap().base_url,

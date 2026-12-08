@@ -21,7 +21,10 @@ use serde_json::{Value, json};
 
 use crate::config::{AuthKind, ConfigError, Protocol, ProviderConfig};
 use crate::error::{ModelError, sanitize_error_text};
-use crate::http::{ensure_success, header_map_from, join_url, network_error, with_auth};
+use crate::http::{
+    client, ensure_success, header_map_from, join_url, network_error, session_header, with_auth,
+    with_session,
+};
 use crate::sse::SseDecoder;
 use crate::types::{
     ChatMessage, ChatRole, CompletionEvent, CompletionRequest, EmbeddingRequest, ToolCall,
@@ -38,6 +41,8 @@ pub struct OpenAiResponsesProvider {
     headers: HeaderMap,
     timeout: Duration,
     default_model: Option<String>,
+    /// Provider that requires a conversation session header, e.g. OpenCode Go.
+    session_header: Option<&'static str>,
 }
 
 impl OpenAiResponsesProvider {
@@ -54,6 +59,7 @@ impl OpenAiResponsesProvider {
             headers: HeaderMap::new(),
             timeout: Duration::from_secs(120),
             default_model: None,
+            session_header: None,
         }
     }
 
@@ -73,6 +79,7 @@ impl OpenAiResponsesProvider {
             headers: header_map_from(&config.headers)?,
             timeout: Duration::from_secs(config.timeout_secs.max(1)),
             default_model: config.models.first().map(|model| model.id.clone()),
+            session_header: session_header(config),
         })
     }
 
@@ -150,14 +157,23 @@ impl OpenAiResponsesProvider {
         Ok(body)
     }
 
-    async fn post(&self, url: &str, body: &Value) -> Result<reqwest::Response, ModelError> {
-        let mut request = reqwest::Client::new()
-            .post(url)
-            .timeout(self.timeout)
-            .json(body);
+    async fn post(
+        &self,
+        url: &str,
+        body: &Value,
+        session_id: Option<&str>,
+    ) -> Result<reqwest::Response, ModelError> {
+        let mut request = client().post(url).timeout(self.timeout).json(body);
         for (name, value) in &self.headers {
             request = request.header(name, value);
         }
+        request = with_session(
+            request,
+            &self.headers,
+            self.session_header,
+            session_id,
+            &self.id,
+        );
         match self.auth {
             AuthKind::Bearer => {
                 if let Some(key) = &self.api_key {
@@ -874,7 +890,9 @@ impl ModelProvider for OpenAiResponsesProvider {
         request: CompletionRequest,
     ) -> Result<BoxStream<'static, Result<CompletionEvent, ModelError>>, ModelError> {
         let body = self.request_body(&request)?;
-        let response = self.post(&self.responses_url(), &body).await?;
+        let response = self
+            .post(&self.responses_url(), &body, request.session_id.as_deref())
+            .await?;
         let secret = self.api_key.clone();
 
         let content_type = response
@@ -920,7 +938,7 @@ impl ModelProvider for OpenAiResponsesProvider {
     }
 
     async fn list_models(&self) -> Result<Vec<RemoteModel>, ModelError> {
-        let mut request = reqwest::Client::new()
+        let mut request = client()
             .get(join_url(&self.base_url, "models"))
             .timeout(self.timeout);
         for (name, value) in &self.headers {
@@ -974,7 +992,7 @@ impl ModelProvider for OpenAiResponsesProvider {
             return Ok(Vec::new());
         }
         let body = json!({ "model": model, "input": request.input });
-        let response = self.post(&self.embeddings_url(), &body).await?;
+        let response = self.post(&self.embeddings_url(), &body, None).await?;
         let value: Value = response.json().await.map_err(|error| {
             ModelError::parse(format!(
                 "invalid embedding response: {}",

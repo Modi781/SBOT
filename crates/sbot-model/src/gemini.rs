@@ -19,7 +19,9 @@ use serde_json::{Value, json};
 
 use crate::config::{AuthKind, ConfigError, Protocol, ProviderConfig};
 use crate::error::{ModelError, sanitize_error_text};
-use crate::http::{ensure_success, header_map_from, network_error};
+use crate::http::{
+    client, ensure_success, header_map_from, network_error, session_header, with_session,
+};
 use crate::types::{
     ChatMessage, ChatRole, CompletionEvent, CompletionRequest, EmbeddingRequest, ToolCall,
     ToolDefinition, Usage,
@@ -35,6 +37,8 @@ pub struct GeminiProvider {
     headers: HeaderMap,
     timeout: Duration,
     default_model: Option<String>,
+    /// Provider that requires a conversation session header, e.g. OpenCode Go.
+    session_header: Option<&'static str>,
 }
 
 impl GeminiProvider {
@@ -51,6 +55,7 @@ impl GeminiProvider {
             headers: HeaderMap::new(),
             timeout: Duration::from_secs(120),
             default_model: None,
+            session_header: None,
         }
     }
 
@@ -70,6 +75,7 @@ impl GeminiProvider {
             headers: header_map_from(&config.headers)?,
             timeout: Duration::from_secs(config.timeout_secs.max(1)),
             default_model: config.models.first().map(|model| model.id.clone()),
+            session_header: session_header(config),
         })
     }
 
@@ -162,14 +168,23 @@ impl GeminiProvider {
         Ok(body)
     }
 
-    async fn post(&self, url: &str, body: &Value) -> Result<reqwest::Response, ModelError> {
-        let mut request = reqwest::Client::new()
-            .post(url)
-            .timeout(self.timeout)
-            .json(body);
+    async fn post(
+        &self,
+        url: &str,
+        body: &Value,
+        session_id: Option<&str>,
+    ) -> Result<reqwest::Response, ModelError> {
+        let mut request = client().post(url).timeout(self.timeout).json(body);
         for (name, value) in &self.headers {
             request = request.header(name, value);
         }
+        request = with_session(
+            request,
+            &self.headers,
+            self.session_header,
+            session_id,
+            &self.id,
+        );
         match self.auth {
             AuthKind::Bearer => {
                 if let Some(key) = &self.api_key {
@@ -493,7 +508,13 @@ impl ModelProvider for GeminiProvider {
     ) -> Result<BoxStream<'static, Result<CompletionEvent, ModelError>>, ModelError> {
         let model = self.resolve_model(&request)?.to_owned();
         let body = self.request_body(&request)?;
-        let response = self.post(&self.generate_content_url(&model), &body).await?;
+        let response = self
+            .post(
+                &self.generate_content_url(&model),
+                &body,
+                request.session_id.as_deref(),
+            )
+            .await?;
         let text = response
             .text()
             .await
@@ -505,9 +526,7 @@ impl ModelProvider for GeminiProvider {
     async fn list_models(&self) -> Result<Vec<RemoteModel>, ModelError> {
         let base = self.base_url.trim_end_matches('/');
         let base = base.strip_suffix("/models").unwrap_or(base);
-        let mut request = reqwest::Client::new()
-            .get(format!("{base}/models"))
-            .timeout(self.timeout);
+        let mut request = client().get(format!("{base}/models")).timeout(self.timeout);
         for (name, value) in &self.headers {
             request = request.header(name, value);
         }
@@ -588,7 +607,7 @@ impl ModelProvider for GeminiProvider {
             .collect::<Vec<_>>();
         let body = json!({ "requests": requests });
         let response = self
-            .post(&self.model_url(model, "batchEmbedContents"), &body)
+            .post(&self.model_url(model, "batchEmbedContents"), &body, None)
             .await?;
         let value: Value = response.json().await.map_err(|error| {
             ModelError::parse(format!(

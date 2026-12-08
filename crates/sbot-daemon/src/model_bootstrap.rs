@@ -119,6 +119,7 @@ fn build_from_record(
     config: &ModelConfig,
     mut record: ModelGatewayRecord,
 ) -> Result<ModelBootstrap, ModelBootstrapError> {
+    record.migrate();
     record
         .validate()
         .map_err(|error| ModelBootstrapError::Config(error.to_string()))?;

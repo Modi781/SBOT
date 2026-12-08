@@ -14,7 +14,10 @@ use serde_json::{Value, json};
 
 use crate::config::{AuthKind, ConfigError, Protocol, ProviderConfig};
 use crate::error::{ModelError, sanitize_error_text};
-use crate::http::{ensure_success, header_map_from, join_url, network_error, with_auth};
+use crate::http::{
+    client, ensure_success, header_map_from, join_url, network_error, session_header, with_auth,
+    with_session,
+};
 use crate::sse::SseDecoder;
 use crate::types::{
     ChatMessage, ChatRole, CompletionEvent, CompletionRequest, EmbeddingRequest, ToolCall,
@@ -31,6 +34,8 @@ pub struct OpenAiCompatProvider {
     headers: HeaderMap,
     timeout: Duration,
     default_model: Option<String>,
+    /// Provider that requires a conversation session header, e.g. OpenCode Go.
+    session_header: Option<&'static str>,
 }
 
 impl OpenAiCompatProvider {
@@ -47,6 +52,7 @@ impl OpenAiCompatProvider {
             headers: HeaderMap::new(),
             timeout: Duration::from_secs(120),
             default_model: None,
+            session_header: None,
         }
     }
 
@@ -66,6 +72,7 @@ impl OpenAiCompatProvider {
             headers: header_map_from(&config.headers)?,
             timeout: Duration::from_secs(config.timeout_secs.max(1)),
             default_model: config.models.first().map(|model| model.id.clone()),
+            session_header: session_header(config),
         })
     }
 
@@ -128,15 +135,24 @@ impl OpenAiCompatProvider {
         Ok(body)
     }
 
-    async fn post(&self, path: &str, body: &Value) -> Result<reqwest::Response, ModelError> {
+    async fn post(
+        &self,
+        path: &str,
+        body: &Value,
+        session_id: Option<&str>,
+    ) -> Result<reqwest::Response, ModelError> {
         let url = join_url(&self.base_url, path);
-        let mut request = reqwest::Client::new()
-            .post(url)
-            .timeout(self.timeout)
-            .json(body);
+        let mut request = client().post(url).timeout(self.timeout).json(body);
         for (name, value) in &self.headers {
             request = request.header(name, value);
         }
+        request = with_session(
+            request,
+            &self.headers,
+            self.session_header,
+            session_id,
+            &self.id,
+        );
         match self.auth {
             AuthKind::Bearer => {
                 if let Some(key) = &self.api_key {
@@ -556,7 +572,9 @@ impl ModelProvider for OpenAiCompatProvider {
         request: CompletionRequest,
     ) -> Result<BoxStream<'static, Result<CompletionEvent, ModelError>>, ModelError> {
         let body = self.request_body(&request)?;
-        let response = self.post("chat/completions", &body).await?;
+        let response = self
+            .post("chat/completions", &body, request.session_id.as_deref())
+            .await?;
         let secret = self.api_key.clone();
         let bytes = response.bytes_stream().map(move |item| {
             item.map(|chunk| chunk.to_vec())
@@ -568,7 +586,7 @@ impl ModelProvider for OpenAiCompatProvider {
     }
 
     async fn list_models(&self) -> Result<Vec<RemoteModel>, ModelError> {
-        let mut request = reqwest::Client::new()
+        let mut request = client()
             .get(join_url(&self.base_url, "models"))
             .timeout(self.timeout);
         for (name, value) in &self.headers {
@@ -622,7 +640,7 @@ impl ModelProvider for OpenAiCompatProvider {
             return Ok(Vec::new());
         }
         let body = json!({ "model": model, "input": request.input });
-        let response = self.post("embeddings", &body).await?;
+        let response = self.post("embeddings", &body, None).await?;
         let value: Value = response.json().await.map_err(|error| {
             ModelError::parse(format!(
                 "invalid embedding response: {}",
@@ -803,6 +821,84 @@ mod tests {
         assert_eq!(models[0].display_name.as_deref(), Some("Model A"));
         assert_eq!(models[1].id, "model-b");
         assert_eq!(models[1].display_name, None);
+    }
+
+    #[tokio::test]
+    async fn opencode_go_sends_session_and_user_agent_headers() {
+        use axum::Router;
+        use axum::extract::State;
+        use axum::routing::post;
+        use tokio::sync::mpsc::UnboundedSender;
+
+        async fn chat(
+            State(tx): State<UnboundedSender<(Option<String>, Option<String>)>>,
+            headers: axum::http::HeaderMap,
+        ) -> impl axum::response::IntoResponse {
+            let session = headers
+                .get("x-opencode-session")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let user_agent = headers
+                .get(axum::http::header::USER_AGENT)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let _ = tx.send((session, user_agent));
+            (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            )
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new()
+            .route("/v1/chat/completions", post(chat))
+            .with_state(tx);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut config = ProviderConfig::new(
+            "opencode-go",
+            Protocol::OpenAiChat,
+            format!("http://{addr}/v1"),
+        );
+        config.template_id = Some("opencode-go".to_owned());
+        config.api_key = Some("test-key".to_owned());
+        let provider = OpenAiCompatProvider::from_config(&config).expect("provider");
+
+        let request = CompletionRequest::new(vec![ChatMessage::user("hi")])
+            .with_model("deepseek-v4.1-flash")
+            .with_session_id("ses_test");
+        let mut stream = provider.stream(request).await.expect("stream");
+        while let Some(event) = stream.next().await {
+            event.expect("event");
+        }
+        let (session, user_agent) = rx.recv().await.expect("captured headers");
+        assert_eq!(session.as_deref(), Some("ses_test"));
+        assert!(
+            user_agent
+                .as_deref()
+                .is_some_and(|value| value.starts_with("sbot/")),
+            "unexpected user agent: {user_agent:?}"
+        );
+
+        // Calls without a conversation id still carry the mandatory header.
+        let request =
+            CompletionRequest::new(vec![ChatMessage::user("hi")]).with_model("deepseek-v4.1-flash");
+        let mut stream = provider.stream(request).await.expect("stream");
+        while let Some(event) = stream.next().await {
+            event.expect("event");
+        }
+        let (session, _) = rx.recv().await.expect("captured headers");
+        let session = session.expect("fallback session");
+        assert!(
+            session.starts_with("sbot-"),
+            "unexpected session: {session}"
+        );
     }
 
     #[tokio::test]

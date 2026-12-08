@@ -1,12 +1,73 @@
 //! Shared HTTP helpers for provider adapters.
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use reqwest::Response;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 
-use crate::config::{AuthKind, ConfigError};
+use crate::config::{AuthKind, ConfigError, ProviderConfig};
 use crate::error::{ModelError, http_error, sanitize_error_text};
+
+/// Session header required by OpenCode Go text requests.
+pub(crate) const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
+
+/// Shared client so providers reuse one connection pool and identify SBOT with
+/// its own user agent. OpenCode Go rejects generic HTTP-library user agents.
+pub(crate) fn client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent(concat!("sbot/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+/// Header name carrying the conversation id for providers that route by
+/// session. OpenCode Go requires `x-opencode-session` on text requests.
+pub(crate) fn session_header(config: &ProviderConfig) -> Option<&'static str> {
+    let opencode_go = matches!(
+        config.template_id.as_deref(),
+        Some("opencode-go" | "opencode-go-responses")
+    ) || config.base_url.contains("opencode.ai/inference/go");
+    opencode_go.then_some(OPENCODE_SESSION_HEADER)
+}
+
+/// Attach the session header unless the provider pinned it explicitly.
+///
+/// A missing per-conversation id falls back to a process-stable id so the
+/// mandatory OpenCode Go header is always present.
+pub(crate) fn with_session(
+    request: reqwest::RequestBuilder,
+    headers: &HeaderMap,
+    header: Option<&str>,
+    session_id: Option<&str>,
+    provider_id: &str,
+) -> reqwest::RequestBuilder {
+    let Some(name) = header else {
+        return request;
+    };
+    if headers.contains_key(name) {
+        return request;
+    }
+    match session_id.filter(|id| !id.trim().is_empty()) {
+        Some(id) => request.header(name, id),
+        None => request.header(name, default_session_id(provider_id)),
+    }
+}
+
+/// Stable per-process session id used when a caller has no conversation id.
+fn default_session_id(provider_id: &str) -> String {
+    static EPOCH: OnceLock<u128> = OnceLock::new();
+    let epoch = EPOCH.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    });
+    format!("sbot-{}-{epoch:x}-{provider_id}", std::process::id())
+}
 
 /// Append a path to a base URL without duplicating slashes.
 pub(crate) fn join_url(base_url: &str, path: &str) -> String {

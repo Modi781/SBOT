@@ -20,6 +20,19 @@ pub const MODEL_GATEWAY_SETTING_KEY: &str = "model.gateway";
 /// Current persisted document version.
 pub const MODEL_GATEWAY_VERSION: u32 = 1;
 
+/// OpenCode Go subscription endpoint. Pay-as-you-go keys use a different URL,
+/// and Go rejects text requests without `x-opencode-session`.
+pub const OPENCODE_GO_BASE_URL: &str = "https://opencode.ai/inference/go/openai/v1";
+
+/// Old preset URL, which serves pay-as-you-go keys rather than a Go plan.
+const LEGACY_OPENCODE_GO_BASE_URL: &str = "https://opencode.ai/inference/openai/v1";
+
+/// Free chat models only work inside OpenCode; external harnesses receive 403.
+const LEGACY_OPENCODE_GO_FREE_MODEL: &str = "minimax-m3.1-flash-free";
+
+/// Paid replacement for the old free preset model.
+const OPENCODE_GO_UTILITY_MODEL: &str = "minimax-m3.1-flash";
+
 /// Where a provider's API key comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeySource {
@@ -53,6 +66,58 @@ impl ModelGatewayRecord {
             config,
             credentials: BTreeMap::new(),
         }
+    }
+
+    /// Repair documents created from the old OpenCode Go preset.
+    ///
+    /// The old preset pointed at the pay-as-you-go URL and shipped a free
+    /// model that external harnesses cannot call. Either one makes a Go
+    /// subscription unusable, so the fix is applied as soon as a stored
+    /// document is loaded. Returns `true` when anything changed.
+    pub fn migrate(&mut self) -> bool {
+        let mut changed = false;
+        let mut free_model_renamed = false;
+        for provider in &mut self.config.providers {
+            let is_opencode_go = matches!(
+                provider.template_id.as_deref(),
+                Some("opencode-go" | "opencode-go-responses")
+            );
+            if !is_opencode_go {
+                continue;
+            }
+            if provider.base_url.trim_end_matches('/') == LEGACY_OPENCODE_GO_BASE_URL {
+                provider.base_url = OPENCODE_GO_BASE_URL.to_owned();
+                changed = true;
+            }
+            for model in &mut provider.models {
+                if model.id == LEGACY_OPENCODE_GO_FREE_MODEL {
+                    model.id = OPENCODE_GO_UTILITY_MODEL.to_owned();
+                    model.display_name = "MiniMax M3.1 Flash".to_owned();
+                    changed = true;
+                    free_model_renamed = true;
+                }
+            }
+        }
+        if free_model_renamed {
+            let legacy = format!("opencode-go/{LEGACY_OPENCODE_GO_FREE_MODEL}");
+            let replacement = format!("opencode-go/{OPENCODE_GO_UTILITY_MODEL}");
+            for value in self.config.roles.values_mut() {
+                if value == &legacy {
+                    *value = replacement.clone();
+                }
+            }
+            if self.config.default_model.as_deref() == Some(legacy.as_str()) {
+                self.config.default_model = Some(replacement.clone());
+            }
+            for chain in self.config.fallbacks.values_mut() {
+                for entry in chain {
+                    if entry == &legacy {
+                        *entry = replacement.clone();
+                    }
+                }
+            }
+        }
+        changed
     }
 
     /// Local key for one provider, if configured and non-empty.
@@ -165,5 +230,90 @@ impl ModelGatewayRecord {
             })?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ModelSpec;
+
+    fn legacy_record() -> ModelGatewayRecord {
+        let mut config = GatewayConfig::defaults();
+        let provider = config
+            .providers
+            .iter_mut()
+            .find(|provider| provider.id == "opencode-go")
+            .expect("opencode-go preset");
+        provider.base_url = LEGACY_OPENCODE_GO_BASE_URL.to_owned();
+        provider
+            .models
+            .retain(|model| model.id != OPENCODE_GO_UTILITY_MODEL);
+        provider.models.push(ModelSpec {
+            id: LEGACY_OPENCODE_GO_FREE_MODEL.to_owned(),
+            display_name: "MiniMax M3.1 Flash (free)".to_owned(),
+            enabled: true,
+            ..ModelSpec::default()
+        });
+        config.roles.insert(
+            "utility".to_owned(),
+            format!("opencode-go/{LEGACY_OPENCODE_GO_FREE_MODEL}"),
+        );
+        config.default_model = Some(format!("opencode-go/{LEGACY_OPENCODE_GO_FREE_MODEL}"));
+        ModelGatewayRecord::new(config)
+    }
+
+    #[test]
+    fn migrates_the_legacy_opencode_go_preset() {
+        let mut record = legacy_record();
+        assert!(record.migrate());
+
+        let provider = record.config.provider("opencode-go").expect("provider");
+        assert_eq!(provider.base_url, OPENCODE_GO_BASE_URL);
+        assert!(
+            provider
+                .models
+                .iter()
+                .any(|model| model.id == OPENCODE_GO_UTILITY_MODEL)
+        );
+        assert!(
+            !provider
+                .models
+                .iter()
+                .any(|model| model.id == LEGACY_OPENCODE_GO_FREE_MODEL)
+        );
+        assert_eq!(
+            record.config.roles.get("utility").map(String::as_str),
+            Some("opencode-go/minimax-m3.1-flash")
+        );
+        assert_eq!(
+            record.config.default_model.as_deref(),
+            Some("opencode-go/minimax-m3.1-flash")
+        );
+        assert!(!record.migrate(), "migration must be idempotent");
+        record.validate().expect("migrated record validates");
+    }
+
+    #[test]
+    fn leaves_custom_providers_on_the_pay_as_you_go_url() {
+        let mut config = GatewayConfig::defaults();
+        let provider = config
+            .providers
+            .iter_mut()
+            .find(|provider| provider.id == "opencode-go")
+            .expect("opencode-go preset");
+        provider.base_url = LEGACY_OPENCODE_GO_BASE_URL.to_owned();
+        provider.template_id = None;
+
+        let mut record = ModelGatewayRecord::new(config);
+        assert!(!record.migrate());
+        assert_eq!(
+            record
+                .config
+                .provider("opencode-go")
+                .expect("provider")
+                .base_url,
+            LEGACY_OPENCODE_GO_BASE_URL
+        );
     }
 }

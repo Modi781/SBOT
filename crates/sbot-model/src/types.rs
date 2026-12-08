@@ -202,6 +202,10 @@ pub struct CompletionRequest {
     pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(default)]
     pub json_mode: bool,
+    /// Stable conversation id. Providers that route or cache by session (for
+    /// example OpenCode Go) send it with each text request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 impl CompletionRequest {
@@ -214,6 +218,11 @@ impl CompletionRequest {
 
     pub fn with_model(mut self, model: impl Into<String>) -> Self {
         self.model = Some(model.into());
+        self
+    }
+
+    pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.session_id = Some(session_id.into());
         self
     }
 

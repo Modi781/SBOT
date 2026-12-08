@@ -15,7 +15,9 @@ use serde_json::{Value, json};
 
 use crate::config::{AuthKind, ConfigError, Protocol, ProviderConfig};
 use crate::error::{ModelError, sanitize_error_text};
-use crate::http::{ensure_success, header_map_from, network_error, with_auth};
+use crate::http::{
+    client, ensure_success, header_map_from, network_error, session_header, with_auth, with_session,
+};
 use crate::types::{
     ChatMessage, ChatRole, CompletionEvent, CompletionRequest, EmbeddingRequest, ToolCall,
     ToolDefinition, Usage,
@@ -36,6 +38,8 @@ pub struct AnthropicProvider {
     timeout: Duration,
     default_model: Option<String>,
     default_max_tokens: u32,
+    /// Provider that requires a conversation session header, e.g. OpenCode Go.
+    session_header: Option<&'static str>,
 }
 
 impl AnthropicProvider {
@@ -54,6 +58,7 @@ impl AnthropicProvider {
             timeout: Duration::from_secs(120),
             default_model: None,
             default_max_tokens: DEFAULT_MAX_TOKENS,
+            session_header: None,
         }
     }
 
@@ -74,6 +79,7 @@ impl AnthropicProvider {
             timeout: Duration::from_secs(config.timeout_secs.max(1)),
             default_model: config.models.first().map(|model| model.id.clone()),
             default_max_tokens: DEFAULT_MAX_TOKENS,
+            session_header: session_header(config),
         })
     }
 
@@ -160,8 +166,12 @@ impl AnthropicProvider {
         Ok(body)
     }
 
-    async fn post(&self, body: &Value) -> Result<reqwest::Response, ModelError> {
-        let mut request = reqwest::Client::new()
+    async fn post(
+        &self,
+        body: &Value,
+        session_id: Option<&str>,
+    ) -> Result<reqwest::Response, ModelError> {
+        let mut request = client()
             .post(self.messages_url())
             .timeout(self.timeout)
             .header("anthropic-version", &self.anthropic_version)
@@ -169,6 +179,13 @@ impl AnthropicProvider {
         for (name, value) in &self.headers {
             request = request.header(name, value);
         }
+        request = with_session(
+            request,
+            &self.headers,
+            self.session_header,
+            session_id,
+            &self.id,
+        );
         match self.auth {
             AuthKind::Bearer => {
                 if let Some(key) = &self.api_key {
@@ -406,7 +423,7 @@ impl ModelProvider for AnthropicProvider {
         request: CompletionRequest,
     ) -> Result<BoxStream<'static, Result<CompletionEvent, ModelError>>, ModelError> {
         let body = self.request_body(&request)?;
-        let response = self.post(&body).await?;
+        let response = self.post(&body, request.session_id.as_deref()).await?;
         let value: Value = response.json().await.map_err(|error| {
             ModelError::parse(format!(
                 "invalid Anthropic response: {}",
@@ -418,7 +435,7 @@ impl ModelProvider for AnthropicProvider {
     }
 
     async fn list_models(&self) -> Result<Vec<RemoteModel>, ModelError> {
-        let mut request = reqwest::Client::new()
+        let mut request = client()
             .get(self.models_url())
             .timeout(self.timeout)
             .header("anthropic-version", &self.anthropic_version);

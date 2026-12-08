@@ -96,7 +96,12 @@ pub struct ModelGatewayService {
 }
 
 impl ModelGatewayService {
-    pub fn new(store: Arc<Store>, record: ModelGatewayRecord, source: impl Into<String>) -> Self {
+    pub fn new(
+        store: Arc<Store>,
+        mut record: ModelGatewayRecord,
+        source: impl Into<String>,
+    ) -> Self {
+        record.migrate();
         Self {
             store,
             document: RwLock::new(record),
