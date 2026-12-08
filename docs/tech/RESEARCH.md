@@ -310,13 +310,13 @@ ZCode 是智谱推出的桌面 Agent 开发环境（ADE），支持 Goal 长程�
 
 | 项 | OpenCode Go | DeepSeek 官方 |
 |---|---|---|
-| OpenAI Chat | `https://opencode.ai/inference/openai/v1/chat/completions` | `https://api.deepseek.com/chat/completions` |
-| OpenAI Responses | `https://opencode.ai/inference/openai/v1/responses` | 文档未表明支持 |
-| Anthropic Messages | `https://opencode.ai/inference/anthropic/v1/messages` | `https://api.deepseek.com/anthropic` + `/v1/messages` |
-| Gemini 原生 | `https://opencode.ai/inference/google/v1beta/models/{model}` | — |
-| Embeddings | `https://opencode.ai/inference/openai/v1/embeddings` | — |
-| 鉴权 | `Authorization: Bearer $OPENCODE_API_KEY` | `Authorization: Bearer $DEEPSEEK_API_KEY` |
-| 模型示例 | `deepseek-v4.1-flash`、`kimi-k3`、`glm-5.3`、`minimax-m3.1-flash-free`、`gpt-6.1-sol` | `deepseek-flash`、`deepseek-v4-pro`（旧别名路由到 Flash） |
+| OpenAI Chat | `https://opencode.ai/inference/go/openai/v1/chat/completions` | `https://api.deepseek.com/chat/completions` |
+| OpenAI Responses | `https://opencode.ai/inference/go/openai/v1/responses` | 文档未表明支持 |
+| Anthropic Messages | `https://opencode.ai/inference/go/anthropic/v1/messages` | `https://api.deepseek.com/anthropic` + `/v1/messages` |
+| Gemini 原生 | `https://opencode.ai/inference/go/google/v1beta/models/{model}` | — |
+| Embeddings | `https://opencode.ai/inference/go/openai/v1/embeddings` | — |
+| 鉴权 | `Authorization: Bearer $OPENCODE_API_KEY`；文本请求还需 `x-opencode-session` 与自定义 User-Agent | `Authorization: Bearer $DEEPSEEK_API_KEY` |
+| 模型示例 | `deepseek-v4.1-flash`、`kimi-k3`、`glm-5.3`、`minimax-m3.1-flash`、`gpt-5.6-luna` | `deepseek-flash`、`deepseek-v4-pro`（旧别名路由到 Flash） |
 
 **结论**
 

@@ -90,8 +90,8 @@ flowchart LR
 
 | preset id | Provider | 协议 | Base URL | Key 环境变量 |
 |---|---|---|---|---|
-| `opencode-go`（`opencode`） | OpenCode Go | OpenAI Chat | `https://opencode.ai/inference/openai/v1` | `OPENCODE_API_KEY` |
-| `opencode-go-responses`（`opencode-responses`） | OpenCode Go | OpenAI Responses | `https://opencode.ai/inference/openai/v1` | `OPENCODE_API_KEY` |
+| `opencode-go`（`opencode`） | OpenCode Go | OpenAI Chat | `https://opencode.ai/inference/go/openai/v1` | `OPENCODE_API_KEY` |
+| `opencode-go-responses`（`opencode-responses`） | OpenCode Go | OpenAI Responses | `https://opencode.ai/inference/go/openai/v1` | `OPENCODE_API_KEY` |
 | `deepseek` | DeepSeek 官方 | OpenAI Chat | `https://api.deepseek.com` | `DEEPSEEK_API_KEY` |
 | `openai` | OpenAI | OpenAI Chat | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
 | `anthropic`（`claude`） | Anthropic | Anthropic Messages | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` |
@@ -157,18 +157,24 @@ flowchart LR
 
 ## 4. 端点与鉴权（已核实 / 默认值）
 
-### 4.1 OpenCode Go（已核实，2026-12-02）
+### 4.1 OpenCode Go（已核实，2026-12-08）
+
+Go 订阅与按量付费使用不同的 Base URL：Go 为 `https://opencode.ai/inference/go`，按量付费为 `https://opencode.ai/inference`。SBOT 的 `opencode-go` 预设指向 Go 订阅端点。
 
 | 能力 | 端点 |
 |---|---|
-| 模型列表 | `GET https://opencode.ai/inference/v1/models` |
-| OpenAI Chat | `https://opencode.ai/inference/openai/v1/chat/completions` |
-| OpenAI Responses | `https://opencode.ai/inference/openai/v1/responses` |
-| Anthropic Messages | `https://opencode.ai/inference/anthropic/v1/messages` |
-| Gemini 原生 | `https://opencode.ai/inference/google/v1beta/models/{model-id}` |
-| Embeddings | `https://opencode.ai/inference/openai/v1/embeddings` |
+| 模型列表 | `GET https://opencode.ai/inference/go/v1/models` |
+| OpenAI Chat | `https://opencode.ai/inference/go/openai/v1/chat/completions` |
+| OpenAI Responses | `https://opencode.ai/inference/go/openai/v1/responses` |
+| Anthropic Messages | `https://opencode.ai/inference/go/anthropic/v1/messages` |
+| Gemini 原生 | `https://opencode.ai/inference/go/google/v1beta/models/{model-id}` |
+| Embeddings | `https://opencode.ai/inference/go/openai/v1/embeddings` |
 
 鉴权：`Authorization: Bearer $OPENCODE_API_KEY`。
+
+文本请求还必须携带稳定的会话 ID（`x-opencode-session`），并使用客户端自己的 User-Agent；缺失会话 ID 时 Go 端点直接返回 `400 MissingSessionID`。SBOT 自动发送 `sbot/<version>` User-Agent 和 `x-opencode-session`：对话/任务使用 `bot-<id>` / `task-<id>`，其他调用回退到进程内稳定 ID。Embedding 与 Decision 请求不需要会话头。
+
+免费 Chat 模型只允许在 OpenCode 内调用，其他客户端（包括 SBOT）会收到 `403`；预设目录因此只包含付费模型。
 
 产品判断：
 
@@ -258,7 +264,7 @@ flowchart LR
 
 | Provider | 示例模型 | 能力要点 |
 |---|---|---|
-| OpenCode Go | `deepseek-v4.1-flash`、`kimi-k3`、`glm-5.3`、`minimax-m3.1-flash-free`、`gpt-6.1-sol` | 由网关翻译；模型能力以目录为准 |
+| OpenCode Go | `deepseek-v4.1-flash`、`kimi-k3`、`glm-5.3`、`minimax-m3.1-flash`、`gpt-5.6-luna` | 由网关翻译；免费模型仅限 OpenCode，外部客户端请用付费模型 |
 | DeepSeek | `deepseek-flash`、`deepseek-v4-pro` | 流式、工具、推理；视觉按模型 |
 | OpenAI | `gpt-6.1-sol`、`gpt-6-astra`、`gpt-5.5` | Chat/Responses；工具/视觉/推理 |
 | Anthropic | `claude-sonnet-4-5`、`claude-opus-4-1` | Messages；工具/视觉/扩展思考 |
@@ -287,7 +293,7 @@ default_model = "opencode-go/deepseek-v4.1-flash"
 [[providers]]
 id = "opencode-go"
 protocol = "openai_chat"          # openai_chat | openai_responses | anthropic | gemini
-base_url = "https://opencode.ai/inference/openai/v1"
+base_url = "https://opencode.ai/inference/go/openai/v1"
 auth = "bearer"
 api_key_env = "OPENCODE_API_KEY"
 timeout_secs = 120
