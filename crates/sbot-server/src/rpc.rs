@@ -5789,6 +5789,8 @@ fn model_provider_input(
         enabled: provider.enabled,
         timeout_secs: provider.timeout_secs.unwrap_or(120),
         headers: provider.headers,
+        session_header: provider.session_header,
+        user_agent: provider.user_agent,
         models: provider
             .models
             .into_iter()
@@ -5841,6 +5843,8 @@ fn model_gateway_view(view: sbot_engine::ModelGatewayView) -> ModelGatewayGetRes
                 key_source: provider.key_source,
                 api_key_env: provider.api_key_env,
                 timeout_secs: provider.timeout_secs,
+                session_header: provider.session_header,
+                user_agent: provider.user_agent,
                 models: provider
                     .models
                     .into_iter()
@@ -9012,6 +9016,8 @@ mod tests {
                 "auth": "bearer",
                 "enabled": true,
                 "timeout_secs": 30,
+                "session_header": "x-conversation-id",
+                "user_agent": "agent/1.0",
                 "models": [{
                     "id": "chat",
                     "display_name": "Chat",
@@ -9045,6 +9051,11 @@ mod tests {
         assert_eq!(result["providers"][0]["id"], "local");
         assert_eq!(result["providers"][0]["has_key"], true);
         assert_eq!(result["providers"][0]["key_source"], "local");
+        assert_eq!(
+            result["providers"][0]["session_header"],
+            "x-conversation-id"
+        );
+        assert_eq!(result["providers"][0]["user_agent"], "agent/1.0");
 
         let response = call(
             &state,
@@ -9062,6 +9073,14 @@ mod tests {
             .expect("read setting")
             .expect("setting");
         assert_eq!(persisted["credentials"]["local"], "sk-rpc-secret");
+        assert_eq!(
+            persisted["config"]["providers"][0]["session_header"],
+            "x-conversation-id"
+        );
+        assert_eq!(
+            persisted["config"]["providers"][0]["user_agent"],
+            "agent/1.0"
+        );
         assert!(
             persisted["config"]["providers"][0].get("api_key").is_none(),
             "the provider entry must stay key-free"

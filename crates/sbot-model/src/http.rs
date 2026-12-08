@@ -6,44 +6,35 @@ use std::sync::OnceLock;
 use reqwest::Response;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER, USER_AGENT};
 
-use crate::config::{AuthKind, ConfigError, ProviderConfig};
+use crate::config::{AuthKind, ConfigError};
 use crate::error::{ModelError, http_error, sanitize_error_text};
 
-/// Session header required by OpenCode Go text requests.
-pub(crate) const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
-
-/// OpenCode Go rejects generic HTTP-library user agents but does not require
-/// one from any other provider.
-pub(crate) const OPENCODE_GO_USER_AGENT: &str = concat!("sbot/", env!("CARGO_PKG_VERSION"));
-
-/// Header name carrying the conversation id for providers that route by
-/// session. OpenCode Go requires `x-opencode-session` on text requests.
-pub(crate) fn session_header(config: &ProviderConfig) -> Option<&'static str> {
-    let opencode_go = matches!(
-        config.template_id.as_deref(),
-        Some("opencode-go" | "opencode-go-responses")
-    ) || config.base_url.contains("opencode.ai/inference/go");
-    opencode_go.then_some(OPENCODE_SESSION_HEADER)
-}
-
-/// Attach the OpenCode Go session and user-agent headers unless the provider
-/// pinned them explicitly. Non-Go providers return unchanged.
+/// Attach provider-configured compatibility headers.
 ///
-/// A missing per-conversation id falls back to a process-stable id so the
-/// mandatory OpenCode Go header is always present.
-pub(crate) fn with_opencode_go_headers(
+/// `session_header` receives the conversation id (falling back to a stable
+/// per-process id) on text requests; `user_agent` overrides the client
+/// identity. Both are opt-in per provider, so unconfigured providers keep
+/// their original headers.
+pub(crate) fn with_provider_headers(
     mut request: reqwest::RequestBuilder,
     headers: &HeaderMap,
-    header: Option<&str>,
+    session_header: Option<&str>,
+    user_agent: Option<&str>,
     session_id: Option<&str>,
     provider_id: &str,
+    include_session: bool,
 ) -> reqwest::RequestBuilder {
-    let Some(name) = header else {
+    if let Some(agent) = user_agent.filter(|value| !value.trim().is_empty())
+        && !headers.contains_key(USER_AGENT)
+    {
+        request = request.header(USER_AGENT, agent);
+    }
+    if !include_session {
+        return request;
+    }
+    let Some(name) = session_header.filter(|value| !value.trim().is_empty()) else {
         return request;
     };
-    if !headers.contains_key(USER_AGENT) {
-        request = request.header(USER_AGENT, OPENCODE_GO_USER_AGENT);
-    }
     if headers.contains_key(name) {
         return request;
     }

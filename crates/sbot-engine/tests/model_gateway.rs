@@ -61,6 +61,8 @@ fn provider_input(id: &str, base_url: &str, model: &str) -> ModelProviderInput {
         enabled: true,
         timeout_secs: 30,
         headers: Default::default(),
+        session_header: None,
+        user_agent: None,
         models: vec![spec(model)],
         api_key: Some("sk-local-test".to_owned()),
         clear_api_key: false,

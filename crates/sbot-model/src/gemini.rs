@@ -19,9 +19,7 @@ use serde_json::{Value, json};
 
 use crate::config::{AuthKind, ConfigError, Protocol, ProviderConfig};
 use crate::error::{ModelError, sanitize_error_text};
-use crate::http::{
-    ensure_success, header_map_from, network_error, session_header, with_opencode_go_headers,
-};
+use crate::http::{ensure_success, header_map_from, network_error, with_provider_headers};
 use crate::types::{
     ChatMessage, ChatRole, CompletionEvent, CompletionRequest, EmbeddingRequest, ToolCall,
     ToolDefinition, Usage,
@@ -37,8 +35,9 @@ pub struct GeminiProvider {
     headers: HeaderMap,
     timeout: Duration,
     default_model: Option<String>,
-    /// Provider that requires a conversation session header, e.g. OpenCode Go.
-    session_header: Option<&'static str>,
+    /// Optional provider-configured session header and user agent.
+    session_header: Option<String>,
+    user_agent: Option<String>,
 }
 
 impl GeminiProvider {
@@ -56,6 +55,7 @@ impl GeminiProvider {
             timeout: Duration::from_secs(120),
             default_model: None,
             session_header: None,
+            user_agent: None,
         }
     }
 
@@ -75,7 +75,8 @@ impl GeminiProvider {
             headers: header_map_from(&config.headers)?,
             timeout: Duration::from_secs(config.timeout_secs.max(1)),
             default_model: config.models.first().map(|model| model.id.clone()),
-            session_header: session_header(config),
+            session_header: config.session_header.clone(),
+            user_agent: config.user_agent.clone(),
         })
     }
 
@@ -173,6 +174,7 @@ impl GeminiProvider {
         url: &str,
         body: &Value,
         session_id: Option<&str>,
+        include_session: bool,
     ) -> Result<reqwest::Response, ModelError> {
         let mut request = reqwest::Client::new()
             .post(url)
@@ -181,12 +183,14 @@ impl GeminiProvider {
         for (name, value) in &self.headers {
             request = request.header(name, value);
         }
-        request = with_opencode_go_headers(
+        request = with_provider_headers(
             request,
             &self.headers,
-            self.session_header,
+            self.session_header.as_deref(),
+            self.user_agent.as_deref(),
             session_id,
             &self.id,
+            include_session,
         );
         match self.auth {
             AuthKind::Bearer => {
@@ -226,6 +230,8 @@ impl fmt::Debug for GeminiProvider {
             )
             .field("timeout", &self.timeout)
             .field("default_model", &self.default_model)
+            .field("session_header", &self.session_header)
+            .field("user_agent", &self.user_agent)
             .finish()
     }
 }
@@ -516,6 +522,7 @@ impl ModelProvider for GeminiProvider {
                 &self.generate_content_url(&model),
                 &body,
                 request.session_id.as_deref(),
+                true,
             )
             .await?;
         let text = response
@@ -612,7 +619,12 @@ impl ModelProvider for GeminiProvider {
             .collect::<Vec<_>>();
         let body = json!({ "requests": requests });
         let response = self
-            .post(&self.model_url(model, "batchEmbedContents"), &body, None)
+            .post(
+                &self.model_url(model, "batchEmbedContents"),
+                &body,
+                None,
+                false,
+            )
             .await?;
         let value: Value = response.json().await.map_err(|error| {
             ModelError::parse(format!(

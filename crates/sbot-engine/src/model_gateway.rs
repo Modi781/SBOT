@@ -30,6 +30,10 @@ pub struct ModelProviderInput {
     pub enabled: bool,
     pub timeout_secs: u64,
     pub headers: BTreeMap<String, String>,
+    /// Optional header that receives the conversation session id.
+    pub session_header: Option<String>,
+    /// Optional User-Agent override.
+    pub user_agent: Option<String>,
     pub models: Vec<ModelSpec>,
     /// Write-only local key. `None` keeps the existing one.
     pub api_key: Option<String>,
@@ -49,6 +53,8 @@ pub struct ModelProviderView {
     pub key_source: String,
     pub api_key_env: Option<String>,
     pub timeout_secs: u64,
+    pub session_header: Option<String>,
+    pub user_agent: Option<String>,
     pub models: Vec<ModelSpec>,
 }
 
@@ -200,6 +206,14 @@ impl ModelGatewayService {
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty()),
             headers: input.headers,
+            session_header: input
+                .session_header
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty()),
+            user_agent: input
+                .user_agent
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty()),
             timeout_secs: input.timeout_secs.max(1),
             models: input.models,
         };
@@ -524,6 +538,8 @@ fn provider_view(document: &ModelGatewayRecord, provider: &ProviderConfig) -> Mo
         key_source,
         api_key_env: provider.api_key_env.clone(),
         timeout_secs: provider.timeout_secs,
+        session_header: provider.session_header.clone(),
+        user_agent: provider.user_agent.clone(),
         models: provider.models.clone(),
     }
 }

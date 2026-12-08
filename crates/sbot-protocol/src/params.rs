@@ -2685,6 +2685,12 @@ pub struct ModelProviderView {
     #[serde(default)]
     pub api_key_env: Option<String>,
     pub timeout_secs: u64,
+    /// Optional header that receives the conversation session id.
+    #[serde(default)]
+    pub session_header: Option<String>,
+    /// Optional User-Agent override.
+    #[serde(default)]
+    pub user_agent: Option<String>,
     #[serde(default)]
     pub models: Vec<ModelSpecView>,
 }
@@ -2729,6 +2735,12 @@ pub struct ModelProviderInput {
     pub timeout_secs: Option<u64>,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// Optional header that receives the conversation session id.
+    #[serde(default)]
+    pub session_header: Option<String>,
+    /// Optional User-Agent override.
+    #[serde(default)]
+    pub user_agent: Option<String>,
     #[serde(default)]
     pub models: Vec<ModelSpecView>,
 }

@@ -22,8 +22,7 @@ use serde_json::{Value, json};
 use crate::config::{AuthKind, ConfigError, Protocol, ProviderConfig};
 use crate::error::{ModelError, sanitize_error_text};
 use crate::http::{
-    ensure_success, header_map_from, join_url, network_error, session_header, with_auth,
-    with_opencode_go_headers,
+    ensure_success, header_map_from, join_url, network_error, with_auth, with_provider_headers,
 };
 use crate::sse::SseDecoder;
 use crate::types::{
@@ -41,8 +40,9 @@ pub struct OpenAiResponsesProvider {
     headers: HeaderMap,
     timeout: Duration,
     default_model: Option<String>,
-    /// Provider that requires a conversation session header, e.g. OpenCode Go.
-    session_header: Option<&'static str>,
+    /// Optional provider-configured session header and user agent.
+    session_header: Option<String>,
+    user_agent: Option<String>,
 }
 
 impl OpenAiResponsesProvider {
@@ -60,6 +60,7 @@ impl OpenAiResponsesProvider {
             timeout: Duration::from_secs(120),
             default_model: None,
             session_header: None,
+            user_agent: None,
         }
     }
 
@@ -79,7 +80,8 @@ impl OpenAiResponsesProvider {
             headers: header_map_from(&config.headers)?,
             timeout: Duration::from_secs(config.timeout_secs.max(1)),
             default_model: config.models.first().map(|model| model.id.clone()),
-            session_header: session_header(config),
+            session_header: config.session_header.clone(),
+            user_agent: config.user_agent.clone(),
         })
     }
 
@@ -162,6 +164,7 @@ impl OpenAiResponsesProvider {
         url: &str,
         body: &Value,
         session_id: Option<&str>,
+        include_session: bool,
     ) -> Result<reqwest::Response, ModelError> {
         let mut request = reqwest::Client::new()
             .post(url)
@@ -170,12 +173,14 @@ impl OpenAiResponsesProvider {
         for (name, value) in &self.headers {
             request = request.header(name, value);
         }
-        request = with_opencode_go_headers(
+        request = with_provider_headers(
             request,
             &self.headers,
-            self.session_header,
+            self.session_header.as_deref(),
+            self.user_agent.as_deref(),
             session_id,
             &self.id,
+            include_session,
         );
         match self.auth {
             AuthKind::Bearer => {
@@ -215,6 +220,8 @@ impl fmt::Debug for OpenAiResponsesProvider {
             )
             .field("timeout", &self.timeout)
             .field("default_model", &self.default_model)
+            .field("session_header", &self.session_header)
+            .field("user_agent", &self.user_agent)
             .finish()
     }
 }
@@ -894,7 +901,12 @@ impl ModelProvider for OpenAiResponsesProvider {
     ) -> Result<BoxStream<'static, Result<CompletionEvent, ModelError>>, ModelError> {
         let body = self.request_body(&request)?;
         let response = self
-            .post(&self.responses_url(), &body, request.session_id.as_deref())
+            .post(
+                &self.responses_url(),
+                &body,
+                request.session_id.as_deref(),
+                true,
+            )
             .await?;
         let secret = self.api_key.clone();
 
@@ -995,7 +1007,9 @@ impl ModelProvider for OpenAiResponsesProvider {
             return Ok(Vec::new());
         }
         let body = json!({ "model": model, "input": request.input });
-        let response = self.post(&self.embeddings_url(), &body, None).await?;
+        let response = self
+            .post(&self.embeddings_url(), &body, None, false)
+            .await?;
         let value: Value = response.json().await.map_err(|error| {
             ModelError::parse(format!(
                 "invalid embedding response: {}",

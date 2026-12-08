@@ -7,10 +7,17 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::Path;
 
+use reqwest::header::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::types::Role;
+
+/// Header OpenCode Go uses to route a conversation consistently.
+pub(crate) const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
+
+/// User agent sent by presets whose gateway requires a client identity.
+pub(crate) const SBOT_USER_AGENT: &str = concat!("sbot/", env!("CARGO_PKG_VERSION"));
 
 /// Configuration errors. Messages never contain API key values.
 #[derive(Debug, Error)]
@@ -203,6 +210,15 @@ pub struct ProviderConfig {
     pub api_key_env: Option<String>,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// Header name that carries the conversation session id on text requests.
+    ///
+    /// Providers that route or cache by conversation (for example OpenCode
+    /// Go) set this to their session header name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_header: Option<String>,
+    /// User-Agent override for providers that require a client identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
     #[serde(default)]
@@ -230,6 +246,8 @@ impl ProviderConfig {
             api_key: None,
             api_key_env: None,
             headers: BTreeMap::new(),
+            session_header: None,
+            user_agent: None,
             timeout_secs: default_timeout_secs(),
             models: Vec::new(),
         }
@@ -303,6 +321,31 @@ impl ProviderConfig {
                 self.id
             )));
         }
+        if let Some(name) = self.session_header.as_deref() {
+            if name.trim().is_empty() {
+                return Err(ConfigError::Invalid(format!(
+                    "provider '{}' has an empty session_header",
+                    self.id
+                )));
+            }
+            HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+                ConfigError::Invalid(format!(
+                    "provider '{}' has an invalid session_header",
+                    self.id
+                ))
+            })?;
+        }
+        if let Some(agent) = self.user_agent.as_deref() {
+            if agent.trim().is_empty() {
+                return Err(ConfigError::Invalid(format!(
+                    "provider '{}' has an empty user_agent",
+                    self.id
+                )));
+            }
+            HeaderValue::from_str(agent).map_err(|_| {
+                ConfigError::Invalid(format!("provider '{}' has an invalid user_agent", self.id))
+            })?;
+        }
 
         let mut model_ids = HashSet::new();
         for model in &self.models {
@@ -342,6 +385,8 @@ impl fmt::Debug for ProviderConfig {
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field("api_key_env", &self.api_key_env)
             .field("headers", &HeaderNames(&self.headers))
+            .field("session_header", &self.session_header)
+            .field("user_agent", &self.user_agent)
             .field("timeout_secs", &self.timeout_secs)
             .field("models", &self.models)
             .finish()
@@ -837,6 +882,22 @@ impl Preset {
         }
     }
 
+    /// Conversation session header required by this provider, if any.
+    pub fn session_header(self) -> Option<&'static str> {
+        match self {
+            Self::OpencodeGo | Self::OpencodeGoResponses => Some(OPENCODE_SESSION_HEADER),
+            _ => None,
+        }
+    }
+
+    /// User agent required by this provider, if any.
+    pub fn user_agent(self) -> Option<&'static str> {
+        match self {
+            Self::OpencodeGo | Self::OpencodeGoResponses => Some(SBOT_USER_AGENT),
+            _ => None,
+        }
+    }
+
     pub fn provider_config(self) -> ProviderConfig {
         ProviderConfig {
             id: self.id().to_owned(),
@@ -849,6 +910,8 @@ impl Preset {
             api_key: None,
             api_key_env: self.api_key_env().map(str::to_owned),
             headers: BTreeMap::new(),
+            session_header: self.session_header().map(str::to_owned),
+            user_agent: self.user_agent().map(str::to_owned),
             timeout_secs: default_timeout_secs(),
             models: self.models(),
         }
@@ -1133,6 +1196,8 @@ auth = "bearer"
 api_key_env = "OPENCODE_API_KEY"
 timeout_secs = 90
 headers = { "X-Title" = "SBOT" }
+session_header = "x-opencode-session"
+user_agent = "sbot/test"
 
 [[providers.models]]
 id = "deepseek-v4.1-flash"
@@ -1164,6 +1229,11 @@ worker = "opencode-go/deepseek-v4.1-flash"
         );
         assert_eq!(config.providers[0].timeout_secs, 90);
         assert_eq!(config.providers[0].headers["X-Title"], "SBOT");
+        assert_eq!(
+            config.providers[0].session_header.as_deref(),
+            Some("x-opencode-session")
+        );
+        assert_eq!(config.providers[0].user_agent.as_deref(), Some("sbot/test"));
 
         let model = config
             .model_spec("opencode-go", "deepseek-v4.1-flash")
@@ -1260,6 +1330,8 @@ auth = "x_api_key"
             "https://opencode.ai/inference/go/openai/v1"
         );
         let go = ProviderConfig::preset("opencode-go").expect("open code go preset");
+        assert_eq!(go.session_header.as_deref(), Some(OPENCODE_SESSION_HEADER));
+        assert_eq!(go.user_agent.as_deref(), Some(SBOT_USER_AGENT));
         assert!(
             go.models
                 .iter()
@@ -1269,6 +1341,9 @@ auth = "x_api_key"
             !go.models.iter().any(|model| model.id.ends_with("-free")),
             "free chat models are rejected outside OpenCode"
         );
+        let deepseek = ProviderConfig::preset("deepseek").expect("deepseek preset");
+        assert_eq!(deepseek.session_header, None);
+        assert_eq!(deepseek.user_agent, None);
         assert_eq!(
             ProviderConfig::preset("deepseek").unwrap().base_url,
             "https://api.deepseek.com"
@@ -1448,6 +1523,26 @@ auth = "x_api_key"
             ProviderConfig::preset("ollama").unwrap().auth,
             AuthKind::None
         );
+    }
+
+    #[test]
+    fn rejects_invalid_compatibility_headers() {
+        let mut provider = ProviderConfig::new("x", Protocol::OpenAiChat, "https://x.test");
+        provider.session_header = Some("bad header".to_owned());
+        assert!(matches!(
+            provider.validate(),
+            Err(ConfigError::Invalid(message)) if message.contains("session_header")
+        ));
+
+        provider.session_header = Some("x-session".to_owned());
+        provider.user_agent = Some("bad\nagent".to_owned());
+        assert!(matches!(
+            provider.validate(),
+            Err(ConfigError::Invalid(message)) if message.contains("user_agent")
+        ));
+
+        provider.user_agent = Some("sbot/test".to_owned());
+        provider.validate().expect("valid compatibility headers");
     }
 
     #[test]

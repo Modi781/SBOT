@@ -15,8 +15,7 @@ use serde_json::{Value, json};
 use crate::config::{AuthKind, ConfigError, Protocol, ProviderConfig};
 use crate::error::{ModelError, sanitize_error_text};
 use crate::http::{
-    ensure_success, header_map_from, join_url, network_error, session_header, with_auth,
-    with_opencode_go_headers,
+    ensure_success, header_map_from, join_url, network_error, with_auth, with_provider_headers,
 };
 use crate::sse::SseDecoder;
 use crate::types::{
@@ -34,8 +33,9 @@ pub struct OpenAiCompatProvider {
     headers: HeaderMap,
     timeout: Duration,
     default_model: Option<String>,
-    /// Provider that requires a conversation session header, e.g. OpenCode Go.
-    session_header: Option<&'static str>,
+    /// Optional provider-configured session header and user agent.
+    session_header: Option<String>,
+    user_agent: Option<String>,
 }
 
 impl OpenAiCompatProvider {
@@ -53,6 +53,7 @@ impl OpenAiCompatProvider {
             timeout: Duration::from_secs(120),
             default_model: None,
             session_header: None,
+            user_agent: None,
         }
     }
 
@@ -72,7 +73,8 @@ impl OpenAiCompatProvider {
             headers: header_map_from(&config.headers)?,
             timeout: Duration::from_secs(config.timeout_secs.max(1)),
             default_model: config.models.first().map(|model| model.id.clone()),
-            session_header: session_header(config),
+            session_header: config.session_header.clone(),
+            user_agent: config.user_agent.clone(),
         })
     }
 
@@ -140,6 +142,7 @@ impl OpenAiCompatProvider {
         path: &str,
         body: &Value,
         session_id: Option<&str>,
+        include_session: bool,
     ) -> Result<reqwest::Response, ModelError> {
         let url = join_url(&self.base_url, path);
         let mut request = reqwest::Client::new()
@@ -149,12 +152,14 @@ impl OpenAiCompatProvider {
         for (name, value) in &self.headers {
             request = request.header(name, value);
         }
-        request = with_opencode_go_headers(
+        request = with_provider_headers(
             request,
             &self.headers,
-            self.session_header,
+            self.session_header.as_deref(),
+            self.user_agent.as_deref(),
             session_id,
             &self.id,
+            include_session,
         );
         match self.auth {
             AuthKind::Bearer => {
@@ -194,6 +199,8 @@ impl fmt::Debug for OpenAiCompatProvider {
             )
             .field("timeout", &self.timeout)
             .field("default_model", &self.default_model)
+            .field("session_header", &self.session_header)
+            .field("user_agent", &self.user_agent)
             .finish()
     }
 }
@@ -576,7 +583,12 @@ impl ModelProvider for OpenAiCompatProvider {
     ) -> Result<BoxStream<'static, Result<CompletionEvent, ModelError>>, ModelError> {
         let body = self.request_body(&request)?;
         let response = self
-            .post("chat/completions", &body, request.session_id.as_deref())
+            .post(
+                "chat/completions",
+                &body,
+                request.session_id.as_deref(),
+                true,
+            )
             .await?;
         let secret = self.api_key.clone();
         let bytes = response.bytes_stream().map(move |item| {
@@ -643,7 +655,7 @@ impl ModelProvider for OpenAiCompatProvider {
             return Ok(Vec::new());
         }
         let body = json!({ "model": model, "input": request.input });
-        let response = self.post("embeddings", &body, None).await?;
+        let response = self.post("embeddings", &body, None, false).await?;
         let value: Value = response.json().await.map_err(|error| {
             ModelError::parse(format!(
                 "invalid embedding response: {}",
@@ -827,29 +839,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn opencode_go_sends_session_and_user_agent_headers() {
+    async fn configured_provider_headers_are_sent_and_scoped() {
         use axum::Router;
         use axum::extract::State;
         use axum::routing::post;
         use tokio::sync::mpsc::UnboundedSender;
 
-        async fn chat(
-            State(tx): State<UnboundedSender<(Option<String>, Option<String>)>>,
-            headers: axum::http::HeaderMap,
-        ) -> impl axum::response::IntoResponse {
+        fn capture(headers: &axum::http::HeaderMap) -> (Option<String>, Option<String>) {
             let session = headers
-                .get("x-opencode-session")
+                .get("x-conversation-id")
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned);
             let user_agent = headers
                 .get(axum::http::header::USER_AGENT)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned);
-            let _ = tx.send((session, user_agent));
+            (session, user_agent)
+        }
+
+        async fn chat(
+            State(tx): State<UnboundedSender<(Option<String>, Option<String>)>>,
+            headers: axum::http::HeaderMap,
+        ) -> impl axum::response::IntoResponse {
+            let _ = tx.send(capture(&headers));
             (
                 [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
             )
+        }
+
+        async fn embeddings(
+            State(tx): State<UnboundedSender<(Option<String>, Option<String>)>>,
+            headers: axum::http::HeaderMap,
+        ) -> impl axum::response::IntoResponse {
+            let _ = tx.send(capture(&headers));
+            axum::Json(json!({ "data": [] }))
         }
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -859,17 +883,16 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let app = Router::new()
             .route("/v1/chat/completions", post(chat))
+            .route("/v1/embeddings", post(embeddings))
             .with_state(tx);
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
 
-        let mut config = ProviderConfig::new(
-            "opencode-go",
-            Protocol::OpenAiChat,
-            format!("http://{addr}/v1"),
-        );
-        config.template_id = Some("opencode-go".to_owned());
+        let mut config =
+            ProviderConfig::new("compat", Protocol::OpenAiChat, format!("http://{addr}/v1"));
+        config.session_header = Some("x-conversation-id".to_owned());
+        config.user_agent = Some("sbot/test".to_owned());
         config.api_key = Some("test-key".to_owned());
         let provider = OpenAiCompatProvider::from_config(&config).expect("provider");
 
@@ -882,14 +905,9 @@ mod tests {
         }
         let (session, user_agent) = rx.recv().await.expect("captured headers");
         assert_eq!(session.as_deref(), Some("ses_test"));
-        assert!(
-            user_agent
-                .as_deref()
-                .is_some_and(|value| value.starts_with("sbot/")),
-            "unexpected user agent: {user_agent:?}"
-        );
+        assert_eq!(user_agent.as_deref(), Some("sbot/test"));
 
-        // Calls without a conversation id still carry the mandatory header.
+        // Calls without a conversation id still carry the configured header.
         let request =
             CompletionRequest::new(vec![ChatMessage::user("hi")]).with_model("deepseek-v4.1-flash");
         let mut stream = provider.stream(request).await.expect("stream");
@@ -902,6 +920,15 @@ mod tests {
             session.starts_with("sbot-"),
             "unexpected session: {session}"
         );
+
+        // Embeddings are not conversations and skip the session header.
+        provider
+            .embed(EmbeddingRequest::new(vec!["hello".to_owned()]).with_model("m"))
+            .await
+            .expect("embed");
+        let (session, user_agent) = rx.recv().await.expect("captured headers");
+        assert_eq!(session, None);
+        assert_eq!(user_agent.as_deref(), Some("sbot/test"));
 
         // Other OpenAI-compatible providers keep the original request headers.
         let mut config =

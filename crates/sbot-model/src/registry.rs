@@ -10,7 +10,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{AuthKind, ConfigError, GatewayConfig, ProviderConfig};
+use crate::config::{
+    AuthKind, ConfigError, GatewayConfig, OPENCODE_SESSION_HEADER, ProviderConfig, SBOT_USER_AGENT,
+};
 use crate::gateway::Gateway;
 use crate::types::Role;
 
@@ -87,6 +89,22 @@ impl ModelGatewayRecord {
             }
             if provider.base_url.trim_end_matches('/') == LEGACY_OPENCODE_GO_BASE_URL {
                 provider.base_url = OPENCODE_GO_BASE_URL.to_owned();
+                changed = true;
+            }
+            if provider
+                .session_header
+                .as_deref()
+                .is_none_or(|value| value.trim().is_empty())
+            {
+                provider.session_header = Some(OPENCODE_SESSION_HEADER.to_owned());
+                changed = true;
+            }
+            if provider
+                .user_agent
+                .as_deref()
+                .is_none_or(|value| value.trim().is_empty())
+            {
+                provider.user_agent = Some(SBOT_USER_AGENT.to_owned());
                 changed = true;
             }
             let mut index = 0;
@@ -261,6 +279,8 @@ mod tests {
             .find(|provider| provider.id == "opencode-go")
             .expect("opencode-go preset");
         provider.base_url = LEGACY_OPENCODE_GO_BASE_URL.to_owned();
+        provider.session_header = None;
+        provider.user_agent = None;
         provider
             .models
             .retain(|model| model.id != OPENCODE_GO_UTILITY_MODEL);
@@ -285,6 +305,11 @@ mod tests {
 
         let provider = record.config.provider("opencode-go").expect("provider");
         assert_eq!(provider.base_url, OPENCODE_GO_BASE_URL);
+        assert_eq!(
+            provider.session_header.as_deref(),
+            Some(OPENCODE_SESSION_HEADER)
+        );
+        assert_eq!(provider.user_agent.as_deref(), Some(SBOT_USER_AGENT));
         assert!(
             provider
                 .models

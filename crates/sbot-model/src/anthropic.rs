@@ -16,8 +16,7 @@ use serde_json::{Value, json};
 use crate::config::{AuthKind, ConfigError, Protocol, ProviderConfig};
 use crate::error::{ModelError, sanitize_error_text};
 use crate::http::{
-    ensure_success, header_map_from, network_error, session_header, with_auth,
-    with_opencode_go_headers,
+    ensure_success, header_map_from, network_error, with_auth, with_provider_headers,
 };
 use crate::types::{
     ChatMessage, ChatRole, CompletionEvent, CompletionRequest, EmbeddingRequest, ToolCall,
@@ -39,8 +38,9 @@ pub struct AnthropicProvider {
     timeout: Duration,
     default_model: Option<String>,
     default_max_tokens: u32,
-    /// Provider that requires a conversation session header, e.g. OpenCode Go.
-    session_header: Option<&'static str>,
+    /// Optional provider-configured session header and user agent.
+    session_header: Option<String>,
+    user_agent: Option<String>,
 }
 
 impl AnthropicProvider {
@@ -60,6 +60,7 @@ impl AnthropicProvider {
             default_model: None,
             default_max_tokens: DEFAULT_MAX_TOKENS,
             session_header: None,
+            user_agent: None,
         }
     }
 
@@ -80,7 +81,8 @@ impl AnthropicProvider {
             timeout: Duration::from_secs(config.timeout_secs.max(1)),
             default_model: config.models.first().map(|model| model.id.clone()),
             default_max_tokens: DEFAULT_MAX_TOKENS,
-            session_header: session_header(config),
+            session_header: config.session_header.clone(),
+            user_agent: config.user_agent.clone(),
         })
     }
 
@@ -180,12 +182,14 @@ impl AnthropicProvider {
         for (name, value) in &self.headers {
             request = request.header(name, value);
         }
-        request = with_opencode_go_headers(
+        request = with_provider_headers(
             request,
             &self.headers,
-            self.session_header,
+            self.session_header.as_deref(),
+            self.user_agent.as_deref(),
             session_id,
             &self.id,
+            true,
         );
         match self.auth {
             AuthKind::Bearer => {
@@ -227,6 +231,8 @@ impl fmt::Debug for AnthropicProvider {
             .field("timeout", &self.timeout)
             .field("default_model", &self.default_model)
             .field("default_max_tokens", &self.default_max_tokens)
+            .field("session_header", &self.session_header)
+            .field("user_agent", &self.user_agent)
             .finish()
     }
 }
