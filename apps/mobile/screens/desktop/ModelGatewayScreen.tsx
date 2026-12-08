@@ -65,6 +65,8 @@ export function ModelGatewayScreen(props: {
   const openRole = signal<string | null>(null);
   const busy = signal(false);
   const conflict = signal<{ providerId: string; enabled: boolean } | null>(null);
+  const dragFrom = signal<number | null>(null);
+  const dragged = signal(false);
 
   function report(caught: unknown) {
     if (caught instanceof RpcError && caught.authRequired) {
@@ -170,11 +172,31 @@ export function ModelGatewayScreen(props: {
   }
 
   function openProvider(provider: ModelProvider) {
+    if (dragged()) {
+      dragged.set(false);
+      return;
+    }
     selectedId.set(provider.id);
     route.set("provider");
     openRole.set(null);
     notice.set(null);
     error.set(null);
+  }
+
+  function beginProviderDrag(index: number) {
+    dragFrom.set(index);
+    dragged.set(false);
+  }
+
+  function finishProviderDrag(translationY: number) {
+    const from = dragFrom();
+    if (from === null) return;
+    const delta = Math.round(translationY / 44);
+    dragFrom.set(null);
+    if (delta !== 0) {
+      dragged.set(true);
+      void reorder(from, delta);
+    }
   }
 
   function currentProvider(): ModelProvider | null {
@@ -303,12 +325,15 @@ export function ModelGatewayScreen(props: {
           minHeight: 44,
           borderTopWidth: index > 0 ? 1 : 0,
           borderTopColor: palette.line,
+          backgroundColor: dragFrom() === index ? palette.surface3 : undefined,
         }}
       >
         <Pressable
           testID={`model-provider-${provider.id}`}
           label={`打开 ${providerLabel(provider)}`}
           onPress={() => openProvider(provider)}
+          onPanStart={() => beginProviderDrag(index)}
+          onPanEnd={(event) => finishProviderDrag(event.translation.y)}
           style={{
             flex: 1,
             minWidth: 0,
@@ -492,7 +517,7 @@ export function ModelGatewayScreen(props: {
 
               <Card
                 title={`供应商 (${current?.providers.length ?? 0})`}
-                note="顺序即降级与展示优先级"
+                note="拖动或使用箭头调整顺序；顺序即降级与展示优先级"
                 right={
                   <Button
                     testID="model-provider-add-card"

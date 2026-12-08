@@ -69,6 +69,7 @@ export function ModelProviderScreen(props: {
   const notice = signal<string | null>(null);
   const editingIndex = signal<number | null>(null);
   const modelDraft = signal<ModelSpec | null>(null);
+  const modelDragFrom = signal<number | null>(null);
 
   function report(caught: unknown) {
     if (caught instanceof RpcError && caught.authRequired) {
@@ -98,6 +99,29 @@ export function ModelProviderScreen(props: {
     update({ models: draft().models.filter((_, current) => current !== index) });
     if (editingIndex() === index) closeEditor();
     notice.set("模型已从草稿移除；保存后生效。");
+  }
+
+  function beginModelDrag(index: number) {
+    modelDragFrom.set(index);
+  }
+
+  function finishModelDrag(translationY: number) {
+    const from = modelDragFrom();
+    modelDragFrom.set(null);
+    if (from === null) return;
+    const delta = Math.round(translationY / 28);
+    if (delta !== 0) moveModel(from, delta);
+  }
+
+  function moveModel(index: number, delta: number) {
+    const target = index + delta;
+    const models = [...draft().models];
+    if (target < 0 || target >= models.length) return;
+    const [moved] = models.splice(index, 1);
+    models.splice(target, 0, moved);
+    update({ models });
+    if (editingIndex() === index) editingIndex.set(target);
+    notice.set("模型顺序已调整；保存后生效。");
   }
 
   function closeEditor() {
@@ -543,7 +567,7 @@ export function ModelProviderScreen(props: {
 
             <Card
               title={`模型目录 (${current.models.length})`}
-              note="能力不满足时在请求前快速失败"
+              note="拖动左侧手柄或使用箭头排序；能力不满足时在请求前快速失败"
               right={
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
                   <Pressable
@@ -601,7 +625,7 @@ export function ModelProviderScreen(props: {
 
               {current.models.length ? (
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingBottom: 1 }}>
-                  <T style={{ width: 24, fontSize: 7, color: palette.text3 }} />
+                  <T style={{ width: 42, fontSize: 7, color: palette.text3 }} />
                   <T style={{ flex: 1.6, fontSize: 7, color: palette.text3 }}>模型</T>
                   <T style={{ width: 46, fontSize: 7, color: palette.text3, textAlign: "right" }}>
                     上下文
@@ -633,7 +657,22 @@ export function ModelProviderScreen(props: {
                       borderTopColor: palette.line,
                     }}
                   >
-                    <View style={{ width: 24, alignItems: "flex-start" }}>
+                    <View
+                      style={{
+                        width: 42,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 2,
+                      }}
+                    >
+                      <Pressable
+                        label={`拖动模型 ${model.id}`}
+                        onPanStart={() => beginModelDrag(index)}
+                        onPanEnd={(event) => finishModelDrag(event.translation.y)}
+                        style={{ minHeight: 0, minWidth: 0, paddingHorizontal: 1 }}
+                      >
+                        <Icon name="layers" size={9} color={palette.text3} />
+                      </Pressable>
                       <Toggle
                         value={model.enabled}
                         onChange={(value) => updateModel(index, { enabled: value })}
@@ -667,12 +706,34 @@ export function ModelProviderScreen(props: {
                     </View>
                     <View
                       style={{
-                        width: 96,
+                        width: 118,
                         flexDirection: "row",
                         justifyContent: "flex-end",
                         gap: 8,
                       }}
                     >
+                      <Pressable
+                        label={`上移模型 ${model.id}`}
+                        onPress={() => moveModel(index, -1)}
+                        style={{ minHeight: 0, minWidth: 0 }}
+                      >
+                        <Icon
+                          name="arrow-up"
+                          size={10}
+                          color={index > 0 ? palette.text3 : palette.line}
+                        />
+                      </Pressable>
+                      <Pressable
+                        label={`下移模型 ${model.id}`}
+                        onPress={() => moveModel(index, 1)}
+                        style={{ minHeight: 0, minWidth: 0 }}
+                      >
+                        <Icon
+                          name="chevron-down"
+                          size={10}
+                          color={index < current.models.length - 1 ? palette.text3 : palette.line}
+                        />
+                      </Pressable>
                       <Pressable
                         label={`测试 ${model.id}`}
                         onPress={() => void test(model.id)}

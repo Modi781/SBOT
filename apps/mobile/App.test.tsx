@@ -1140,3 +1140,32 @@ test("model provider detail saves a key, fetches models and tests", async () => 
   );
   await app.waitUntil(() => app.texts().some((text) => text.includes("连接成功")));
 });
+
+test("model gateway reorders providers by dragging", async () => {
+  const state: MockState = {
+    calls: [],
+    tasks: [],
+    approvals: [],
+    gateway: defaultGateway(),
+  };
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 900,
+    platform: "windows",
+    storage: { "sbot.mobile.token": "test-token" },
+    network: {
+      "POST http://127.0.0.1:8787/rpc": rpcHandler(state),
+    },
+  });
+  await app.waitFor("id:nav-settings");
+  await app.press("id:nav-settings");
+  await app.waitFor("设置");
+  await app.press("label:模型网关");
+  await app.waitFor("id:model-provider-mock");
+  await app.drag("id:model-provider-mock", { y: 60 });
+  await app.waitUntil(() =>
+    state.calls.some((call) => call.method === "model.provider.reorder"),
+  );
+  const reorder = state.calls.find((call) => call.method === "model.provider.reorder");
+  expect(reorder?.params?.provider_ids).toEqual(["alt", "mock"]);
+});

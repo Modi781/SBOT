@@ -67,6 +67,12 @@ export function Pressable(props: {
   style?: ViewStyle;
   hoverStyle?: ViewStyle;
   activeStyle?: ViewStyle;
+  /** Hover hint used by the icon-only desktop rail (shown after the
+   * platform's delay, so the rail stays compact). */
+  tooltip?: JSX.Element;
+  /** Native pan hooks used by the model gateway's drag-to-reorder lists. */
+  onPanStart?: (event: PanEvent) => void;
+  onPanEnd?: (event: PanEvent) => void;
 }) {
   return (
     <View
@@ -75,6 +81,9 @@ export function Pressable(props: {
       testID={props.testID}
       accessibilityLabel={props.label}
       accessibilityState={props.selected === undefined ? undefined : { selected: props.selected }}
+      tooltip={props.tooltip}
+      onPanStart={props.onPanStart}
+      onPanEnd={props.onPanEnd}
       onPress={() => {
         if (!props.disabled && props.onPress) props.onPress();
       }}
