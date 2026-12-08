@@ -8,6 +8,8 @@ interface MockState {
   tasks: Array<Record<string, unknown>>;
   approvals: Array<Record<string, unknown>>;
   detail?: Record<string, unknown>;
+  /** Global model gateway view served by model.gateway.get. */
+  gateway?: Record<string, unknown>;
   /** Overrides bot.list when a test needs more than one bot. */
   bots?: Array<Record<string, unknown>>;
   /** A long transcript served by bot.get, for the read-resume test. */
@@ -23,12 +25,161 @@ function now(): string {
   return new Date().toISOString();
 }
 
+function emptyGateway(): Record<string, unknown> {
+  return {
+    providers: [],
+    roles: {},
+    default_model: null,
+    source: "test",
+    policy: {
+      max_attempts: 3,
+      base_backoff_ms: 200,
+      max_backoff_ms: 2000,
+      per_provider_concurrency: 4,
+    },
+  };
+}
+
+function cloneValue<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function gatewayWithProvider(): Record<string, unknown> {
+  return {
+    providers: [
+      {
+        id: "local",
+        display_name: "Local Provider",
+        protocol: "openai_chat",
+        base_url: "https://local.test/v1",
+        auth: "bearer",
+        enabled: true,
+        has_key: false,
+        key_source: "none",
+        timeout_secs: 120,
+        models: [
+          {
+            id: "chat",
+            display_name: "Chat Model",
+            enabled: true,
+            context_window: 128000,
+            max_output_tokens: 8192,
+            capabilities: {
+              streaming: true,
+              tool_calls: true,
+              parallel_tool_calls: true,
+              vision: false,
+              reasoning: false,
+              json_mode: true,
+              embeddings: false,
+            },
+            pricing: null,
+          },
+        ],
+      },
+    ],
+    roles: {},
+    default_model: null,
+    source: "test",
+    policy: {
+      max_attempts: 3,
+      base_backoff_ms: 200,
+      max_backoff_ms: 2000,
+      per_provider_concurrency: 4,
+    },
+  };
+}
+
 function resultFor(
   method: string,
   state: MockState,
   params: Record<string, unknown> = {},
 ): unknown {
   switch (method) {
+    case "model.gateway.get":
+      return cloneValue(state.gateway ?? emptyGateway());
+    case "model.provider.save": {
+      const gateway = cloneValue(state.gateway ?? emptyGateway()) as {
+        providers: Array<Record<string, unknown>>;
+      };
+      const provider = (params.provider ?? {}) as Record<string, unknown>;
+      const id = String(provider.id ?? "");
+      const index = gateway.providers.findIndex((item) => item.id === id);
+      const previous = index >= 0 ? gateway.providers[index] : null;
+      const apiKey = typeof params.api_key === "string" ? params.api_key : "";
+      const next = {
+        ...provider,
+        has_key: apiKey ? true : previous?.has_key ?? false,
+        key_source: apiKey ? "local" : previous?.key_source ?? "none",
+      };
+      if (index >= 0) gateway.providers[index] = next;
+      else gateway.providers.push(next);
+      state.gateway = gateway;
+      return cloneValue(gateway);
+    }
+    case "model.role.set": {
+      const gateway = cloneValue(state.gateway ?? emptyGateway()) as {
+        roles: Record<string, string>;
+        default_model?: string | null;
+      };
+      const role = String(params.role ?? "");
+      const model = typeof params.model === "string" ? params.model : "";
+      if (role === "default") gateway.default_model = model || null;
+      else if (model) gateway.roles[role] = model;
+      else delete gateway.roles[role];
+      state.gateway = gateway;
+      return cloneValue(gateway);
+    }
+    case "model.provider.set_enabled": {
+      const gateway = cloneValue(state.gateway ?? emptyGateway()) as {
+        providers: Array<Record<string, unknown>>;
+      };
+      const provider = gateway.providers.find((item) => item.id === params.provider_id);
+      if (provider) provider.enabled = params.enabled === true;
+      state.gateway = gateway;
+      return cloneValue(gateway);
+    }
+    case "model.provider.reorder": {
+      const gateway = cloneValue(state.gateway ?? emptyGateway()) as {
+        providers: Array<Record<string, unknown>>;
+      };
+      const order = Array.isArray(params.provider_ids) ? params.provider_ids : [];
+      gateway.providers.sort(
+        (left, right) =>
+          order.indexOf(left.id as string) - order.indexOf(right.id as string),
+      );
+      state.gateway = gateway;
+      return cloneValue(gateway);
+    }
+    case "model.provider.delete": {
+      const gateway = cloneValue(state.gateway ?? emptyGateway()) as {
+        providers: Array<Record<string, unknown>>;
+        roles: Record<string, string>;
+      };
+      gateway.providers = gateway.providers.filter((item) => item.id !== params.provider_id);
+      for (const [role, reference] of Object.entries(gateway.roles)) {
+        if (String(reference).startsWith(`${params.provider_id}/`)) delete gateway.roles[role];
+      }
+      state.gateway = gateway;
+      return cloneValue(gateway);
+    }
+    case "model.provider.test":
+      return {
+        ok: true,
+        provider_id: params.provider_id,
+        model_id: params.model_id ?? null,
+        latency_ms: 42,
+        category: "ok",
+        detail: "reply: OK",
+      };
+    case "model.catalog.fetch":
+      return {
+        provider_id: params.provider_id,
+        models: [
+          { id: "deepseek-flash", display_name: "DeepSeek Flash" },
+          { id: "deepseek-v4-pro" },
+        ],
+      };
     case "bot.list":
       return {
         bots: state.bots ?? [
@@ -650,4 +801,170 @@ test("bot cockpit reopens the last selected bot", async () => {
       .slice(before)
       .some((call) => call.method === "bot.get" && call.params?.bot_id === "bot_1"),
   ).toBe(false);
+});
+
+test("desktop rail keeps settings lit for folded workspace screens", async () => {
+  const state: MockState = {
+    calls: [],
+    tasks: [],
+    approvals: [],
+  };
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 900,
+    platform: "windows",
+    storage: { "sbot.mobile.token": "test-token" },
+    network: {
+      "POST http://127.0.0.1:8787/rpc": rpcHandler(state),
+    },
+  });
+  await app.waitFor("id:nav-inbox");
+  await app.hover("id:nav-projects");
+  await app.wait(900);
+  expect(app.texts()).toContain("项目");
+  await app.press("nav-settings");
+  await app.waitFor("设置");
+  await app.press("label:高级");
+  await app.waitFor("工作区工具");
+  await app.press("label:监控中心");
+  await app.waitFor("id:desktop-monitoring-screen");
+  expect(app.accessibility("id:nav-settings")?.selected).toBe(true);
+});
+
+test("desktop rail is icon-only and the inspector overlays the chat", async () => {
+  const state: MockState = {
+    calls: [],
+    tasks: [],
+    approvals: [],
+  };
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 900,
+    platform: "windows",
+    storage: { "sbot.mobile.token": "test-token" },
+    network: {
+      "POST http://127.0.0.1:8787/rpc": rpcHandler(state),
+    },
+  });
+  await app.waitFor("id:bot-message-list");
+  expect(app.layout("id:desktop-rail")?.width).toBe(64);
+  const chatWidth = app.layout("id:bot-message-list")?.width ?? 0;
+  expect(chatWidth).toBeGreaterThan(0);
+  await app.press("id:bot-inspector-toggle");
+  await app.waitFor("id:bot-inspector-drawer");
+  expect(app.layout("id:bot-message-list")?.width).toBe(chatWidth);
+  const chat = app.layout("id:bot-message-list")!;
+  const drawer = app.layout("id:bot-inspector-drawer")!;
+  expect(drawer.x + drawer.width).toBeGreaterThanOrEqual(chat.x + chat.width - 1);
+});
+
+test("model gateway adds a provider, saves a local key and binds a role", async () => {
+  const state: MockState = {
+    calls: [],
+    tasks: [],
+    approvals: [],
+    gateway: emptyGateway(),
+  };
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 900,
+    platform: "windows",
+    storage: { "sbot.mobile.token": "test-token" },
+    network: {
+      "POST http://127.0.0.1:8787/rpc": rpcHandler(state),
+    },
+  });
+  await app.waitFor("id:nav-settings");
+  await app.press("id:nav-settings");
+  await app.waitFor("设置");
+  await app.press("label:模型网关");
+  await app.waitFor("id:model-gateway-screen");
+  expect(app.texts()).toContain("还没有供应商");
+  expect(app.texts()).toContain("还没有供应商");
+
+  await app.press("id:model-provider-add-empty");
+  await app.waitFor("id:model-provider-add-screen");
+  await app.press("id:model-preset-deepseek");
+  await app.waitFor("id:model-provider-new-key");
+  await app.type("id:model-provider-new-key", "sk-ui-test");
+  await app.press("id:model-provider-create");
+  await app.waitUntil(() =>
+    state.calls.some((call) => call.method === "model.provider.save"),
+  );
+  const saved = state.calls.find((call) => call.method === "model.provider.save");
+  const savedProvider = saved?.params?.provider as Record<string, unknown> | undefined;
+  expect(savedProvider?.id).toBe("deepseek");
+  expect(saved?.params?.api_key).toBe("sk-ui-test");
+  expect(saved?.params?.clear_api_key).toBe(false);
+
+  await app.waitFor("id:model-provider-screen");
+  await app.press("id:model-provider-back");
+  await app.waitFor("id:model-gateway-screen");
+  await app.press("id:model-role-router");
+  await app.waitFor("label:选择 deepseek/deepseek-flash");
+  await app.press("label:选择 deepseek/deepseek-flash");
+  await app.waitUntil(() =>
+    state.calls.some((call) => call.method === "model.role.set"),
+  );
+  const bound = state.calls.find((call) => call.method === "model.role.set");
+  expect(bound?.params?.role).toBe("router");
+  expect(bound?.params?.model).toBe("deepseek/deepseek-flash");
+  expect(app.texts()).toContain("角色模型已更新");
+});
+
+test("model provider detail saves a key, fetches models and tests", async () => {
+  const state: MockState = {
+    calls: [],
+    tasks: [],
+    approvals: [],
+    gateway: gatewayWithProvider(),
+  };
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 900,
+    platform: "windows",
+    storage: { "sbot.mobile.token": "test-token" },
+    network: {
+      "POST http://127.0.0.1:8787/rpc": rpcHandler(state),
+    },
+  });
+  await app.waitFor("id:nav-settings");
+  await app.press("id:nav-settings");
+  await app.waitFor("设置");
+  await app.press("label:模型网关");
+  await app.waitFor("id:model-provider-local");
+  await app.press("id:model-provider-local");
+  await app.waitFor("id:model-provider-screen");
+
+  await app.type("id:model-provider-key", "sk-detail");
+  await app.press("id:model-provider-save");
+  await app.waitUntil(() =>
+    state.calls.some((call) => call.method === "model.provider.save"),
+  );
+  const saved = state.calls.find((call) => call.method === "model.provider.save");
+  expect(saved?.params?.api_key).toBe("sk-detail");
+  expect((saved?.params?.provider as Record<string, unknown> | undefined)?.id).toBe("local");
+
+  await app.press("id:model-catalog-fetch");
+  await app.waitUntil(() =>
+    state.calls.some((call) => call.method === "model.catalog.fetch"),
+  );
+  await app.waitFor("label:添加 deepseek-flash");
+  await app.press("label:添加 deepseek-flash");
+  await app.press("id:model-provider-save");
+  await app.waitUntil(
+    () =>
+      state.calls.filter((call) => call.method === "model.provider.save").length >= 2,
+  );
+  const saves = state.calls.filter((call) => call.method === "model.provider.save");
+  const models = (saves[1]?.params?.provider as Record<string, unknown> | undefined)?.models;
+  expect(
+    (models as Array<Record<string, unknown>> | undefined)?.map((model) => model.id),
+  ).toContain("deepseek-flash");
+
+  await app.press("label:测试连接");
+  await app.waitUntil(() =>
+    state.calls.some((call) => call.method === "model.provider.test"),
+  );
+  await app.waitUntil(() => app.texts().some((text) => text.includes("连接成功")));
 });

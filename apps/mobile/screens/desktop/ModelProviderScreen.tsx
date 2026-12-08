@@ -1,0 +1,773 @@
+// Provider 详情：连接、模型目录、测试与角色占用。
+//
+// 所有编辑先落在本地 draft，点“保存并生效”才调用 model.provider.save；
+// 保存返回完整网关视图，父页面直接替换快照。
+
+import { Scroll, View, signal, type JSX } from "nsh";
+import { Icon } from "../../components/icons";
+import {
+  Badge,
+  Button,
+  EmptyState,
+  ErrorBanner,
+  LoadingState,
+  Mono,
+  Pressable,
+  T,
+  Toggle,
+} from "../../components/design";
+import { RpcClient, RpcError } from "../../lib/rpc";
+import {
+  AUTH_OPTIONS,
+  PROTOCOL_OPTIONS,
+  formatTokens,
+  inferModelSpec,
+  keySourceLabel,
+  protocolLongLabel,
+  providerLabel,
+  splitModelRef,
+  toProviderInput,
+  type ModelGatewayView,
+  type ModelProvider,
+  type ModelSpec,
+  type ModelTestResult,
+  type RemoteModel,
+} from "../../lib/modelGateway";
+import { fontSize, palette, radius } from "../../theme";
+import {
+  CapabilityMark,
+  CapabilityToggles,
+  Card,
+  ConfirmButtons,
+  FormField,
+  Notice,
+  NumberInput,
+  ScrollList,
+  TextInput,
+} from "./ModelGatewayParts";
+
+export function ModelProviderScreen(props: {
+  rpc: RpcClient;
+  provider: ModelProvider;
+  view: ModelGatewayView | null;
+  onBack: () => void;
+  onAuthRequired: () => void;
+  onChanged: (next: ModelGatewayView, message?: string) => void;
+  onDeleted: (next: ModelGatewayView) => void;
+}) {
+  const draft = signal<ModelProvider>(cloneProvider(props.provider));
+  const keyInput = signal("");
+  const clearKey = signal(false);
+  const saving = signal(false);
+  const testing = signal(false);
+  const fetching = signal(false);
+  const deleting = signal(false);
+  const confirmDelete = signal(false);
+  const testResult = signal<ModelTestResult | null>(null);
+  const remoteModels = signal<RemoteModel[] | null>(null);
+  const error = signal<string | null>(null);
+  const notice = signal<string | null>(null);
+  const editingIndex = signal<number | null>(null);
+  const modelDraft = signal<ModelSpec | null>(null);
+
+  function report(caught: unknown) {
+    if (caught instanceof RpcError && caught.authRequired) {
+      props.onAuthRequired();
+      return;
+    }
+    if (caught instanceof RpcError && caught.localOnly) {
+      error.set("该操作只允许在本机桌面执行");
+      return;
+    }
+    error.set(caught instanceof Error ? caught.message : String(caught));
+  }
+
+  function update(patch: Partial<ModelProvider>) {
+    draft.set({ ...draft(), ...patch });
+    notice.set(null);
+  }
+
+  function updateModel(index: number, patch: Partial<ModelSpec>) {
+    const models = draft().models.map((model, current) =>
+      current === index ? { ...model, ...patch } : model,
+    );
+    update({ models });
+  }
+
+  function removeModel(index: number) {
+    update({ models: draft().models.filter((_, current) => current !== index) });
+    if (editingIndex() === index) closeEditor();
+    notice.set("模型已从草稿移除；保存后生效。");
+  }
+
+  function closeEditor() {
+    editingIndex.set(null);
+    modelDraft.set(null);
+  }
+
+  function startNewModel() {
+    modelDraft.set({
+      ...inferModelSpec("new-model"),
+      id: "",
+      display_name: "",
+    });
+    editingIndex.set(-1);
+    notice.set(null);
+  }
+
+  function startEditModel(index: number) {
+    modelDraft.set(cloneModel(draft().models[index]));
+    editingIndex.set(index);
+    notice.set(null);
+  }
+
+  function applyModelDraft() {
+    const index = editingIndex();
+    const model = modelDraft();
+    if (index === null || !model) return;
+    const id = model.id.trim();
+    if (!id) {
+      error.set("模型 ID 不能为空");
+      return;
+    }
+    if (draft().models.some((item, current) => item.id === id && current !== index)) {
+      error.set(`模型 ${id} 已存在`);
+      return;
+    }
+    const next = { ...model, id, display_name: model.display_name.trim() || id };
+    if (index < 0) {
+      update({ models: [...draft().models, next] });
+    } else {
+      update({
+        models: draft().models.map((item, current) => (current === index ? next : item)),
+      });
+    }
+    error.set(null);
+    closeEditor();
+    notice.set("模型已加入草稿；保存后生效。");
+  }
+
+  async function save() {
+    if (saving()) return;
+    saving.set(true);
+    error.set(null);
+    try {
+      const next = await props.rpc.call<ModelGatewayView>("model.provider.save", {
+        provider: toProviderInput(draft()),
+        api_key: keyInput().trim() ? keyInput().trim() : null,
+        clear_api_key: clearKey(),
+      });
+      const saved = next.providers.find((provider) => provider.id === draft().id);
+      if (saved) draft.set(cloneProvider(saved));
+      keyInput.set("");
+      clearKey.set(false);
+      props.onChanged(next, "Provider 已保存并生效");
+    } catch (caught) {
+      report(caught);
+    } finally {
+      saving.set(false);
+    }
+  }
+
+  async function test(modelId?: string) {
+    if (testing()) return;
+    testing.set(true);
+    error.set(null);
+    testResult.set(null);
+    try {
+      const result = await props.rpc.call<ModelTestResult>("model.provider.test", {
+        provider_id: draft().id,
+        model_id: modelId ?? null,
+      });
+      testResult.set(result);
+    } catch (caught) {
+      report(caught);
+    } finally {
+      testing.set(false);
+    }
+  }
+
+  async function fetchModels() {
+    if (fetching()) return;
+    fetching.set(true);
+    error.set(null);
+    remoteModels.set(null);
+    try {
+      const result = await props.rpc.call<{ provider_id: string; models: RemoteModel[] }>(
+        "model.catalog.fetch",
+        { provider_id: draft().id },
+      );
+      remoteModels.set(result.models);
+      notice.set(
+        result.models.length
+          ? `拉到 ${result.models.length} 个远端模型；添加后保存生效。`
+          : "远端没有返回模型。",
+      );
+    } catch (caught) {
+      report(caught);
+    } finally {
+      fetching.set(false);
+    }
+  }
+
+  function addRemoteModel(remote: RemoteModel) {
+    if (draft().models.some((model) => model.id === remote.id)) {
+      notice.set(`${remote.id} 已在目录中`);
+      return;
+    }
+    const spec = inferModelSpec(remote.id);
+    spec.display_name = remote.display_name?.trim() || spec.display_name;
+    update({ models: [...draft().models, spec] });
+    remoteModels.set((remoteModels() ?? []).filter((model) => model.id !== remote.id));
+  }
+
+  async function removeProvider() {
+    if (deleting()) return;
+    deleting.set(true);
+    error.set(null);
+    try {
+      const next = await props.rpc.call<ModelGatewayView>("model.provider.delete", {
+        provider_id: draft().id,
+        force: true,
+      });
+      props.onDeleted(next);
+    } catch (caught) {
+      report(caught);
+    } finally {
+      deleting.set(false);
+    }
+  }
+
+  function rolesUsing(): string[] {
+    const roles = props.view?.roles ?? {};
+    const used = Object.entries(roles)
+      .filter(([, reference]) => splitModelRef(reference).providerId === draft().id)
+      .map(([role]) => role);
+    if (props.view?.default_model && splitModelRef(props.view.default_model).providerId === draft().id) {
+      used.push("default");
+    }
+    return used;
+  }
+
+  function testTone(): string {
+    const result = testResult();
+    if (!result) return palette.text3;
+    if (result.ok) return palette.green;
+    return result.category === "disabled" ? palette.text3 : palette.red;
+  }
+
+  function renderModelEditor(): JSX.Element | null {
+    const model = modelDraft();
+    const index = editingIndex();
+    if (!model || index === null) return null;
+    return (
+      <View
+        style={{
+          borderRadius: radius.sm,
+          borderWidth: 1,
+          borderColor: palette.lineStrong,
+          backgroundColor: palette.bg,
+          padding: 10,
+          gap: 9,
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <T style={{ flex: 1, fontSize: 9, fontWeight: 600, color: palette.text2 }}>
+            {index < 0 ? "添加模型" : `编辑 ${model.id}`}
+          </T>
+          <Button label="取消" kind="quiet" size="sm" onPress={closeEditor} />
+          <Button label="加入草稿" kind="secondary" size="sm" onPress={applyModelDraft} />
+        </View>
+        <View style={{ flexDirection: "row", gap: 8 }}>
+          <FormField label="模型 ID *" flex={1.4}>
+            <TextInput
+              value={model.id}
+              onChange={(value) => modelDraft.set({ ...model, id: value })}
+              label="模型 ID"
+              placeholder="例如 deepseek-v4.1-flash"
+              mono
+            />
+          </FormField>
+          <FormField label="显示名" flex={1.2}>
+            <TextInput
+              value={model.display_name}
+              onChange={(value) => modelDraft.set({ ...model, display_name: value })}
+              label="显示名"
+              placeholder="例如 DeepSeek V4.1 Flash"
+            />
+          </FormField>
+          <FormField label="上下文" flex={0.7}>
+            <NumberInput
+              value={String(model.context_window)}
+              onChange={(value) => modelDraft.set({ ...model, context_window: Number(value) || 0 })}
+              label="上下文窗口"
+              placeholder="128000"
+            />
+          </FormField>
+          <FormField label="最大输出" flex={0.7}>
+            <NumberInput
+              value={String(model.max_output_tokens)}
+              onChange={(value) =>
+                modelDraft.set({ ...model, max_output_tokens: Number(value) || 0 })
+              }
+              label="最大输出"
+              placeholder="8192"
+            />
+          </FormField>
+        </View>
+        <View style={{ gap: 5 }}>
+          <T style={{ fontSize: 8, color: palette.text2, fontWeight: 500 }}>能力</T>
+          <CapabilityToggles
+            model={model}
+            onChange={(patch) =>
+              modelDraft.set({
+                ...model,
+                capabilities: { ...model.capabilities, ...patch },
+              })
+            }
+          />
+        </View>
+      </View>
+    );
+  }
+
+  const current = draft();
+  const usedBy = rolesUsing();
+
+  return (
+    <View testID="model-provider-screen" style={{ flex: 1, minHeight: 0, flexDirection: "row" }}>
+      <View style={{ flex: 1, minWidth: 0, paddingHorizontal: 24, paddingVertical: 20, gap: 12 }}>
+        <View style={{ width: "100%", maxWidth: 852, gap: 5 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+            <Pressable
+              testID="model-provider-back"
+              label="返回模型网关"
+              onPress={props.onBack}
+              style={{ minHeight: 0, minWidth: 0 }}
+            >
+              <T style={{ fontSize: 8.5, color: palette.text3 }}>模型网关</T>
+            </Pressable>
+            <Icon name="chevron-right" size={9} color={palette.text3} />
+            <T style={{ fontSize: 8.5, color: palette.text2, numberOfLines: 1 }}>
+              {providerLabel(current)}
+            </T>
+          </View>
+          <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 12 }}>
+            <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <T role="header" style={{ fontSize: 25, fontWeight: 600, letterSpacing: -0.5 }}>
+                  {providerLabel(current)}
+                </T>
+                <Badge label={protocolLongLabel(current.protocol)} />
+              </View>
+              <T style={{ fontSize: 11.5, color: palette.text2, numberOfLines: 2 }}>
+                {current.base_url}
+              </T>
+            </View>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <Toggle
+                value={current.enabled}
+                onChange={(value) => update({ enabled: value })}
+                label="启用 Provider"
+              />
+              <Button
+                testID="model-provider-save"
+                label={saving() ? "保存中…" : "保存并生效"}
+                kind="primary"
+                size="sm"
+                disabled={saving()}
+                onPress={() => void save()}
+              />
+            </View>
+          </View>
+        </View>
+
+        {error() ? <ErrorBanner message={error()!} /> : null}
+        {notice() ? <Notice text={notice()!} /> : null}
+        {testResult() ? (
+          <Notice
+            tone={testResult()!.ok ? "success" : "warning"}
+            text={
+              testResult()!.ok
+                ? `${testResult()!.model_id ?? "模型"} 连接成功 · ${testResult()!.latency_ms}ms`
+                : `${testResult()!.category} · ${testResult()!.detail}`
+            }
+          />
+        ) : null}
+
+        <Scroll style={{ flex: 1 }}>
+          <View style={{ width: "100%", maxWidth: 852, gap: 12, paddingBottom: 20 }}>
+            <Card title="连接" note="密钥只保存在本机；保存后立即生效">
+              <View style={{ flexDirection: "row", gap: 8 }}>
+                <FormField label="显示名" flex={1.2}>
+                  <TextInput
+                    value={current.display_name}
+                    onChange={(value) => update({ display_name: value })}
+                    label="显示名"
+                    placeholder="例如 OpenCode Go"
+                  />
+                </FormField>
+                <FormField label="Provider ID" flex={1} hint="唯一标识；创建后建议保持不变">
+                  <TextInput
+                    value={current.id}
+                    onChange={(value) => update({ id: value.trim() })}
+                    label="Provider ID"
+                    mono
+                  />
+                </FormField>
+                <FormField label="超时（秒）" flex={0.6}>
+                  <NumberInput
+                    value={String(current.timeout_secs)}
+                    onChange={(value) => update({ timeout_secs: Number(value) || 120 })}
+                    label="请求超时"
+                  />
+                </FormField>
+              </View>
+
+              <View style={{ flexDirection: "row", gap: 8 }}>
+                {PROTOCOL_OPTIONS.map((option) => (
+                  <Pressable
+                    label={option.label}
+                    onPress={() => update({ protocol: option.id })}
+                    style={{
+                      minHeight: 0,
+                      minWidth: 0,
+                      flex: 1,
+                      height: 28,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      borderRadius: radius.sm,
+                      borderWidth: 1,
+                      borderColor:
+                        current.protocol === option.id ? palette.lineStrong : palette.line,
+                      backgroundColor:
+                        current.protocol === option.id ? palette.surface3 : "transparent",
+                    }}
+                  >
+                    <T style={{ fontSize: 8, color: palette.text2 }}>{option.short}</T>
+                  </Pressable>
+                ))}
+              </View>
+
+              <FormField label="Base URL *" hint="可覆盖预设；代理或区域端点可自定义">
+                <TextInput
+                  value={current.base_url}
+                  onChange={(value) => update({ base_url: value })}
+                  label="Base URL"
+                  placeholder="https://api.example.com/v1"
+                  mono
+                />
+              </FormField>
+
+              <View style={{ flexDirection: "row", gap: 8 }}>
+                <FormField label="API Key" flex={1.5} hint="留空保持不变；写-only，不会回显">
+                  <TextInput
+                    value={keyInput()}
+                    onChange={setKeyInputValue}
+                    testID="model-provider-key"
+                    label="API Key"
+                    placeholder={current.has_key ? "已配置，输入新值可替换" : "输入 API Key"}
+                  />
+                </FormField>
+                <FormField label="环境变量" flex={1} hint="可选；本地密钥优先">
+                  <TextInput
+                    value={current.api_key_env ?? ""}
+                    onChange={(value) => update({ api_key_env: value.trim() || null })}
+                    label="API Key 环境变量"
+                    placeholder="OPENCODE_API_KEY"
+                    mono
+                  />
+                </FormField>
+              </View>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <Icon
+                  name="key-round"
+                  size={11}
+                  color={current.has_key && !clearKey() ? palette.green : palette.text3}
+                />
+                <T style={{ flex: 1, fontSize: 7.5, color: palette.text3 }}>
+                  {current.has_key && !clearKey()
+                    ? `密钥来源：${keySourceLabel(current.key_source)}`
+                    : "尚未配置本地密钥"}
+                </T>
+                <Pressable
+                  label="清除本地密钥"
+                  onPress={() => {
+                    clearKey.set(!clearKey());
+                    keyInput.set("");
+                  }}
+                  style={{ minHeight: 0, minWidth: 0 }}
+                >
+                  <T style={{ fontSize: 7.5, color: clearKey() ? palette.red : palette.text3 }}>
+                    {clearKey() ? "保存时清除（取消）" : "清除本地密钥"}
+                  </T>
+                </Pressable>
+                <Button
+                  label={testing() ? "测试中…" : "测试连接"}
+                  kind="secondary"
+                  size="sm"
+                  disabled={testing() || !current.enabled}
+                  onPress={() => void test()}
+                />
+              </View>
+              <View style={{ flexDirection: "row", gap: 6 }}>
+                {AUTH_OPTIONS.map((option) => (
+                  <Pressable
+                    label={`鉴权 ${option.label}`}
+                    onPress={() => update({ auth: option.id })}
+                    style={{
+                      minHeight: 0,
+                      minWidth: 0,
+                      height: 24,
+                      paddingHorizontal: 8,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      borderRadius: radius.sm,
+                      borderWidth: 1,
+                      borderColor: current.auth === option.id ? palette.lineStrong : palette.line,
+                      backgroundColor:
+                        current.auth === option.id ? palette.surface3 : "transparent",
+                    }}
+                  >
+                    <T style={{ fontSize: 7.5, color: palette.text2 }}>{option.label}</T>
+                  </Pressable>
+                ))}
+                <View style={{ flex: 1 }} />
+                {usedBy.length ? (
+                  <T style={{ fontSize: 7.5, color: palette.text3 }}>
+                    {`被角色使用：${usedBy.map(roleLabel).join("、")}`}
+                  </T>
+                ) : null}
+              </View>
+            </Card>
+
+            <Card
+              title={`模型目录 (${current.models.length})`}
+              note="能力不满足时在请求前快速失败"
+              right={
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                  <Pressable
+                    testID="model-catalog-fetch"
+                    label="从 /models 拉取"
+                    onPress={() => void fetchModels()}
+                    style={{ minHeight: 0, minWidth: 0 }}
+                  >
+                    <T style={{ fontSize: 7.5, color: fetching() ? palette.text3 : palette.text2 }}>
+                      {fetching() ? "拉取中…" : "从 /models 拉取"}
+                    </T>
+                  </Pressable>
+                  <Button label="添加模型" kind="quiet" size="sm" icon="plus" onPress={startNewModel} />
+                </View>
+              }
+            >
+              {remoteModels() ? (
+                <View style={{ gap: 5 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                    <T style={{ flex: 1, fontSize: 8, fontWeight: 600, color: palette.text2 }}>
+                      远端模型
+                    </T>
+                    <Pressable
+                      label="关闭远端模型列表"
+                      onPress={() => remoteModels.set(null)}
+                      style={{ minHeight: 0, minWidth: 0 }}
+                    >
+                      <T style={{ fontSize: 7.5, color: palette.text3 }}>关闭</T>
+                    </Pressable>
+                  </View>
+                  <ScrollList maxHeight={180}>
+                    {remoteModels()!.map((remote) => (
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 8,
+                          height: 28,
+                          paddingHorizontal: 9,
+                        }}
+                      >
+                        <T style={{ flex: 1, fontSize: 8, numberOfLines: 1 }}>{remote.id}</T>
+                        <Pressable
+                          label={`添加 ${remote.id}`}
+                          onPress={() => addRemoteModel(remote)}
+                          style={{ minHeight: 0, minWidth: 0 }}
+                        >
+                          <T style={{ fontSize: 7.5, color: palette.accent }}>添加</T>
+                        </Pressable>
+                      </View>
+                    ))}
+                  </ScrollList>
+                </View>
+              ) : null}
+
+              {current.models.length ? (
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingBottom: 1 }}>
+                  <T style={{ width: 24, fontSize: 7, color: palette.text3 }} />
+                  <T style={{ flex: 1.6, fontSize: 7, color: palette.text3 }}>模型</T>
+                  <T style={{ width: 46, fontSize: 7, color: palette.text3, textAlign: "right" }}>
+                    上下文
+                  </T>
+                  <T style={{ width: 46, fontSize: 7, color: palette.text3, textAlign: "right" }}>
+                    最大输出
+                  </T>
+                  {["工具", "视觉", "推理", "JSON"].map((label) => (
+                    <T
+                      style={{ width: 24, fontSize: 7, color: palette.text3, textAlign: "center" }}
+                    >
+                      {label}
+                    </T>
+                  ))}
+                  <T style={{ width: 96, fontSize: 7, color: palette.text3, textAlign: "right" }}>
+                    操作
+                  </T>
+                </View>
+              ) : null}
+              {current.models.length ? (
+                current.models.map((model, index) => (
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 6,
+                      minHeight: 28,
+                      borderTopWidth: index > 0 ? 1 : 0,
+                      borderTopColor: palette.line,
+                    }}
+                  >
+                    <View style={{ width: 24, alignItems: "flex-start" }}>
+                      <Toggle
+                        value={model.enabled}
+                        onChange={(value) => updateModel(index, { enabled: value })}
+                      />
+                    </View>
+                    <View style={{ flex: 1.6, minWidth: 0, gap: 1 }}>
+                      <T style={{ fontSize: 8.5, numberOfLines: 1 }}>
+                        {model.display_name || model.id}
+                      </T>
+                      <Mono style={{ fontSize: 7, color: palette.text3, numberOfLines: 1 }}>
+                        {model.id}
+                      </Mono>
+                    </View>
+                    <T style={{ width: 46, fontSize: 8, color: palette.text2, textAlign: "right" }}>
+                      {formatTokens(model.context_window)}
+                    </T>
+                    <T style={{ width: 46, fontSize: 8, color: palette.text2, textAlign: "right" }}>
+                      {formatTokens(model.max_output_tokens)}
+                    </T>
+                    <View style={{ width: 24, alignItems: "center" }}>
+                      <CapabilityMark value={model.capabilities.tool_calls} />
+                    </View>
+                    <View style={{ width: 24, alignItems: "center" }}>
+                      <CapabilityMark value={model.capabilities.vision} />
+                    </View>
+                    <View style={{ width: 24, alignItems: "center" }}>
+                      <CapabilityMark value={model.capabilities.reasoning} />
+                    </View>
+                    <View style={{ width: 24, alignItems: "center" }}>
+                      <CapabilityMark value={model.capabilities.json_mode} />
+                    </View>
+                    <View
+                      style={{
+                        width: 96,
+                        flexDirection: "row",
+                        justifyContent: "flex-end",
+                        gap: 8,
+                      }}
+                    >
+                      <Pressable
+                        label={`测试 ${model.id}`}
+                        onPress={() => void test(model.id)}
+                        style={{ minHeight: 0, minWidth: 0 }}
+                      >
+                        <T style={{ fontSize: 7.5, color: palette.text3 }}>测试</T>
+                      </Pressable>
+                      <Pressable
+                        label={`编辑 ${model.id}`}
+                        onPress={() => startEditModel(index)}
+                        style={{ minHeight: 0, minWidth: 0 }}
+                      >
+                        <T style={{ fontSize: 7.5, color: palette.text3 }}>编辑</T>
+                      </Pressable>
+                      <Pressable
+                        label={`删除 ${model.id}`}
+                        onPress={() => removeModel(index)}
+                        style={{ minHeight: 0, minWidth: 0 }}
+                      >
+                        <T style={{ fontSize: 7.5, color: palette.red }}>删除</T>
+                      </Pressable>
+                    </View>
+                  </View>
+                ))
+              ) : (
+                <EmptyState
+                  icon="layers"
+                  title="还没有模型"
+                  detail="从 /models 拉取，或手动添加模型 ID。"
+                  compact
+                  action={
+                    <Button label="添加模型" kind="secondary" size="sm" onPress={startNewModel} />
+                  }
+                />
+              )}
+              {renderModelEditor()}
+              <T style={{ fontSize: 7, color: palette.text3 }}>
+                停用的模型保留在目录中，但不会参与角色解析与请求。
+              </T>
+            </Card>
+
+            <Card title="危险操作" note="删除会同时解除引用该 Provider 的角色">
+              {confirmDelete() ? (
+                <ConfirmButtons
+                  label={`确认删除 ${providerLabel(current)}？`}
+                  busy={deleting()}
+                  onCancel={() => confirmDelete.set(false)}
+                  onConfirm={() => void removeProvider()}
+                />
+              ) : (
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                  <T style={{ flex: 1, fontSize: 8, color: palette.text3 }}>
+                    删除后本地保存的密钥与模型目录一并移除，无法撤销。
+                  </T>
+                  <Button
+                    label="删除 Provider"
+                    kind="danger"
+                    size="sm"
+                    onPress={() => confirmDelete.set(true)}
+                  />
+                </View>
+              )}
+            </Card>
+          </View>
+        </Scroll>
+      </View>
+    </View>
+  );
+
+  function setKeyInputValue(value: string) {
+    keyInput.set(value);
+    if (value) clearKey.set(false);
+  }
+
+  function roleLabel(role: string): string {
+    if (role === "router") return "Router";
+    if (role === "worker") return "Worker";
+    if (role === "utility") return "Tool";
+    if (role === "judge") return "Judge";
+    if (role === "default") return "默认";
+    return role;
+  }
+}
+
+function cloneModel(model: ModelSpec): ModelSpec {
+  return {
+    ...model,
+    capabilities: { ...model.capabilities },
+    pricing: model.pricing ? { ...model.pricing } : null,
+  };
+}
+
+function cloneProvider(provider: ModelProvider): ModelProvider {
+  return {
+    ...provider,
+    models: provider.models.map(cloneModel),
+  };
+}

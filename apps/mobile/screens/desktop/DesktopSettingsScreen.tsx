@@ -20,7 +20,7 @@ import { RpcClient, RpcError } from "../../lib/rpc";
 import { usePolling } from "../../lib/poll";
 import { formatAgo, formatCost, shortId } from "../../lib/labels";
 import { fontSize, palette, setThemeMode } from "../../theme";
-import { DesktopProviderScreen } from "./DesktopProviderScreen";
+import { ModelGatewayScreen } from "./ModelGatewayScreen";
 import { DesktopPolicyScreen } from "./DesktopPolicyScreen";
 import { DesktopMemorySettingsScreen } from "./DesktopMemorySettingsScreen";
 import { DesktopOrchestratorScreen } from "./DesktopOrchestratorScreen";
@@ -260,7 +260,7 @@ const settingsTabs: Array<{ id: SettingsTab; label: string }> = [
 
 const tabSubtitles: Record<SettingsTab, string> = {
   general: "外观、语言与区域、启动窗口与更新（更新 M2）。所有改动即时生效，可恢复默认。",
-  gateway: "模型、成本与密钥。BYOK；密钥存 Keychain，不出现在日志与上下文。",
+  gateway: "模型、成本与密钥。BYOK；密钥保存在本机，不出现在日志与上下文。",
   channels: "管理已连接信道、默认路由、内容策略与静默时段。",
   devices: "本机权限、已配对设备、TLS 远程控制与设备凭据。",
   notifications: "免打扰、打断预算、通知类型矩阵与每日简报。",
@@ -2823,8 +2823,8 @@ export function DesktopSettingsScreen(props: {
 
   if (subpage() === "provider") {
     return (
-      <View style={{ flex: 1, minHeight: 0 }}>
-        <DesktopProviderScreen
+      <View testID="model-gateway-frame" style={{ flex: 1, minHeight: 0 }}>
+        <ModelGatewayScreen
           rpc={props.rpc}
           onBack={() => {
             subpage.set(null);
@@ -2996,21 +2996,32 @@ export function DesktopSettingsScreen(props: {
         {actionError() ? <ErrorBanner message={actionError()!} /> : null}
         {notice() ? <NoteLine text={notice()!} /> : null}
 
-        <Scroll style={{ flex: 1 }}>
-          <View
-            style={{
-              width: "100%",
-              maxWidth: 852,
-              gap: 12,
-              paddingBottom: 16,
-            }}
-          >
-            {tabContent()}
+        {tab() === "gateway" ? (
+          <View style={{ flex: 1, minHeight: 0 }}>
+            <ModelGatewayScreen
+              embedded
+              rpc={props.rpc}
+              onBack={() => subpage.set(null)}
+              onAuthRequired={props.onAuthRequired}
+            />
           </View>
-        </Scroll>
+        ) : (
+          <Scroll style={{ flex: 1 }}>
+            <View
+              style={{
+                width: "100%",
+                maxWidth: 852,
+                gap: 12,
+                paddingBottom: 16,
+              }}
+            >
+              {tabContent()}
+            </View>
+          </Scroll>
+        )}
       </View>
 
-      {showInspector() ? renderInspector() : null}
+      {showInspector() && tab() !== "gateway" ? renderInspector() : null}
     </View>
   );
 }
