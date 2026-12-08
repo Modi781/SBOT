@@ -95,16 +95,16 @@ pub fn build_gateway(config: &ModelConfig) -> Result<ModelBootstrap, ModelBootst
 /// A stored document wins over provider files and `[model]` overrides; the UI
 /// is the source of truth after the first save. Without one, the existing file
 /// or built-in selection runs unchanged.
-pub async fn build_gateway_with_store(
-    config: &ModelConfig,
+/// Load the stored gateway document and persist any migration.
+async fn load_stored_record(
     store: &Store,
-) -> Result<ModelBootstrap, ModelBootstrapError> {
+) -> Result<Option<ModelGatewayRecord>, ModelBootstrapError> {
     let stored = store
         .get_app_setting(MODEL_GATEWAY_SETTING_KEY)
         .await
         .map_err(|error| ModelBootstrapError::Config(format!("reading stored gateway: {error}")))?;
     let Some(value) = stored else {
-        return build_gateway(config);
+        return Ok(None);
     };
     let mut record: ModelGatewayRecord = serde_json::from_value(value).map_err(|error| {
         ModelBootstrapError::Config(format!("invalid stored gateway document: {error}"))
@@ -130,6 +130,31 @@ pub async fn build_gateway_with_store(
             ),
         }
     }
+    Ok(Some(record))
+}
+
+/// Load the persisted gateway document for the model gateway UI/RPC service.
+///
+/// Mock mode still needs the stored document; otherwise the UI starts from an
+/// empty record and a save can overwrite the operator's real configuration.
+pub async fn load_gateway_record(store: &Store) -> ModelGatewayRecord {
+    match load_stored_record(store).await {
+        Ok(Some(record)) => record,
+        Ok(None) => ModelGatewayRecord::default(),
+        Err(error) => {
+            tracing::warn!(error = %error, "failed to load stored model gateway document");
+            ModelGatewayRecord::default()
+        }
+    }
+}
+
+pub async fn build_gateway_with_store(
+    config: &ModelConfig,
+    store: &Store,
+) -> Result<ModelBootstrap, ModelBootstrapError> {
+    let Some(record) = load_stored_record(store).await? else {
+        return build_gateway(config);
+    };
     if config.default_model.trim() != MOCK_MODEL || config.router_model.is_some() {
         tracing::warn!("stored model gateway document overrides [model] default/role settings");
     }
@@ -855,5 +880,30 @@ display_name = "Local Test"
                 .is_some_and(|value| value.starts_with("sbot/")),
             "user agent must be persisted: {provider}"
         );
+    }
+
+    #[tokio::test]
+    async fn mock_mode_can_load_the_stored_record_for_the_ui() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path().join("ui.db")).expect("store");
+
+        let mut config = GatewayConfig::default();
+        config.default_model = Some("opencode-go/deepseek-v4.1-flash".to_owned());
+        config
+            .providers
+            .push(ProviderConfig::preset("opencode-go").expect("go preset"));
+        let mut record = ModelGatewayRecord::new(config);
+        record.set_credential("opencode-go", "sk-local-test");
+        store
+            .set_app_setting(
+                MODEL_GATEWAY_SETTING_KEY,
+                serde_json::to_value(&record).expect("record json"),
+            )
+            .await
+            .expect("persist record");
+
+        let loaded = load_gateway_record(&store).await;
+        assert_eq!(loaded.config.providers.len(), 1);
+        assert_eq!(loaded.credential("opencode-go"), Some("sk-local-test"));
     }
 }

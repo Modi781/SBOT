@@ -27,7 +27,8 @@ pub use executor::{StoreExecutorDirectory, build_hub, wire_engine_hooks};
 pub use feishu::spawn_feishu_long_connection;
 pub use maintenance::{BackupSummary, MaintenanceError, RestoreSummary, backup, restore, run_cli};
 pub use model_bootstrap::{
-    ModelBootstrap, ModelSource, build_gateway, build_gateway_with_store, mock_bootstrap,
+    ModelBootstrap, ModelSource, build_gateway, build_gateway_with_store, load_gateway_record,
+    mock_bootstrap,
 };
 pub use outbox::{build_channel_registry, spawn_outbox_worker};
 pub use replies::{

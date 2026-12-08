@@ -104,6 +104,20 @@ async fn main() -> Result<()> {
             .await
             .context("building model gateway")?
     };
+    // Mock mode still exposes the persisted gateway document to the UI; the
+    // alternative is an empty record that a save would write over the real
+    // configuration.
+    let (gateway_record, gateway_source) = if args.mock {
+        let record = sbot_daemon::load_gateway_record(&store).await;
+        let source = if record.config.providers.is_empty() {
+            "mock".to_owned()
+        } else {
+            "stored".to_owned()
+        };
+        (record, source)
+    } else {
+        (model.record.clone(), model.source.to_string())
+    };
     tracing::info!(
         model = %model.model,
         source = %model.source,
@@ -200,8 +214,8 @@ async fn main() -> Result<()> {
     };
     let model_gateway = Arc::new(sbot_engine::ModelGatewayService::new(
         store.clone(),
-        model.record.clone(),
-        model.source.to_string(),
+        gateway_record,
+        gateway_source,
     ));
     let engine = Engine::new(
         EngineDeps {
