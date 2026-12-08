@@ -98,6 +98,8 @@ async fn build_harness_full(
     let engine = Engine::new(
         EngineDeps {
             store: Arc::clone(&store),
+
+            model_gateway: Arc::new(sbot_engine::ModelGatewayService::empty(store.clone())),
             gateway,
             tools: Arc::new(ToolRegistry::builtin()),
             policy: Arc::new(PolicyEngine::from_default_toml().expect("policy")),

@@ -220,6 +220,23 @@ pub const COST_EXPORT: &str = "cost.export";
 pub const SETTINGS_GET: &str = "settings.get";
 pub const SETTINGS_UPDATE: &str = "settings.update";
 
+/// Read the global model gateway document and its runtime view.
+pub const MODEL_GATEWAY_GET: &str = "model.gateway.get";
+/// Create or update one provider (and its model catalog).
+pub const MODEL_PROVIDER_SAVE: &str = "model.provider.save";
+/// Local-only: delete one provider, optionally clearing role references.
+pub const MODEL_PROVIDER_DELETE: &str = "model.provider.delete";
+/// Enable or disable one provider, optionally clearing role references.
+pub const MODEL_PROVIDER_SET_ENABLED: &str = "model.provider.set_enabled";
+/// Replace the provider display order.
+pub const MODEL_PROVIDER_REORDER: &str = "model.provider.reorder";
+/// Probe one provider model with a minimal completion.
+pub const MODEL_PROVIDER_TEST: &str = "model.provider.test";
+/// Fetch the provider's `/models` listing without persisting it.
+pub const MODEL_CATALOG_FETCH: &str = "model.catalog.fetch";
+/// Bind a gateway role (or `default`) to a model reference.
+pub const MODEL_ROLE_SET: &str = "model.role.set";
+
 /// Read the first-run onboarding checklist (workspace scoped).
 pub const ONBOARDING_STATUS: &str = "onboarding.status";
 /// Record the first-run start timestamp once (idempotent).

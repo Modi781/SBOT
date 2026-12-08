@@ -1,5 +1,7 @@
 //! Typed request/response payloads for the M1 method surface.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -2613,6 +2615,200 @@ pub struct AuditPruneResult {
     /// Anchor head after pruning (empty when no anchor exists).
     pub head_hash: String,
     pub anchor: Option<AuditAnchorView>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModelGatewayGetParams {}
+
+/// One model in the gateway view. Inputs reuse the same shape for saves.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModelSpecView {
+    pub id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub context_window: u32,
+    #[serde(default)]
+    pub max_output_tokens: u32,
+    #[serde(default)]
+    pub capabilities: ModelCapabilitiesView,
+    #[serde(default)]
+    pub pricing: Option<ModelPricingView>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModelCapabilitiesView {
+    #[serde(default = "default_true")]
+    pub streaming: bool,
+    #[serde(default)]
+    pub tool_calls: bool,
+    #[serde(default)]
+    pub parallel_tool_calls: bool,
+    #[serde(default)]
+    pub vision: bool,
+    #[serde(default)]
+    pub reasoning: bool,
+    #[serde(default)]
+    pub json_mode: bool,
+    #[serde(default)]
+    pub embeddings: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModelPricingView {
+    #[serde(default)]
+    pub input_per_mtok: f64,
+    #[serde(default)]
+    pub output_per_mtok: f64,
+    #[serde(default)]
+    pub cached_input_per_mtok: Option<f64>,
+    #[serde(default)]
+    pub reasoning_per_mtok: Option<f64>,
+}
+
+/// Provider row returned to the model gateway UI.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModelProviderView {
+    pub id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub template_id: Option<String>,
+    pub protocol: String,
+    pub base_url: String,
+    pub auth: String,
+    pub enabled: bool,
+    pub has_key: bool,
+    /// `local`, `env:NAME`, `config` or `none`.
+    pub key_source: String,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    pub timeout_secs: u64,
+    #[serde(default)]
+    pub models: Vec<ModelSpecView>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModelGatewayPolicyView {
+    pub max_attempts: u32,
+    pub base_backoff_ms: u64,
+    pub max_backoff_ms: u64,
+    pub per_provider_concurrency: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModelGatewayGetResult {
+    pub providers: Vec<ModelProviderView>,
+    #[serde(default)]
+    pub roles: BTreeMap<String, String>,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    /// `providers.toml`, `defaults`, `stored` or `local`.
+    pub source: String,
+    pub policy: ModelGatewayPolicyView,
+}
+
+/// Provider input for `model.provider.save`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModelProviderInput {
+    pub id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub template_id: Option<String>,
+    pub protocol: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub auth: String,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub models: Vec<ModelSpecView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelProviderSaveParams {
+    pub provider: ModelProviderInput,
+    /// Write-only key. `None` keeps the existing local key.
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub clear_api_key: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelProviderDeleteParams {
+    pub provider_id: String,
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelProviderSetEnabledParams {
+    pub provider_id: String,
+    pub enabled: bool,
+    /// Clear role/default references when disabling a referenced provider.
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelProviderReorderParams {
+    pub provider_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelProviderTestParams {
+    pub provider_id: String,
+    #[serde(default)]
+    pub model_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModelProviderTestResult {
+    pub ok: bool,
+    pub provider_id: String,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    pub latency_ms: u64,
+    /// `ok`, `auth`, `rate_limit`, `server`, `network`, `invalid_request`,
+    /// `unsupported`, `parse`, `timeout`, `disabled` or `unknown`.
+    pub category: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelCatalogFetchParams {
+    pub provider_id: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModelCatalogEntry {
+    pub id: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModelCatalogFetchResult {
+    pub provider_id: String,
+    pub models: Vec<ModelCatalogEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelRoleSetParams {
+    /// Gateway role (`router`, `worker`, `utility`, `judge`) or `default`.
+    pub role: String,
+    /// Canonical `provider/model`; `None` or empty clears the binding.
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[cfg(test)]

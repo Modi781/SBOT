@@ -341,14 +341,22 @@ fn required_capability(method: &str) -> Option<&'static str> {
         methods::DEVICE_LIST | methods::DEVICE_EXECUTORS => Some("device.read"),
         methods::DEVICE_QUOTAS_SET | methods::DEVICE_ENROLL_TICKET => Some("device.write"),
         methods::WATCHDOG_TICK | methods::WATCHDOG_ASK => Some("task.write"),
-        methods::WATCHDOG_RULES_PROPOSE | methods::WATCHDOG_RULES_APPLY => Some("settings.write"),
+        methods::WATCHDOG_RULES_PROPOSE
+        | methods::WATCHDOG_RULES_APPLY
+        | methods::MODEL_PROVIDER_SAVE
+        | methods::MODEL_PROVIDER_DELETE
+        | methods::MODEL_PROVIDER_SET_ENABLED
+        | methods::MODEL_PROVIDER_REORDER
+        | methods::MODEL_PROVIDER_TEST
+        | methods::MODEL_CATALOG_FETCH
+        | methods::MODEL_ROLE_SET => Some("settings.write"),
         methods::EMAIL_DRAFT_LIST => Some("task.read"),
         methods::MEMORY_LIST
         | methods::MEMORY_SEARCH
         | methods::MEMORY_VERSIONS
         | methods::MEMORY_CONFLICTS
         | methods::MEMORY_EPISODES => Some("memory.read"),
-        methods::SETTINGS_GET => Some("settings.read"),
+        methods::SETTINGS_GET | methods::MODEL_GATEWAY_GET => Some("settings.read"),
         methods::ONBOARDING_STATUS => Some("task.read"),
         methods::ONBOARDING_START | methods::ONBOARDING_COMPLETE => Some("task.write"),
         _ => None,
@@ -414,6 +422,13 @@ fn requires_controller(method: &str) -> bool {
             | methods::DELEGATION_CREATE
             | methods::DELEGATION_REVOKE
             | methods::SETTINGS_UPDATE
+            | methods::MODEL_PROVIDER_SAVE
+            | methods::MODEL_PROVIDER_DELETE
+            | methods::MODEL_PROVIDER_SET_ENABLED
+            | methods::MODEL_PROVIDER_REORDER
+            | methods::MODEL_PROVIDER_TEST
+            | methods::MODEL_CATALOG_FETCH
+            | methods::MODEL_ROLE_SET
             | methods::ONBOARDING_START
             | methods::ONBOARDING_COMPLETE
             | methods::PAIRING_CREATE
@@ -490,6 +505,13 @@ fn is_local_only(method: &str) -> bool {
             | methods::AUDIT_EXPORT
             | methods::AUDIT_PRUNE
             | methods::SETTINGS_UPDATE
+            | methods::MODEL_PROVIDER_SAVE
+            | methods::MODEL_PROVIDER_DELETE
+            | methods::MODEL_PROVIDER_SET_ENABLED
+            | methods::MODEL_PROVIDER_REORDER
+            | methods::MODEL_PROVIDER_TEST
+            | methods::MODEL_CATALOG_FETCH
+            | methods::MODEL_ROLE_SET
             | methods::PAIRING_CREATE
             | methods::PAIRING_REVOKE
     )
@@ -3902,6 +3924,132 @@ async fn handle(
                 .map_err(store_error)?;
             Ok(json!({}))
         }
+        methods::MODEL_GATEWAY_GET => {
+            let _: ModelGatewayGetParams = parse_params(request)?;
+            let view = state.engine.model_gateway_view().map_err(engine_error)?;
+            encode(model_gateway_view(view))
+        }
+        methods::MODEL_PROVIDER_SAVE => {
+            let params: ModelProviderSaveParams = parse_params(request)?;
+            let provider_id = params.provider.id.clone();
+            let input = model_provider_input(params)?;
+            let view = state
+                .engine
+                .model_provider_save(input)
+                .await
+                .map_err(engine_error)?;
+            audit_model_change(
+                state,
+                &context,
+                "model.provider.saved",
+                &provider_id,
+                json!({ "providers": view.providers.len() }),
+            )
+            .await;
+            encode(model_gateway_view(view))
+        }
+        methods::MODEL_PROVIDER_DELETE => {
+            let params: ModelProviderDeleteParams = parse_params(request)?;
+            let view = state
+                .engine
+                .model_provider_delete(&params.provider_id, params.force)
+                .await
+                .map_err(engine_error)?;
+            audit_model_change(
+                state,
+                &context,
+                "model.provider.deleted",
+                &params.provider_id,
+                json!({ "force": params.force }),
+            )
+            .await;
+            encode(model_gateway_view(view))
+        }
+        methods::MODEL_PROVIDER_SET_ENABLED => {
+            let params: ModelProviderSetEnabledParams = parse_params(request)?;
+            let view = state
+                .engine
+                .model_provider_set_enabled(&params.provider_id, params.enabled, params.force)
+                .await
+                .map_err(engine_error)?;
+            audit_model_change(
+                state,
+                &context,
+                "model.provider.enabled",
+                &params.provider_id,
+                json!({ "enabled": params.enabled, "force": params.force }),
+            )
+            .await;
+            encode(model_gateway_view(view))
+        }
+        methods::MODEL_PROVIDER_REORDER => {
+            let params: ModelProviderReorderParams = parse_params(request)?;
+            let view = state
+                .engine
+                .model_provider_reorder(params.provider_ids)
+                .await
+                .map_err(engine_error)?;
+            audit_model_change(
+                state,
+                &context,
+                "model.provider.reordered",
+                "providers",
+                json!({ "providers": view.providers.len() }),
+            )
+            .await;
+            encode(model_gateway_view(view))
+        }
+        methods::MODEL_PROVIDER_TEST => {
+            let params: ModelProviderTestParams = parse_params(request)?;
+            let result = state
+                .engine
+                .model_provider_test(&params.provider_id, params.model_id.as_deref())
+                .await
+                .map_err(engine_error)?;
+            encode(ModelProviderTestResult {
+                ok: result.ok,
+                provider_id: result.provider_id,
+                model_id: result.model_id,
+                latency_ms: result.latency_ms,
+                category: result.category,
+                detail: result.detail,
+            })
+        }
+        methods::MODEL_CATALOG_FETCH => {
+            let params: ModelCatalogFetchParams = parse_params(request)?;
+            let models = state
+                .engine
+                .model_catalog_fetch(&params.provider_id)
+                .await
+                .map_err(engine_error)?;
+            encode(ModelCatalogFetchResult {
+                provider_id: params.provider_id,
+                models: models
+                    .into_iter()
+                    .map(|model| ModelCatalogEntry {
+                        id: model.id,
+                        display_name: model.display_name,
+                    })
+                    .collect(),
+            })
+        }
+        methods::MODEL_ROLE_SET => {
+            let params: ModelRoleSetParams = parse_params(request)?;
+            let view = state
+                .engine
+                .model_role_set(&params.role, params.model)
+                .await
+                .map_err(engine_error)?;
+            audit_model_change(
+                state,
+                &context,
+                "model.role.updated",
+                &params.role,
+                json!({}),
+            )
+            .await;
+            encode(model_gateway_view(view))
+        }
         methods::ONBOARDING_STATUS => {
             let params: OnboardingStatusParams = parse_params(request)?;
             let workspace_id = resolve_workspace(state, params.workspace_id).await?;
@@ -5603,6 +5751,155 @@ fn engine_error(error: EngineError) -> RpcError {
     RpcError::new(error.code(), message)
 }
 
+fn model_protocol(value: &str) -> Result<sbot_model::Protocol, RpcError> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "openai_chat" | "openai-chat" | "chat" | "chat-completions" => {
+            Ok(sbot_model::Protocol::OpenAiChat)
+        }
+        "openai_responses" | "openai-responses" | "responses" => {
+            Ok(sbot_model::Protocol::OpenAiResponses)
+        }
+        "anthropic" | "anthropic-messages" => Ok(sbot_model::Protocol::Anthropic),
+        "gemini" | "google" => Ok(sbot_model::Protocol::Gemini),
+        _ => Err(RpcError::new(app_codes::BAD_PARAMS, "unsupported_protocol")),
+    }
+}
+
+fn model_auth(value: &str) -> Result<sbot_model::AuthKind, RpcError> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "bearer" => Ok(sbot_model::AuthKind::Bearer),
+        "x_api_key" | "x-api-key" | "api_key" => Ok(sbot_model::AuthKind::XApiKey),
+        "none" | "no_auth" => Ok(sbot_model::AuthKind::None),
+        _ => Err(RpcError::new(app_codes::BAD_PARAMS, "unsupported_auth")),
+    }
+}
+
+fn model_provider_input(
+    params: ModelProviderSaveParams,
+) -> Result<sbot_engine::ModelProviderInput, RpcError> {
+    let provider = params.provider;
+    Ok(sbot_engine::ModelProviderInput {
+        id: provider.id,
+        display_name: provider.display_name,
+        template_id: provider.template_id,
+        protocol: model_protocol(&provider.protocol)?,
+        base_url: provider.base_url,
+        auth: model_auth(&provider.auth)?,
+        api_key_env: provider.api_key_env,
+        enabled: provider.enabled,
+        timeout_secs: provider.timeout_secs.unwrap_or(120),
+        headers: provider.headers,
+        models: provider
+            .models
+            .into_iter()
+            .map(model_spec)
+            .collect::<Vec<_>>(),
+        api_key: params.api_key,
+        clear_api_key: params.clear_api_key,
+    })
+}
+
+fn model_spec(view: ModelSpecView) -> sbot_model::ModelSpec {
+    sbot_model::ModelSpec {
+        id: view.id,
+        display_name: view.display_name,
+        enabled: view.enabled,
+        context_window: view.context_window,
+        max_output_tokens: view.max_output_tokens,
+        capabilities: sbot_model::Capabilities {
+            streaming: view.capabilities.streaming,
+            tool_calls: view.capabilities.tool_calls,
+            parallel_tool_calls: view.capabilities.parallel_tool_calls,
+            vision: view.capabilities.vision,
+            reasoning: view.capabilities.reasoning,
+            json_mode: view.capabilities.json_mode,
+            embeddings: view.capabilities.embeddings,
+        },
+        pricing: view.pricing.map(|pricing| sbot_model::Pricing {
+            input_per_mtok: pricing.input_per_mtok,
+            output_per_mtok: pricing.output_per_mtok,
+            cached_input_per_mtok: pricing.cached_input_per_mtok,
+            reasoning_per_mtok: pricing.reasoning_per_mtok,
+        }),
+    }
+}
+
+fn model_gateway_view(view: sbot_engine::ModelGatewayView) -> ModelGatewayGetResult {
+    ModelGatewayGetResult {
+        providers: view
+            .providers
+            .into_iter()
+            .map(|provider| ModelProviderView {
+                id: provider.id,
+                display_name: provider.display_name,
+                template_id: provider.template_id,
+                protocol: provider.protocol,
+                base_url: provider.base_url,
+                auth: provider.auth,
+                enabled: provider.enabled,
+                has_key: provider.has_key,
+                key_source: provider.key_source,
+                api_key_env: provider.api_key_env,
+                timeout_secs: provider.timeout_secs,
+                models: provider
+                    .models
+                    .into_iter()
+                    .map(|model| ModelSpecView {
+                        id: model.id,
+                        display_name: model.display_name,
+                        enabled: model.enabled,
+                        context_window: model.context_window,
+                        max_output_tokens: model.max_output_tokens,
+                        capabilities: ModelCapabilitiesView {
+                            streaming: model.capabilities.streaming,
+                            tool_calls: model.capabilities.tool_calls,
+                            parallel_tool_calls: model.capabilities.parallel_tool_calls,
+                            vision: model.capabilities.vision,
+                            reasoning: model.capabilities.reasoning,
+                            json_mode: model.capabilities.json_mode,
+                            embeddings: model.capabilities.embeddings,
+                        },
+                        pricing: model.pricing.map(|pricing| ModelPricingView {
+                            input_per_mtok: pricing.input_per_mtok,
+                            output_per_mtok: pricing.output_per_mtok,
+                            cached_input_per_mtok: pricing.cached_input_per_mtok,
+                            reasoning_per_mtok: pricing.reasoning_per_mtok,
+                        }),
+                    })
+                    .collect(),
+            })
+            .collect(),
+        roles: view.roles,
+        default_model: view.default_model,
+        source: view.source,
+        policy: ModelGatewayPolicyView {
+            max_attempts: view.policy.max_attempts,
+            base_backoff_ms: view.policy.base_backoff_ms,
+            max_backoff_ms: view.policy.max_backoff_ms,
+            per_provider_concurrency: view.policy.per_provider_concurrency,
+        },
+    }
+}
+
+async fn audit_model_change(
+    state: &ServerState,
+    context: &AuthContext,
+    action: &str,
+    target: &str,
+    detail: Value,
+) {
+    let Ok(workspace_id) = resolve_workspace(state, context.workspace_id).await else {
+        return;
+    };
+    if let Err(error) = state
+        .store
+        .append_audit(workspace_id, &context.principal_id, action, target, detail)
+        .await
+    {
+        tracing::warn!(error = %error, action, "failed to record model gateway audit entry");
+    }
+}
+
 /// Map one actionable feedback record onto memory candidate content and kind.
 ///
 /// Ratings are rejected as not actionable. Remember/correction require a
@@ -6012,6 +6309,8 @@ mod tests {
         let engine = Engine::new(
             EngineDeps {
                 store: Arc::clone(&store),
+
+                model_gateway: Arc::new(sbot_engine::ModelGatewayService::empty(store.clone())),
                 gateway: Arc::new(sbot_model::Gateway::empty()),
                 tools: Arc::new(sbot_tools::ToolRegistry::builtin()),
                 policy: Arc::new(sbot_policy::PolicyEngine::from_default_toml().expect("policy")),
@@ -8699,6 +8998,135 @@ mod tests {
         assert_eq!(purged.target, only.id.to_string());
         let events = store.events_since(workspaces[0].id, 0, 10).await.unwrap();
         assert_eq!(events[0].kind, sbot_domain::EventKind::WorkspaceCreated);
+    }
+
+    #[tokio::test]
+    async fn model_gateway_rpc_saves_hot_reloads_and_never_echoes_keys() {
+        let (state, store, _dir) = engine_state().await;
+        let save = json!({
+            "provider": {
+                "id": "local",
+                "display_name": "Local",
+                "protocol": "openai_chat",
+                "base_url": "https://local.test/v1",
+                "auth": "bearer",
+                "enabled": true,
+                "timeout_secs": 30,
+                "models": [{
+                    "id": "chat",
+                    "display_name": "Chat",
+                    "enabled": true,
+                    "context_window": 32_000,
+                    "max_output_tokens": 4_000,
+                    "capabilities": {
+                        "streaming": true,
+                        "tool_calls": true,
+                        "json_mode": true
+                    }
+                }]
+            },
+            "api_key": "sk-rpc-secret"
+        });
+
+        let response = call(
+            &state,
+            &AuthContext::local(),
+            methods::MODEL_PROVIDER_SAVE,
+            save,
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result = response.result.unwrap();
+        let rendered = result.to_string();
+        assert!(
+            !rendered.contains("sk-rpc-secret"),
+            "key leaked: {rendered}"
+        );
+        assert_eq!(result["providers"][0]["id"], "local");
+        assert_eq!(result["providers"][0]["has_key"], true);
+        assert_eq!(result["providers"][0]["key_source"], "local");
+
+        let response = call(
+            &state,
+            &AuthContext::local(),
+            methods::MODEL_ROLE_SET,
+            json!({"role": "worker", "model": "local/chat"}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        assert_eq!(response.result.unwrap()["roles"]["worker"], "local/chat");
+
+        let persisted = store
+            .get_app_setting("model.gateway")
+            .await
+            .expect("read setting")
+            .expect("setting");
+        assert_eq!(persisted["credentials"]["local"], "sk-rpc-secret");
+        assert!(
+            persisted["config"]["providers"][0].get("api_key").is_none(),
+            "the provider entry must stay key-free"
+        );
+
+        let response = call(
+            &state,
+            &AuthContext::local(),
+            methods::MODEL_PROVIDER_DELETE,
+            json!({"provider_id": "local"}),
+        )
+        .await;
+        let error = response.error.expect("in-use provider needs force");
+        assert_eq!(error.code, 40902, "{error:?}");
+
+        let response = call(
+            &state,
+            &AuthContext::local(),
+            methods::MODEL_PROVIDER_DELETE,
+            json!({"provider_id": "local", "force": true}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        assert!(
+            response.result.unwrap()["providers"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn model_gateway_mutations_are_local_only() {
+        let (state, _store, _dir) = engine_state().await;
+        let remote = AuthContext {
+            principal_id: "remote-admin".to_owned(),
+            local: false,
+            sid: Some("sid_model".to_owned()),
+            capabilities: vec!["settings.write".to_owned()],
+            expires_at: None,
+            role: crate::pairing::ClientRole::Controller,
+            workspace_id: None,
+            max_risk: None,
+            pairing_key: None,
+        };
+        let response = call(
+            &state,
+            &remote,
+            methods::MODEL_PROVIDER_SAVE,
+            json!({
+                "provider": {
+                    "id": "local",
+                    "protocol": "openai_chat",
+                    "base_url": "https://local.test/v1",
+                    "enabled": false,
+                    "models": []
+                }
+            }),
+        )
+        .await;
+        let error = response
+            .error
+            .expect("remote model mutation must be denied");
+        assert_eq!(error.code, app_codes::POLICY_DENIED);
+        assert_eq!(error.message, "local_only");
     }
 
     #[tokio::test]

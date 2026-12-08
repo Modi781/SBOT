@@ -209,6 +209,8 @@ pub struct RecoveryReport {
 pub struct EngineDeps {
     pub store: Arc<Store>,
     pub gateway: Arc<sbot_model::Gateway>,
+    /// Persisted global gateway document and provider edits.
+    pub model_gateway: Arc<crate::model_gateway::ModelGatewayService>,
     pub tools: Arc<ToolRegistry>,
     pub policy: Arc<PolicyEngine>,
     pub memory: Arc<dyn MemoryPort>,
@@ -9223,6 +9225,82 @@ impl EngineApi for Engine {
         self.probe_worker_model().await
     }
 
+    fn model_gateway_view(&self) -> Result<crate::model_gateway::ModelGatewayView, EngineError> {
+        Ok(self.deps.model_gateway.view())
+    }
+
+    async fn model_provider_save(
+        &self,
+        input: crate::model_gateway::ModelProviderInput,
+    ) -> Result<crate::model_gateway::ModelGatewayView, EngineError> {
+        self.deps
+            .model_gateway
+            .save_provider(self.deps.gateway.as_ref(), input)
+            .await
+    }
+
+    async fn model_provider_delete(
+        &self,
+        provider_id: &str,
+        force: bool,
+    ) -> Result<crate::model_gateway::ModelGatewayView, EngineError> {
+        self.deps
+            .model_gateway
+            .delete_provider(self.deps.gateway.as_ref(), provider_id, force)
+            .await
+    }
+
+    async fn model_provider_set_enabled(
+        &self,
+        provider_id: &str,
+        enabled: bool,
+        force: bool,
+    ) -> Result<crate::model_gateway::ModelGatewayView, EngineError> {
+        self.deps
+            .model_gateway
+            .set_provider_enabled(self.deps.gateway.as_ref(), provider_id, enabled, force)
+            .await
+    }
+
+    async fn model_provider_reorder(
+        &self,
+        provider_ids: Vec<String>,
+    ) -> Result<crate::model_gateway::ModelGatewayView, EngineError> {
+        self.deps
+            .model_gateway
+            .reorder_providers(self.deps.gateway.as_ref(), provider_ids)
+            .await
+    }
+
+    async fn model_provider_test(
+        &self,
+        provider_id: &str,
+        model_id: Option<&str>,
+    ) -> Result<crate::model_gateway::ModelProbeResult, EngineError> {
+        self.deps
+            .model_gateway
+            .test_provider(self.deps.gateway.as_ref(), provider_id, model_id)
+            .await
+    }
+
+    async fn model_catalog_fetch(
+        &self,
+        provider_id: &str,
+    ) -> Result<Vec<crate::model_gateway::RemoteModel>, EngineError> {
+        self.deps.model_gateway.fetch_models(provider_id).await
+    }
+
+    async fn model_role_set(
+        &self,
+        role: &str,
+        model: Option<String>,
+    ) -> Result<crate::model_gateway::ModelGatewayView, EngineError> {
+        self.deps
+            .model_gateway
+            .set_role(self.deps.gateway.as_ref(), role, model)
+            .await
+    }
+
     async fn task_trace(&self, task_id: TaskId) -> Result<crate::trace::TaskTrace, EngineError> {
         let detail = self.task_detail(task_id).await?;
         Ok(crate::trace::build_task_trace(
@@ -10712,6 +10790,10 @@ mod attention_tests {
         let engine = Engine::new(
             EngineDeps {
                 store: Arc::clone(&store),
+
+                model_gateway: Arc::new(crate::model_gateway::ModelGatewayService::empty(
+                    store.clone(),
+                )),
                 gateway: Arc::new(sbot_model::Gateway::empty()),
                 tools: Arc::new(ToolRegistry::builtin()),
                 policy: Arc::new(PolicyEngine::from_default_toml().expect("policy")),
@@ -10894,6 +10976,10 @@ mod recovery_tests {
         let engine = Engine::new(
             EngineDeps {
                 store: Arc::clone(&store),
+
+                model_gateway: Arc::new(crate::model_gateway::ModelGatewayService::empty(
+                    store.clone(),
+                )),
                 gateway: Arc::new(sbot_model::Gateway::empty()),
                 tools: Arc::new(ToolRegistry::builtin()),
                 policy: Arc::new(PolicyEngine::from_default_toml().expect("policy")),
@@ -11168,6 +11254,9 @@ mod watchdog_tests {
         ));
         Engine::new(
             EngineDeps {
+                model_gateway: Arc::new(crate::model_gateway::ModelGatewayService::empty(
+                    store.clone(),
+                )),
                 store,
                 gateway: Arc::new(sbot_model::Gateway::empty()),
                 tools: Arc::new(ToolRegistry::builtin()),
@@ -11398,6 +11487,10 @@ mod skill_extraction_tests {
         let engine = Engine::new(
             EngineDeps {
                 store: Arc::clone(&store),
+
+                model_gateway: Arc::new(crate::model_gateway::ModelGatewayService::empty(
+                    store.clone(),
+                )),
                 gateway: Arc::new(gateway),
                 tools: Arc::new(ToolRegistry::builtin()),
                 policy: Arc::new(PolicyEngine::from_default_toml().expect("policy")),

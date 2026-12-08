@@ -780,6 +780,74 @@ pub trait EngineApi: Send + Sync {
             "model probe is not supported by this engine".to_owned(),
         ))
     }
+    /// Read the persisted global model gateway document as a UI view.
+    fn model_gateway_view(&self) -> Result<crate::model_gateway::ModelGatewayView, EngineError> {
+        Err(EngineError::Invalid(
+            "model gateway is not supported by this engine".to_owned(),
+        ))
+    }
+    /// Create or update one provider and install the new routing state.
+    async fn model_provider_save(
+        &self,
+        _input: crate::model_gateway::ModelProviderInput,
+    ) -> Result<crate::model_gateway::ModelGatewayView, EngineError> {
+        Err(EngineError::Invalid(
+            "model gateway is not supported by this engine".to_owned(),
+        ))
+    }
+    async fn model_provider_delete(
+        &self,
+        _provider_id: &str,
+        _force: bool,
+    ) -> Result<crate::model_gateway::ModelGatewayView, EngineError> {
+        Err(EngineError::Invalid(
+            "model gateway is not supported by this engine".to_owned(),
+        ))
+    }
+    async fn model_provider_set_enabled(
+        &self,
+        _provider_id: &str,
+        _enabled: bool,
+        _force: bool,
+    ) -> Result<crate::model_gateway::ModelGatewayView, EngineError> {
+        Err(EngineError::Invalid(
+            "model gateway is not supported by this engine".to_owned(),
+        ))
+    }
+    async fn model_provider_reorder(
+        &self,
+        _provider_ids: Vec<String>,
+    ) -> Result<crate::model_gateway::ModelGatewayView, EngineError> {
+        Err(EngineError::Invalid(
+            "model gateway is not supported by this engine".to_owned(),
+        ))
+    }
+    async fn model_provider_test(
+        &self,
+        _provider_id: &str,
+        _model_id: Option<&str>,
+    ) -> Result<crate::model_gateway::ModelProbeResult, EngineError> {
+        Err(EngineError::Invalid(
+            "model gateway is not supported by this engine".to_owned(),
+        ))
+    }
+    async fn model_catalog_fetch(
+        &self,
+        _provider_id: &str,
+    ) -> Result<Vec<crate::model_gateway::RemoteModel>, EngineError> {
+        Err(EngineError::Invalid(
+            "model gateway is not supported by this engine".to_owned(),
+        ))
+    }
+    async fn model_role_set(
+        &self,
+        _role: &str,
+        _model: Option<String>,
+    ) -> Result<crate::model_gateway::ModelGatewayView, EngineError> {
+        Err(EngineError::Invalid(
+            "model gateway is not supported by this engine".to_owned(),
+        ))
+    }
     /// Explain what a task did: durable, redacted steps and totals.
     async fn task_trace(&self, task_id: TaskId) -> Result<crate::trace::TaskTrace, EngineError> {
         let _ = task_id;

@@ -198,10 +198,16 @@ async fn main() -> Result<()> {
         speculative_risk_ceiling: RiskLevel::R1,
         speculative_delivery_threshold: 0.6,
     };
+    let model_gateway = Arc::new(sbot_engine::ModelGatewayService::new(
+        store.clone(),
+        model.record.clone(),
+        model.source.to_string(),
+    ));
     let engine = Engine::new(
         EngineDeps {
             store: store.clone(),
             gateway: model.gateway.clone(),
+            model_gateway,
             tools,
             policy,
             memory,

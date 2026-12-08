@@ -33,6 +33,7 @@ ulid = { workspace = true }
 [dev-dependencies]
 proptest = "1"
 tempfile = "3"
+axum = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
