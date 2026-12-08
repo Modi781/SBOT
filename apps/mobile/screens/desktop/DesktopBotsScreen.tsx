@@ -2,8 +2,8 @@
 // stream and an optional worker inspector. Bot messages and worker reports are
 // ordinary messages in the flow; nothing is pinned over the history.
 
-import { Input } from "nsh/base";
-import { Scroll, Storage, View, effect, signal } from "nsh";
+import { Input, Tooltip } from "nsh/base";
+import { Scroll, Storage, View, effect, signal, type ViewStyle } from "nsh";
 import { Icon } from "../../components/icons";
 import { Markdown, clipMarkdown, shouldCollapse } from "../../components/markdown";
 import {
@@ -20,8 +20,8 @@ import {
 import { RpcClient, RpcError } from "../../lib/rpc";
 import { usePolling } from "../../lib/poll";
 import { formatAgo, stateLabel } from "../../lib/labels";
+import { fetchGateway, providerGroups } from "../../lib/modelGateway";
 import type {
-  ApprovalMode,
   Bot,
   BotBinding,
   BotBindingsResult,
@@ -35,11 +35,18 @@ import type {
   BotThreadSummary,
   BotThreadsResult,
   BotUpdateResult,
-  ReasoningEffort,
   Task,
   TaskState,
 } from "../../lib/types";
 import { fontSize, palette, radius } from "../../theme";
+import {
+  BotControls,
+  type BotPatch,
+  type PickerKind,
+  type ProviderGroup,
+  type ProviderModel,
+  type ModelScope,
+} from "./BotControls";
 
 type ScrollProgress = {
   offset: { y: number };
@@ -76,6 +83,9 @@ const POSITION_SAVE_MS = 800;
 /** Safety bound for the "jump to unread" pager. */
 const UNREAD_JUMP_PAGES = 8;
 
+/** Serializes cockpit patches so two quick chip changes both land. */
+let botPatchQueue: Promise<void> = Promise.resolve();
+
 /** Read the remembered bot id; storage failing only means a default pick. */
 async function rememberedBot(): Promise<string | null> {
   try {
@@ -108,43 +118,6 @@ async function storedPositions(): Promise<Record<string, ReadingPosition>> {
   } catch {
     return {};
   }
-}
-
-type PickerKind = "model" | "effort" | "approval";
-
-
-const APPROVAL_OPTIONS: Array<{
-  value: ApprovalMode;
-  name: string;
-  desc: string;
-}> = [
-  { value: "confirm", name: "变更前确认", desc: "每个有副作用的动作都先询问" },
-  { value: "autonomous", name: "自主模式", desc: "低风险自动执行，高风险询问" },
-  { value: "full_access", name: "完全访问", desc: "工作区内直接执行，仅破坏性操作询问" },
-];
-
-const EFFORT_OPTIONS: Array<{
-  value: ReasoningEffort | "default";
-  name: string;
-  desc: string;
-}> = [
-  { value: "default", name: "默认", desc: "由模型和 Provider 决定" },
-  { value: "low", name: "低", desc: "更快，适合简单调度" },
-  { value: "medium", name: "中", desc: "质量与速度平衡" },
-  { value: "high", name: "高", desc: "更多推理，适合复杂规划" },
-];
-
-function approvalLabel(mode: ApprovalMode | undefined): string {
-  if (mode === "confirm") return "变更前确认";
-  if (mode === "full_access") return "完全访问";
-  return "自主模式";
-}
-
-function effortLabel(effort: ReasoningEffort | null | undefined): string {
-  if (effort === "low") return "低";
-  if (effort === "medium") return "中";
-  if (effort === "high") return "高";
-  return "默认";
 }
 
 /** Merge the newest server page into the loaded transcript.
@@ -183,7 +156,7 @@ function conversationKeyFor(botId: string, threadId: string | null): string {
 
 function botListKey(bots: Bot[]): string {
   return bots
-    .map((bot) => `${bot.id}:${bot.name}:${bot.instructions}:${bot.model ?? ""}`)
+    .map((bot) => `${bot.id}:${bot.name}:${bot.instructions}:${bot.model ?? ""}:${bot.worker_model ?? ""}`)
     .join("|");
 }
 
@@ -196,6 +169,7 @@ function snapshotKey(snapshot: BotGetResult, messages: BotMessage[]): string {
     snapshot.bot.name,
     snapshot.bot.instructions,
     snapshot.bot.model ?? "",
+    snapshot.bot.worker_model ?? "",
     snapshot.bot.reasoning_effort ?? "",
     snapshot.bot.approval_mode ?? "",
     snapshot.thinking ? "1" : "0",
@@ -225,6 +199,14 @@ function stateTone(state: TaskState) {
   return palette.text2;
 }
 
+/** Soft companion to `stateTone`, for icon tiles and status badges. */
+function stateSoft(state: TaskState) {
+  if (state === "done") return palette.greenSoft;
+  if (state === "failed" || state === "cancelled" || state === "rejected") return palette.redSoft;
+  if (state === "waiting_approval" || state === "waiting_input") return palette.accentSoft;
+  return palette.surface3;
+}
+
 function BotAvatar(props: { size: number }) {
   return (
     <View
@@ -242,6 +224,92 @@ function BotAvatar(props: { size: number }) {
     </View>
   );
 }
+
+/** Initial-letter avatar for the conversation list: each Bot gets a stable
+ * tone, so the list scans like an IM contact list instead of repeating one
+ * robot glyph. Tones resolve per render so the light theme keeps its palette. */
+function listAvatarTones() {
+  return [
+    { background: palette.accentSoft, color: palette.accent },
+    { background: palette.blueSoft, color: palette.blue },
+    { background: palette.greenSoft, color: palette.green },
+    { background: palette.surface3, color: palette.text2 },
+  ];
+}
+
+function listAvatarTone(name: string) {
+  const tones = listAvatarTones();
+  let hash = 0;
+  for (const char of Array.from(name.trim())) {
+    hash = (hash + char.charCodeAt(0)) % tones.length;
+  }
+  return tones[hash];
+}
+
+function botInitial(name: string) {
+  return Array.from(name.trim())[0] ?? "B";
+}
+
+function BotListAvatar(props: { name: string; size: number }) {
+  return (
+    <View
+      style={{
+        width: props.size,
+        height: props.size,
+        borderRadius: Math.round(props.size * 0.28),
+        backgroundColor: listAvatarTone(props.name).background,
+        alignItems: "center",
+        justifyContent: "center",
+        flexShrink: 0,
+      }}
+    >
+        <T
+          style={{
+            fontSize: Math.round(props.size * 0.35),
+            fontWeight: 600,
+            color: listAvatarTone(props.name).color,
+          }}
+        >
+          {botInitial(props.name)}
+        </T>
+    </View>
+  );
+}
+
+/** A compact header control: one line, one height, with a delayed hint. */
+function iconTip(label: string) {
+  return (
+    <Tooltip placement="bottom" delay={500} offset={6} margin={8}>
+      <View
+        style={{
+          backgroundColor: palette.surface3,
+          borderWidth: 1,
+          borderColor: palette.lineStrong,
+          borderRadius: 6,
+          paddingHorizontal: 8,
+          paddingVertical: 5,
+          boxShadow: "0 6px 18px #00000066",
+        }}
+      >
+        <T style={{ fontSize: fontSize.micro, color: palette.text }}>{label}</T>
+      </View>
+    </Tooltip>
+  );
+}
+
+/** One shared geometry for the chat-header controls, so the icon, count and
+ * dropdown chips line up on a single 28pt row. */
+const headerChip: ViewStyle = {
+  minHeight: 0,
+  minWidth: 0,
+  height: 28,
+  flexDirection: "row",
+  alignItems: "center",
+  gap: 5,
+  paddingHorizontal: 9,
+  borderRadius: 7,
+  borderWidth: 1,
+};
 
 function ConversationRail(props: {
   bots: Bot[];
@@ -265,12 +333,13 @@ function ConversationRail(props: {
       }}
     >
       <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-        <T style={{ flex: 1, fontSize: fontSize.subtitle, fontWeight: 600 }}>消息</T>
+        <T style={{ flex: 1, fontSize: 15, fontWeight: 600 }}>消息</T>
         <Pressable
           testID="bot-create-open"
           role="button"
           label="新建 Bot"
           onPress={props.onCreate}
+          tooltip={iconTip("新建 Bot")}
           style={{
             minHeight: 0,
             minWidth: 0,
@@ -285,26 +354,40 @@ function ConversationRail(props: {
           <Icon name="plus" size={13} color={palette.accent} />
         </Pressable>
       </View>
-      <Input
-        testID="bot-search"
-        value={props.filter}
-        onChange={(event) => props.onFilter(event.value.slice(0, 80))}
-        placeholder="搜索 Bot"
-        maxLength={80}
-        accessibilityLabel="搜索 Bot"
+      <View
         style={{
           height: 32,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 7,
+          paddingHorizontal: 10,
           backgroundColor: palette.surface,
           borderWidth: 1,
           borderColor: palette.line,
           borderRadius: radius.md,
-          color: palette.text,
-          fontSize: fontSize.caption,
-          paddingHorizontal: 10,
-          placeholderColor: palette.text3,
-          caretColor: palette.accent,
         }}
-      />
+      >
+        <Icon name="search" size={13} color={palette.text3} />
+        <Input
+          testID="bot-search"
+          value={props.filter}
+          onChange={(event) => props.onFilter(event.value.slice(0, 80))}
+          placeholder="搜索 Bot"
+          maxLength={80}
+          accessibilityLabel="搜索 Bot"
+          style={{
+            flex: 1,
+            minHeight: 0,
+            backgroundColor: "transparent",
+            borderWidth: 0,
+            color: palette.text,
+            fontSize: 11,
+            paddingHorizontal: 0,
+            placeholderColor: palette.text3,
+            caretColor: palette.accent,
+          }}
+        />
+      </View>
       <Scroll style={{ flex: 1 }}>
         <View style={{ gap: 4, paddingBottom: 8 }}>
           {props.bots.map((bot) => {
@@ -333,23 +416,23 @@ function ConversationRail(props: {
                   paddingVertical: 9,
                   borderRadius: 10,
                   backgroundColor: active ? palette.surface3 : "transparent",
-                  borderWidth: active ? 1 : 0,
-                  borderColor: "#4A3A1A",
+                  borderWidth: 1,
+                  borderColor: active ? "#4A3A1A" : "transparent",
                 }}
                 hoverStyle={{ backgroundColor: active ? palette.surface3 : palette.surface }}
               >
-                <BotAvatar size={34} />
+                <BotListAvatar name={bot.name} size={34} />
                 <View style={{ flex: 1, gap: 2 }}>
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                    <T style={{ flex: 1, fontSize: fontSize.caption + 1, fontWeight: 600 }} numberOfLines={1}>
+                    <T style={{ flex: 1, fontSize: 12.5, fontWeight: 600 }} numberOfLines={1}>
                       {bot.name}
                     </T>
-                    <Mono style={{ fontSize: fontSize.micro, color: palette.text3 }}>
+                    <Mono style={{ fontSize: 9.5, color: palette.text3 }}>
                       {summary?.last_message_at ? formatAgo(summary.last_message_at) : ""}
                     </Mono>
                   </View>
                   <T
-                    style={{ fontSize: fontSize.micro + 0.5, color: palette.text3 }}
+                    style={{ fontSize: 10.5, color: palette.text3 }}
                     numberOfLines={1}
                   >
                     {preview}
@@ -369,16 +452,14 @@ function ConversationRail(props: {
                   >
                     <Mono
                       style={{
-                        fontSize: fontSize.micro,
-                        fontWeight: 600,
+                        fontSize: 9,
+                        fontWeight: 700,
                         color: palette.accentInk,
                       }}
                     >
                       {unread > 99 ? "99+" : String(unread)}
                     </Mono>
                   </View>
-                ) : active ? (
-                  <StatusDot color={palette.green} size={5} />
                 ) : null}
               </Pressable>
             );
@@ -402,27 +483,6 @@ function ConversationRail(props: {
           ) : null}
         </View>
       </Scroll>
-      <Pressable
-        role="button"
-        label="新建 Bot"
-        onPress={props.onCreate}
-        style={{
-          minHeight: 34,
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "center",
-          gap: 7,
-          borderRadius: 8,
-          backgroundColor: palette.accentSoft,
-          borderWidth: 1,
-          borderColor: "#4A3A1A",
-        }}
-      >
-        <Icon name="plus" size={12} color={palette.accent} />
-        <T style={{ fontSize: fontSize.caption, color: palette.accent, fontWeight: 600 }}>
-          新建 Bot
-        </T>
-      </Pressable>
     </View>
   );
 }
@@ -431,6 +491,7 @@ function MessageBubble(props: {
   message: BotMessage;
   expanded: boolean;
   showUnreadDivider: boolean;
+  taskTitle?: string | null;
   onToggleExpand: () => void;
   onOpenTask: (taskId: string) => void;
 }) {
@@ -455,7 +516,7 @@ function MessageBubble(props: {
     >
       <T
         style={{
-          fontSize: fontSize.micro,
+          fontSize: 10,
           fontWeight: 600,
           color: user ? palette.accentInk : palette.accent,
         }}
@@ -492,9 +553,9 @@ function MessageBubble(props: {
         }}
       >
         <StatusDot color={palette.accent} size={4} />
-        <T style={{ fontSize: fontSize.micro, color: palette.accent, fontWeight: 600 }}>
+        <Mono style={{ fontSize: 10, color: palette.accent, fontWeight: 600 }}>
           以下为新消息
-        </T>
+        </Mono>
       </View>
       <View style={{ flex: 1, height: 1, backgroundColor: palette.line }} />
     </View>
@@ -506,15 +567,15 @@ function MessageBubble(props: {
       <View style={{ width: "100%", alignItems: "center", paddingVertical: 2 }}>
         <View
           style={{
-            maxWidth: "82%",
+            maxWidth: 640,
             backgroundColor: palette.redSoft,
-            borderRadius: 8,
+            borderRadius: 10,
             paddingHorizontal: 10,
-            paddingVertical: 6,
+            paddingVertical: 8,
             gap: 4,
           }}
         >
-          <Markdown text={text} color="#F3B0AA" size={fontSize.micro} />
+          <Markdown text={text} color="#F3B0AA" size={11.5} />
           {expandControl}
         </View>
       </View>
@@ -524,29 +585,32 @@ function MessageBubble(props: {
       <View style={{ width: "100%", alignItems: "center", paddingVertical: 2 }}>
         <View
           style={{
-            maxWidth: "88%",
+            maxWidth: 720,
             backgroundColor: palette.surface3,
             borderWidth: 1,
             borderColor: palette.line,
-            borderRadius: 8,
+            borderRadius: 10,
             paddingHorizontal: 10,
-            paddingVertical: 6,
+            paddingVertical: 8,
             gap: 4,
           }}
         >
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <Icon name="radio" size={11} color={palette.text3} />
-            <T style={{ flex: 1, fontSize: fontSize.micro, color: palette.text3, fontWeight: 600 }}>
+            <T style={{ flex: 1, fontSize: 10.5, color: palette.text3, fontWeight: 600 }}>
               入站事件
             </T>
-            <Mono style={{ fontSize: fontSize.micro, color: palette.text3 }}>{timestamp}</Mono>
+            <Mono style={{ fontSize: 9.5, color: palette.text3 }}>{timestamp}</Mono>
           </View>
-          <Markdown text={text} color={palette.text2} size={fontSize.micro} />
+          <Markdown text={text} color={palette.text2} size={11.5} />
           {expandControl}
         </View>
       </View>
     );
   } else if (message.role === "report") {
+    const reportTone = message.task_state ? stateTone(message.task_state) : palette.text2;
+    const reportSoft = message.task_state ? stateSoft(message.task_state) : palette.surface3;
+    const reportTitle = props.taskTitle ? `Worker · ${props.taskTitle}` : "Worker 汇报";
     bubble = (
       <View
         style={{
@@ -560,42 +624,71 @@ function MessageBubble(props: {
         <View
           style={{
             flexShrink: 1,
-            maxWidth: "84%",
-            backgroundColor: palette.surface2,
+            minWidth: 500,
+            maxWidth: 560,
+            backgroundColor: palette.surface,
             borderWidth: 1,
             borderColor: palette.line,
-            borderRadius: radius.md,
-            padding: 10,
-            gap: 5,
+            borderRadius: 12,
+            padding: 11,
+            gap: 7,
           }}
         >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Icon name="list-checks" size={12} color={palette.accent} />
-            <T style={{ flex: 1, fontSize: fontSize.micro, color: palette.accent, fontWeight: 600 }}>
-              Worker 汇报
-            </T>
-            {message.task_state ? (
-              <Badge
-                label={stateLabel(message.task_state)}
-                color={stateTone(message.task_state)}
-                background={palette.surface3}
-              />
-            ) : null}
-            <Mono style={{ fontSize: fontSize.micro, color: palette.text3 }}>{timestamp}</Mono>
-          </View>
-          <Markdown text={text} color={palette.text2} size={fontSize.caption} />
-          {expandControl}
-          {message.task_id ? (
-            <Pressable
-              label={`查看任务 ${message.task_id}`}
-              onPress={() => props.onOpenTask(message.task_id!)}
-              style={{ minHeight: 0, minWidth: 0, alignSelf: "flex-start" }}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <View
+              style={{
+                width: 28,
+                height: 28,
+                borderRadius: 8,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: reportSoft,
+                flexShrink: 0,
+              }}
             >
-              <T style={{ fontSize: fontSize.micro, color: palette.accent }}>
-                查看 Worker 任务 →
+              <Icon name="list-checks" size={14} color={reportTone} />
+            </View>
+            <View style={{ flex: 1, gap: 1 }}>
+              <T style={{ fontSize: 12, fontWeight: 600 }} numberOfLines={1}>
+                {reportTitle}
               </T>
-            </Pressable>
-          ) : null}
+              <T style={{ fontSize: 10.5, color: palette.text3 }} numberOfLines={1}>
+                {`${message.task_state ? stateLabel(message.task_state) : "执行汇报"} · ${timestamp}`}
+              </T>
+            </View>
+            {message.task_state ? (
+              <View
+                style={{
+                  paddingHorizontal: 6,
+                  paddingVertical: 2,
+                  borderRadius: 5,
+                  backgroundColor: reportSoft,
+                }}
+              >
+                <T style={{ fontSize: 9.5, fontWeight: 600, color: reportTone }}>
+                  {stateLabel(message.task_state)}
+                </T>
+              </View>
+            ) : null}
+          </View>
+          <Markdown text={text} color={palette.text2} size={12.5} />
+          {expandControl}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Mono style={{ flex: 1, fontSize: 9.5, color: palette.text3 }} numberOfLines={1}>
+              {message.task_id ? `${timestamp} · ${message.task_id}` : timestamp}
+            </Mono>
+            {message.task_id ? (
+              <Pressable
+                label={`查看任务 ${message.task_id}`}
+                onPress={() => props.onOpenTask(message.task_id!)}
+                style={{ minHeight: 0, minWidth: 0 }}
+              >
+                <T style={{ fontSize: 10.5, fontWeight: 500, color: palette.accent }}>
+                  查看任务 →
+                </T>
+              </Pressable>
+            ) : null}
+          </View>
         </View>
       </View>
     );
@@ -613,11 +706,15 @@ function MessageBubble(props: {
         {user ? null : <BotAvatar size={28} />}
         <View
           style={{
-            maxWidth: user ? "74%" : "80%",
+            maxWidth: user ? 540 : 560,
+            // Structured replies keep a comfortable reading width even when
+            // their longest line is short, matching the design's chat column.
+            ...(user || !message.content.includes("\n") ? {} : { minWidth: 460 }),
             backgroundColor: user ? palette.accent : palette.surface2,
             borderWidth: user ? 0 : 1,
             borderColor: palette.line,
-            borderRadius: 12,
+            borderRadius: 14,
+            ...(user ? { borderTopRightRadius: 4 } : { borderTopLeftRadius: 4 }),
             paddingHorizontal: 12,
             paddingVertical: 10,
             gap: 4,
@@ -626,18 +723,9 @@ function MessageBubble(props: {
           <Markdown
             text={text}
             color={user ? palette.accentInk : palette.text}
-            size={fontSize.body}
+            size={13}
           />
           {expandControl}
-          <Mono
-            style={{
-              fontSize: fontSize.micro,
-              color: user ? palette.accentInk : palette.text3,
-              opacity: 0.65,
-            }}
-          >
-            {timestamp}
-          </Mono>
         </View>
       </View>
     );
@@ -661,6 +749,7 @@ function Inspector(props: {
     <View
       style={{
         width: 288,
+        height: "100%",
         flexShrink: 0,
         borderLeftWidth: 1,
         borderLeftColor: palette.line,
@@ -670,8 +759,8 @@ function Inspector(props: {
       }}
     >
       <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
-        <T style={{ flex: 1, fontSize: fontSize.caption + 1, fontWeight: 600 }}>会话任务</T>
-        <Badge label={String(props.tasks.length)} background={palette.surface3} />
+        <T style={{ flex: 1, fontSize: 12, fontWeight: 600 }}>会话任务</T>
+        <Badge label={String(props.tasks.length)} background={palette.surface3} textSize={9.5} />
         <Pressable
           role="button"
           label="收起任务面板"
@@ -701,7 +790,7 @@ function Inspector(props: {
             >
               <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                 <StatusDot color={stateTone(task.state)} size={6} />
-                <T style={{ flex: 1, fontSize: fontSize.caption, fontWeight: 600 }} numberOfLines={2}>
+                <T style={{ flex: 1, fontSize: 11.5, fontWeight: 600 }} numberOfLines={2}>
                   {task.title}
                 </T>
               </View>
@@ -710,22 +799,23 @@ function Inspector(props: {
                   label={stateLabel(task.state)}
                   color={stateTone(task.state)}
                   background={palette.surface3}
+                  textSize={9}
                 />
                 <View style={{ flex: 1 }} />
-                <Mono style={{ fontSize: fontSize.micro, color: palette.text3 }}>
+                <Mono style={{ fontSize: 9.5, color: palette.text3 }}>
                   {formatAgo(task.created_at ?? "")}
                 </Mono>
               </View>
             </Pressable>
           ))}
           {props.tasks.length === 0 ? (
-            <T style={{ fontSize: fontSize.micro, color: palette.text3 }}>
+            <T style={{ fontSize: 10.5, color: palette.text3 }}>
               派工后，这里会出现独立的 Worker 任务和状态。
             </T>
           ) : null}
           <View style={{ height: 1, backgroundColor: palette.line, marginVertical: 4 }} />
           <View style={{ gap: 6 }}>
-            <T style={{ fontSize: fontSize.caption, fontWeight: 600 }}>长期记忆</T>
+            <T style={{ fontSize: 12, fontWeight: 600 }}>长期记忆</T>
             <View
               style={{
                 backgroundColor: palette.blueSoft,
@@ -734,23 +824,23 @@ function Inspector(props: {
                 gap: 3,
               }}
             >
-              <T style={{ fontSize: fontSize.micro, fontWeight: 600, color: palette.blue }}>
+              <T style={{ fontSize: 10.5, fontWeight: 600, color: palette.blue }}>
                 Bot 自动维护
               </T>
-              <T style={{ fontSize: fontSize.micro, color: palette.text2 }}>
+              <T style={{ fontSize: 10, color: palette.text2 }}>
                 偏好、约束和决策会写入核心记忆，并在每轮对话中注入。
               </T>
             </View>
           </View>
           <View style={{ height: 1, backgroundColor: palette.line, marginVertical: 4 }} />
           <View style={{ gap: 5 }}>
-            <T style={{ fontSize: fontSize.caption, fontWeight: 600 }}>Bot 资料</T>
-            <T style={{ fontSize: fontSize.micro, color: palette.text3 }}>
+            <T style={{ fontSize: 12, fontWeight: 600 }}>Bot 资料</T>
+            <T style={{ fontSize: 10.5, color: palette.text3 }}>
               只做规划、调度、分派与汇总，不挂载执行工具。
             </T>
             {props.bot.instructions.trim() ? (
               <T
-                style={{ fontSize: fontSize.micro, color: palette.text3 }}
+                style={{ fontSize: 10.5, color: palette.text3, lineHeight: 1.5 }}
                 numberOfLines={5}
               >
                 {props.bot.instructions}
@@ -771,7 +861,7 @@ function Inspector(props: {
               }}
             >
               <StatusDot color={palette.blue} size={4} />
-              <Mono style={{ fontSize: fontSize.micro, color: palette.text2 }}>
+              <Mono style={{ fontSize: 9.5, color: palette.text2 }}>
                 {props.bot.model ?? "DeepSeek V4.1 Flash 1017"}
               </Mono>
             </View>
@@ -861,9 +951,12 @@ function CreateBotPanel(props: {
           />
         </View>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          <View style={{ flex: 1 }}>
+          <View style={{ flex: 1, gap: 2 }}>
             <T style={{ fontSize: fontSize.micro, color: palette.text3 }}>
               Bot 只能派工、查进度、汇总和读写长期记忆，不能直接执行工具。
+            </T>
+            <T style={{ fontSize: fontSize.micro, color: palette.text3 }}>
+              创建后请先选择 Provider 与模型，未选择时无法发送消息。
             </T>
           </View>
           <Button label="取消" kind="quiet" onPress={props.onCancel} />
@@ -941,6 +1034,7 @@ function BotSettingsPanel(props: {
     <View
       style={{
         width: 320,
+        height: "100%",
         flexShrink: 0,
         borderLeftWidth: 1,
         borderLeftColor: palette.line,
@@ -1131,7 +1225,7 @@ function ThreadMenu(props: {
       }}
     >
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingBottom: 6 }}>
-        <T style={{ flex: 1, fontSize: fontSize.caption, fontWeight: 600 }}>切换会话</T>
+        <T style={{ flex: 1, fontSize: 12, fontWeight: 600 }}>切换会话</T>
         <Pressable
           role="button"
           label="收起会话切换"
@@ -1161,7 +1255,7 @@ function ThreadMenu(props: {
             hoverStyle={{ backgroundColor: palette.surface3 }}
           >
             <Icon name="message-square" size={12} color={palette.text2} />
-            <T style={{ flex: 1, fontSize: fontSize.caption }}>全部会话</T>
+            <T style={{ flex: 1, fontSize: 11.5 }}>全部会话</T>
             {props.active === null ? <Icon name="check" size={12} color={palette.accent} /> : null}
           </Pressable>
           {props.threads.map((thread) => {
@@ -1186,18 +1280,18 @@ function ThreadMenu(props: {
               >
                 <Icon name="git-branch" size={12} color={active ? palette.accent : palette.text2} />
                 <View style={{ flex: 1, gap: 1 }}>
-                  <Mono style={{ fontSize: fontSize.micro, color: palette.text2 }} numberOfLines={1}>
+                  <Mono style={{ fontSize: 10, color: palette.text2 }} numberOfLines={1}>
                     {thread.thread_id}
                   </Mono>
-                  <T style={{ fontSize: fontSize.micro, color: palette.text3 }} numberOfLines={1}>
+                  <T style={{ fontSize: 10.5, color: palette.text3 }} numberOfLines={1}>
                     {plainText(thread.preview)}
                   </T>
                 </View>
                 <View style={{ alignItems: "flex-end", gap: 1 }}>
-                  <Mono style={{ fontSize: fontSize.micro, color: palette.text3 }}>
+                  <Mono style={{ fontSize: 9.5, color: palette.text3 }}>
                     {formatAgo(thread.last_at)}
                   </Mono>
-                  <T style={{ fontSize: fontSize.micro, color: palette.text3 }}>
+                  <T style={{ fontSize: 9.5, color: palette.text3 }}>
                     {`${thread.message_count} 条`}
                   </T>
                 </View>
@@ -1206,251 +1300,12 @@ function ThreadMenu(props: {
             );
           })}
           {props.threads.length === 0 ? (
-            <T style={{ fontSize: fontSize.micro, color: palette.text3, paddingHorizontal: 8, paddingVertical: 6 }}>
+            <T style={{ fontSize: 10.5, color: palette.text3, paddingHorizontal: 8, paddingVertical: 6 }}>
               还没有线程消息。入站事件被路由到某个线程后，会出现在这里。
             </T>
           ) : null}
         </View>
       </Scroll>
-    </View>
-  );
-}
-
-function SettingsChip(props: {
-  icon: "cpu" | "brain" | "shield";
-  label: string;
-  testID: string;
-  tone?: string;
-  active: boolean;
-  onPress: () => void;
-}) {
-  return (
-    <Pressable
-      role="button"
-      testID={props.testID}
-      label={props.label}
-      onPress={props.onPress}
-      style={{
-        minHeight: 0,
-        minWidth: 0,
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 5,
-        paddingHorizontal: 8,
-        paddingVertical: 4,
-        borderRadius: 7,
-        backgroundColor: props.active ? palette.surface3 : "transparent",
-        borderWidth: 1,
-        borderColor: props.active ? palette.lineStrong : palette.line,
-      }}
-      hoverStyle={{ backgroundColor: palette.surface3 }}
-    >
-      <Icon name={props.icon} size={11} color={props.tone ?? palette.text2} />
-      <T
-        style={{
-          maxWidth: 180,
-          fontSize: fontSize.micro,
-          color: props.tone ?? palette.text2,
-        }}
-        numberOfLines={1}
-      >
-        {props.label}
-      </T>
-      <Icon name="chevron-down" size={9} color={palette.text3} />
-    </Pressable>
-  );
-}
-
-function OptionRow(props: {
-  label: string;
-  detail?: string;
-  selected: boolean;
-  onPress: () => void;
-}) {
-  return (
-    <Pressable
-      role="button"
-      label={props.label}
-      onPress={props.onPress}
-      style={{
-        minHeight: 0,
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 8,
-        paddingHorizontal: 9,
-        paddingVertical: 7,
-        borderRadius: 7,
-        backgroundColor: props.selected ? palette.surface3 : "transparent",
-      }}
-      hoverStyle={{ backgroundColor: palette.surface3 }}
-    >
-      <View style={{ flex: 1, gap: 1 }}>
-        <T style={{ fontSize: fontSize.caption, fontWeight: props.selected ? 600 : 400 }}>
-          {props.label}
-        </T>
-        {props.detail ? (
-          <T style={{ fontSize: fontSize.micro, color: palette.text3 }} numberOfLines={2}>
-            {props.detail}
-          </T>
-        ) : null}
-      </View>
-      {props.selected ? <Icon name="check" size={12} color={palette.accent} /> : null}
-    </Pressable>
-  );
-}
-
-/** Model, reasoning effort and approval preset for the selected bot.
- *
- * These live next to the composer (like other agent cockpits) instead of a
- * settings page: the user changes them while writing the next instruction.
- */
-function BotControls(props: {
-  bot: Bot | null;
-  busy: boolean;
-  picker: PickerKind | null;
-  models: string[];
-  onPicker: (picker: PickerKind | null) => void;
-  onPatch: (patch: {
-    model?: string;
-    reasoning_effort?: string;
-    approval_mode?: ApprovalMode;
-  }) => void;
-}) {
-  if (!props.bot) return null;
-  const bot = props.bot;
-  const models = props.models;
-  const modelLabel = bot.model?.trim() || "默认模型";
-  const effort = bot.reasoning_effort ?? null;
-  const approval = bot.approval_mode ?? "autonomous";
-  const approvalTone =
-    approval === "confirm"
-      ? palette.accent
-      : approval === "full_access"
-        ? palette.green
-        : palette.blue;
-  return (
-    <View style={{ gap: 6 }}>
-      {props.picker ? (
-        <View
-          style={{
-            backgroundColor: palette.surface,
-            borderWidth: 1,
-            borderColor: palette.line,
-            borderRadius: radius.md,
-            padding: 6,
-          }}
-        >
-          <View
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              paddingHorizontal: 6,
-              paddingBottom: 4,
-            }}
-          >
-            <T style={{ flex: 1, fontSize: fontSize.micro, color: palette.text3 }}>
-              {props.picker === "model"
-                ? "选择模型"
-                : props.picker === "effort"
-                  ? "思考强度"
-                  : "权限审批"}
-            </T>
-            <Pressable
-              role="button"
-              label="关闭选择"
-              onPress={() => props.onPicker(null)}
-              style={{ minHeight: 0, minWidth: 0, width: 20, height: 20, alignItems: "center", justifyContent: "center" }}
-            >
-              <Icon name="x" size={11} color={palette.text3} />
-            </Pressable>
-          </View>
-          <Scroll style={{ maxHeight: 230 }}>
-            <View style={{ gap: 1 }}>
-              {props.picker === "model" ? (
-                <View style={{ gap: 1 }}>
-                  <OptionRow
-                    label="跟随默认"
-                    detail="使用 Bot 角色配置的模型"
-                    selected={!bot.model}
-                    onPress={() => props.onPatch({ model: "" })}
-                  />
-                  {["router", "worker", "utility", "judge"]
-                    .filter((role) => !models.some((model) => model === role))
-                    .map((role) => (
-                      <OptionRow
-                        label={`${role} 角色`}
-                        detail="按配置解析到具体模型"
-                        selected={bot.model === role}
-                        onPress={() => props.onPatch({ model: role })}
-                      />
-                    ))}
-                  {models.map((model) => (
-                    <OptionRow
-                      label={model}
-                      selected={bot.model === model}
-                      onPress={() => props.onPatch({ model })}
-                    />
-                  ))}
-                  {!models.length ? (
-                    <T style={{ fontSize: fontSize.micro, color: palette.text3, padding: 8 }}>
-                      还没有发现已配置的 Provider 模型；可以先用角色或默认模型。
-                    </T>
-                  ) : null}
-                </View>
-              ) : props.picker === "effort" ? (
-                EFFORT_OPTIONS.map((option) => (
-                  <OptionRow
-                    label={option.name}
-                    detail={option.desc}
-                    selected={(option.value === "default" && !effort) || option.value === effort}
-                    onPress={() =>
-                      props.onPatch({
-                        reasoning_effort: option.value === "default" ? "" : option.value,
-                      })
-                    }
-                  />
-                ))
-              ) : (
-                APPROVAL_OPTIONS.map((option) => (
-                  <OptionRow
-                    label={option.name}
-                    detail={option.desc}
-                    selected={option.value === approval}
-                    onPress={() => props.onPatch({ approval_mode: option.value })}
-                  />
-                ))
-              )}
-            </View>
-          </Scroll>
-        </View>
-      ) : null}
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-        <SettingsChip
-          icon="cpu"
-          testID="bot-control-model"
-          label={modelLabel}
-          active={props.picker === "model"}
-          onPress={() => props.onPicker(props.picker === "model" ? null : "model")}
-        />
-        <SettingsChip
-          icon="brain"
-          testID="bot-control-effort"
-          label={`思考 ${effortLabel(effort)}`}
-          active={props.picker === "effort"}
-          onPress={() => props.onPicker(props.picker === "effort" ? null : "effort")}
-        />
-        <SettingsChip
-          icon="shield"
-          testID="bot-control-approval"
-          label={approvalLabel(approval)}
-          tone={approvalTone}
-          active={props.picker === "approval"}
-          onPress={() => props.onPicker(props.picker === "approval" ? null : "approval")}
-        />
-        {props.busy ? (
-          <T style={{ fontSize: fontSize.micro, color: palette.text3 }}>保存中…</T>
-        ) : null}
-      </View>
     </View>
   );
 }
@@ -1471,7 +1326,18 @@ export function DesktopBotsScreen(props: {
   const readMarkerId = signal<string | null>(null);
   const summaries = signal<Record<string, BotConversationSummary>>({});
   const picker = signal<PickerKind | null>(null);
-  const availableModels = signal<string[]>([]);
+  const modelScope = signal<ModelScope>("router");
+  const modelQuery = signal("");
+  const routerProvider = signal<string | null>(null);
+  const workerProvider = signal<string | null>(null);
+  const providerOpen = signal(false);
+  const effortIgnition = signal<{
+    x: number;
+    opacity: number;
+    hues: [string, string, string];
+    label: string;
+  } | null>(null);
+  const availableProviders = signal<ProviderGroup[]>([]);
   const settingsBusy = signal(false);
   const loading = signal(true);
   const error = signal<string | null>(null);
@@ -1479,7 +1345,9 @@ export function DesktopBotsScreen(props: {
   const sending = signal(false);
   const creating = signal(false);
   const filter = signal("");
-  const inspectorOpen = signal(true);
+  // The session inspector is an overlay drawer: the conversation keeps the
+  // full width until the user asks for tasks, memory or Bot details.
+  const inspectorOpen = signal(false);
   // New messages that arrived while the user is reading older history.
   const unread = signal(0);
   // Server-side unread count and read watermark, for the "jump to unread"
@@ -1536,6 +1404,7 @@ export function DesktopBotsScreen(props: {
   let currentPosition: ReadingPosition | null = null;
   let positionTimer: ReturnType<typeof setTimeout> | null = null;
   let jumpingUnread = false;
+  let effortTimer: ReturnType<typeof setInterval> | null = null;
 
   /** Drop every per-conversation signal before loading another bot/thread. */
   function resetConversation() {
@@ -1849,16 +1718,48 @@ export function DesktopBotsScreen(props: {
     }
   }
 
+  /** One-shot accent sweep shown when the reasoning tier changes. */
+  function igniteEffort(hues: [string, string, string], label: string) {
+    if (effortTimer) clearInterval(effortTimer);
+    const started = Date.now();
+    const total = 1_200;
+    const step = () => {
+      const progress = Math.min(1, (Date.now() - started) / total);
+      const eased =
+        progress < 0.5
+          ? 2 * progress * progress
+          : 1 - Math.pow(-2 * progress + 2, 2) / 2;
+      effortIgnition.set({
+        x: -140 + eased * 520,
+        opacity: Math.sin(Math.PI * progress) * 0.42,
+        hues,
+        label,
+      });
+      if (progress >= 1 && effortTimer) {
+        clearInterval(effortTimer);
+        effortTimer = null;
+        effortIgnition.set(null);
+      }
+    };
+    effortTimer = setInterval(step, 33);
+  }
+
+  function stopEffortIgnition() {
+    if (effortTimer) clearInterval(effortTimer);
+    effortTimer = null;
+    effortIgnition.set(null);
+  }
+
   /** Persist model / effort / approval changes from the composer chips. */
-  async function patchBot(patch: {
-    model?: string;
-    reasoning_effort?: string;
-    approval_mode?: ApprovalMode;
-  }) {
+  function patchBot(patch: BotPatch): Promise<void> {
+    botPatchQueue = botPatchQueue.then(() => applyBotPatch(patch));
+    return botPatchQueue;
+  }
+
+  async function applyBotPatch(patch: BotPatch) {
     const botId = selected();
-    if (!botId || settingsBusy()) return;
+    if (!botId) return;
     settingsBusy.set(true);
-    picker.set(null);
     try {
       const result = await props.rpc.call<BotUpdateResult>("bot.update", {
         bot_id: botId,
@@ -1878,55 +1779,41 @@ export function DesktopBotsScreen(props: {
     }
   }
 
-  /** Discover configured provider models the first time the picker opens. */
-  async function loadModels() {
-    if (availableModels().length) return;
+  /** Load providers and their model catalogs for the model picker. */
+  async function loadProviders() {
     try {
-      const result = await props.rpc.call<{ settings: Record<string, unknown> }>(
-        "settings.get",
-        {},
-      );
-      const settings = result.settings ?? {};
-      const found = new Set<string>();
-      const collect = (provider: unknown) => {
-        if (!provider || typeof provider !== "object") return;
-        const value = provider as Record<string, unknown>;
-        const providerId = typeof value.id === "string" ? value.id.trim() : "";
-        const push = (modelId: unknown) => {
-          if (typeof modelId !== "string" || !modelId.trim()) return;
-          // A provider-qualified reference is unambiguous when two providers
-          // expose the same model id.
-          found.add(providerId ? `${providerId}/${modelId.trim()}` : modelId.trim());
-        };
-        for (const model of Array.isArray(value.models) ? value.models : []) {
-          const id =
-            typeof model === "string"
-              ? model
-              : model && typeof model === "object"
-                ? (model as Record<string, unknown>).id
-                : null;
-          push(id);
+      const gateway = await fetchGateway(props.rpc);
+      const groups = providerGroups(gateway);
+      // Keep a saved reference selectable even if its provider was disabled
+      // after the bot was configured; the run will surface the real error.
+      const ensureRef = (reference: string | null | undefined) => {
+        const value = reference?.trim() ?? "";
+        if (!value) return;
+        if (groups.some((group) => group.models.some((model) => model.id === value))) return;
+        const slash = value.indexOf("/");
+        if (slash > 0) {
+          const providerId = value.slice(0, slash);
+          const modelId = value.slice(slash + 1);
+          let group = groups.find((item) => item.id === providerId);
+          if (!group) {
+            group = { id: providerId, name: providerId, models: [] };
+            groups.push(group);
+          }
+          group.models.push({ id: modelId, name: modelId });
+          return;
         }
-        push(value.model);
+        let group = groups.find((item) => item.id === "custom");
+        if (!group) {
+          group = { id: "custom", name: "自定义模型", models: [] };
+          groups.push(group);
+        }
+        group.models.push({ id: value, name: value });
       };
-      for (const provider of Array.isArray(settings.providers) ? settings.providers : []) {
-        collect(provider);
-      }
-      collect(settings.provider_config);
-      for (const model of Array.isArray(settings.models) ? settings.models : []) {
-        const id =
-          typeof model === "string"
-            ? model
-            : model && typeof model === "object"
-              ? (model as Record<string, unknown>).id
-              : null;
-        if (typeof id === "string" && id.trim()) found.add(id);
-      }
-      const current = view()?.bot.model;
-      if (current) found.add(current);
-      availableModels.set([...found]);
+      ensureRef(view()?.bot.model);
+      ensureRef(view()?.bot.worker_model);
+      availableProviders.set(groups);
     } catch {
-      // Settings discovery is optional; the role presets remain usable.
+      // Provider discovery is optional; the panel reports an empty catalog.
     }
   }
 
@@ -2240,6 +2127,17 @@ export function DesktopBotsScreen(props: {
     const botId = selected();
     const text = composer().trim();
     if (!botId || !text || sending() || threadFilter()) return;
+    if (!currentBot()?.model?.includes("/")) {
+      picker.set("model");
+      modelScope.set("router");
+      modelQuery.set("");
+      providerOpen.set(false);
+      routerProvider.set(null);
+      workerProvider.set(null);
+      void loadProviders();
+      error.set("请先为 Bot 选择 Provider 与模型");
+      return;
+    }
     sending.set(true);
     error.set(null);
     try {
@@ -2273,9 +2171,15 @@ export function DesktopBotsScreen(props: {
     return sorted.filter((bot) => bot.name.toLowerCase().includes(query));
   };
   const workerCount = () => snapshot()?.tasks.length ?? 0;
+  // Worker reports show the live task title when it is still in the snapshot;
+  // older reports fall back to the generic card title.
+  const taskTitleFor = (message: BotMessage) =>
+    message.task_id
+      ? snapshot()?.tasks.find((task) => task.id === message.task_id)?.title ?? null
+      : null;
 
   return (
-    <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
+    <View style={{ flex: 1, flexDirection: "row", minHeight: 0, position: "relative" }}>
       <ConversationRail
         bots={visibleBots()}
         selected={selected()}
@@ -2349,21 +2253,12 @@ export function DesktopBotsScreen(props: {
             >
               <BotAvatar size={36} />
               <View style={{ flex: 1, gap: 2 }}>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                  <T style={{ fontSize: fontSize.subtitle, fontWeight: 600 }}>
-                    {currentBot()?.name ?? ""}
-                  </T>
-                  {currentBot()?.is_default ? (
-                    <Badge
-                      label="默认"
-                      color={palette.accent}
-                      background={palette.surface3}
-                    />
-                  ) : null}
-                </View>
+                <T style={{ fontSize: 15, fontWeight: 600 }}>
+                  {currentBot()?.name ?? ""}
+                </T>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                   <StatusDot color={palette.green} size={5} />
-                  <T style={{ fontSize: fontSize.micro, color: palette.text3 }}>
+                  <T style={{ fontSize: 10.5, color: palette.text3 }}>
                     {snapshot()?.thinking || sending()
                       ? "主 Agent · 正在规划…"
                       : "主 Agent · 在线 · 只规划与汇总"}
@@ -2376,22 +2271,15 @@ export function DesktopBotsScreen(props: {
                   role="button"
                   label={`跳到最老未读消息，${Math.max(serverUnread(), unread())} 条未读`}
                   onPress={() => void jumpToOldestUnread()}
+                  tooltip={iconTip("跳到最早未读")}
                   style={{
-                    minHeight: 0,
-                    minWidth: 0,
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 6,
-                    paddingHorizontal: 8,
-                    paddingVertical: 5,
-                    borderRadius: 7,
+                    ...headerChip,
                     backgroundColor: palette.accentSoft,
-                    borderWidth: 1,
                     borderColor: "#4A3A1A",
                   }}
                 >
                   <Icon name="arrow-up" size={13} color={palette.accent} />
-                  <T style={{ fontSize: fontSize.micro, color: palette.accent }}>
+                  <T style={{ fontSize: 10.5, color: palette.accent }}>
                     {`未读 ${Math.max(serverUnread(), unread()) > 99 ? "99+" : Math.max(serverUnread(), unread())}`}
                   </T>
                 </Pressable>
@@ -2401,17 +2289,10 @@ export function DesktopBotsScreen(props: {
                 role="button"
                 label="切换会话线程"
                 onPress={() => void toggleThreadMenu()}
+                tooltip={iconTip("切换会话线程")}
                 style={{
-                  minHeight: 0,
-                  minWidth: 0,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 6,
-                  paddingHorizontal: 8,
-                  paddingVertical: 5,
-                  borderRadius: 7,
+                  ...headerChip,
                   backgroundColor: threadMenuOpen() ? palette.surface3 : palette.surface2,
-                  borderWidth: 1,
                   borderColor: threadFilter() ? "#4A3A1A" : palette.line,
                 }}
               >
@@ -2422,7 +2303,7 @@ export function DesktopBotsScreen(props: {
                 />
                 <T
                   style={{
-                    fontSize: fontSize.micro,
+                    fontSize: 10.5,
                     color: threadFilter() ? palette.accent : palette.text2,
                   }}
                 >
@@ -2442,43 +2323,32 @@ export function DesktopBotsScreen(props: {
                     void openSettings();
                   }
                 }}
+                tooltip={iconTip("绑定与 Bot 设置")}
                 style={{
-                  minHeight: 0,
-                  minWidth: 0,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 6,
-                  paddingHorizontal: 8,
-                  paddingVertical: 5,
-                  borderRadius: 7,
+                  ...headerChip,
+                  width: 28,
+                  paddingHorizontal: 0,
+                  justifyContent: "center",
                   backgroundColor: settingsOpen() ? palette.surface3 : palette.surface2,
-                  borderWidth: 1,
                   borderColor: palette.line,
                 }}
               >
                 <Icon name="link-2" size={13} color={palette.accent} />
-                <T style={{ fontSize: fontSize.micro, color: palette.text2 }}>绑定</T>
               </Pressable>
               <Pressable
+                testID="bot-inspector-toggle"
                 role="button"
                 label={inspectorOpen() ? "收起会话任务" : "打开会话任务"}
                 onPress={() => inspectorOpen.set(!inspectorOpen())}
+                tooltip={iconTip("会话任务、记忆与 Bot 资料")}
                 style={{
-                  minHeight: 0,
-                  minWidth: 0,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 6,
-                  paddingHorizontal: 8,
-                  paddingVertical: 5,
-                  borderRadius: 7,
+                  ...headerChip,
                   backgroundColor: inspectorOpen() ? palette.surface3 : palette.surface2,
-                  borderWidth: 1,
                   borderColor: palette.line,
                 }}
               >
                 <Icon name="list-checks" size={13} color={palette.accent} />
-                <T style={{ fontSize: fontSize.micro, color: palette.text2 }}>
+                <T style={{ fontSize: 10.5, color: palette.text2 }}>
                   {`任务 ${workerCount()}`}
                 </T>
               </Pressable>
@@ -2497,14 +2367,14 @@ export function DesktopBotsScreen(props: {
                   flexDirection: "row",
                   alignItems: "center",
                   gap: 8,
-                  paddingHorizontal: 20,
+                  paddingHorizontal: 24,
                   paddingVertical: 7,
                   backgroundColor: palette.accentSoft,
                 }}
               >
                 <Icon name="git-branch" size={12} color={palette.accent} />
                 <Mono
-                  style={{ flex: 1, fontSize: fontSize.micro, color: palette.text2 }}
+                  style={{ flex: 1, fontSize: 10, color: palette.text2 }}
                   numberOfLines={1}
                 >
                   {threadFilter()}
@@ -2525,7 +2395,7 @@ export function DesktopBotsScreen(props: {
                   }}
                 >
                   <Icon name="arrow-left" size={10} color={palette.accent} />
-                  <T style={{ fontSize: fontSize.micro, color: palette.accent }}>全部会话</T>
+                  <T style={{ fontSize: 10.5, color: palette.accent }}>全部会话</T>
                 </Pressable>
               </View>
             ) : null}
@@ -2575,6 +2445,9 @@ export function DesktopBotsScreen(props: {
                   lastContentHeight = height;
                 }}
                 style={{
+                  width: "100%",
+                  maxWidth: 980,
+                  alignSelf: "center",
                   paddingHorizontal: 24,
                   paddingTop: 14,
                   // Extra tail room keeps the newest bubble clear of the
@@ -2585,18 +2458,22 @@ export function DesktopBotsScreen(props: {
               >
                 <View
                   style={{
+                    flexDirection: "row",
                     alignItems: "center",
                     justifyContent: "center",
+                    gap: 8,
                     paddingVertical: 4,
                   }}
                 >
-                  <Mono style={{ fontSize: fontSize.micro, color: palette.text3 }}>
+                  <View style={{ width: 38, height: 1, backgroundColor: palette.line }} />
+                  <Mono style={{ fontSize: 10, color: palette.text3 }}>
                     {loadingOlder()
                       ? "正在加载更早消息…"
                       : hasMore()
                         ? "向上滚动加载更早消息"
                         : "已到会话开头"}
                   </Mono>
+                  <View style={{ width: 38, height: 1, backgroundColor: palette.line }} />
                 </View>
                 {messages().map((message) => (
                   <View
@@ -2631,6 +2508,7 @@ export function DesktopBotsScreen(props: {
                         message={message}
                         expanded
                         showUnreadDivider={readMarkerId() === message.id}
+                        taskTitle={taskTitleFor(message)}
                         onToggleExpand={() => toggleExpanded(message.id)}
                         onOpenTask={props.onOpenTask}
                       />
@@ -2639,6 +2517,7 @@ export function DesktopBotsScreen(props: {
                         message={message}
                         expanded={false}
                         showUnreadDivider={readMarkerId() === message.id}
+                        taskTitle={taskTitleFor(message)}
                         onToggleExpand={() => toggleExpanded(message.id)}
                         onOpenTask={props.onOpenTask}
                       />
@@ -2655,14 +2534,15 @@ export function DesktopBotsScreen(props: {
                         gap: 8,
                         paddingHorizontal: 12,
                         paddingVertical: 9,
-                        borderRadius: 12,
+                        borderRadius: 14,
+                        borderTopLeftRadius: 4,
                         backgroundColor: palette.surface2,
                         borderWidth: 1,
                         borderColor: palette.line,
                       }}
                     >
                       <StatusDot color={palette.accent} size={5} />
-                      <T style={{ fontSize: fontSize.micro, color: palette.text3 }}>
+                      <T style={{ fontSize: 10.5, color: palette.text3 }}>
                         {currentBot()?.name ?? "主 Agent"}正在输入…
                       </T>
                     </View>
@@ -2689,14 +2569,14 @@ export function DesktopBotsScreen(props: {
                   }}
                 >
                   <Icon name="chevron-down" size={11} color={palette.accent} />
-                  <T style={{ fontSize: fontSize.micro, color: palette.accent }}>
+                  <T style={{ fontSize: 10.5, color: palette.accent }}>
                     {`${unread()} 条新消息`}
                   </T>
                 </Pressable>
               </View>
             ) : null}
             {error() ? (
-              <View style={{ paddingHorizontal: 20, paddingBottom: 4 }}>
+              <View style={{ paddingHorizontal: 24, paddingBottom: 4 }}>
                 <ErrorBanner message={error()!} />
               </View>
             ) : null}
@@ -2705,80 +2585,126 @@ export function DesktopBotsScreen(props: {
                 style={{
                   borderTopWidth: 1,
                   borderTopColor: palette.line,
-                  paddingHorizontal: 20,
+                  paddingHorizontal: 24,
                   paddingVertical: 12,
                   gap: 4,
                 }}
               >
-                <T style={{ fontSize: fontSize.micro, color: palette.text2 }}>
+                <T style={{ fontSize: 10.5, color: palette.text2 }}>
                   正在查看这一线程的历史；回复会进入 Bot 主会话。
                 </T>
-                <T style={{ fontSize: fontSize.micro, color: palette.text3 }}>
+                <T style={{ fontSize: 10.5, color: palette.text3 }}>
                   需要继续对话时，先切回全部会话。
                 </T>
               </View>
             ) : (
             <View
               style={{
+                width: "100%",
+                maxWidth: 980,
+                alignSelf: "center",
                 borderTopWidth: 1,
                 borderTopColor: palette.line,
-                paddingHorizontal: 20,
+                paddingHorizontal: 24,
                 paddingTop: 11,
-                paddingBottom: 9,
-                gap: 6,
+                paddingBottom: 11,
+                gap: 5,
               }}
             >
               <BotControls
                 bot={currentBot()}
                 busy={settingsBusy()}
                 picker={picker()}
-                models={availableModels()}
+                providers={availableProviders()}
+                scope={modelScope()}
+                query={modelQuery()}
+                routerProvider={routerProvider()}
+                workerProvider={workerProvider()}
+                providerOpen={providerOpen()}
+                onScope={modelScope.set}
+                onQuery={modelQuery.set}
+                onRouterProvider={routerProvider.set}
+                onWorkerProvider={workerProvider.set}
+                onProviderOpen={providerOpen.set}
+                effortIgnition={effortIgnition()}
+                onEffortIgnite={igniteEffort}
                 onPicker={(next) => {
                   picker.set(next);
-                  if (next === "model") void loadModels();
+                  if (next !== "effort") stopEffortIgnition();
+                  if (next) {
+                    modelQuery.set("");
+                    providerOpen.set(false);
+                    if (next === "model") {
+                      modelScope.set("router");
+                      routerProvider.set(null);
+                      workerProvider.set(null);
+                      void loadProviders();
+                    }
+                  }
                 }}
                 onPatch={(patch) => void patchBot(patch)}
               />
-              <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 9 }}>
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "flex-end",
+                  minHeight: 44,
+                  maxHeight: 120,
+                  gap: 9,
+                  paddingLeft: 12,
+                  paddingRight: 5,
+                  paddingVertical: 5,
+                  backgroundColor: palette.surface2,
+                  borderWidth: 1,
+                  borderColor: palette.line,
+                  borderRadius: 12,
+                }}
+              >
                 <View
+                  testID="bot-composer-plus"
                   style={{
-                    flex: 1,
-                    minHeight: 44,
-                    maxHeight: 120,
-                    flexDirection: "row",
-                    alignItems: "flex-end",
-                    gap: 8,
-                    paddingHorizontal: 12,
-                    paddingVertical: 6,
-                    backgroundColor: palette.surface2,
-                    borderWidth: 1,
-                    borderColor: palette.line,
-                    borderRadius: 12,
+                    width: 15,
+                    height: 34,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    flexShrink: 0,
                   }}
                 >
                   <Icon name="plus" size={15} color={palette.text3} />
-                  <Input
-                    testID="bot-composer"
-                    value={composer()}
-                    onChange={(event) => composer.set(event.value.slice(0, 8000))}
-                    placeholder={`给 ${currentBot()?.name ?? "Bot"} 发消息…`}
-                    multiline
-                    maxLength={8000}
-                    accessibilityLabel="发给 Bot"
-                    style={{
-                      flex: 1,
-                      minHeight: 30,
-                      maxHeight: 104,
-                      backgroundColor: "transparent",
-                      color: palette.text,
-                      fontSize: fontSize.body,
-                      paddingHorizontal: 0,
-                      paddingVertical: 4,
-                      textAlignVertical: "top",
-                      placeholderColor: palette.text3,
-                      caretColor: palette.accent,
-                    }}
-                  />
+                </View>
+                <Input
+                  testID="bot-composer"
+                  value={composer()}
+                  onChange={(event) => composer.set(event.value.slice(0, 8000))}
+                  placeholder={`给 ${currentBot()?.name ?? "Bot"} 发消息…`}
+                  multiline
+                  maxLength={8000}
+                  accessibilityLabel="发给 Bot"
+                  style={{
+                    flex: 1,
+                    minHeight: 34,
+                    maxHeight: 104,
+                    backgroundColor: "transparent",
+                    color: palette.text,
+                    fontSize: 13,
+                    paddingHorizontal: 0,
+                    paddingTop: 8,
+                    paddingBottom: 4,
+                    textAlignVertical: "top",
+                    placeholderColor: palette.text3,
+                    caretColor: palette.accent,
+                  }}
+                />
+                <View
+                  testID="bot-composer-attach"
+                  style={{
+                    width: 14,
+                    height: 34,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    flexShrink: 0,
+                  }}
+                >
                   <Icon name="paperclip" size={14} color={palette.text3} />
                 </View>
                 <Pressable
@@ -2790,56 +2716,116 @@ export function DesktopBotsScreen(props: {
                   style={{
                     minHeight: 0,
                     minWidth: 0,
-                    width: 36,
-                    height: 36,
-                    borderRadius: 18,
+                    width: 34,
+                    height: 34,
+                    borderRadius: 17,
                     alignItems: "center",
                     justifyContent: "center",
                     backgroundColor: palette.accent,
                     opacity: sending() || !composer().trim() ? 0.45 : 1,
                   }}
                 >
-                  <Icon name="send" size={15} color={palette.accentInk} />
+                  <Icon name="send" size={14} color={palette.accentInk} />
                 </Pressable>
               </View>
-              <T style={{ fontSize: fontSize.micro, color: palette.text3 }}>
+              <Mono style={{ fontSize: 9.5, color: palette.text3 }}>
                 Bot 负责规划派工 · 支持 Markdown · 长消息可展开
-              </T>
+              </Mono>
             </View>
             )}
           </View>
         )}
       </View>
+      {effortIgnition() ? (
+        <View
+          style={{
+            position: "absolute",
+            top: 80,
+            right: 24,
+            zIndex: 60,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 7,
+            height: 30,
+            paddingLeft: 9,
+            paddingRight: 11,
+            borderRadius: 15,
+            borderWidth: 1,
+            borderColor: effortIgnition()!.hues[0],
+            backgroundColor: palette.surface3,
+            opacity: Math.min(1, effortIgnition()!.opacity * 2.4),
+            boxShadow: "0 6px 20px #00000099",
+          }}
+        >
+          <View
+            style={{
+              width: 3,
+              height: 16,
+              borderRadius: 2,
+              backgroundColor: effortIgnition()!.hues[0],
+            }}
+          />
+          <T style={{ fontSize: 9, color: palette.text3 }}>思考强度</T>
+          <T style={{ fontSize: 12, fontWeight: 600, color: effortIgnition()!.hues[0] }}>
+            {effortIgnition()!.label}
+          </T>
+        </View>
+      ) : null}
       {!creating() && currentBot() && settingsOpen() ? (
-        <BotSettingsPanel
-          bot={currentBot()!}
-          bindings={bindings()}
-          kind={bindingKind()}
-          value={bindingValue()}
-          busy={bindingBusy()}
-          deleteArmed={deleteArmed()}
-          error={bindingError()}
-          onKind={(kind) => {
-            bindingKind.set(kind);
-            bindingError.set(null);
+        <View
+          style={{
+            position: "absolute",
+            top: 0,
+            right: 0,
+            bottom: 0,
+            width: 320,
+            zIndex: 30,
+            boxShadow: "-12px 0 32px #00000066",
           }}
-          onValue={bindingValue.set}
-          onBind={() => void bindValue()}
-          onUnbind={(bindingId) => void unbindBinding(bindingId)}
-          onSetDefault={() => void setDefaultBot()}
-          onDelete={() => void deleteCurrentBot()}
-          onClose={() => {
-            settingsOpen.set(false);
-            deleteArmed.set(false);
-          }}
-        />
+        >
+          <BotSettingsPanel
+            bot={currentBot()!}
+            bindings={bindings()}
+            kind={bindingKind()}
+            value={bindingValue()}
+            busy={bindingBusy()}
+            deleteArmed={deleteArmed()}
+            error={bindingError()}
+            onKind={(kind) => {
+              bindingKind.set(kind);
+              bindingError.set(null);
+            }}
+            onValue={bindingValue.set}
+            onBind={() => void bindValue()}
+            onUnbind={(bindingId) => void unbindBinding(bindingId)}
+            onSetDefault={() => void setDefaultBot()}
+            onDelete={() => void deleteCurrentBot()}
+            onClose={() => {
+              settingsOpen.set(false);
+              deleteArmed.set(false);
+            }}
+          />
+        </View>
       ) : !creating() && currentBot() && inspectorOpen() ? (
-        <Inspector
-          tasks={snapshot()?.tasks ?? []}
-          bot={currentBot()!}
-          onOpenTask={props.onOpenTask}
-          onClose={() => inspectorOpen.set(false)}
-        />
+        <View
+          testID="bot-inspector-drawer"
+          style={{
+            position: "absolute",
+            top: 0,
+            right: 0,
+            bottom: 0,
+            width: 288,
+            zIndex: 30,
+            boxShadow: "-12px 0 32px #00000066",
+          }}
+        >
+          <Inspector
+            tasks={snapshot()?.tasks ?? []}
+            bot={currentBot()!}
+            onOpenTask={props.onOpenTask}
+            onClose={() => inspectorOpen.set(false)}
+          />
+        </View>
       ) : null}
     </View>
   );

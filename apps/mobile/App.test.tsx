@@ -44,6 +44,99 @@ function cloneValue<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
+function defaultGateway(): Record<string, unknown> {
+  return {
+    providers: [
+      {
+        id: "mock",
+        display_name: "Mock Provider",
+        protocol: "openai_chat",
+        base_url: "https://mock.test/v1",
+        auth: "bearer",
+        enabled: true,
+        has_key: true,
+        key_source: "local",
+        timeout_secs: 120,
+        models: [
+          {
+            id: "test-model",
+            display_name: "Test Model",
+            enabled: true,
+            context_window: 128000,
+            max_output_tokens: 8192,
+            capabilities: {
+              streaming: true,
+              tool_calls: true,
+              parallel_tool_calls: true,
+              vision: true,
+              reasoning: false,
+              json_mode: true,
+              embeddings: false,
+            },
+            pricing: null,
+          },
+          {
+            id: "fast-model",
+            display_name: "Fast Model",
+            enabled: true,
+            context_window: 128000,
+            max_output_tokens: 8192,
+            capabilities: {
+              streaming: true,
+              tool_calls: true,
+              parallel_tool_calls: true,
+              vision: false,
+              reasoning: false,
+              json_mode: true,
+              embeddings: false,
+            },
+            pricing: null,
+          },
+        ],
+      },
+      {
+        id: "alt",
+        display_name: "Alt Provider",
+        protocol: "openai_chat",
+        base_url: "https://alt.test/v1",
+        auth: "bearer",
+        enabled: true,
+        has_key: true,
+        key_source: "local",
+        timeout_secs: 120,
+        models: [
+          {
+            id: "alt-model",
+            display_name: "Alt Model",
+            enabled: true,
+            context_window: 128000,
+            max_output_tokens: 8192,
+            capabilities: {
+              streaming: true,
+              tool_calls: true,
+              parallel_tool_calls: true,
+              vision: false,
+              reasoning: false,
+              json_mode: true,
+              embeddings: false,
+            },
+            pricing: null,
+          },
+        ],
+      },
+    ],
+    roles: {},
+    default_model: null,
+    source: "test",
+    policy: {
+      max_attempts: 3,
+      base_backoff_ms: 200,
+      max_backoff_ms: 2000,
+      per_provider_concurrency: 4,
+    },
+  };
+}
+
 function gatewayWithProvider(): Record<string, unknown> {
   return {
     providers: [
@@ -97,7 +190,7 @@ function resultFor(
 ): unknown {
   switch (method) {
     case "model.gateway.get":
-      return cloneValue(state.gateway ?? emptyGateway());
+      return cloneValue(state.gateway ?? defaultGateway());
     case "model.provider.save": {
       const gateway = cloneValue(state.gateway ?? emptyGateway()) as {
         providers: Array<Record<string, unknown>>;
@@ -207,6 +300,28 @@ function resultFor(
                 unread: 2,
               },
             ],
+      };
+    case "settings.get":
+      return {
+        settings: {
+          providers: [
+            {
+              id: "mock",
+              display_name: "Mock Provider",
+              protocol: "openai_chat",
+              models: [
+                { id: "test-model", name: "Test Model", vision: true },
+                { id: "fast-model", name: "Fast Model", vision: false },
+              ],
+            },
+            {
+              id: "alt",
+              display_name: "Alt Provider",
+              protocol: "openai_chat",
+              models: [{ id: "alt-model", name: "Alt Model", vision: false }],
+            },
+          ],
+        },
       };
     case "bot.get": {
       if (state.history && params.bot_id === state.history.bot.id) {
@@ -544,6 +659,17 @@ test("bot cockpit changes model controls, marks read and folds Markdown", async 
     },
   });
   await app.waitFor("id:bot-control-effort");
+  // Composer affordances share one 34pt baseline, so their centers line up.
+  const plus = app.layout("id:bot-composer-plus")!;
+  const attach = app.layout("id:bot-composer-attach")!;
+  const send = app.layout("id:bot-send")!;
+  const input = app.layout("id:bot-composer")!;
+  const center = (layout: { y: number; height: number }) => layout.y + layout.height / 2;
+  expect(Math.abs(center(plus) - center(send))).toBeLessThanOrEqual(1);
+  expect(Math.abs(center(attach) - center(send))).toBeLessThanOrEqual(1);
+  expect(Math.abs(center(input) - center(send))).toBeLessThanOrEqual(1);
+  expect(Math.abs(plus.y + plus.height / 2 - (send.y + send.height / 2))).toBeLessThanOrEqual(1);
+  expect(Math.abs(attach.y + attach.height / 2 - (send.y + send.height / 2))).toBeLessThanOrEqual(1);
   expect(app.texts()).toContain("测试助理");
   expect(app.texts()).toContain("以下是执行结果");
   // GFM lists (including a nested item) parse into list rows, not raw text.
@@ -562,33 +688,79 @@ test("bot cockpit changes model controls, marks read and folds Markdown", async 
   const expandedHeight = app.layout("id:bot-message-bmsg_3")?.height ?? 0;
   expect(expandedHeight).toBeGreaterThan(collapsedHeight);
 
-  // The model picker offers role presets even without a configured provider.
+  // The model picker requires a provider and one of its models.
   await app.press("id:bot-control-model");
-  await app.waitFor("跟随默认");
-  await app.press("router 角色");
+  await app.waitFor("Test Model");
+  const modelPanel = app.layout("id:bot-picker")!;
+  const controls = app.layout("id:bot-controls")!;
+  expect(modelPanel.width).toBe(400);
+  expect(modelPanel.x + modelPanel.width).toBe(controls.x + controls.width);
+  expect(controls.y - (modelPanel.y + modelPanel.height)).toBeGreaterThanOrEqual(4);
+  expect(controls.y - (modelPanel.y + modelPanel.height)).toBeLessThanOrEqual(8);
+  await app.press("id:bot-model-test-model");
   await app.waitUntil(() =>
     state.calls.some(
-      (call) => call.method === "bot.update" && call.params?.model === "router",
+      (call) => call.method === "bot.update" && call.params?.model === "mock/test-model",
+    ),
+  );
+  expect(app.layout("id:bot-picker")).not.toBeNull();
+
+  // Providers are switched independently of the model list.
+  await app.press("id:bot-provider-toggle");
+  await app.waitFor("id:bot-provider-alt");
+  await app.press("id:bot-provider-alt");
+  await app.waitFor("Alt Model");
+  await app.press("id:bot-model-alt-model");
+  await app.waitUntil(() =>
+    state.calls.some(
+      (call) => call.method === "bot.update" && call.params?.model === "alt/alt-model",
     ),
   );
 
+  // Worker models are separate from Router models and may follow the Router.
+  await app.press("id:bot-model-scope-worker");
+  await app.waitFor("id:bot-worker-follow");
+  await app.wait(300);
+  await app.press("id:bot-worker-follow");
+  await app.waitUntil(() =>
+    state.calls.some(
+      (call) => call.method === "bot.update" && call.params?.worker_model === "alt/alt-model",
+    ),
+  );
+  await app.wait(300);
+  await app.press("id:bot-worker-follow");
+  await app.waitUntil(() =>
+    state.calls.some(
+      (call) => call.method === "bot.update" && call.params?.worker_model === "",
+    ),
+  );
+  await app.press("id:bot-picker-apply");
+  expect(app.layout("id:bot-picker")).toBeNull();
+
   // Reasoning effort is a quick composer control like other agent cockpits.
   await app.press("id:bot-control-effort");
-  await app.waitFor("思考强度");
-  await app.press("高");
+  await app.waitFor("当前强度");
+  const effortPanel = app.layout("id:bot-picker")!;
+  expect(effortPanel.width).toBe(400);
+  await app.press("id:bot-effort-high");
   await app.waitUntil(() =>
     state.calls.some(
       (call) => call.method === "bot.update" && call.params?.reasoning_effort === "high",
     ),
   );
+  await app.press("id:bot-picker-apply");
 
   await app.press("id:bot-control-approval");
-  await app.press("完全访问");
+  await app.waitFor("权限模式");
+  const approvalPanel = app.layout("id:bot-picker")!;
+  expect(approvalPanel.width).toBe(400);
+  await app.press("id:bot-permission-full_access");
   await app.waitUntil(() =>
     state.calls.some(
       (call) => call.method === "bot.update" && call.params?.approval_mode === "full_access",
     ),
   );
+  await app.press("id:bot-picker-apply");
 
   // Older history is paged in on demand, not loaded with the first snapshot.
   await app.waitUntil(() =>
@@ -706,9 +878,9 @@ test("bot cockpit reopens at the saved position and jumps to unread", async () =
   });
   await app.waitFor("id:bot-message-m_031");
   // Scroll to the very beginning; the first drag pages in the rest.
-  await app.scroll("id:bot-message-list", -4_000);
+  await app.scroll("id:bot-message-list", -20_000);
   await app.waitFor("已到会话开头");
-  await app.scroll("id:bot-message-list", -4_000);
+  await app.scroll("id:bot-message-list", -20_000);
   await app.waitFor("id:bot-message-m_000");
   await app.wait(1_500);
   const raw = app.storage()["sbot.bots.positions"];
@@ -727,9 +899,9 @@ test("bot cockpit reopens at the saved position and jumps to unread", async () =
   await app.press("nav-bots");
   await app.waitUntil(() => {
     const layout = app.layout(`id:bot-message-${saved!.id}`);
-    // The saved offset may start a pixel or two into the row, so `clipped`
-    // alone is too strict; what matters is that the row sits at the top edge.
-    return layout !== null && !layout.hidden && layout.y < 260 && layout.y + layout.height > 140;
+    // The saved offset may start well into a tall row, so only its upper
+    // part needs to remain visible at the top edge.
+    return layout !== null && !layout.hidden && layout.y < 260 && layout.y + layout.height > 120;
   });
   expect(app.layout("id:bot-message-m_059")?.clipped).toBe(true);
 
