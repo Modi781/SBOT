@@ -70,6 +70,10 @@ if [[ ! "$PORT" =~ ^[0-9]{1,5}$ ]] || ((10#$PORT < 1 || 10#$PORT > 65535)); then
 fi
 PORT="$((10#$PORT))"
 
+if [[ $MOCK -eq 1 ]]; then
+  echo "==> mock mode: model providers are disabled; rerun with --no-mock to use OpenCode Go"
+fi
+
 # NSH is only needed for the app bundle builds. Resolution order matches the
 # other scripts: $NSH_BIN, `nsh` on PATH, the Windows per-user install, then
 # the pinned development install used on Linux CI.
@@ -311,6 +315,11 @@ elif [[ $TUNNEL -eq 1 ]]; then
   echo "  remote  : tunnel URL not found in the log yet (see $LOG_FILE)"
 fi
 echo "  data    : $DATA_DIR"
+if [[ $MOCK -eq 1 ]]; then
+  echo "  model   : mock/echo (rerun with --no-mock for real providers)"
+else
+  echo "  model   : configured providers"
+fi
 echo "  log     : $LOG_FILE"
 echo
 
