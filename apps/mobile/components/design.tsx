@@ -2,7 +2,7 @@
 // `theme.ts` (generated from packages/ui-tokens), so desktop and mobile stay
 // on the same palette, type scale, radii and motion.
 
-import { Text, View, type JSX, type TextStyle, type ViewStyle } from "nsh";
+import { Text, View, type JSX, type PanEvent, type TextStyle, type ViewStyle } from "nsh";
 import { Icon, type IconName } from "./icons";
 import { fontFamily, fontSize, monoFamily, palette, radius, touchTarget } from "../theme";
 
@@ -215,6 +215,8 @@ export function Badge(props: {
   color?: string;
   background?: string;
   mono?: boolean;
+  /** Compact badges can opt into a slightly larger glyph than the default. */
+  textSize?: number;
   style?: ViewStyle;
   testID?: string;
 }) {
@@ -231,11 +233,11 @@ export function Badge(props: {
       }}
     >
       {props.mono ? (
-        <Mono style={{ fontSize: fontSize.micro, color: props.color ?? palette.text2 }}>
+        <Mono style={{ fontSize: props.textSize ?? fontSize.micro, color: props.color ?? palette.text2 }}>
           {props.label}
         </Mono>
       ) : (
-        <T style={{ fontSize: fontSize.micro, fontWeight: 600, color: props.color ?? palette.text2 }}>
+        <T style={{ fontSize: props.textSize ?? fontSize.micro, fontWeight: 600, color: props.color ?? palette.text2 }}>
           {props.label}
         </T>
       )}

@@ -291,7 +291,7 @@ SBOT_DESKTOP_URL=http://127.0.0.1:8787 SBOT_DATA_DIR=~/.sbot ./apps/desktop/targ
 ```
 
 - 窗口按显示可用区域自适应（设计尺寸 1440×900，标题栏与 DPI 已计入）；在 1440×900 屏上
-  以 1392×780 保持侧栏 + 主区 + 检查器三栏布局。
+  以 64px 图标栏 + 主区布局，检查器改为按需浮层，不再常驻占宽。
 - `bundle.js` 旁会生成 `assets/` 图标目录；桌面壳把 `asset:/` 解析到该目录，部署时需一起复制。
 - 令牌顺序：`SBOT_TOKEN` → `$SBOT_DATA_DIR/local.token` → `~/.sbot/local.token` →
   `$XDG_DATA_HOME/sbot/local.token`；日志只打印来源名，不打印令牌。

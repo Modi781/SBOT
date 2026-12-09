@@ -2,8 +2,9 @@
 // chrome. Screens only render their content; navigation and status live here.
 
 import { View, type JSX, windowSize } from "nsh";
+import { Tooltip } from "nsh/base";
 import { Icon, type IconName } from "./icons";
-import { Avatar, Badge, IconButton, Mono, Pressable, StatusDot, T } from "./design";
+import { Avatar, IconButton, Mono, Pressable, StatusDot, T } from "./design";
 import { fontFamily, fontSize, palette, radius, space } from "../theme";
 
 export type DesktopTab =
@@ -22,18 +23,130 @@ export type DesktopTab =
   | "brief"
   | "new";
 
-const desktopNav: { id: DesktopTab; label: string; icon: IconName }[] = [
-  { id: "bots", label: "Bot", icon: "message-square" },
-  { id: "inbox", label: "收件箱", icon: "inbox" },
+const desktopRail: { id: DesktopTab; label: string; icon: IconName; badge?: "inbox" | "tasks" }[] = [
+  { id: "bots", label: "Bot 对话", icon: "message-square" },
+  { id: "inbox", label: "收件箱", icon: "inbox", badge: "inbox" },
   { id: "projects", label: "项目", icon: "folder" },
-  { id: "tasks", label: "任务", icon: "list-checks" },
-  { id: "monitoring", label: "监控", icon: "activity" },
-  { id: "threads", label: "线程", icon: "git-branch" },
-  { id: "memory", label: "记忆", icon: "brain" },
-  { id: "channels", label: "信道", icon: "radio" },
-  { id: "devices", label: "设备", icon: "monitor" },
-  { id: "settings", label: "设置", icon: "settings" },
+  { id: "tasks", label: "任务", icon: "list-checks", badge: "tasks" },
 ];
+
+/** Screens that live under 设置 in the rail. Opening one keeps the settings
+ * icon lit, so the rail never needs a second level of icons. */
+export function isDesktopSettingsArea(tab: DesktopTab): boolean {
+  return (
+    tab === "settings" ||
+    tab === "monitoring" ||
+    tab === "threads" ||
+    tab === "memory" ||
+    tab === "channels" ||
+    tab === "devices" ||
+    tab === "receipts"
+  );
+}
+
+/** The delayed hint shown next to an icon-only control. */
+function railTip(label: string, detail?: string, placement: "right" | "bottom" = "right") {
+  return (
+    <Tooltip placement={placement} delay={500} offset={8} margin={8}>
+      <View
+        style={{
+          backgroundColor: palette.surface3,
+          borderWidth: 1,
+          borderColor: palette.lineStrong,
+          borderRadius: 7,
+          paddingHorizontal: 9,
+          paddingVertical: 6,
+          gap: 1,
+          boxShadow: "0 6px 18px #00000066",
+        }}
+      >
+        <T style={{ fontSize: fontSize.caption, fontWeight: 600, color: palette.text }}>{label}</T>
+        {detail ? (
+          <T style={{ fontSize: fontSize.micro, color: palette.text3 }} numberOfLines={1}>
+            {detail}
+          </T>
+        ) : null}
+      </View>
+    </Tooltip>
+  );
+}
+
+function RailBadge(props: { count: number }) {
+  return (
+    <View
+      style={{
+        position: "absolute",
+        top: 3,
+        right: 3,
+        minWidth: 15,
+        height: 15,
+        borderRadius: 8,
+        paddingHorizontal: 3,
+        backgroundColor: palette.accent,
+        borderWidth: 2,
+        borderColor: palette.surface,
+        alignItems: "center",
+        justifyContent: "center",
+      }}
+    >
+      <T style={{ fontSize: 8, fontWeight: 700, color: palette.accentInk }}>
+        {props.count > 99 ? "99+" : String(props.count)}
+      </T>
+    </View>
+  );
+}
+
+function RailItem(props: {
+  testID: string;
+  label: string;
+  detail?: string;
+  icon: IconName;
+  active: boolean;
+  badge?: number;
+  dot?: boolean;
+  onPress: () => void;
+}) {
+  return (
+    <Pressable
+      testID={props.testID}
+      role="tab"
+      selected={props.active}
+      label={props.label}
+      onPress={props.onPress}
+      tooltip={railTip(props.label, props.detail)}
+      style={{
+        minHeight: 40,
+        minWidth: 40,
+        width: 40,
+        height: 40,
+        position: "relative",
+        borderRadius: 9,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: props.active ? palette.surface3 : "transparent",
+      }}
+      hoverStyle={{ backgroundColor: props.active ? palette.surface3 : palette.surface2 }}
+    >
+      <Icon name={props.icon} size={18} color={props.active ? palette.accent : palette.text2} />
+      {props.badge && props.badge > 0 ? <RailBadge count={props.badge} /> : null}
+      {props.dot ? (
+        <View
+          style={{
+            position: "absolute",
+            right: 7,
+            bottom: 7,
+            width: 7,
+            height: 7,
+            borderRadius: 4,
+            backgroundColor: palette.green,
+            borderWidth: 2,
+            borderColor: palette.surface,
+          }}
+        />
+      ) : null}
+    </Pressable>
+  );
+}
 
 export function isDesktopLayout() {
   return windowSize().width >= 960;
@@ -41,10 +154,12 @@ export function isDesktopLayout() {
 
 function TopBar(props: {
   onRemote: () => void;
-  onSettings: () => void;
   onNewTask: () => void;
   running: number;
   needsYou: number;
+  model?: string;
+  daemonUrl: string;
+  tunnelReady: boolean;
 }) {
   return (
     <View
@@ -77,25 +192,30 @@ function TopBar(props: {
         style={{
           minHeight: 0,
           minWidth: 0,
+          height: 26,
           flexDirection: "row",
           alignItems: "center",
           gap: 6,
           paddingHorizontal: 8,
-          paddingVertical: 5,
           backgroundColor: palette.surface,
           borderRadius: 7,
         }}
       >
-        <T style={{ fontSize: fontSize.subtitle, fontWeight: 500 }}>个人工作区</T>
+        <T style={{ fontSize: 13, fontWeight: 500 }}>个人工作区</T>
         <Icon name="chevron-down" size={13} color={palette.text3} />
       </Pressable>
       <View
+        tooltip={railTip(
+          "Agent 状态",
+          `${props.model ? `模型 ${props.model} · ` : ""}${props.tunnelReady ? "TLS 已连接" : "仅本机"} · ${props.daemonUrl}`,
+          "bottom",
+        )}
         style={{
+          height: 23,
           flexDirection: "row",
           alignItems: "center",
           gap: 7,
           paddingHorizontal: 9,
-          paddingVertical: 5,
           borderRadius: 7,
           backgroundColor: palette.greenSoft,
           borderWidth: 1,
@@ -103,7 +223,7 @@ function TopBar(props: {
         }}
       >
         <StatusDot color={palette.green} size={6} />
-        <T style={{ fontSize: fontSize.body, fontWeight: 500, color: palette.green }}>
+        <T style={{ fontSize: 11, fontWeight: 500, color: palette.green }}>
           {`Agent 在线 · ${props.running} 运行中`}
         </T>
       </View>
@@ -114,8 +234,10 @@ function TopBar(props: {
         testID="top-quick"
         onPress={props.onNewTask}
         style={{
-          width: 330,
+          width: 320,
           height: 32,
+          flexShrink: 1,
+          minWidth: 180,
           flexDirection: "row",
           alignItems: "center",
           gap: 8,
@@ -127,7 +249,7 @@ function TopBar(props: {
         }}
       >
         <Icon name="search" size={14} color={palette.text3} />
-        <T style={{ flex: 1, fontSize: fontSize.body, color: palette.text3 }}>
+        <T style={{ flex: 1, fontSize: 12, color: palette.text3 }} numberOfLines={1}>
           快速指令、任务或 @设备
         </T>
         <View
@@ -138,7 +260,7 @@ function TopBar(props: {
             paddingVertical: 2,
           }}
         >
-          <Mono style={{ fontSize: fontSize.micro, color: palette.text3 }}>⌘K</Mono>
+          <Mono style={{ fontSize: 10, color: palette.text3 }}>⌘K</Mono>
         </View>
       </Pressable>
       <Pressable
@@ -149,18 +271,18 @@ function TopBar(props: {
         style={{
           minHeight: 0,
           minWidth: 0,
+          height: 27,
           flexDirection: "row",
           alignItems: "center",
           gap: 7,
           paddingHorizontal: 10,
-          paddingVertical: 6,
           borderRadius: 7,
           borderWidth: 1,
           borderColor: palette.lineStrong,
         }}
       >
         <Icon name="smartphone" size={14} color={palette.accent} />
-        <T style={{ fontSize: fontSize.body, fontWeight: 500 }}>远程控制</T>
+        <T style={{ fontSize: 12, fontWeight: 500 }}>远程控制</T>
         <StatusDot color={palette.green} />
       </Pressable>
       <View style={{ minWidth: 32, height: 32, justifyContent: "center", alignItems: "center" }}>
@@ -172,134 +294,71 @@ function TopBar(props: {
           />
         ) : null}
       </View>
-      <IconButton icon="settings" label="设置" onPress={props.onSettings} />
-      <Avatar initial="M" />
+      <Avatar initial="M" size={32} />
     </View>
   );
 }
 
-function BudgetCard() {
-  return (
-    <View
-      style={{
-        backgroundColor: palette.surface2,
-        borderRadius: 10,
-        borderWidth: 1,
-        borderColor: palette.line,
-        padding: 12,
-        gap: 9,
-      }}
-    >
-      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-        <T style={{ fontSize: fontSize.caption + 1, color: palette.text2 }}>今日打断</T>
-        <Mono style={{ fontSize: fontSize.caption, color: palette.accent }}>1 / 5</Mono>
-      </View>
-      <View style={{ flexDirection: "row", gap: 3 }}>
-        <View style={{ flex: 1, height: 3, borderRadius: 2, backgroundColor: palette.accent }} />
-        <View style={{ flex: 1, height: 3, borderRadius: 2, backgroundColor: palette.surface3 }} />
-        <View style={{ flex: 1, height: 3, borderRadius: 2, backgroundColor: palette.surface3 }} />
-        <View style={{ flex: 1, height: 3, borderRadius: 2, backgroundColor: palette.surface3 }} />
-        <View style={{ flex: 1, height: 3, borderRadius: 2, backgroundColor: palette.surface3 }} />
-      </View>
-      <T style={{ fontSize: fontSize.micro, color: palette.text3 }}>免打扰 22:00 开始</T>
-    </View>
-  );
-}
-
-function Sidebar(props: {
+function NavRail(props: {
   active: DesktopTab;
   onSelect: (tab: DesktopTab) => void;
   inboxCount: number;
   taskCount: number;
+  devicesOnline: number;
+  todayCost: string;
+  tunnelReady: boolean;
+  daemonUrl: string;
 }) {
   return (
     <View
+      testID="desktop-rail"
       style={{
-        width: 216,
+        width: 64,
         flexShrink: 0,
         backgroundColor: palette.surface,
         borderRightWidth: 1,
         borderRightColor: palette.line,
         paddingHorizontal: 12,
-        paddingVertical: 16,
-        gap: 2,
+        paddingVertical: 14,
+        gap: 6,
+        alignItems: "center",
       }}
     >
-      {desktopNav.map((item) => {
-        const active = props.active === item.id;
-        return (
-          <Pressable
-            testID={`nav-${item.id}`}
-            role="tab"
-            selected={active}
-            label={item.label}
-            onPress={() => props.onSelect(item.id)}
-            style={{
-              height: 36,
-              minHeight: 36,
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 10,
-              paddingHorizontal: 10,
-              borderRadius: 7,
-              backgroundColor: active ? palette.surface3 : "transparent",
-            }}
-            hoverStyle={{ backgroundColor: palette.surface2 }}
-          >
-            <Icon name={item.icon} size={15} color={active ? palette.accent : palette.text3} />
-            <T
-              style={{
-                fontSize: fontSize.subtitle,
-                fontWeight: active ? 600 : 400,
-                color: active ? palette.text : palette.text2,
-              }}
-            >
-              {item.label}
-            </T>
-            {item.id === "inbox" && props.inboxCount > 0 ? (
-              <View style={{ flex: 1, alignItems: "flex-end" }}>
-                <Badge
-                  label={String(props.inboxCount)}
-                  color={active ? palette.accentInk : palette.text2}
-                  background={active ? palette.accent : palette.surface3}
-                  style={{ paddingHorizontal: 5, paddingVertical: 1 }}
-                />
-              </View>
-            ) : null}
-            {item.id === "tasks" && props.taskCount > 0 ? (
-              <View style={{ flex: 1, alignItems: "flex-end" }}>
-                <Badge
-                  label={String(props.taskCount)}
-                  color={active ? palette.accentInk : palette.text2}
-                  background={active ? palette.accent : palette.surface3}
-                  style={{ paddingHorizontal: 5, paddingVertical: 1 }}
-                />
-              </View>
-            ) : null}
-          </Pressable>
-        );
-      })}
+      {desktopRail.map((item) => (
+        <RailItem
+          key={item.id}
+          testID={`nav-${item.id}`}
+          label={item.label}
+          icon={item.icon}
+          active={props.active === item.id}
+          badge={
+            item.badge === "inbox"
+              ? props.inboxCount
+              : item.badge === "tasks"
+                ? props.taskCount
+                : undefined
+          }
+          onPress={() => props.onSelect(item.id)}
+        />
+      ))}
       <View style={{ flex: 1 }} />
-      <BudgetCard />
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingTop: 10, paddingHorizontal: 2 }}>
-        <View
-          style={{
-            width: 26,
-            height: 26,
-            borderRadius: 7,
-            backgroundColor: palette.surface3,
-            alignItems: "center",
-            justifyContent: "center",
-          }}
-        >
-          <Icon name="cpu" size={14} color={palette.text2} />
-        </View>
-        <View style={{ flex: 1 }}>
-          <T style={{ fontSize: fontSize.caption + 1, fontWeight: 500 }}>MacBook Pro</T>
-          <T style={{ fontSize: fontSize.micro, color: palette.text3 }}>本机 · 在线</T>
-        </View>
-        <StatusDot color={palette.green} />
-      </View>
+      <RailItem
+        testID="nav-device-status"
+        label="本机设备"
+        detail={`${props.devicesOnline} 台在线 · 今日 ${props.todayCost} · ${props.tunnelReady ? "隧道已连接" : "仅本机"} · ${props.daemonUrl}`}
+        icon="monitor"
+        active={false}
+        dot
+        onPress={() => props.onSelect("devices")}
+      />
+      <RailItem
+        testID="nav-settings"
+        label="设置"
+        detail="模型、信道、设备与工作区工具"
+        icon="settings"
+        active={isDesktopSettingsArea(props.active)}
+        onPress={() => props.onSelect("settings")}
+      />
     </View>
   );
 }
@@ -323,58 +382,25 @@ export function DesktopShell(props: {
     <View style={{ flex: 1, backgroundColor: palette.bg }}>
       <TopBar
         onRemote={props.onRemote}
-        onSettings={() => props.onSelect("settings")}
         onNewTask={() => props.onSelect("new")}
         running={props.running}
         needsYou={props.needsYou}
+        model={props.model}
+        daemonUrl={props.daemonUrl}
+        tunnelReady={props.tunnelReady}
       />
       <View style={{ flex: 1, flexDirection: "row" }}>
-        <Sidebar
+        <NavRail
           active={props.active}
           onSelect={props.onSelect}
           inboxCount={props.inboxCount}
           taskCount={props.taskCount}
+          devicesOnline={props.devicesOnline}
+          todayCost={props.todayCost}
+          tunnelReady={props.tunnelReady}
+          daemonUrl={props.daemonUrl}
         />
         <View style={{ flex: 1, minWidth: 0 }}>{props.children}</View>
-      </View>
-      <View
-        style={{
-          height: 32,
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 16,
-          paddingHorizontal: 16,
-          backgroundColor: palette.surface,
-          borderTopWidth: 1,
-          borderTopColor: palette.line,
-        }}
-      >
-        <Mono style={{ fontSize: fontSize.caption, color: palette.text3 }}>
-          {`运行中 ${props.running}`}
-        </Mono>
-        <Mono style={{ fontSize: fontSize.caption, color: palette.text3 }}>
-          {`待审批 ${props.needsYou}`}
-        </Mono>
-        <Mono style={{ fontSize: fontSize.caption, color: palette.text3 }}>今日打断 1/5</Mono>
-        <Mono style={{ fontSize: fontSize.caption, color: palette.text3 }}>
-          {`设备 ${props.devicesOnline} 在线`}
-        </Mono>
-        <Mono style={{ fontSize: fontSize.caption, color: palette.text3 }}>
-          {`今日成本 ${props.todayCost}`}
-        </Mono>
-        <View style={{ flex: 1 }} />
-        {props.model ? (
-          <Mono style={{ fontSize: fontSize.caption, color: palette.text3 }}>
-            {`模型 ${props.model}`}
-          </Mono>
-        ) : null}
-        <Mono style={{ fontSize: fontSize.caption, color: palette.text3 }}>
-          {props.daemonUrl}
-        </Mono>
-        <StatusDot color={props.tunnelReady ? palette.green : palette.text3} />
-        <Mono style={{ fontSize: fontSize.caption, color: palette.text3 }}>
-          {props.tunnelReady ? "TLS 已连接 · Watchdog 正常" : "仅本机 · 未开启隧道"}
-        </Mono>
       </View>
     </View>
   );

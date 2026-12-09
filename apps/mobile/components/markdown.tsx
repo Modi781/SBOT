@@ -276,9 +276,15 @@ function TableNode(props: { token: Tokens.Table; ctx: RenderContext }): JSX.Elem
 /** Block tokens become a vertical stack of text/list/code/table views. */
 function blockNodes(tokens: Token[], ctx: RenderContext): JSX.Element[] {
   const nodes: JSX.Element[] = [];
-  for (const token of tokens) {
+  for (const [index, token] of tokens.entries()) {
     switch (token.type) {
       case "space":
+        // A blank line is an explicit paragraph break; lists that directly
+        // follow a paragraph stay tight, like the design's message bubbles.
+        if (nodes.length && index < tokens.length - 1) {
+          nodes.push(<View style={{ height: Math.round(ctx.size * 1.5) }} />);
+        }
+        break;
       case "def":
         break;
       case "heading": {
@@ -415,7 +421,7 @@ export function Markdown(props: {
     // Never let malformed input blank a message.
     return <Text style={{ color: props.color, fontSize: props.size }}>{props.text}</Text>;
   }
-  return <View style={{ gap: 3 }}>{blockNodes(tokens, ctx)}</View>;
+  return <View>{blockNodes(tokens, ctx)}</View>;
 }
 
 /** Default body size used by chat bubbles. */

@@ -852,6 +852,8 @@ function SettingsLink(props: {
 export function DesktopSettingsScreen(props: {
   rpc: RpcClient;
   onAuthRequired: () => void;
+  /** Opens a full-screen workspace tool that used to sit in the rail. */
+  onOpenArea: (area: "monitoring" | "threads" | "memory" | "receipts") => void;
 }) {
   const tab = signal<SettingsTab>("general");
   const subpage = signal<Subpage>(null);
@@ -2076,6 +2078,35 @@ export function DesktopSettingsScreen(props: {
     const dataDir = health()?.storage?.data_dir;
     return (
       <>
+        <SectionCard title="工作区工具" note="从左侧图标栏收起的高频页面">
+          <SettingsLink
+            icon="activity"
+            title="监控中心"
+            detail="值守规则、事件流与自动巡检"
+            onPress={() => props.onOpenArea("monitoring")}
+          />
+          <View style={{ height: 1, backgroundColor: palette.line }} />
+          <SettingsLink
+            icon="git-branch"
+            title="线程中心"
+            detail="群话题、邮件串与 PR 订阅"
+            onPress={() => props.onOpenArea("threads")}
+          />
+          <View style={{ height: 1, backgroundColor: palette.line }} />
+          <SettingsLink
+            icon="brain"
+            title="记忆"
+            detail="长期记忆、来源与编辑"
+            onPress={() => props.onOpenArea("memory")}
+          />
+          <View style={{ height: 1, backgroundColor: palette.line }} />
+          <SettingsLink
+            icon="file-text"
+            title="回执与审计"
+            detail="执行回执、撤销与审计日志"
+            onPress={() => props.onOpenArea("receipts")}
+          />
+        </SectionCard>
         <SectionCard
           title="配置文件"
           note="修改后需重新加载"

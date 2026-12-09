@@ -319,7 +319,11 @@ function DesktopContent() {
         <DesktopThreadsScreen rpc={rpc} onAuthRequired={handleAuthRequired} />
       </If>
       <If when={desktopTab() === "settings"}>
-        <DesktopSettingsScreen rpc={rpc} onAuthRequired={handleAuthRequired} />
+        <DesktopSettingsScreen
+          rpc={rpc}
+          onAuthRequired={handleAuthRequired}
+          onOpenArea={(area) => desktopTab.set(area)}
+        />
       </If>
       <If when={desktopTab() === "memory"}>
         <DesktopMemoryScreen rpc={rpc} onAuthRequired={handleAuthRequired} />
@@ -413,6 +417,13 @@ function DesktopMain() {
 
 function App() {
   usePolling(loadStats);
+
+  // The first poll runs before the stored token resolves, so the header counts
+  // and rail badges would stay empty until the next fallback tick. Reload once
+  // authentication is ready.
+  effect(() => {
+    if (auth() === "ready" && token()) loadStats();
+  });
 
   // The event stream follows authentication: pairing has no token, and a
   // logout must close the socket before the pairing screen appears. The
