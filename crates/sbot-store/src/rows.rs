@@ -84,6 +84,7 @@ pub(crate) fn bot(row: &Row<'_>) -> Result<Bot, StoreError> {
         name: row.get("name")?,
         instructions: row.get("instructions")?,
         model: row.get("model")?,
+        worker_model: row.get("worker_model")?,
         reasoning_effort: row
             .get::<_, Option<String>>("reasoning_effort")?
             .map(|value| codec::decode_wire(&value, "bot.reasoning_effort"))

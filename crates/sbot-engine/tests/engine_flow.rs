@@ -2822,7 +2822,6 @@ async fn bot_turn_clamps_reasoning_effort_to_the_selected_model() {
     );
 }
 
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bot_turn_recalls_own_private_memory_only() {
     let provider = Arc::new(MockProvider::scripted(vec![vec![
@@ -2840,6 +2839,7 @@ async fn bot_turn_recalls_own_private_memory_only() {
             name: "Atlas".to_owned(),
             instructions: String::new(),
             model: None,
+            worker_model: None,
         })
         .await
         .expect("atlas");
@@ -2850,6 +2850,7 @@ async fn bot_turn_recalls_own_private_memory_only() {
             name: "Beta".to_owned(),
             instructions: String::new(),
             model: None,
+            worker_model: None,
         })
         .await
         .expect("beta");
@@ -2992,6 +2993,7 @@ async fn bot_dispatch_applies_and_clamps_the_task_mandate() {
             name: "Atlas".to_owned(),
             instructions: String::new(),
             model: None,
+            worker_model: None,
         })
         .await
         .expect("bot");
@@ -3052,6 +3054,7 @@ async fn bot_replies_once_per_report_thread() {
             name: "Atlas".to_owned(),
             instructions: String::new(),
             model: None,
+            worker_model: None,
         })
         .await
         .expect("bot");
@@ -5046,6 +5049,7 @@ async fn deleting_a_bot_requires_terminal_workers_and_skips_system_bots() {
             name: "Atlas".to_owned(),
             instructions: String::new(),
             model: None,
+            worker_model: None,
         })
         .await
         .expect("bot");
@@ -5107,6 +5111,7 @@ async fn bot_cockpit_updates_settings_pages_and_marks_read() {
             name: "Cockpit".to_owned(),
             instructions: String::new(),
             model: None,
+            worker_model: None,
         })
         .await
         .expect("bot");
@@ -5118,6 +5123,7 @@ async fn bot_cockpit_updates_settings_pages_and_marks_read() {
             name: None,
             instructions: None,
             model: Some("mock/test".to_owned()),
+            worker_model: None,
             reasoning_effort: Some("high".to_owned()),
             approval_mode: Some(ApprovalMode::Confirm),
         })
@@ -5234,6 +5240,7 @@ async fn dispatch_only_bot_turn_finishes_without_an_extra_model_round() {
             name: "Brief".to_owned(),
             instructions: String::new(),
             model: None,
+            worker_model: None,
         })
         .await
         .expect("bot");

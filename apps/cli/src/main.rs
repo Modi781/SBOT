@@ -3535,6 +3535,7 @@ async fn cmd_bot(ctx: &Ctx, command: BotCommand) -> anyhow::Result<()> {
                     name,
                     instructions,
                     model,
+                    worker_model: None,
                 })
                 .await
                 .ctx(&ctx.server)?;

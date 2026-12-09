@@ -35,6 +35,7 @@ fn bot(workspace_id: WorkspaceId, name: &str) -> Bot {
         name: name.to_owned(),
         instructions: String::new(),
         model: None,
+        worker_model: None,
         reasoning_effort: None,
         approval_mode: sbot_domain::ApprovalMode::default(),
         is_default: false,
@@ -562,4 +563,24 @@ async fn transcript_pages_and_read_marks_follow_the_newest_message() {
     assert_eq!(updated.reasoning_effort, Some(ReasoningEffort::High));
     assert_eq!(updated.approval_mode, ApprovalMode::FullAccess);
     assert_eq!(updated.model.as_deref(), Some("provider/model"));
+}
+
+#[tokio::test]
+async fn worker_model_round_trips_and_clears() {
+    let (store, workspace, _) = setup().await;
+    let mut row = bot(workspace, "Worker Model");
+    row.model = Some("provider/router".to_owned());
+    row.worker_model = Some("provider/worker".to_owned());
+    let created = store.create_bot(row).await.expect("bot");
+    assert_eq!(created.worker_model.as_deref(), Some("provider/worker"));
+
+    let current = store.get_bot(created.id).await.expect("get").expect("row");
+    let updated = store
+        .update_bot(Bot {
+            worker_model: None,
+            ..current
+        })
+        .await
+        .expect("update");
+    assert!(updated.worker_model.is_none());
 }

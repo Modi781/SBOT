@@ -348,6 +348,7 @@ mod tests {
             name: "Atlas".to_owned(),
             instructions: String::new(),
             model: None,
+            worker_model: None,
             reasoning_effort: None,
             approval_mode: sbot_domain::ApprovalMode::default(),
             is_default: true,

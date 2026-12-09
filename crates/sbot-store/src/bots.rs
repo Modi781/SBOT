@@ -15,8 +15,8 @@ use crate::codec;
 use crate::rows;
 use crate::{Store, StoreError, append_event_tx};
 
-pub(crate) const BOT_COLUMNS: &str = "id, workspace_id, name, instructions, model, reasoning_effort, \
-                           approval_mode, is_default, kind, created_at, updated_at";
+pub(crate) const BOT_COLUMNS: &str = "id, workspace_id, name, instructions, model, worker_model, \
+                           reasoning_effort, approval_mode, is_default, kind, created_at, updated_at";
 const BOT_MESSAGE_COLUMNS: &str = "id, bot_id, workspace_id, role, content, task_id, task_state, \
                                   thread_id, channel_id, trigger_id, dedupe_key, \
                                   metadata_json, created_at";
@@ -61,15 +61,16 @@ impl Store {
             }
             conn.execute(
                 "INSERT INTO bots
-                     (id, workspace_id, name, instructions, model, reasoning_effort,
-                      approval_mode, is_default, kind, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                     (id, workspace_id, name, instructions, model, worker_model,
+                      reasoning_effort, approval_mode, is_default, kind, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     bot.id.as_str(),
                     bot.workspace_id.as_str(),
                     &bot.name,
                     &bot.instructions,
                     &bot.model,
+                    &bot.worker_model,
                     bot.reasoning_effort
                         .map(|effort| codec::wire(&effort))
                         .transpose()?,
@@ -96,21 +97,22 @@ impl Store {
     /// Replace one bot's user-editable configuration and emit `bot_updated`.
     ///
     /// Identity, workspace, default flag and kind are fixed by the caller's
-    /// row; only the cockpit fields (name, instructions, model, reasoning
-    /// effort and approval mode) are written here.
+    /// row; only the cockpit fields (name, instructions, router model, worker
+    /// model, reasoning effort and approval mode) are written here.
     pub async fn update_bot(&self, bot: Bot) -> Result<Bot, StoreError> {
         let updated_at = codec::truncate(now());
         self.with_write(|conn| {
             let changed = conn.execute(
                 "UPDATE bots
-                 SET name = ?2, instructions = ?3, model = ?4, reasoning_effort = ?5,
-                     approval_mode = ?6, updated_at = ?7
+                 SET name = ?2, instructions = ?3, model = ?4, worker_model = ?5,
+                     reasoning_effort = ?6, approval_mode = ?7, updated_at = ?8
                  WHERE id = ?1",
                 params![
                     bot.id.as_str(),
                     &bot.name,
                     &bot.instructions,
                     &bot.model,
+                    &bot.worker_model,
                     bot.reasoning_effort
                         .map(|effort| codec::wire(&effort))
                         .transpose()?,

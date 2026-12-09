@@ -730,6 +730,7 @@ async fn handle(
                     name: params.name,
                     instructions: params.instructions,
                     model: params.model,
+                    worker_model: params.worker_model,
                 })
                 .await
                 .map_err(engine_error)?;
@@ -771,6 +772,7 @@ async fn handle(
                     name: params.name,
                     instructions: params.instructions,
                     model: params.model,
+                    worker_model: params.worker_model,
                     reasoning_effort: params.reasoning_effort,
                     approval_mode: params.approval_mode,
                 })

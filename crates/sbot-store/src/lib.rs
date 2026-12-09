@@ -78,13 +78,14 @@ const MIGRATION_0021: &str = include_str!("../../../migrations/sqlite/0021_app_s
 const MIGRATION_0022: &str =
     include_str!("../../../migrations/sqlite/0022_device_certificates.sql");
 const MIGRATION_0023: &str = include_str!("../../../migrations/sqlite/0023_bot_cockpit.sql");
+const MIGRATION_0024: &str = include_str!("../../../migrations/sqlite/0024_bot_worker_model.sql");
 
 /// Highest SQLite migration version embedded in this build.
 ///
 /// Bump this whenever a new `migrations/sqlite/NNNN_*.sql` file is added. The
 /// migration table below uses it as its array length, so adding an entry
 /// without updating this constant is a compile error.
-pub const LATEST_SCHEMA_VERSION: i64 = 23;
+pub const LATEST_SCHEMA_VERSION: i64 = 24;
 
 const MIGRATIONS: [(i64, &str); LATEST_SCHEMA_VERSION as usize] = [
     (1, MIGRATION_0001),
@@ -110,6 +111,7 @@ const MIGRATIONS: [(i64, &str); LATEST_SCHEMA_VERSION as usize] = [
     (21, MIGRATION_0021),
     (22, MIGRATION_0022),
     (23, MIGRATION_0023),
+    (24, MIGRATION_0024),
 ];
 
 /// Upper bound for embedding dimensions accepted by the store.

@@ -152,6 +152,7 @@ export interface Bot {
   name: string;
   instructions: string;
   model?: string | null;
+  worker_model?: string | null;
   reasoning_effort?: ReasoningEffort | null;
   approval_mode?: ApprovalMode;
   is_default?: boolean;

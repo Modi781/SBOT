@@ -292,6 +292,9 @@ pub struct Bot {
     /// engine's configured bot role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Optional worker model override. `None` follows the router model above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_model: Option<String>,
     /// Requested model reasoning effort. `None` lets the provider decide.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,

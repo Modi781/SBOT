@@ -755,6 +755,7 @@ impl Engine {
                 name: "Watchdog".to_owned(),
                 instructions: String::new(),
                 model: self.config.diagnosis_model.clone(),
+                worker_model: None,
                 reasoning_effort: None,
                 approval_mode: ApprovalMode::default(),
                 is_default: false,
@@ -2478,6 +2479,7 @@ impl Engine {
             name: "SBOT".to_owned(),
             instructions: String::new(),
             model: None,
+            worker_model: None,
             reasoning_effort: None,
             approval_mode: ApprovalMode::default(),
             is_default: true,
@@ -7838,7 +7840,10 @@ impl Engine {
                         thread_id,
                         context_pack_id: None,
                         project_id: None,
-                        model: model_override,
+                        model: model_override
+                            .or_else(|| bot.worker_model.clone())
+                            .or_else(|| bot.model.clone())
+                            .or_else(|| Some("router".to_owned())),
                         device: None,
                         required_capabilities: Vec::new(),
                         memory_mode,
@@ -8585,6 +8590,12 @@ impl EngineApi for Engine {
             .model
             .as_deref()
             .map(|value| self.canonical_model(value));
+        let worker_model = request
+            .worker_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("router"))
+            .map(|value| self.canonical_model(value));
         let created_at = now();
         let bot = Bot {
             id: BotId::new(),
@@ -8592,6 +8603,7 @@ impl EngineApi for Engine {
             name: request.name.trim().to_owned(),
             instructions: request.instructions.trim().to_owned(),
             model,
+            worker_model,
             reasoning_effort: None,
             approval_mode: ApprovalMode::default(),
             is_default: false,
@@ -8676,6 +8688,15 @@ impl EngineApi for Engine {
                 Some(self.canonical_model(model))
             };
         }
+        if let Some(worker_model) = request.worker_model {
+            let worker_model = worker_model.trim();
+            bot.worker_model =
+                if worker_model.is_empty() || worker_model.eq_ignore_ascii_case("router") {
+                    None
+                } else {
+                    Some(self.canonical_model(worker_model))
+                };
+        }
         if let Some(effort) = request.reasoning_effort {
             let effort = effort.trim();
             bot.reasoning_effort =
@@ -8705,6 +8726,7 @@ impl EngineApi for Engine {
             json!({
                 "bot_id": bot.id,
                 "model": bot.model,
+                "worker_model": bot.worker_model,
                 "reasoning_effort": bot.reasoning_effort.map(|effort| effort.as_str()),
                 "approval_mode": bot.approval_mode.as_str(),
             }),
@@ -11103,6 +11125,7 @@ mod recovery_tests {
                 name: "Atlas".to_owned(),
                 instructions: String::new(),
                 model: None,
+                worker_model: None,
                 reasoning_effort: None,
                 approval_mode: ApprovalMode::default(),
                 is_default: true,

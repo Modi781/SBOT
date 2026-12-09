@@ -420,12 +420,16 @@ pub struct CreateBotRequest {
     /// engine's configured bot role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Optional worker model override. Absent or empty follows the router.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_model: Option<String>,
 }
 
 /// Patch one bot's cockpit settings.
 ///
 /// Absent fields stay unchanged; an empty `model` / `reasoning_effort` string
-/// clears the override and returns to the configured default.
+/// clears the override and returns to the configured default. An empty or
+/// `router` `worker_model` makes workers follow the router model.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct UpdateBotRequest {
     pub bot_id: BotId,
@@ -435,6 +439,8 @@ pub struct UpdateBotRequest {
     pub instructions: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub worker_model: Option<String>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
     #[serde(default)]
