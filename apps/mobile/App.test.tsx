@@ -12,6 +12,8 @@ interface MockState {
   gateway?: Record<string, unknown>;
   /** Overrides bot.list when a test needs more than one bot. */
   bots?: Array<Record<string, unknown>>;
+  /** Mutable bot fixture updated by bot.update and replayed by bot.get. */
+  bot?: Record<string, unknown>;
   /** A long transcript served by bot.get, for the read-resume test. */
   history?: {
     bot: Record<string, unknown>;
@@ -69,11 +71,17 @@ function defaultGateway(): Record<string, unknown> {
               tool_calls: true,
               parallel_tool_calls: true,
               vision: true,
-              reasoning: false,
+              reasoning: true,
               json_mode: true,
               embeddings: false,
             },
             pricing: null,
+            reasoning: {
+              levels: ["low", "medium", "high"],
+              default_level: null,
+              supports_toggle: false,
+              source: "provider",
+            },
           },
           {
             id: "fast-model",
@@ -116,11 +124,92 @@ function defaultGateway(): Record<string, unknown> {
               tool_calls: true,
               parallel_tool_calls: true,
               vision: false,
-              reasoning: false,
+              reasoning: true,
               json_mode: true,
               embeddings: false,
             },
             pricing: null,
+            reasoning: {
+              levels: ["low", "medium", "high"],
+              default_level: null,
+              supports_toggle: false,
+              source: "provider",
+            },
+          },
+        ],
+      },
+    ],
+    roles: {},
+    default_model: null,
+    source: "test",
+    policy: {
+      max_attempts: 3,
+      base_backoff_ms: 200,
+      max_backoff_ms: 2000,
+      per_provider_concurrency: 4,
+    },
+  };
+}
+
+function reasoningGateway(): Record<string, unknown> {
+  return {
+    providers: [
+      {
+        id: "go",
+        display_name: "OpenCode Go",
+        protocol: "openai_chat",
+        base_url: "https://go.test/v1",
+        auth: "bearer",
+        enabled: true,
+        has_key: true,
+        key_source: "local",
+        timeout_secs: 120,
+        models: [
+          {
+            id: "deepseek",
+            display_name: "DeepSeek",
+            enabled: true,
+            context_window: 128000,
+            max_output_tokens: 8192,
+            capabilities: {
+              streaming: true,
+              tool_calls: true,
+              parallel_tool_calls: true,
+              vision: false,
+              reasoning: true,
+              json_mode: true,
+              embeddings: false,
+            },
+            pricing: null,
+            reasoning: {
+              levels: ["low", "high", "max"],
+              default_level: null,
+              supports_toggle: false,
+              source: "provider",
+            },
+          },
+          {
+            id: "kimi",
+            display_name: "Kimi",
+            enabled: true,
+            context_window: 128000,
+            max_output_tokens: 8192,
+            capabilities: {
+              streaming: true,
+              tool_calls: true,
+              parallel_tool_calls: true,
+              vision: false,
+              reasoning: true,
+              json_mode: true,
+              embeddings: false,
+            },
+            pricing: null,
+            reasoning: {
+              levels: ["max"],
+              default_level: null,
+              supports_toggle: false,
+              source: "provider",
+            },
           },
         ],
       },
@@ -409,6 +498,7 @@ function resultFor(
           kind: "user",
           created_at: now(),
           updated_at: now(),
+          ...(state.bot ?? {}),
         },
         messages: params.before ? older : latest,
         tasks: [],
@@ -422,22 +512,24 @@ function resultFor(
       return { threads: [] };
     case "bot.bindings.list":
       return { bindings: [] };
-    case "bot.update":
-      return {
-        bot: {
-          id: "bot_1",
-          workspace_id: "ws_test",
-          name: "测试助理",
-          instructions: "",
-          model: null,
-          approval_mode: "autonomous",
-          is_default: true,
-          kind: "user",
-          created_at: now(),
-          updated_at: now(),
-          ...params,
-        },
+    case "bot.update": {
+      const updated = {
+        id: "bot_1",
+        workspace_id: "ws_test",
+        name: "测试助理",
+        instructions: "",
+        model: null,
+        approval_mode: "autonomous",
+        is_default: true,
+        kind: "user",
+        created_at: now(),
+        updated_at: now(),
+        ...(state.bot ?? {}),
+        ...params,
       };
+      state.bot = updated;
+      return { bot: updated };
+    }
     case "bot.mark_read":
       return {
         last_read_message_id: params.message_id ?? null,
@@ -669,7 +761,7 @@ test("bot cockpit changes model controls, marks read and folds Markdown", async 
       "POST http://127.0.0.1:8787/rpc": rpcHandler(state),
     },
   });
-  await app.waitFor("id:bot-control-effort");
+  await app.waitFor("id:bot-control-model");
   // Composer affordances share one 34pt baseline, so their centers line up.
   const plus = app.layout("id:bot-composer-plus")!;
   const attach = app.layout("id:bot-composer-attach")!;
@@ -787,6 +879,63 @@ test("bot cockpit changes model controls, marks read and folds Markdown", async 
   const read = state.calls.find((call) => call.method === "bot.mark_read");
   expect(read?.params?.message_id).toBe("bmsg_3");
   expect(state.calls.some((call) => call.method === "bot.get")).toBe(true);
+});
+
+test("bot effort follows the selected model and clamps on switch", async () => {
+  const state: MockState = {
+    calls: [],
+    tasks: [],
+    approvals: [],
+    gateway: reasoningGateway(),
+  };
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 900,
+    storage: { "sbot.mobile.token": "test-token" },
+    network: {
+      "POST http://127.0.0.1:8787/rpc": rpcHandler(state),
+    },
+  });
+  await app.waitFor("id:bot-control-model");
+  await app.press("id:bot-control-model");
+  await app.waitFor("id:bot-model-deepseek");
+  await app.press("id:bot-model-deepseek");
+  await app.waitUntil(() =>
+    state.calls.some(
+      (call) => call.method === "bot.update" && call.params?.model === "go/deepseek",
+    ),
+  );
+  await app.press("id:bot-picker-apply");
+
+  await app.waitFor("id:bot-control-effort");
+  await app.press("id:bot-control-effort");
+  await app.waitFor("当前强度");
+  expect(app.layout("id:bot-effort-medium")).toBeNull();
+  expect(app.layout("id:bot-effort-max")).not.toBeNull();
+  await app.press("id:bot-effort-high");
+  await app.waitUntil(() =>
+    state.calls.some(
+      (call) => call.method === "bot.update" && call.params?.reasoning_effort === "high",
+    ),
+  );
+  await app.press("id:bot-picker-apply");
+
+  await app.press("id:bot-control-model");
+  await app.waitFor("id:bot-model-kimi");
+  await app.press("id:bot-model-kimi");
+  await app.waitUntil(() =>
+    state.calls.some(
+      (call) =>
+        call.method === "bot.update" &&
+        call.params?.model === "go/kimi" &&
+        call.params?.reasoning_effort === "max",
+    ),
+  );
+  await app.press("id:bot-picker-apply");
+  await app.press("id:bot-control-effort");
+  await app.waitFor("当前强度");
+  expect(app.layout("id:bot-effort-high")).toBeNull();
+  expect(app.layout("id:bot-effort-max")).not.toBeNull();
 });
 
 test("bot cockpit resumes at the first unread message", async () => {

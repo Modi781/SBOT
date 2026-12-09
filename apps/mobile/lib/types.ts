@@ -137,7 +137,14 @@ export type BotMessageRole = "user" | "assistant" | "report" | "system" | "event
 /** User-facing approval preset for the bot's workers. */
 export type ApprovalMode = "confirm" | "autonomous" | "full_access";
 /** Requested model reasoning effort. */
-export type ReasoningEffort = "low" | "medium" | "high";
+export type ReasoningEffort =
+  | "off"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max";
 
 export interface Bot {
   id: string;

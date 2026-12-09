@@ -23,6 +23,10 @@ export type ProviderModel = {
   name: string;
   vision?: boolean;
   reasoning?: boolean;
+  reasoning_levels?: ReasoningEffort[];
+  default_reasoning_level?: ReasoningEffort | null;
+  reasoning_toggle?: boolean;
+  reasoning_source?: string;
 };
 
 export type ProviderGroup = {
@@ -34,47 +38,78 @@ export type ProviderGroup = {
 export type ModelScope = "router" | "worker";
 type EffortValue = ReasoningEffort | "default";
 
-const EFFORT_LEVELS: Array<{
-  value: EffortValue;
-  label: string;
-  desc: string;
-  badge: string;
-  bars: number;
-  hues: [string, string, string];
-}> = [
-  {
-    value: "default",
-    label: "默认",
-    desc: "由模型和 Provider 决定",
-    badge: "自动",
+const EFFORT_ORDER: ReasoningEffort[] = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+
+const EFFORT_META: Record<
+  ReasoningEffort,
+  { label: string; desc: string; badge: string; bars: number; hues: [string, string, string] }
+> = {
+  off: {
+    label: "关闭",
+    desc: "不启用思考",
+    badge: "关闭",
     bars: 0,
     hues: ["#6B7280", "#94A3B8", "#CBD5E1"],
   },
-  {
-    value: "low",
-    label: "低",
-    desc: "更快，适合简单调度",
-    badge: "快速",
+  minimal: {
+    label: "极低",
+    desc: "最少推理",
+    badge: "极低",
     bars: 1,
     hues: ["#34D399", "#22D3EE", "#60A5FA"],
   },
-  {
-    value: "medium",
+  low: {
+    label: "低",
+    desc: "更快，适合简单调度",
+    badge: "快速",
+    bars: 2,
+    hues: ["#34D399", "#22D3EE", "#60A5FA"],
+  },
+  medium: {
     label: "中",
     desc: "质量与速度平衡",
     badge: "平衡",
-    bars: 2,
+    bars: 3,
     hues: ["#38BDF8", "#818CF8", "#A78BFA"],
   },
-  {
-    value: "high",
+  high: {
     label: "高",
     desc: "更多推理，适合复杂规划",
     badge: "复杂规划",
     bars: 4,
     hues: ["#FFB242", "#FF78DC", "#78AAFF"],
   },
-];
+  xhigh: {
+    label: "极高",
+    desc: "更深的推理预算",
+    badge: "深度推理",
+    bars: 5,
+    hues: ["#FF9F43", "#FF6B9D", "#9B8CFF"],
+  },
+  max: {
+    label: "最高",
+    desc: "模型允许的最大推理",
+    badge: "最大",
+    bars: 6,
+    hues: ["#FF6B6B", "#FFB242", "#78AAFF"],
+  },
+};
+
+const DEFAULT_EFFORT_META = {
+  label: "默认",
+  desc: "由模型和 Provider 决定",
+  badge: "自动",
+  bars: 0,
+  hues: ["#6B7280", "#94A3B8", "#CBD5E1"] as [string, string, string],
+};
 
 const APPROVAL_OPTIONS: Array<{
   value: ApprovalMode;
@@ -86,12 +121,31 @@ const APPROVAL_OPTIONS: Array<{
   { value: "full_access", name: "完全访问", desc: "工作区内直接执行，仅破坏性操作询问" },
 ];
 
-function effortLevel(effort: ReasoningEffort | null | undefined) {
-  return EFFORT_LEVELS.find((level) => level.value === (effort ?? "default")) ?? EFFORT_LEVELS[0];
+function effortLabel(
+  effort: ReasoningEffort | null | undefined,
+  levels: ReasoningEffort[],
+): string {
+  if (!effort || !levels.includes(effort)) return DEFAULT_EFFORT_META.label;
+  return EFFORT_META[effort].label;
 }
 
-function effortLabel(effort: ReasoningEffort | null | undefined): string {
-  return effortLevel(effort).label;
+/** Clamp a saved effort to the levels the newly selected model supports. */
+function clampEffort(
+  effort: ReasoningEffort | null | undefined,
+  levels: ReasoningEffort[],
+): ReasoningEffort | "" | null {
+  if (!effort) return null;
+  if (levels.length === 0) return "";
+  if (levels.includes(effort)) return null;
+  const rank = EFFORT_ORDER.indexOf(effort);
+  return levels.reduce((best, level) => {
+    const distance = Math.abs(EFFORT_ORDER.indexOf(level) - rank);
+    const bestDistance = Math.abs(EFFORT_ORDER.indexOf(best) - rank);
+    return distance < bestDistance ||
+      (distance === bestDistance && EFFORT_ORDER.indexOf(level) > EFFORT_ORDER.indexOf(best))
+      ? level
+      : best;
+  });
 }
 
 function approvalLabel(mode: ApprovalMode | undefined): string {
@@ -536,6 +590,9 @@ function ModelPanel(props: {
   onFollow: (follow: boolean) => void;
   onModel: (value: string) => void;
   onEffort: () => void;
+  effortLabel: string;
+  effortBars: number;
+  effortAvailable: boolean;
 }) {
   const provider = () =>
     props.providers.find((item) => item.id === props.providerId) ?? props.providers[0] ?? null;
@@ -772,7 +829,7 @@ function ModelPanel(props: {
                   ) : null}
                 </View>
               </Scroll>
-              {props.scope === "router" ? (
+              {props.scope === "router" && props.effortAvailable ? (
                 <Pressable
                   testID="bot-model-effort-open"
                   role="button"
@@ -790,8 +847,8 @@ function ModelPanel(props: {
                 >
                   <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6 }}>
                     <T style={{ fontSize: 10.5, color: palette.text3 }}>思考强度</T>
-                    <T style={{ fontSize: 10.5 }}>{effortLabel(props.bot.reasoning_effort)}</T>
-                    <EffortBars bars={effortLevel(props.bot.reasoning_effort).bars} />
+                    <T style={{ fontSize: 10.5 }}>{props.effortLabel}</T>
+                    <EffortBars bars={props.effortBars} />
                   </View>
                   <View
                     style={{
@@ -816,14 +873,33 @@ function ModelPanel(props: {
 
 function EffortPanel(props: {
   effort: ReasoningEffort | null | undefined;
+  levels: ReasoningEffort[];
+  defaultLevel: ReasoningEffort | null;
   ignition: { x: number; opacity: number; hues: [string, string, string] } | null;
   onSelect: (value: EffortValue) => void;
   onIgnite: (hues: [string, string, string], label: string) => void;
 }) {
-  const current = () => effortLevel(props.effort);
+  const options = () => {
+    const defaultDesc = props.defaultLevel
+      ? `模型默认：${EFFORT_META[props.defaultLevel].label}`
+      : DEFAULT_EFFORT_META.desc;
+    return [
+      { value: "default" as EffortValue, ...DEFAULT_EFFORT_META, desc: defaultDesc },
+      ...props.levels.map((level) => ({
+        value: level as EffortValue,
+        ...EFFORT_META[level],
+      })),
+    ];
+  };
+  const current = () => {
+    if (props.effort && props.levels.includes(props.effort)) {
+      return EFFORT_META[props.effort];
+    }
+    return options()[0];
+  };
 
   function select(value: EffortValue) {
-    const level = EFFORT_LEVELS.find((item) => item.value === value) ?? EFFORT_LEVELS[0];
+    const level = options().find((item) => item.value === value) ?? options()[0];
     props.onSelect(value);
     if (level.bars > 0) props.onIgnite(level.hues, level.label);
   }
@@ -874,7 +950,7 @@ function EffortPanel(props: {
           <T style={{ fontSize: 10.5, color: palette.text3 }}>当前强度</T>
           <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 8 }}>
             <T style={{ fontSize: 22, fontWeight: 700, color: palette.accent, width: 12 }}>
-              {current().bars === 4 ? "›" : " "}
+              {current().bars > 0 ? "›" : " "}
             </T>
             <T style={{ fontSize: 22, fontWeight: 600 }}>{current().label}</T>
             <View
@@ -883,11 +959,11 @@ function EffortPanel(props: {
                 paddingVertical: 2,
                 borderRadius: 5,
                 backgroundColor:
-                  current().bars === 4
+                  current().bars >= 4
                     ? palette.accentSoft
-                    : current().bars === 2
+                    : current().bars >= 3
                       ? palette.blueSoft
-                      : current().bars === 1
+                      : current().bars >= 1
                         ? palette.greenSoft
                         : palette.surface3,
               }}
@@ -896,11 +972,11 @@ function EffortPanel(props: {
                 style={{
                   fontSize: 9.5,
                   color:
-                    current().bars === 4
+                    current().bars >= 4
                       ? palette.accent
-                      : current().bars === 2
+                      : current().bars >= 3
                         ? palette.blue
-                        : current().bars === 1
+                        : current().bars >= 1
                           ? palette.green
                           : palette.text3,
                 }}
@@ -916,7 +992,7 @@ function EffortPanel(props: {
       </View>
       <View style={{ height: 1, backgroundColor: palette.line }} />
       <View style={{ gap: 2, paddingHorizontal: 6, paddingVertical: 6 }}>
-        {EFFORT_LEVELS.map((level) => {
+        {options().map((level) => {
           const selected = level.value === (props.effort ?? "default");
           return (
             <Pressable
@@ -1080,6 +1156,23 @@ export function BotControls(props: {
     providerIdForRef(props.bot!.worker_model, props.providers) ??
     routerProviderId();
 
+  const modelForRef = (reference: string | null | undefined) => {
+    const provider = props.providers.find(
+      (item) => item.id === providerIdForRef(reference, props.providers),
+    );
+    const modelId = selectedModelId(reference);
+    return provider?.models.find((model) => model.id === modelId) ?? null;
+  };
+  const routerModel = () => modelForRef(props.bot!.model);
+  const effortLevels = () => routerModel()?.reasoning_levels ?? [];
+  const effortAvailable = () => Boolean(routerModel()?.reasoning) || effortLevels().length > 0;
+  const effortDefault = () => routerModel()?.default_reasoning_level ?? null;
+  const currentEffort = () => props.bot!.reasoning_effort as ReasoningEffort | null | undefined;
+  const currentEffortMeta = () => {
+    const effort = currentEffort();
+    return effort && effortLevels().includes(effort) ? EFFORT_META[effort] : DEFAULT_EFFORT_META;
+  };
+
   const close = () => props.onPicker(null);
 
   const reset = () => {
@@ -1178,7 +1271,12 @@ export function BotControls(props: {
               }}
               onModel={(value) => {
                 if (props.scope === "router") {
-                  props.onPatch({ model: value });
+                  const levels = modelForRef(value)?.reasoning_levels ?? [];
+                  const clamped = clampEffort(currentEffort(), levels);
+                  props.onPatch({
+                    model: value,
+                    ...(clamped === null ? {} : { reasoning_effort: clamped }),
+                  });
                 } else {
                   props.onPatch({ worker_model: value });
                 }
@@ -1187,10 +1285,15 @@ export function BotControls(props: {
                 props.onProviderOpen(false);
                 props.onPicker("effort");
               }}
+              effortLabel={effortLabel(currentEffort(), effortLevels())}
+              effortBars={currentEffortMeta().bars}
+              effortAvailable={effortAvailable()}
             />
           ) : props.picker === "effort" ? (
             <EffortPanel
-              effort={props.bot.reasoning_effort}
+              effort={props.bot.reasoning_effort as ReasoningEffort | null | undefined}
+              levels={effortLevels()}
+              defaultLevel={effortDefault()}
               ignition={props.effortIgnition}
               onIgnite={props.onEffortIgnite}
               onSelect={(value) =>
@@ -1236,13 +1339,15 @@ export function BotControls(props: {
             props.onPicker(props.picker === "model" ? null : "model");
           }}
         />
-        <SettingsChip
-          icon="brain"
-          testID="bot-control-effort"
-          label={`思考 ${effortLabel(props.bot.reasoning_effort)}`}
-          active={props.picker === "effort"}
-          onPress={() => props.onPicker(props.picker === "effort" ? null : "effort")}
-        />
+        {effortAvailable() ? (
+          <SettingsChip
+            icon="brain"
+            testID="bot-control-effort"
+            label={`思考 ${effortLabel(currentEffort(), effortLevels())}`}
+            active={props.picker === "effort"}
+            onPress={() => props.onPicker(props.picker === "effort" ? null : "effort")}
+          />
+        ) : null}
         <SettingsChip
           icon="shield"
           testID="bot-control-approval"
