@@ -19,7 +19,8 @@ import {
 import { RpcClient, RpcError } from "../../lib/rpc";
 import { usePolling } from "../../lib/poll";
 import { formatAgo, shortId, stateLabel } from "../../lib/labels";
-import { palette } from "../../theme";
+import type { Task, TaskListResult } from "../../lib/types";
+import { displayFamily, palette } from "../../theme";
 
 interface WatchCondition {
   channel_kinds?: string[];
@@ -380,6 +381,7 @@ export function DesktopMonitoringScreen(props: {
   const hits = signal<WatchHit[]>([]);
   const health = signal<HealthStatus | null>(null);
   const filter = signal<WatchFilter>("all");
+  const range = signal<"1h" | "24h" | "7d">("24h");
   const busyId = signal<string | null>(null);
   const bulkBusy = signal(false);
   const selectedWatchId = signal<string | null>(null);
@@ -388,6 +390,7 @@ export function DesktopMonitoringScreen(props: {
   const composerOpen = signal(false);
   const createdWatchId = signal<string | null>(null);
   const createdWatchName = signal<string | null>(null);
+  const tasks = signal<Task[]>([]);
   const testResult = signal<WatchTestResult | null>(null);
   const testError = signal<string | null>(null);
   const creating = signal(false);
@@ -402,15 +405,17 @@ export function DesktopMonitoringScreen(props: {
     try {
       const now = Date.now();
       const needsHealth = !health() || now - lastHealthAt > 10_000;
-      const [watchResult, hitResult, healthResult] = await Promise.all([
+      const [watchResult, hitResult, healthResult, taskResult] = await Promise.all([
         props.rpc.call<WatchListResult>("watches.list", { limit: 100 }),
         props.rpc.call<WatchHitsResult>("watches.hits", { limit: 200 }).catch(() => null),
         needsHealth
           ? props.rpc.call<HealthStatus>("health.status", {}).catch(() => null)
           : Promise.resolve(null),
+        props.rpc.call<TaskListResult>("task.list", { limit: 200 }).catch(() => null),
       ]);
       watches.set(watchResult.watches ?? []);
       hits.set(hitResult?.hits ?? []);
+      tasks.set(taskResult?.tasks ?? []);
       if (needsHealth) {
         health.set(healthResult);
         lastHealthAt = now;
@@ -616,25 +621,119 @@ export function DesktopMonitoringScreen(props: {
   }
 
   const showInspector = () => windowSize().width >= 1240;
+  const runningTasks = () => tasks().filter((task) => task.state === "running").length;
+  const completedToday = () =>
+    tasks().filter((task) => task.state === "done" && isToday(task.ended_at ?? task.created_at)).length;
+  const alertsInRange = () => rangeHits().filter((hit) => hit.outcome !== "suppressed").length;
+  const rangeHits = () => {
+    const span = range() === "1h" ? 3_600_000 : range() === "7d" ? 7 * 86_400_000 : 86_400_000;
+    const since = Date.now() - span;
+    return hits().filter((hit) => {
+      const at = Date.parse(hit.matched_at);
+      return Number.isFinite(at) && at >= since;
+    });
+  };
 
   return (
     <View testID="desktop-monitoring-screen" style={{ flex: 1, flexDirection: "row", minHeight: 0, backgroundColor: palette.bg }}>
       <View style={{ flex: 1, minWidth: 0, paddingHorizontal: 26, paddingVertical: 18, gap: 12 }}>
-        <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 10 }}>
-          <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-            <T style={{ fontSize: 25, fontWeight: 600, letterSpacing: -0.5 }}>监控中心</T>
-            <T style={{ fontSize: 11.5, color: palette.text2 }} numberOfLines={1}>
-              用自然语言描述要关注什么，SBOT 在后台值守；只在有价值时打扰你。
+        <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 16 }}>
+          <View style={{ flex: 1, minWidth: 0, gap: 5 }}>
+            <Mono style={{ fontSize: 10.5, letterSpacing: 1.4, color: palette.text3 }}>
+              MONITORING · 09
+            </Mono>
+            <T
+              style={{
+                fontFamily: displayFamily,
+                fontSize: 27,
+                lineHeight: 32,
+                fontWeight: 600,
+              }}
+            >
+              监控与 Watchdog
+            </T>
+            <T style={{ fontSize: 13, color: palette.text2 }} numberOfLines={1}>
+              没有进展也是一种状态。监控只在任务偏离预期时告警，不直接杀任务。
             </T>
           </View>
-          <Button
-            label="全部暂停"
-            kind="secondary"
-            size="sm"
-            disabled={bulkBusy() || !watches().some((watch) => watch.enabled)}
-            onPress={() => void pauseAll()}
-          />
-          <Button label="新建监控" kind="primary" size="sm" onPress={startNew} />
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingTop: 24 }}>
+            {(["1h", "24h", "7d"] as const).map((value) => (
+              <Pressable
+                key={value}
+                label={`时间范围 ${value}`}
+                onPress={() => range.set(value)}
+                style={{
+                  minHeight: 26,
+                  height: 26,
+                  paddingHorizontal: 9,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: range() === value ? palette.lineStrong : palette.line,
+                  backgroundColor: range() === value ? palette.surface2 : "transparent",
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Mono style={{ fontSize: 10.5, color: range() === value ? palette.text : palette.text3 }}>
+                  {value}
+                </Mono>
+              </Pressable>
+            ))}
+            <Pressable
+              role="button"
+              label="刷新监控"
+              onPress={() => void load()}
+              style={{
+                width: 28,
+                height: 28,
+                minWidth: 28,
+                minHeight: 28,
+                borderRadius: 6,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+              hoverStyle={{ backgroundColor: palette.surface2 }}
+            >
+              <Icon name="refresh-cw" size={14} color={palette.text3} />
+            </Pressable>
+            <Button
+              label="全部暂停"
+              kind="secondary"
+              size="sm"
+              disabled={bulkBusy() || !watches().some((watch) => watch.enabled)}
+              onPress={() => void pauseAll()}
+            />
+            <Button label="新建监控" kind="primary" size="sm" onPress={startNew} />
+          </View>
+        </View>
+
+        <View style={{ flexDirection: "row", gap: 10 }}>
+          {[
+            { value: String(runningTasks()), label: "运行中任务", tone: palette.text },
+            { value: String(completedToday()), label: "今日完成", tone: palette.green },
+            { value: String(alertsInRange()), label: "告警触发", tone: palette.wait },
+            { value: String(activeWatches().length), label: "生效监控", tone: palette.accent },
+          ].map((stat) => (
+            <View
+              key={stat.label}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: palette.line,
+                backgroundColor: palette.surface,
+                paddingHorizontal: 14,
+                paddingVertical: 12,
+                gap: 4,
+              }}
+            >
+              <T style={{ fontFamily: displayFamily, fontSize: 22, fontWeight: 600, color: stat.tone }}>
+                {stat.value}
+              </T>
+              <T style={{ fontSize: 10.5, color: palette.text3 }}>{stat.label}</T>
+            </View>
+          ))}
         </View>
 
         <Pressable

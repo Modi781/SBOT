@@ -18,6 +18,7 @@ import { VoiceScreen } from "./screens/VoiceScreen";
 import { NewTaskScreen } from "./screens/NewTaskScreen";
 import { PairingScreen } from "./screens/PairingScreen";
 import { DesktopBotsScreen } from "./screens/desktop/DesktopBotsScreen";
+import { DesktopApprovalsScreen } from "./screens/desktop/DesktopApprovalsScreen";
 import { DesktopInboxScreen } from "./screens/desktop/DesktopInboxScreen";
 import { DesktopPairingScreen } from "./screens/desktop/DesktopPairingScreen";
 import { DesktopConnectScreen } from "./screens/desktop/DesktopConnectScreen";
@@ -62,6 +63,7 @@ const desktopNeedsYou = signal(0);
 const desktopInbox = signal(0);
 const desktopTasks = signal(0);
 const desktopDevices = signal(0);
+const desktopApprovalId = signal<string | null>(null);
 const desktopModel = signal<string | null>(null);
 const desktopCost = signal("$0.00");
 const desktopTunnel = signal(false);
@@ -132,7 +134,12 @@ function loadStats() {
 }
 
 function openApproval(approvalId: string) {
-  overlay.set({ name: "approval", approvalId });
+  if (windowSize().width >= 960) {
+    desktopApprovalId.set(approvalId);
+    desktopTab.set("approvals");
+  } else {
+    overlay.set({ name: "approval", approvalId });
+  }
 }
 
 function openTask(taskId: string) {
@@ -241,12 +248,17 @@ function MobileMain() {
         <TasksScreen
           rpc={rpc}
           onOpenTask={openTask}
+          onOpenReceipt={openReceipt}
           onNewTask={() => overlay.set({ name: "new" })}
           onAuthRequired={handleAuthRequired}
         />
       </If>
       <If when={mobileTab() === "devices"}>
-        <DevicesScreen rpc={rpc} onAuthRequired={handleAuthRequired} />
+        <DevicesScreen
+          rpc={rpc}
+          onOpenPairing={() => handleAuthRequired()}
+          onAuthRequired={handleAuthRequired}
+        />
       </If>
       <If when={mobileTab() === "me"}>
         <MeScreen
@@ -254,6 +266,7 @@ function MobileMain() {
           token={token()}
           onLogout={handleLogout}
           onOpenPairing={() => handleAuthRequired()}
+          onOpenVoice={() => overlay.set({ name: "voice" })}
           onAuthRequired={handleAuthRequired}
         />
       </If>
@@ -290,6 +303,18 @@ function DesktopContent() {
           onOpenReceipt={openReceipt}
           onOpenBrief={() => desktopTab.set("brief")}
           onOpenPairing={() => desktopTab.set("pairing")}
+          onAuthRequired={handleAuthRequired}
+        />
+      </If>
+      <If when={desktopTab() === "approvals"}>
+        <DesktopApprovalsScreen
+          rpc={rpc}
+          initialApprovalId={desktopApprovalId()}
+          onOpenTask={(taskId) => {
+            desktopTaskId.set(taskId);
+            desktopTab.set("tasks");
+          }}
+          onOpenReceipt={openReceipt}
           onAuthRequired={handleAuthRequired}
         />
       </If>
@@ -510,7 +535,19 @@ function App() {
         ) : (
           <MobileShell
             active={mobileTab()}
-            onSelect={(tab) => mobileTab.set(tab)}
+            onSelect={(tab) => {
+              // The phone exposes five tabs; drawer-only sections open the
+              // closest phone surface (the detailed screens stay desktop).
+              const mapped: MobileTab =
+                tab === "bots" || tab === "approvals"
+                  ? "inbox"
+                  : tab === "receipts"
+                    ? "tasks"
+                    : tab === "memory" || tab === "monitoring" || tab === "settings"
+                      ? "me"
+                      : tab;
+              mobileTab.set(mapped);
+            }}
             badges={{ inbox: inboxCount() }}
           >
             <MobileMain />

@@ -165,14 +165,13 @@ export function ReceiptScreen(props: {
   return (
     <View testID="receipt-screen" style={{ flex: 1, backgroundColor: palette.bg }}>
       <MobileHeaderBar
-        title="行动回执"
+        title="回执与撤销"
         onBack={props.onBack}
         right={<IconButton icon="more-horizontal" label="更多回执操作" />}
       />
       <MobileTitle
-        title="行动回执"
-        meta={`${clip(task()?.title, 34)} · ${formatAgo(receipt()?.created_at)} · ${formatCost(totalCost())}`}
-        metaTone="green"
+        title="回执与撤销"
+        meta={`${clip(task()?.title, 34)} · ${stateLabel(receipt()?.state)} · ${formatCost(totalCost())}`}
       />
       <Scroll style={{ flex: 1 }}>
         <View style={{ paddingTop: 10, paddingHorizontal: 20, paddingBottom: 14, gap: 11 }}>
@@ -217,7 +216,7 @@ export function ReceiptScreen(props: {
                 <View style={{ flex: 1, gap: 2, minWidth: 0 }}>
                   <Text
                     style={{
-                      fontSize: 14,
+                      fontSize: 15,
                       fontWeight: 600,
                       color: palette.text,
                       numberOfLines: 1,
@@ -225,24 +224,24 @@ export function ReceiptScreen(props: {
                   >
                     {`${stateLabel(receipt()!.state)} · ${actions()[0]?.summary ?? "完成动作"}`}
                   </Text>
-                  <Text style={{ fontSize: 8.5, color: palette.text3, numberOfLines: 1 }}>
+                  <Text style={{ fontSize: 11, color: palette.text3, numberOfLines: 1 }}>
                     {`${actions().length} 个动作 · ${formatAgo(receipt()!.created_at)}${totalDuration() > 0 ? ` · ${formatDuration(totalDuration())}` : ""}`}
                   </Text>
                 </View>
-                <Mono style={{ fontSize: 10, color: palette.text2 }}>
+                <Mono style={{ fontSize: 12, color: palette.text2 }}>
                   {formatCost(totalCost())}
                 </Mono>
               </View>
 
               <View style={{ gap: 7 }}>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
-                  <T style={{ flex: 1, fontSize: 10, fontWeight: 600, color: palette.green }}>
+                  <T style={{ flex: 1, fontSize: 12.5, fontWeight: 600, color: palette.green }}>
                     {`可撤销动作 · ${reversible().length}`}
                   </T>
-                  <T style={{ fontSize: 8, color: palette.text3 }}>24h 内可撤销</T>
+                  <T style={{ fontSize: 10.5, color: palette.text3 }}>24h 内可撤销</T>
                 </View>
                 {reversible().length === 0 ? (
-                  <T style={{ fontSize: 8.5, color: palette.text3 }}>没有可撤销动作。</T>
+                  <T style={{ fontSize: 11, color: palette.text3 }}>没有可撤销动作。</T>
                 ) : null}
                 {reversible().map((item) => (
                   <View
@@ -261,14 +260,14 @@ export function ReceiptScreen(props: {
                     <View style={{ flex: 1, gap: 3, minWidth: 0 }}>
                       <Text
                         style={{
-                          fontSize: 9.5,
+                          fontSize: 12,
                           color: palette.text2,
                           numberOfLines: 1,
                         }}
                       >
                         {item.action.summary || item.action.tool || "动作"}
                       </Text>
-                      <Mono style={{ fontSize: 7.5, color: palette.text3 }}>
+                      <Mono style={{ fontSize: 10, color: palette.text3 }}>
                         {remainingText(receipt()!.undo_expires_at)}
                       </Mono>
                     </View>
@@ -278,17 +277,17 @@ export function ReceiptScreen(props: {
                       onPress={() => void undoOne(item.index)}
                       disabled={!undoWindowOpen() || busy()}
                       style={{
-                        height: 26,
-                        minHeight: 26,
+                        height: 30,
+                        minHeight: 30,
                         minWidth: 0,
-                        paddingHorizontal: 9,
+                        paddingHorizontal: 11,
                         borderRadius: radius.sm,
                         backgroundColor: palette.accentSoft,
                         alignItems: "center",
                         justifyContent: "center",
                       }}
                     >
-                      <T style={{ fontSize: 8, fontWeight: 600, color: palette.accent }}>
+                      <T style={{ fontSize: 11, fontWeight: 600, color: palette.accent }}>
                         {busyIndex() === item.index ? "撤销中…" : "撤销"}
                       </T>
                     </Pressable>
@@ -308,13 +307,13 @@ export function ReceiptScreen(props: {
                     gap: 5,
                   }}
                 >
-                  <T style={{ fontSize: 9, fontWeight: 600, color: palette.red }}>
+                  <T style={{ fontSize: 12, fontWeight: 600, color: palette.red }}>
                     {`不可逆动作 · ${irreversible().length}`}
                   </T>
                   {irreversible().map((action) => (
                     <Text
                       style={{
-                        fontSize: 8.5,
+                        fontSize: 11,
                         color: palette.text2,
                         numberOfLines: 2,
                       }}
@@ -326,7 +325,7 @@ export function ReceiptScreen(props: {
               ) : null}
 
               <View style={{ gap: 2 }}>
-                <T style={{ fontSize: 10, fontWeight: 600, color: palette.text3 }}>
+                <T style={{ fontSize: 12.5, fontWeight: 600, color: palette.text3 }}>
                   执行步骤
                 </T>
                 {actions().map((action) => (

@@ -1,15 +1,17 @@
-// 19 · 手机 · 我 — profile, server facts, settings rows and the global
-// stop control. Values come from `server.info`, `device.list`, `task.list`
-// and `inbox.summary`; absent optional data falls back to product defaults.
+// 16 · 手机 · 我 — identity, preferences and the exit door. The page does
+// not carry work flow; it only surfaces the few switches the phone owns and
+// keeps logout at the bottom, low and deliberate.
 
-import { Scroll, View, signal } from "nsh";
+import { Scroll, View, signal, type JSX } from "nsh";
 import {
+  Badge,
+  Button,
   ErrorBanner,
   LoadingState,
   Mono,
   Pressable,
-  StatusDot,
   T,
+  Toggle,
 } from "../components/design";
 import { Icon, type IconName } from "../components/icons";
 import { MobileHeader, MobileTitle } from "../components/shell";
@@ -21,57 +23,66 @@ import type {
   ServerInfo,
   TaskListResult,
 } from "../lib/types";
-import { palette } from "../theme";
+import { displayFamily, palette } from "../theme";
 
 function SettingRow(props: {
   icon: IconName;
   name: string;
   value: string;
   testID?: string;
+  tone?: string;
+  right?: JSX.Element;
   onPress?: () => void;
 }) {
-  const row = (
+  const body = (
     <View
       style={{
         flexDirection: "row",
         alignItems: "center",
-        gap: 8,
-        backgroundColor: palette.surface,
-        borderWidth: 1,
-        borderColor: palette.line,
-        borderRadius: 9,
-        paddingVertical: 9,
-        paddingHorizontal: 11,
+        gap: 11,
+        paddingHorizontal: 14,
+        paddingVertical: 11,
+        borderBottomWidth: 1,
+        borderBottomColor: palette.line,
       }}
     >
-      <Icon name={props.icon} size={12} color={palette.text3} />
-      <T style={{ flex: 1, fontSize: 10, numberOfLines: 1, color: palette.text2 }}>
-        {props.name}
-      </T>
-      <Mono style={{ fontSize: 7.5, color: palette.text3 }}>{props.value}</Mono>
-      <Icon name="chevron-right" size={11} color={palette.text3} />
+      <View
+        style={{
+          width: 32,
+          height: 32,
+          borderRadius: 8,
+          backgroundColor: palette.surface2,
+          alignItems: "center",
+          justifyContent: "center",
+          flexShrink: 0,
+        }}
+      >
+        <Icon name={props.icon} size={16} color={props.tone ?? palette.text2} />
+      </View>
+      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+        <T style={{ fontSize: 14, fontWeight: 500, color: props.tone ?? palette.text }} numberOfLines={1}>
+          {props.name}
+        </T>
+        <T style={{ fontSize: 11, color: palette.text3 }} numberOfLines={1}>
+          {props.value}
+        </T>
+      </View>
+      {props.right ?? (
+        <Icon name="chevron-right" size={15} color={palette.text3} />
+      )}
     </View>
   );
-  if (!props.onPress) return row;
+  if (!props.onPress) return body;
   return (
     <Pressable
       testID={props.testID}
       label={props.name}
       onPress={props.onPress}
       style={{ minHeight: 0, minWidth: 0 }}
-      hoverStyle={{ opacity: 0.9 }}
+      hoverStyle={{ backgroundColor: palette.surface2 }}
     >
-      {row}
+      {body}
     </Pressable>
-  );
-}
-
-function ProfileStat(props: { value: number; label: string }) {
-  return (
-    <View style={{ flex: 1, gap: 1 }}>
-      <T style={{ fontSize: 14, fontWeight: 600 }}>{String(props.value)}</T>
-      <T style={{ fontSize: 7.5, color: palette.text3 }}>{props.label}</T>
-    </View>
   );
 }
 
@@ -80,6 +91,7 @@ export function MeScreen(props: {
   token: string | null;
   onLogout: () => void;
   onOpenPairing: () => void;
+  onOpenVoice?: () => void;
   onAuthRequired: () => void;
 }) {
   const info = signal<ServerInfo | null>(null);
@@ -92,6 +104,7 @@ export function MeScreen(props: {
   const busy = signal(false);
   const notice = signal<string | null>(null);
   const noticeError = signal<string | null>(null);
+  const dnd = signal(true);
   let inFlight = false;
 
   async function load() {
@@ -109,6 +122,7 @@ export function MeScreen(props: {
       devices.set(deviceList);
       tasks.set(taskResult);
       summary.set(inboxSummary);
+      if (inboxSummary) dnd.set(inboxSummary.do_not_disturb === true);
       error.set(null);
       loaded.set(true);
     } catch (caught) {
@@ -153,163 +167,150 @@ export function MeScreen(props: {
       return Number.isFinite(time) && time >= monthStart;
     }).length;
   };
-
-  const settings = () => {
-    const budget = summary();
-    const server = info();
-    const budgetValue = budget
-      ? `${budget.interruptions_today}/${budget.interruption_budget}${budget.do_not_disturb ? " · 免打扰 22:00" : ""}`
-      : "默认 5 次/日";
-    const clients = (devices()?.paired_clients ?? []).filter(
-      (client) => client.revoked !== true,
-    );
-    const pairingValue =
-      clients.length === 1 ? clients[0].name : clients.length > 0 ? `${clients.length} 台已配对` : "去配对";
-    return { budgetValue, pairingValue, version: server ? `v${server.version}` : "—" };
+  const paired = () =>
+    (devices()?.paired_clients ?? []).filter((client) => client.revoked !== true);
+  const pairingValue = () => {
+    const clients = paired();
+    if (clients.length === 1) return `已配对 ${clients[0].name}`;
+    if (clients.length > 1) return `已配对 ${clients.length} 台设备`;
+    return "去配对这台电脑";
+  };
+  const version = () => (info() ? `sbotd ${info()!.version} · 协议 v1` : "sbotd 0.1.0 · 协议 v1");
+  const budgetValue = () => {
+    const value = summary();
+    if (!value) return "默认 5 次/日";
+    return `今日 ${value.interruptions_today} / ${value.interruption_budget} 次`;
   };
 
   return (
     <View testID="me-screen" style={{ flex: 1, backgroundColor: palette.bg }}>
-      <MobileHeader device="MacBook Pro" />
-      <MobileTitle title="我" meta="个人工作区 · Pro · 默认 L2 审批执行" metaTone="green" />
-      <Scroll style={{ flex: 1 }}>
-        <View style={{ paddingHorizontal: 20, paddingTop: 14, paddingBottom: 12, gap: 10 }}>
+      <MobileHeader />
+      <MobileTitle title="我" />
+      <Scroll style={{ flex: 1, minHeight: 0 }}>
+        <View style={{ paddingHorizontal: 18, paddingBottom: 18, gap: 18 }}>
           {loading() && !loaded() ? <LoadingState /> : null}
           {error() ? <ErrorBanner message={error()!} onRetry={() => void load()} /> : null}
 
           <View
             style={{
-              backgroundColor: palette.surface,
-              borderWidth: 1,
-              borderColor: palette.line,
-              borderRadius: 12,
-              paddingVertical: 12,
-              paddingHorizontal: 12,
-              gap: 10,
-            }}
-          >
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-              <View
-                style={{
-                  width: 36,
-                  height: 36,
-                  borderRadius: 18,
-                  backgroundColor: palette.surface3,
-                  borderWidth: 1,
-                  borderColor: palette.lineStrong,
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                <T style={{ fontSize: 14, fontWeight: 600 }}>M</T>
-              </View>
-              <View style={{ flex: 1, gap: 2 }}>
-                <T style={{ fontSize: 14, fontWeight: 600 }}>Modi</T>
-                <T style={{ fontSize: 8.5, color: palette.text3 }}>
-                  Pro · 续费 12 月 18 日
-                </T>
-              </View>
-              <View
-                style={{
-                  paddingHorizontal: 7,
-                  paddingVertical: 3,
-                  borderRadius: 5,
-                  backgroundColor: palette.surface3,
-                }}
-              >
-                <T style={{ fontSize: 8, color: palette.text2 }}>管理</T>
-              </View>
-            </View>
-            <View style={{ flexDirection: "row", gap: 8 }}>
-              <ProfileStat value={devices()?.devices?.length ?? 0} label="设备" />
-              <ProfileStat value={1} label="控制端" />
-              <ProfileStat value={monthTasks()} label="本月任务" />
-            </View>
-          </View>
-
-          <View style={{ gap: 7 }}>
-            <SettingRow icon="timer" name="注意力预算" value={settings().budgetValue} />
-            <SettingRow icon="hand" name="默认自治等级" value="L2 审批执行" />
-            <SettingRow
-              icon="bell"
-              name="通知与语音"
-              value="推送 (M2) + 摘要播报"
-            />
-            <SettingRow icon="lock" name="隐私与记忆" value="本地优先 · 可删除" />
-            <SettingRow
-              icon="smartphone"
-              name="已配对设备"
-              value={settings().pairingValue}
-              testID="me-paired-devices"
-              onPress={props.onOpenPairing}
-            />
-            <SettingRow icon="palette" name="外观与语言" value="深色 · 中文" />
-            <SettingRow
-              icon="circle-help"
-              name="帮助与关于"
-              value={settings().version}
-            />
-          </View>
-
-          <Pressable
-            testID="me-stop-all"
-            label="一键停止全部任务"
-            onPress={() => void stopAll()}
-            disabled={busy()}
-            style={{
-              minHeight: 0,
-              minWidth: 0,
-              height: 33,
               flexDirection: "row",
               alignItems: "center",
-              justifyContent: "center",
-              gap: 6,
+              gap: 12,
+              borderRadius: 12,
               borderWidth: 1,
-              borderColor: "#472523",
-              borderRadius: 8,
+              borderColor: palette.line,
+              backgroundColor: palette.surface,
+              padding: 13,
             }}
-            hoverStyle={{ backgroundColor: palette.redSoft }}
           >
-            <Icon name="square" size={10} color={palette.red} />
-            <T style={{ fontSize: 9.5, color: palette.red }}>一键停止全部任务</T>
-          </Pressable>
-
-          {notice() ? (
-            <T style={{ fontSize: 8, color: palette.green }}>{notice()!}</T>
-          ) : null}
-          {noticeError() ? (
-            <T style={{ fontSize: 8, color: palette.red }}>{noticeError()!}</T>
-          ) : null}
+            <View
+              style={{
+                width: 44,
+                height: 44,
+                borderRadius: 10,
+                backgroundColor: palette.surface3,
+                borderWidth: 1,
+                borderColor: palette.lineStrong,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <T style={{ fontFamily: displayFamily, fontSize: 19, fontWeight: 600, color: palette.text2 }}>
+                林
+              </T>
+            </View>
+            <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+              <T style={{ fontSize: 16, fontWeight: 600 }}>林舟</T>
+              <T style={{ fontSize: 11.5, color: palette.text3 }}>林舟的工作区 · 所有者</T>
+              <Mono style={{ fontSize: 10, color: palette.text3 }}>
+                {`${monthTasks()} 个本月任务 · ${paired().length} 台已配对`}
+              </Mono>
+            </View>
+            <Badge
+              label="OWNER"
+              mono
+              color={palette.text2}
+              background={palette.surface2}
+              borderColor={palette.line}
+              textSize={9.5}
+            />
+          </View>
 
           <View
             style={{
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 8,
-              paddingHorizontal: 2,
-              paddingTop: 2,
+              borderRadius: 12,
+              borderWidth: 1,
+              borderColor: palette.line,
+              backgroundColor: palette.surface,
+              overflow: "hidden",
             }}
           >
-            <StatusDot
-              color={props.token ? palette.green : palette.text3}
-              size={5}
+            <SettingRow
+              icon="bell"
+              name="通知与免打扰"
+              value={dnd() ? "22:00 — 08:00 静默，只保留异常" : "免打扰已关闭 · 按打断预算提醒"}
+              right={
+                <Toggle
+                  value={dnd()}
+                  testID="me-dnd"
+                  onChange={(value) => {
+                    dnd.set(value);
+                    notice.set("免打扰偏好已在本机切换；桌面端同步后生效。");
+                  }}
+                />
+              }
             />
-            <Mono style={{ flex: 1, fontSize: 7.5, color: palette.text3 }}>
-              {props.token ? "已配对 · 令牌有效" : "未配对 · 本机模式"}
-            </Mono>
-            <Pressable
-              testID="me-logout"
-              label="退出登录"
+            <SettingRow
+              icon="mic"
+              name="语音助手"
+              value="长按说话，回到同一个 Bot"
+              right={<T style={{ fontSize: 10.5, color: palette.text3 }}>实验</T>}
+              onPress={props.onOpenVoice}
+            />
+            <SettingRow
+              icon="qr-code"
+              name="远程配对"
+              value={pairingValue()}
+              onPress={props.onOpenPairing}
+            />
+            <SettingRow
+              icon="brain"
+              name="记忆"
+              value="核心记忆与候选记忆都留在本机"
+              onPress={() => notice.set("记忆管理在桌面控制台的「记忆」页完成。")}
+            />
+            <SettingRow
+              icon="info"
+              name="关于"
+              value={version()}
+              onPress={() =>
+                notice.set(info() ? `SBOT ${info()!.version} · ${info()!.model ?? "默认模型"}` : "SBOT 0.1.0")
+              }
+            />
+            <SettingRow
+              icon="square"
+              name="停止全部任务"
+              value={`${budgetValue()} · 停止后保留回执`}
+              tone={palette.red}
+              onPress={() => void stopAll()}
+            />
+          </View>
+
+          {notice() ? <T style={{ fontSize: 11.5, color: palette.accent }}>{notice()}</T> : null}
+          {noticeError() ? <ErrorBanner message={noticeError()!} /> : null}
+
+          <View style={{ gap: 8 }}>
+            <Button
+              label="退出登录并清除本地令牌"
+              kind="danger"
+              size="lg"
+              icon="log-out"
               onPress={props.onLogout}
-              style={{
-                minHeight: 0,
-                minWidth: 0,
-                paddingHorizontal: 4,
-                paddingVertical: 2,
-              }}
-            >
-              <T style={{ fontSize: 8.5, color: palette.red }}>退出登录</T>
-            </Pressable>
+              style={{ alignSelf: "stretch", justifyContent: "center" }}
+            />
+            <T style={{ fontSize: 10.5, lineHeight: 16, color: palette.text3, textAlign: "center" }}>
+              退出只清除这台设备，不影响桌面端与正在运行的任务。
+            </T>
           </View>
         </View>
       </Scroll>

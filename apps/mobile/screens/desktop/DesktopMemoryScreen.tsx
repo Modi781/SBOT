@@ -21,7 +21,7 @@ import {
 import { RpcClient, RpcError } from "../../lib/rpc";
 import { usePolling } from "../../lib/poll";
 import { formatAgo, formatCount, formatDatePart } from "../../lib/labels";
-import { fontSize, palette } from "../../theme";
+import { displayFamily, fontSize, palette } from "../../theme";
 
 interface MemoryRecord {
   id: string;
@@ -333,25 +333,37 @@ export function DesktopMemoryScreen(props: {
   return (
     <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
       <View style={{ flex: 1, minWidth: 0, paddingHorizontal: 26, paddingVertical: 24, gap: 12 }}>
-        <View style={{ flexDirection: "row", alignItems: "flex-end", justifyContent: "space-between" }}>
-          <View style={{ gap: 6 }}>
-            <T style={{ fontSize: fontSize.screen, fontWeight: 600, letterSpacing: -0.4 }}>记忆</T>
-            <T style={{ fontSize: fontSize.subtitle, color: palette.text2 }}>
-              哪些信息被记住、来自哪里、何时失效。全部可编辑或删除。
+        <View style={{ flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between" }}>
+          <View style={{ gap: 5 }}>
+            <Mono style={{ fontSize: 10.5, letterSpacing: 1.4, color: palette.text3 }}>
+              MEMORY · 08
+            </Mono>
+            <T
+              style={{
+                fontFamily: displayFamily,
+                fontSize: 27,
+                lineHeight: 32,
+                fontWeight: 600,
+              }}
+            >
+              记忆
+            </T>
+            <T style={{ fontSize: 13, color: palette.text2 }}>
+              四层记忆，来源可追溯；被删除的记忆不再参与召回，但保留在版本历史里。
             </T>
           </View>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingTop: 24 }}>
             <Button
-              label="导出记忆"
+              label="导出 memory"
               kind="secondary"
-              size="sm"
+              size="md"
               icon="download"
               onPress={() => notice.set("导出需要目标路径，当前界面未提供路径选择。")}
             />
             <Button
               label="新增偏好"
               kind="secondary"
-              size="sm"
+              size="md"
               icon="plus"
               onPress={() => {
                 formError.set(null);

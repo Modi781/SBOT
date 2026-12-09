@@ -244,7 +244,7 @@ CLI 按 `--token` / `SBOT_TOKEN` → `$SBOT_DATA_DIR/local.token` → `~/.sbot/l
 
 ### 6. 移动端 Web（`/m/`）
 
-`apps/mobile` 是 NSH（Native Shell 0.8）TSX app，按 `design/SBOT.pen` 实现：五个底部标签
+`apps/mobile` 是 NSH（Native Shell 0.8）TSX app，按 `design/index.html`（OpenDesign 板）实现：五个底部标签
 （收件箱 / 项目 / 任务 / 设备 / 我），以及审批详情、任务接管、每日简报、回执撤销、语音助手与
 扫码配对。桌面与手机共用同一份视图，宽度 ≥960pt 自动切换为桌面驾驶舱。
 

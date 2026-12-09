@@ -185,12 +185,14 @@ function FilterChip(props: {
   );
 }
 
-function TaskCard(props: { task: TaskItem; onPress: () => void }) {
+function TaskCard(props: { task: TaskItem; onPress: () => void; onReceipt: () => void }) {
   return (
     <Pressable
       testID={`tasks-card-${props.task.id}`}
       label={props.task.title}
-      onPress={props.onPress}
+      // A finished task opens its receipt; running and waiting tasks open the
+      // takeover page. The action chip is the same promise as the row.
+      onPress={() => (isDoneState(props.task.state) ? props.onReceipt() : props.onPress())}
       style={{
         minHeight: 0,
         minWidth: 0,
@@ -242,6 +244,7 @@ function TaskCard(props: { task: TaskItem; onPress: () => void }) {
 export function TasksScreen(props: {
   rpc: RpcClient;
   onOpenTask: (taskId: string) => void;
+  onOpenReceipt: (taskId: string) => void;
   onNewTask: () => void;
   onAuthRequired: () => void;
 }) {
@@ -382,6 +385,7 @@ export function TasksScreen(props: {
                 <TaskCard
                   task={task}
                   onPress={() => props.onOpenTask(task.id)}
+                  onReceipt={() => props.onOpenReceipt(task.id)}
                 />
               ))}
             </View>

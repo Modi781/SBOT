@@ -8,6 +8,7 @@ import { Icon } from "../../components/icons";
 import {
   Badge,
   Button,
+  Chip,
   Divider,
   EmptyState,
   ErrorBanner,
@@ -40,7 +41,7 @@ import type {
   Task,
   TaskListResult,
 } from "../../lib/types";
-import { palette } from "../../theme";
+import { displayFamily, palette } from "../../theme";
 
 /** Task plus the routing fields the daemon serializes on the Task entity. */
 type TaskRecord = Task & {
@@ -583,6 +584,7 @@ export function DesktopTasksScreen(props: {
   const contextPacks = signal<ContextPack[]>([]);
   const budget = signal<CostBudgetStatus | null>(null);
   const selectedId = signal<string | null>(null);
+  const taskFilter = signal<"all" | "active" | "waiting" | "done">("all");
   const tab = signal<"receipt" | "context">("receipt");
   const message = signal("");
   const busy = signal(false);
@@ -786,10 +788,116 @@ export function DesktopTasksScreen(props: {
     }
   }
 
-  const showInspector = () => windowSize().width >= 1240;
+  const showInspector = () => windowSize().width >= 1500;
+  const activeCount = () =>
+    tasks().filter((item) => ["running", "proposed", "paused", "blocked"].includes(item.state)).length;
+  const waitingCount = () =>
+    tasks().filter((item) => ["waiting_approval", "waiting_input"].includes(item.state)).length;
+  const doneCount = () => tasks().filter((item) => item.state === "done").length;
+  const visibleTasks = () => {
+    const mode = taskFilter();
+    if (mode === "active") {
+      return tasks().filter((item) => ["running", "proposed", "paused", "blocked"].includes(item.state));
+    }
+    if (mode === "waiting") {
+      return tasks().filter((item) => ["waiting_approval", "waiting_input"].includes(item.state));
+    }
+    if (mode === "done") return tasks().filter((item) => item.state === "done");
+    return tasks();
+  };
 
   return (
     <View testID="desktop-tasks-screen" style={{ flex: 1, flexDirection: "row", minHeight: 0, backgroundColor: palette.bg }}>
+      <View
+        style={{
+          width: 264,
+          flexShrink: 0,
+          borderRightWidth: 1,
+          borderRightColor: palette.line,
+          paddingHorizontal: 14,
+          paddingTop: 18,
+          paddingBottom: 12,
+          gap: 10,
+        }}
+      >
+        <Mono style={{ fontSize: 10.5, letterSpacing: 1.4, color: palette.text3 }}>
+          TASKS · 03
+        </Mono>
+        <T
+          style={{
+            fontFamily: displayFamily,
+            fontSize: 27,
+            lineHeight: 32,
+            fontWeight: 600,
+          }}
+        >
+          任务
+        </T>
+        <T style={{ marginTop: -4, fontSize: 11.5, color: palette.text3 }}>
+          {`${activeCount()} 进行中 · ${waitingCount()} 等待 · ${doneCount()} 已完成`}
+        </T>
+        <View style={{ flexDirection: "row", gap: 4, flexWrap: "wrap" }}>
+          <Chip label="全部" count={tasks().length} active={taskFilter() === "all"} onPress={() => taskFilter.set("all")} />
+          <Chip label="运行" count={activeCount()} active={taskFilter() === "active"} onPress={() => taskFilter.set("active")} />
+          <Chip label="等待" count={waitingCount()} active={taskFilter() === "waiting"} onPress={() => taskFilter.set("waiting")} />
+          <Chip label="完成" count={doneCount()} active={taskFilter() === "done"} onPress={() => taskFilter.set("done")} />
+        </View>
+        <Scroll style={{ flex: 1, minHeight: 0 }}>
+          <View style={{ gap: 2, paddingBottom: 10 }}>
+            {visibleTasks().map((item) => {
+              const active = task()?.id === item.id;
+              return (
+                <Pressable
+                  key={item.id}
+                  label={`打开任务 ${item.title}`}
+                  onPress={() => {
+                    selectedId.set(item.id);
+                    void load();
+                  }}
+                  style={{
+                    minWidth: 0,
+                    paddingHorizontal: 9,
+                    paddingVertical: 8,
+                    borderRadius: 7,
+                    backgroundColor: active ? palette.surface2 : "transparent",
+                    gap: 3,
+                    ...(active ? { boxShadow: `inset 2px 0 0 ${palette.accent}` } : {}),
+                  }}
+                  hoverStyle={{ backgroundColor: palette.surface }}
+                >
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
+                    <StatusDot color={stateColor(item.state)} size={6} />
+                    <T
+                      style={{ flex: 1, fontSize: 12.5, fontWeight: active ? 500 : 400 }}
+                      numberOfLines={1}
+                    >
+                      {item.title}
+                    </T>
+                  </View>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingLeft: 13 }}>
+                    <T style={{ fontSize: 10.5, color: palette.text3 }} numberOfLines={1}>
+                      {`${stateLabel(item.state)} · ${formatAgo(item.created_at)}`}
+                    </T>
+                  </View>
+                </Pressable>
+              );
+            })}
+            {loaded() && visibleTasks().length === 0 ? (
+              <T style={{ padding: 10, fontSize: 11.5, color: palette.text3 }}>
+                这个筛选下没有任务。
+              </T>
+            ) : null}
+          </View>
+        </Scroll>
+        <Button
+          label="新建任务"
+          kind="primary"
+          size="md"
+          icon="plus"
+          onPress={props.onNewTask}
+          style={{ alignSelf: "stretch", justifyContent: "center" }}
+        />
+      </View>
       <View style={{ flex: 1, minWidth: 0, paddingHorizontal: 26, paddingVertical: 18, gap: 12 }}>
         {loading() && !loaded() ? <LoadingState label="正在读取任务时间线…" /> : null}
         {error() && !task() ? <ErrorBanner message={error()!} onRetry={() => void load()} /> : null}

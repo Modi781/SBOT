@@ -18,7 +18,7 @@ import {
 import { RpcClient, RpcError } from "../../lib/rpc";
 import { usePolling } from "../../lib/poll";
 import { formatAgo, formatClock, shortId, stateLabel } from "../../lib/labels";
-import { fontSize, palette } from "../../theme";
+import { displayFamily, fontSize, palette } from "../../theme";
 
 interface DeviceRecord {
   id: string;
@@ -373,26 +373,37 @@ export function DesktopDevicesScreen(props: {
   return (
     <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
       <View style={{ flex: 1, minWidth: 0, paddingHorizontal: 26, paddingVertical: 24, gap: 12 }}>
-        <View style={{ flexDirection: "row", alignItems: "flex-end", justifyContent: "space-between" }}>
-          <View style={{ gap: 6 }}>
-            <T style={{ fontSize: 25, fontWeight: 600, letterSpacing: -0.4 }}>设备与 sbotd</T>
-            <T style={{ fontSize: fontSize.subtitle, color: palette.text2 }}>
+        <View style={{ flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between" }}>
+          <View style={{ gap: 5 }}>
+            <Mono style={{ fontSize: 10.5, letterSpacing: 1.4, color: palette.text3 }}>
+              DEVICES · 07
+            </Mono>
+            <T
+              style={{
+                fontFamily: displayFamily,
+                fontSize: 27,
+                lineHeight: 32,
+                fontWeight: 600,
+              }}
+            >
+              设备与凭据
+            </T>
+            <T style={{ fontSize: 13, color: palette.text2 }}>
               执行留在数据所在处。设备出站连接 Core，凭据只以句柄进入模型上下文。
             </T>
           </View>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingTop: 24 }}>
             <Button
-              label={testing() ? "测试中…" : "连接测试"}
+              label={testing() ? "测试中…" : "配对手机"}
               kind="secondary"
-              size="sm"
-              icon="wifi"
-              disabled={!selectedDevice() || testing()}
-              onPress={() => void testConnection()}
+              size="md"
+              icon="qr-code"
+              onPress={() => notice.set("在顶部远程控制按钮生成二维码；手机扫码后在此查看会话。")}
             />
             <Button
-              label="添加设备（M2）"
+              label="签发设备票据"
               kind="primary"
-              size="sm"
+              size="md"
               icon="plus"
               onPress={() => notice.set("设备注册未通过本页开放；请在设备上运行 sbotd 并注册。")}
             />
@@ -555,6 +566,91 @@ export function DesktopDevicesScreen(props: {
                 }
               />
             )}
+
+            <View style={{ gap: 7, paddingTop: 2 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <T style={{ fontSize: 12.5, fontWeight: 600, color: palette.text2 }}>
+                  已配对的控制端
+                </T>
+                <Mono style={{ fontSize: 10.5, color: palette.text3 }}>
+                  {String(paired().filter((item) => !item.revoked).length)}
+                </Mono>
+              </View>
+              <View style={{ borderTopWidth: 1, borderTopColor: palette.line }}>
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 12,
+                    paddingVertical: 7,
+                    paddingHorizontal: 4,
+                    borderBottomWidth: 1,
+                    borderBottomColor: palette.line,
+                  }}
+                >
+                  <Mono style={{ width: 78, fontSize: 10, color: palette.text3 }}>SID</Mono>
+                  <T style={{ flex: 1.4, fontSize: 10, color: palette.text3 }}>客户端</T>
+                  <T style={{ flex: 1, fontSize: 10, color: palette.text3 }}>平台</T>
+                  <T style={{ flex: 1, fontSize: 10, color: palette.text3 }}>角色</T>
+                  <T style={{ width: 64, fontSize: 10, color: palette.text3 }}>风险上限</T>
+                  <T style={{ width: 68, fontSize: 10, color: palette.text3 }}>过期</T>
+                  <T style={{ width: 44, fontSize: 10, color: palette.text3, textAlign: "right" }}>操作</T>
+                </View>
+                {paired().length ? (
+                  paired().map((client) => (
+                    <View
+                      key={client.sid}
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 12,
+                        paddingVertical: 10,
+                        paddingHorizontal: 4,
+                        borderBottomWidth: 1,
+                        borderBottomColor: palette.line,
+                      }}
+                    >
+                      <Mono style={{ width: 78, fontSize: 10.5, color: palette.text3 }}>
+                        {shortId(client.sid)}
+                      </Mono>
+                      <T style={{ flex: 1.4, fontSize: 12.5 }} numberOfLines={1}>
+                        {client.name}
+                      </T>
+                      <T style={{ flex: 1, fontSize: 11, color: palette.text2 }} numberOfLines={1}>
+                        {client.platform}
+                      </T>
+                      <T style={{ flex: 1, fontSize: 11, color: palette.text2 }} numberOfLines={1}>
+                        {client.revoked ? "已吊销" : client.role ?? "所有者"}
+                      </T>
+                      <View style={{ width: 64 }}>
+                        <Badge
+                          label={client.max_risk ?? "R1"}
+                          mono
+                          textSize={10}
+                          color={client.max_risk === "R3" ? palette.red : palette.text2}
+                          background={client.max_risk === "R3" ? palette.redSoft : palette.surface2}
+                          borderColor={client.max_risk === "R3" ? palette.redLine : palette.line}
+                        />
+                      </View>
+                      <T style={{ width: 68, fontSize: 10.5, color: palette.text3 }}>
+                        {client.expires_at ? formatAgo(client.expires_at) : "长期"}
+                      </T>
+                      <View style={{ width: 44, alignItems: "flex-end" }}>
+                        <T style={{ fontSize: 11, color: palette.accent }}>
+                          {client.revoked ? "已吊销" : "吊销"}
+                        </T>
+                      </View>
+                    </View>
+                  ))
+                ) : (
+                  <View style={{ paddingVertical: 14 }}>
+                    <T style={{ fontSize: 11.5, color: palette.text3 }}>
+                      还没有配对的控制端；在顶部远程控制里扫码配对。
+                    </T>
+                  </View>
+                )}
+              </View>
+            </View>
 
             <View
               style={{

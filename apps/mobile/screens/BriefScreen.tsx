@@ -1,22 +1,19 @@
-// 20 · 手机 · 每日简报 — the day in one screen: what the Agent finished,
-// what still needs a decision, what stayed silent and how much it cost.
-// Batch approval only touches pending R2 requests; R3 stays manual.
+// 14 · 手机 · 每日简报 — the day in one page: four numbers, the work that
+// moved, and the two suggestions that are worth acting on. It is the quiet
+// half of the interruption budget.
 
-import { Scroll, Text, View, signal } from "nsh";
-import { Icon } from "../components/icons";
+import { Scroll, View, signal } from "nsh";
+import { Icon, type IconName } from "../components/icons";
 import {
   Button,
-  Chip,
   EmptyState,
   ErrorBanner,
   LoadingState,
   Mono,
-  ProgressBar,
-  SectionHeader,
-  StatusDot,
+  Pressable,
   T,
 } from "../components/design";
-import { MobileHeaderBar, MobileTitle } from "../components/shell";
+import { MobileHeaderBar } from "../components/shell";
 import { RpcError, type RpcClient } from "../lib/rpc";
 import { usePolling } from "../lib/poll";
 import type {
@@ -27,8 +24,8 @@ import type {
   Task,
   TaskListResult,
 } from "../lib/types";
-import { formatAgo, formatCost, riskColor } from "../lib/labels";
-import { palette, radius } from "../theme";
+import { formatAgo, formatCost } from "../lib/labels";
+import { displayFamily, palette } from "../theme";
 
 interface BatchRespondResult {
   results?: unknown[];
@@ -44,79 +41,67 @@ interface CostBudgetResult {
   status?: CostBudgetStatus | null;
 }
 
-const WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
-
-function briefDate(timestamp: string | undefined): string {
+function dateLabel(timestamp: string | undefined): string {
   if (!timestamp) return "今天";
   const time = new Date(timestamp);
   if (!Number.isFinite(time.getTime())) return "今天";
-  return `${time.getMonth() + 1} 月 ${time.getDate()} 日 · ${WEEKDAYS[time.getDay()]}`;
+  return `${time.getFullYear()}-${String(time.getMonth() + 1).padStart(2, "0")}-${String(time.getDate()).padStart(2, "0")}`;
 }
 
-function clip(value: string, max: number): string {
-  const text = value.trim();
-  return text.length > max ? `${text.slice(0, max)}…` : text;
+function greeting(): string {
+  const hour = new Date().getHours();
+  if (hour < 6) return "夜深了";
+  if (hour < 12) return "早上好";
+  if (hour < 18) return "下午好";
+  return "晚上好";
 }
 
-function DecisionRow(props: {
-  approval: Approval;
-  task?: Task;
-  onOpen: () => void;
+function completedAt(timestamp: string | undefined): string {
+  if (!timestamp) return "";
+  const time = new Date(timestamp);
+  if (!Number.isFinite(time.getTime())) return "";
+  return `${String(time.getHours()).padStart(2, "0")}:${String(time.getMinutes()).padStart(2, "0")}`;
+}
+
+function ProgressRow(props: {
+  icon: IconName;
+  title: string;
+  sub: string;
+  time: string;
 }) {
-  const summary =
-    props.approval.action?.summary ||
-    props.approval.action?.impact ||
-    "等待你确认后才能继续。";
   return (
     <View
       style={{
         flexDirection: "row",
         alignItems: "center",
-        gap: 8,
-        backgroundColor: palette.surface,
-        borderWidth: 1,
-        borderColor: palette.line,
-        borderRadius: 9,
-        paddingHorizontal: 10,
-        paddingVertical: 8,
+        gap: 10,
+        paddingVertical: 10,
+        borderBottomWidth: 1,
+        borderBottomColor: palette.line,
       }}
     >
-      <StatusDot color={riskColor(props.approval.risk)} size={6} />
-      <View style={{ flex: 1, gap: 2, minWidth: 0 }}>
-        <Text
-          style={{
-            fontSize: 10.5,
-            fontWeight: 600,
-            color: palette.text,
-            numberOfLines: 1,
-          }}
-        >
-          {props.task?.title ?? summary}
-        </Text>
-        <Text
-          style={{ fontSize: 8.5, color: palette.text3, numberOfLines: 1 }}
-        >
-          {`${props.approval.risk} · ${summary}`}
-        </Text>
+      <View
+        style={{
+          width: 30,
+          height: 30,
+          borderRadius: 8,
+          backgroundColor: palette.surface2,
+          alignItems: "center",
+          justifyContent: "center",
+          flexShrink: 0,
+        }}
+      >
+        <Icon name={props.icon} size={15} color={palette.text2} />
       </View>
-      <Chip label="查看" onPress={props.onOpen} />
-    </View>
-  );
-}
-
-function CompletedRow(props: { task: Task }) {
-  return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 8, height: 34 }}>
-      <Icon name="circle-check" size={13} color={palette.green} />
-      <View style={{ flex: 1, gap: 2, minWidth: 0 }}>
-        <Text style={{ fontSize: 9.5, color: palette.text, numberOfLines: 1 }}>
-          {props.task.title}
-        </Text>
-        <Text style={{ fontSize: 8, color: palette.text3, numberOfLines: 1 }}>
-          {formatAgo(props.task.ended_at ?? props.task.created_at)}
-        </Text>
+      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+        <T style={{ fontSize: 13, fontWeight: 500 }} numberOfLines={1}>
+          {props.title}
+        </T>
+        <T style={{ fontSize: 10.5, color: palette.text3 }} numberOfLines={1}>
+          {props.sub}
+        </T>
       </View>
-      <T style={{ fontSize: 8.5, color: palette.text3 }}>回执</T>
+      <Mono style={{ fontSize: 10.5, color: palette.text3 }}>{props.time}</Mono>
     </View>
   );
 }
@@ -183,19 +168,28 @@ export function BriefScreen(props: {
   }
 
   const pending = () => approvals().filter((item) => item.state === "pending");
-  const batchable = () =>
-    pending().filter((item) => String(item.risk).toUpperCase() === "R2");
-  const doneTasks = () => tasks().filter((item) => item.state === "done").slice(0, 5);
+  const batchable = () => pending().filter((item) => String(item.risk).toUpperCase() === "R2");
+  const doneTasks = () => tasks().filter((item) => item.state === "done").slice(0, 4);
   const taskFor = (id: string) => tasks().find((item) => item.id === id);
   const completedCount = () => brief()?.completed ?? doneTasks().length;
-  const interruptions = () => summary()?.interruptions_today ?? 0;
-  const groupCount = (category: string) =>
-    (summary()?.groups ?? []).find((group) => String(group.category) === category)?.count ??
-    0;
-  const silentCount = () => groupCount("silenced");
-  const pendingApprovalCount = () => groupCount("pending_approval") || pending().length;
+  const anomalies = () => tasks().filter((item) => item.state === "failed").length;
   const cost = () => brief()?.cost_micros ?? 0;
   const dailyBudget = () => budget()?.daily_micros ?? 0;
+  const generated = () => {
+    const time = brief()?.generated_at ? new Date(brief()!.generated_at) : new Date();
+    return `${String(time.getHours()).padStart(2, "0")}:${String(time.getMinutes()).padStart(2, "0")}`;
+  };
+  const nowClock = () => {
+    const time = new Date();
+    return `${String(time.getHours()).padStart(2, "0")}:${String(time.getMinutes()).padStart(2, "0")}`;
+  };
+  const summaryText = () => {
+    const raw = brief()?.summary?.trim() ?? "";
+    // The daemon may emit an English one-liner for older workspaces; the phone
+    // keeps the Chinese sentence so the brief reads like the rest of the shell.
+    if (/[\u4e00-\u9fff]/.test(raw)) return raw;
+    return `今天已有 ${completedCount()} 项进展、${pending().length} 项等你决定。Agent 在后台继续工作，超出打断预算的内容会合并进这份简报。`;
+  };
 
   async function batchApprove() {
     const eligible = batchable();
@@ -225,128 +219,226 @@ export function BriefScreen(props: {
 
   return (
     <View testID="brief-screen" style={{ flex: 1, backgroundColor: palette.bg }}>
-      <MobileHeaderBar title="每日简报" onBack={props.onBack} />
-      <MobileTitle
+      <MobileHeaderBar
         title="每日简报"
-        meta={`${briefDate(brief()?.generated_at)} · ${clip(brief()?.summary ?? "今天 Agent 的工作摘要", 56)}`}
-        metaTone="green"
+        onBack={props.onBack}
+        right={
+          <Mono style={{ fontSize: 10.5, color: palette.text3 }}>
+            {dateLabel(brief()?.generated_at)}
+          </Mono>
+        }
       />
-      <Scroll style={{ flex: 1 }}>
-        <View style={{ paddingTop: 10, paddingHorizontal: 20, paddingBottom: 14, gap: 12 }}>
+      <Scroll style={{ flex: 1, minHeight: 0 }}>
+        <View style={{ paddingHorizontal: 18, paddingTop: 14, paddingBottom: 22, gap: 16 }}>
           {loading() && !brief() ? <LoadingState /> : null}
           {error() ? <ErrorBanner message={error()!} onRetry={() => void load()} /> : null}
+          {actionError() ? <ErrorBanner message={actionError()!} /> : null}
+          {notice() ? <T style={{ fontSize: 11.5, color: palette.accent }}>{notice()}</T> : null}
 
-          <View
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 10,
-              backgroundColor: palette.accentSoft,
-              borderWidth: 1,
-              borderColor: "#4A3A1A",
-              borderRadius: radius.lg,
-              paddingHorizontal: 13,
-              paddingVertical: 12,
-            }}
-          >
-            <Icon name="sparkles" size={18} color={palette.accent} />
-            <View style={{ flex: 1, gap: 3 }}>
-              <T style={{ fontSize: 17, fontWeight: 600, color: palette.text }}>
-                {`今天完成了 ${completedCount()} 件事`}
-              </T>
-              <T style={{ fontSize: 9, color: palette.text2 }}>
-                {`为你省下时间 · 只打断你 ${interruptions()} 次`}
-              </T>
-            </View>
-            <T style={{ fontSize: 30, fontWeight: 600, color: palette.accent }}>
-              {completedCount()}
+          <View style={{ gap: 4 }}>
+            <Mono style={{ fontSize: 10.5, letterSpacing: 0.8, color: palette.text3 }}>
+              {`${generated()} 生成 · ${nowClock()} 更新`}
+            </Mono>
+            <T
+              style={{
+                fontFamily: displayFamily,
+                fontSize: 28,
+                lineHeight: 34,
+                fontWeight: 600,
+              }}
+            >
+              {`${greeting()}，林舟`}
+            </T>
+            <T style={{ fontSize: 13.5, lineHeight: 21, color: palette.text2 }}>
+              {summaryText()}
             </T>
           </View>
 
-          {pending().length ? (
-            <View style={{ gap: 7 }}>
-              <SectionHeader
-                label={`需要你决定 · ${pending().length}`}
-                tone="accent"
-                right={
-                  <T style={{ fontSize: 8.5, color: palette.text3 }}>批量批准仅含 R2</T>
-                }
-              />
-              {pending()
-                .slice(0, 5)
-                .map((approval) => (
-                  <DecisionRow
-                    approval={approval}
-                    task={taskFor(approval.task_id)}
-                    onOpen={() => props.onOpenApproval(approval.id)}
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
+            {[
+              { value: String(completedCount()), label: "今日完成", tone: palette.text },
+              { value: String(pending().length), label: "待你决策", tone: palette.wait },
+              { value: String(anomalies()), label: "异常", tone: palette.red },
+              { value: formatCost(cost()), label: "今日成本", tone: palette.text },
+            ].map((stat) => (
+              <View
+                key={stat.label}
+                style={{
+                  width: "47%",
+                  flexGrow: 1,
+                  borderRadius: 12,
+                  borderWidth: 1,
+                  borderColor: palette.line,
+                  backgroundColor: palette.surface,
+                  paddingHorizontal: 13,
+                  paddingVertical: 12,
+                  gap: 3,
+                }}
+              >
+                <T
+                  style={{
+                    fontFamily: displayFamily,
+                    fontSize: 26,
+                    fontWeight: 600,
+                    color: stat.tone,
+                  }}
+                >
+                  {stat.value}
+                </T>
+                <T style={{ fontSize: 11, color: palette.text3 }}>{stat.label}</T>
+              </View>
+            ))}
+          </View>
+
+          {doneTasks().length ? (
+            <View style={{ gap: 6 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <T style={{ fontSize: 12.5, fontWeight: 600, color: palette.text2 }}>
+                  今天的进展
+                </T>
+                <Mono style={{ fontSize: 10.5, color: palette.text3 }}>
+                  {String(doneTasks().length)}
+                </Mono>
+              </View>
+              <View style={{ borderTopWidth: 1, borderTopColor: palette.line }}>
+                {doneTasks().map((task) => (
+                  <ProgressRow
+                    key={task.id}
+                    icon="file-text"
+                    title={task.title}
+                    sub={task.mandate?.goal ?? "交付物与回执已生成"}
+                    time={completedAt(task.ended_at ?? task.created_at)}
                   />
+                ))}
+              </View>
+            </View>
+          ) : null}
+
+          {pending().length ? (
+            <View style={{ gap: 8 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <T style={{ fontSize: 12.5, fontWeight: 600, color: palette.text2 }}>
+                  待你决策
+                </T>
+                <Mono style={{ fontSize: 10.5, color: palette.text3 }}>
+                  {String(pending().length)}
+                </Mono>
+              </View>
+              {pending()
+                .slice(0, 3)
+                .map((approval) => (
+                  <Pressable
+                    key={approval.id}
+                    label={`查看审批 ${approval.id}`}
+                    onPress={() => props.onOpenApproval(approval.id)}
+                    style={{
+                      minWidth: 0,
+                      borderRadius: 12,
+                      borderWidth: 1,
+                      borderColor:
+                        String(approval.risk) === "R3" ? palette.redLine : palette.waitLine,
+                      backgroundColor:
+                        String(approval.risk) === "R3" ? palette.redSoft : palette.waitSoft,
+                      paddingHorizontal: 13,
+                      paddingVertical: 11,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 10,
+                    }}
+                  >
+                    <Icon
+                      name="shield"
+                      size={16}
+                      color={String(approval.risk) === "R3" ? palette.red : palette.wait}
+                    />
+                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                      <T style={{ fontSize: 13, fontWeight: 500 }} numberOfLines={1}>
+                        {taskFor(approval.task_id)?.title ??
+                          String(approval.action?.summary ?? "待审批动作")}
+                      </T>
+                      <T style={{ fontSize: 10.5, color: palette.text3 }} numberOfLines={1}>
+                        {`${approval.risk} · ${approval.action?.tool ?? "动作"} · ${formatAgo(approval.requested_at)}`}
+                      </T>
+                    </View>
+                    <Icon name="chevron-right" size={15} color={palette.text3} />
+                  </Pressable>
                 ))}
             </View>
           ) : null}
 
-          {doneTasks().length ? (
-            <View style={{ gap: 4 }}>
-              <SectionHeader label={`已完成 · ${doneTasks().length}`} />
-              {doneTasks().map((task) => (
-                <CompletedRow task={task} />
-              ))}
-            </View>
-          ) : null}
-
-          <View
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 8,
-              backgroundColor: palette.surface,
-              borderWidth: 1,
-              borderColor: palette.line,
-              borderRadius: 9,
-              paddingHorizontal: 10,
-              paddingVertical: 9,
-            }}
-          >
-            <Icon name="volume-x" size={12} color={palette.text3} />
-            <Text
-              style={{
-                flex: 1,
-                fontSize: 9,
-                color: palette.text2,
-                numberOfLines: 1,
-              }}
-            >
-              {`已静默处理 ${silentCount()} 件；${pendingApprovalCount()} 件待你批准`}
-            </Text>
+          <View style={{ gap: 8 }}>
+            <T style={{ fontSize: 12.5, fontWeight: 600, color: palette.text2 }}>今天建议</T>
+            {batchable().length ? (
+              <View
+                style={{
+                  borderRadius: 12,
+                  borderWidth: 1,
+                  borderColor: palette.accentLine,
+                  backgroundColor: palette.accentSoft,
+                  padding: 13,
+                  gap: 6,
+                }}
+              >
+                <T style={{ fontSize: 13, fontWeight: 600, color: palette.text }}>
+                  {`先把 ${batchable().length} 项 R2 审批处理掉`}
+                </T>
+                <T style={{ fontSize: 11.5, lineHeight: 18, color: palette.text2 }}>
+                  这些动作风险可控、可撤销；批量批准只处理 R2，R3 仍然需要桌面确认码。
+                </T>
+                <Button
+                  label={busy() ? "处理中…" : `一键批准 ${batchable().length} 项`}
+                  kind="primary"
+                  size="md"
+                  onPress={() => void batchApprove()}
+                  disabled={busy()}
+                  style={{ alignSelf: "flex-start" }}
+                />
+              </View>
+            ) : null}
+            {dailyBudget() > 0 ? (
+              <View
+                style={{
+                  borderRadius: 12,
+                  borderWidth: 1,
+                  borderColor: palette.line,
+                  backgroundColor: palette.surface,
+                  padding: 13,
+                  gap: 5,
+                }}
+              >
+                <T style={{ fontSize: 13, fontWeight: 600, color: palette.text }}>
+                  {`今日预算剩余 ${formatCost(Math.max(0, dailyBudget() - cost()))}`}
+                </T>
+                <T style={{ fontSize: 11.5, lineHeight: 18, color: palette.text3 }}>
+                  {`已完成 ${completedCount()} 件，成本 ${formatCost(cost())} / ${formatCost(dailyBudget())}。超出预算会先暂停再询问。`}
+                </T>
+              </View>
+            ) : null}
+            {!batchable().length && dailyBudget() === 0 ? (
+              <View
+                style={{
+                  borderRadius: 12,
+                  borderWidth: 1,
+                  borderColor: palette.line,
+                  backgroundColor: palette.surface,
+                  padding: 13,
+                  gap: 5,
+                }}
+              >
+                <T style={{ fontSize: 13, fontWeight: 600, color: palette.text }}>
+                  今天没有需要立刻处理的事
+                </T>
+                <T style={{ fontSize: 11.5, lineHeight: 18, color: palette.text3 }}>
+                  Agent 会继续在后台推进；超出打断预算的内容会合并进明天的简报。
+                </T>
+              </View>
+            ) : null}
           </View>
 
-          <View
-            style={{
-              backgroundColor: palette.surface,
-              borderWidth: 1,
-              borderColor: palette.line,
-              borderRadius: 10,
-              paddingHorizontal: 10,
-              paddingVertical: 9,
-              gap: 7,
-            }}
-          >
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-              <T style={{ flex: 1, fontSize: 10, fontWeight: 600, color: palette.text2 }}>
-                今日成本
-              </T>
-              <Mono style={{ fontSize: 10, color: palette.text }}>
-                {`${formatCost(cost())} / ${dailyBudget() > 0 ? formatCost(dailyBudget()) : "未配置"}`}
-              </Mono>
-            </View>
-            <ProgressBar
-              value={cost()}
-              max={dailyBudget() > 0 ? dailyBudget() : 1}
-              color={palette.accent}
-            />
-            <T style={{ fontSize: 8.5, color: palette.text3 }}>
-              {dailyBudget() > 0
-                ? `${completedCount()} 件已完成 · 每日预算 ${formatCost(dailyBudget())} · 剩余 ${formatCost(Math.max(0, dailyBudget() - cost()))}`
-                : `${completedCount()} 件已完成 · 未配置每日预算`}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <Icon name="volume-x" size={13} color={palette.text3} />
+            <T style={{ flex: 1, fontSize: 11, color: palette.text3 }}>
+              {`今天已静默处理 ${summary()?.interruptions_today ?? 0} 次打断；${pending().length} 件等你批准。`}
             </T>
           </View>
 
@@ -359,45 +451,6 @@ export function BriefScreen(props: {
           ) : null}
         </View>
       </Scroll>
-
-      <View
-        style={{
-          backgroundColor: palette.surface,
-          borderTopWidth: 1,
-          borderTopColor: palette.line,
-          paddingTop: 14,
-          paddingHorizontal: 20,
-          paddingBottom: 26,
-          gap: 8,
-        }}
-      >
-        {actionError() ? <ErrorBanner message={actionError()!} /> : null}
-        {notice() ? <T style={{ fontSize: 8.5, color: palette.accent }}>{notice()}</T> : null}
-        <Button
-          testID="brief-batch-approve"
-          label={`一键处理 ${batchable().length} 项审批`}
-          kind="primary"
-          size="lg"
-          icon="check"
-          onPress={() => void batchApprove()}
-          disabled={busy() || batchable().length === 0}
-          style={{ height: 42, minHeight: 42, alignSelf: "stretch" }}
-        />
-        <Button
-          testID="brief-share"
-          label="分享简报"
-          kind="secondary"
-          size="md"
-          onPress={() => notice.set("分享将在 M2 开放。")}
-          style={{
-            height: 34,
-            minHeight: 34,
-            alignSelf: "stretch",
-            backgroundColor: "transparent",
-            borderColor: palette.lineStrong,
-          }}
-        />
-      </View>
     </View>
   );
 }

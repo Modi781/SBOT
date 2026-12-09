@@ -9,6 +9,7 @@ import {
   Avatar,
   Badge,
   Button,
+  Chip,
   Divider,
   EmptyState,
   ErrorBanner,
@@ -37,7 +38,7 @@ import type {
   Task,
   TaskCreateResult,
 } from "../../lib/types";
-import { palette } from "../../theme";
+import { displayFamily, palette } from "../../theme";
 
 type TaskRecord = Task & {
   thread_id?: string | null;
@@ -421,6 +422,10 @@ export function DesktopProjectsScreen(props: {
   const projects = signal<ProjectRecord[]>([]);
   const selectedId = signal<string | null>(null);
   const overview = signal<ProjectOverview | null>(null);
+  // The space view shows every project as a card; opening one switches to the
+  // full project detail. Cards read from this small cache of overviews.
+  const overviews = signal<Record<string, ProjectOverview>>({});
+  const detailOpen = signal(false);
   const budget = signal<CostBudgetStatus | null>(null);
   const approvals = signal<Approval[]>([]);
   const notifications = signal<NotificationRecord[]>([]);
@@ -519,6 +524,25 @@ export function DesktopProjectsScreen(props: {
       approvals.set(approvalResult?.approvals ?? []);
       error.set(null);
       loaded.set(true);
+
+      // Cache overviews for the card grid; one request per project, skipped
+      // once a card already has data.
+      const missing = available.filter((item) => !overviews()[item.id]).slice(0, 12);
+      if (missing.length) {
+        void Promise.all(
+          missing.map((item) =>
+            props.rpc
+              .call<ProjectOverview>("projects.overview", { project_id: item.id })
+              .catch(() => null),
+          ),
+        ).then((results) => {
+          const next = { ...overviews() };
+          results.forEach((result, index) => {
+            if (result) next[missing[index].id] = result;
+          });
+          overviews.set(next);
+        });
+      }
 
       const now = Date.now();
       if (projectChanged || now - lastAuxAt > 15_000) {
@@ -757,6 +781,42 @@ export function DesktopProjectsScreen(props: {
   const pendingDecision = () => projectApprovals()[0];
   const threadCount = () => threadIds().length;
   const unread = () => unreadCount();
+  const overviewFor = (projectId: string) => {
+    const cached = overviews()[projectId];
+    if (cached) return cached;
+    const current = overview();
+    return current?.project.id === projectId ? current : undefined;
+  };
+  const kindLabel = (kind: string) => {
+    switch (kind) {
+      case "task":
+        return "任务";
+      case "thread":
+        return "线程";
+      case "artifact":
+        return "交付物";
+      case "decision":
+        return "决策";
+      case "context_pack":
+        return "上下文包";
+      default:
+        return kind;
+    }
+  };
+  const recentItems = () =>
+    Object.values(overviews())
+      .flatMap((item) =>
+        (item.items ?? []).map((entry) => ({
+          at: entry.created_at,
+          project: item.project.name,
+          kind: entry.kind,
+          id: entry.item_id,
+        })),
+      )
+      .sort((left, right) => (Date.parse(right.at ?? "") || 0) - (Date.parse(left.at ?? "") || 0))
+      .slice(0, 7);
+  const projectStatus = (item: ProjectRecord) =>
+    item.status === "archived" ? "已归档" : "进行中";
 
   return (
     <View testID="desktop-projects-screen" style={{ flex: 1, flexDirection: "row", minHeight: 0, backgroundColor: palette.bg }}>
@@ -831,28 +891,198 @@ export function DesktopProjectsScreen(props: {
           </View>
         ) : null}
 
-        {!loading() && loaded() && !project() ? (
-          <EmptyState
-            icon="folder"
-            title="还没有项目"
-            detail="项目把任务、线程、交付物和决策收在同一个目标下。"
-            action={
-              <Button
-                label="新建项目"
-                kind="primary"
-                size="sm"
-                onPress={() => projectFormOpen.set(true)}
-              />
-            }
-          />
+        {!detailOpen() ? (
+          <Scroll style={{ flex: 1, minHeight: 0 }}>
+            <View style={{ gap: 16, paddingBottom: 16 }}>
+              <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 16 }}>
+                <View style={{ flex: 1 }}>
+                  <Mono style={{ fontSize: 10.5, letterSpacing: 1.4, color: palette.text3 }}>
+                    PROJECTS · 06
+                  </Mono>
+                  <T
+                    style={{
+                      marginTop: 6,
+                      fontFamily: displayFamily,
+                      fontSize: 27,
+                      lineHeight: 32,
+                      fontWeight: 600,
+                    }}
+                  >
+                    项目
+                  </T>
+                  <T style={{ marginTop: 6, fontSize: 13, color: palette.text2 }}>
+                    {`${projects().length} 个项目 · 共享工作区记忆，但执行上下文隔离。`}
+                  </T>
+                </View>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingTop: 24 }}>
+                  <Chip label="全部" count={projects().length} active onPress={() => undefined} />
+                  <Chip label="进行中" count={projects().filter((item) => item.status !== "archived").length} onPress={() => undefined} />
+                  <Chip label="已归档" count={projects().filter((item) => item.status === "archived").length} onPress={() => undefined} />
+                  <Button label="新建项目" kind="primary" size="md" icon="plus" onPress={() => projectFormOpen.set(true)} />
+                </View>
+              </View>
+
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
+                {projects().map((item) => {
+                  const data = overviewFor(item.id);
+                  const tasks = data?.tasks ?? [];
+                  const running = tasks.filter((task) => task.state === "running").length;
+                  const waiting = tasks.filter((task) =>
+                    ["waiting_approval", "waiting_input", "blocked"].includes(task.state),
+                  ).length;
+                  return (
+                    <Pressable
+                      key={item.id}
+                      label={`打开项目 ${item.name}`}
+                      onPress={() => {
+                        selectedId.set(item.id);
+                        detailOpen.set(true);
+                        void load();
+                      }}
+                      style={{
+                        minHeight: 0,
+                        minWidth: 280,
+                        width: "32%",
+                        borderRadius: 8,
+                        borderWidth: 1,
+                        borderColor: palette.line,
+                        backgroundColor: palette.surface,
+                        padding: 14,
+                        gap: 9,
+                      }}
+                      hoverStyle={{ borderColor: palette.lineStrong, backgroundColor: palette.surface2 }}
+                    >
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                        <T style={{ flex: 1, fontSize: 15, fontWeight: 600 }} numberOfLines={1}>
+                          {item.name}
+                        </T>
+                        <Badge
+                          label={projectStatus(item)}
+                          color={item.status === "archived" ? palette.text2 : palette.green}
+                          background={item.status === "archived" ? palette.surface2 : palette.greenSoft}
+                          borderColor={item.status === "archived" ? palette.line : palette.greenLine}
+                          dot
+                        />
+                      </View>
+                      <T style={{ fontSize: 11.5, lineHeight: 18, color: palette.text3 }} numberOfLines={2}>
+                        {item.goal || "未设置项目目标；打开项目后可以补充。"}
+                      </T>
+                      <View style={{ height: 1, backgroundColor: palette.line, marginTop: 2 }} />
+                      <View style={{ flexDirection: "row", gap: 10 }}>
+                        {[
+                          { value: tasks.length, label: "任务" },
+                          { value: running, label: "进行中" },
+                          { value: waiting, label: "待决定" },
+                        ].map((stat) => (
+                          <View key={stat.label} style={{ flex: 1, gap: 2 }}>
+                            <T style={{ fontFamily: displayFamily, fontSize: 20, fontWeight: 600 }}>
+                              {String(stat.value)}
+                            </T>
+                            <T style={{ fontSize: 10.5, color: palette.text3 }}>{stat.label}</T>
+                          </View>
+                        ))}
+                      </View>
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                        <Icon name="user-round" size={12} color={palette.text3} />
+                        <T style={{ flex: 1, fontSize: 10.5, color: palette.text3 }} numberOfLines={1}>
+                          {`${(data?.members ?? item.members ?? []).length || 1} 位成员`}
+                        </T>
+                        <Mono style={{ fontSize: 10, color: palette.text3 }}>
+                          {formatAgo(data?.generated_at ?? item.updated_at)}
+                        </Mono>
+                      </View>
+                    </Pressable>
+                  );
+                })}
+
+                <View
+                  style={{
+                    minWidth: 280,
+                    width: "32%",
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderStyle: "dashed",
+                    borderColor: palette.lineStrong,
+                    padding: 14,
+                    gap: 8,
+                    justifyContent: "center",
+                  }}
+                >
+                  <T style={{ fontSize: 14, fontWeight: 600, color: palette.text2 }}>新建项目</T>
+                  <T style={{ fontSize: 11.5, lineHeight: 18, color: palette.text3 }}>
+                    把一组长期目标、默认 Bot 和预算上限放进一个抽屉。
+                  </T>
+                  <Button
+                    label="创建"
+                    kind="secondary"
+                    size="sm"
+                    icon="plus"
+                    onPress={() => projectFormOpen.set(true)}
+                  />
+                </View>
+              </View>
+
+              <View style={{ gap: 7 }}>
+                <T style={{ fontSize: 12.5, fontWeight: 600, color: palette.text2 }}>项目活动</T>
+                <View
+                  style={{
+                    borderTopWidth: 1,
+                    borderTopColor: palette.line,
+                  }}
+                >
+                  {recentItems().length ? (
+                    recentItems().map((entry, index) => (
+                      <View
+                        key={`${entry.id}-${index}`}
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 14,
+                          paddingVertical: 9,
+                          paddingHorizontal: 6,
+                          borderBottomWidth: 1,
+                          borderBottomColor: palette.line,
+                        }}
+                      >
+                        <Mono style={{ width: 64, fontSize: 10.5, color: palette.text3 }}>
+                          {entry.at ? formatAgo(entry.at) : "—"}
+                        </Mono>
+                        <T style={{ width: 100, fontSize: 11.5, color: palette.text2 }} numberOfLines={1}>
+                          {entry.project}
+                        </T>
+                        <T style={{ flex: 1, fontSize: 11.5, color: palette.text2 }} numberOfLines={1}>
+                          {`${kindLabel(entry.kind)} ${shortId(entry.id)}`}
+                        </T>
+                        <Mono style={{ fontSize: 10.5, color: palette.text3 }}>研究助理</Mono>
+                      </View>
+                    ))
+                  ) : (
+                    <View style={{ paddingVertical: 18 }}>
+                      <T style={{ fontSize: 12, color: palette.text3 }}>
+                        项目活动会在任务、交付物和决策产生后写入这里。
+                      </T>
+                    </View>
+                  )}
+                </View>
+              </View>
+            </View>
+          </Scroll>
         ) : null}
 
-        {project() ? (
+        {detailOpen() && project() ? (
           <View style={{ gap: 12 }}>
             <View style={{ gap: 4 }}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <Pressable
+                  label="返回项目列表"
+                  onPress={() => detailOpen.set(false)}
+                  style={{ minHeight: 0, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 4 }}
+                >
+                  <Icon name="arrow-left" size={12} color={palette.text3} />
+                  <T style={{ fontSize: 10.5, color: palette.text3 }}>项目</T>
+                </Pressable>
                 <T style={{ fontSize: 10.5, color: palette.text3 }} numberOfLines={1}>
-                  {`项目 / ${project()!.name}`}
+                  {`/ ${project()!.name}`}
                 </T>
                 {projects().length > 1 ? (
                   <Pressable

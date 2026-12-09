@@ -282,7 +282,7 @@ export function DesktopPairingScreen(props: {
                   {claimed() ? (
                     <View style={{ alignItems: "center", gap: 8 }}>
                       <Icon name="check-check" size={42} color={palette.green} />
-                      <T style={{ fontSize: fontSize.caption, color: "#0B0C0E" }}>已配对</T>
+                      <T style={{ fontSize: fontSize.caption, color: palette.accentInk }}>已配对</T>
                     </View>
                   ) : (
                     <Image src={qrUrl()} style={{ width: 168, height: 168 }} />

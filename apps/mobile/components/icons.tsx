@@ -64,6 +64,7 @@ import lock from "../assets/icons/lock.svg";
 import logOut from "../assets/icons/log-out.svg";
 import mail from "../assets/icons/mail.svg";
 import megaphone from "../assets/icons/megaphone.svg";
+import menu from "../assets/icons/menu.svg";
 import messageSquare from "../assets/icons/message-square.svg";
 import mic from "../assets/icons/mic.svg";
 import micOff from "../assets/icons/mic-off.svg";
@@ -169,6 +170,7 @@ const icons: Record<string, ImageAsset> = {
   "log-out": logOut,
   mail,
   megaphone,
+  menu,
   "message-square": messageSquare,
   mic,
   "mic-off": micOff,
@@ -227,7 +229,7 @@ export function Icon(props: {
       style={{
         width: props.size ?? 16,
         height: props.size ?? 16,
-        tintColor: props.color ?? "#F2F3F5",
+        tintColor: props.color ?? "#EDEFF2",
         ...(props.style ?? {}),
       }}
     />

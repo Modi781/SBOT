@@ -6,6 +6,7 @@ import { Input } from "nsh/base";
 import { Scroll, Text, View, signal } from "nsh";
 import { Icon } from "../components/icons";
 import {
+  Badge,
   Button,
   EmptyState,
   ErrorBanner,
@@ -219,8 +220,7 @@ export function ApprovalScreen(props: {
   return (
     <View testID="approval-screen" style={{ flex: 1, backgroundColor: palette.bg }}>
       <MobileHeaderBar
-        title="审批请求"
-        subtitle={`APPROVAL/${props.approvalId.slice(-4).toUpperCase()}`}
+        title="审批"
         onBack={props.onBack}
         right={<IconButton icon="more-horizontal" label="更多审批操作" />}
       />
@@ -240,25 +240,26 @@ export function ApprovalScreen(props: {
           ) : null}
 
           {approval() ? (
-            <View style={{ gap: 9 }}>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                <View
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 4,
-                    paddingHorizontal: 7,
-                    paddingVertical: 3,
-                    borderRadius: 5,
-                    backgroundColor: palette.accentSoft,
-                  }}
-                >
-                  <StatusDot color={palette.accent} size={5} />
-                  <T style={{ fontSize: 9, fontWeight: 600, color: palette.accent }}>
-                    {`${approval()!.risk} 外部副作用`}
-                  </T>
-                </View>
-                <T style={{ fontSize: 9, color: palette.text3 }}>需要审批 · 不可静默执行</T>
+            <View style={{ gap: 11 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
+                <Badge
+                  label="待处理"
+                  color={palette.red}
+                  background={palette.redSoft}
+                  borderColor={palette.redLine}
+                  dot
+                />
+                <Badge
+                  label={`${approval()!.risk} · ${riskRequiresSecondCode(approval()!.risk) ? "破坏性" : "外部副作用"}`}
+                  color={riskRequiresSecondCode(approval()!.risk) ? palette.red : palette.wait}
+                  background={riskRequiresSecondCode(approval()!.risk) ? palette.redSoft : palette.waitSoft}
+                  borderColor={riskRequiresSecondCode(approval()!.risk) ? palette.redLine : palette.waitLine}
+                  dot
+                />
+                <View style={{ flex: 1 }} />
+                <Mono style={{ fontSize: 10, color: palette.text3 }}>
+                  {`APP-${props.approvalId.slice(-4).toUpperCase()}`}
+                </Mono>
               </View>
 
               <Text
@@ -266,37 +267,62 @@ export function ApprovalScreen(props: {
                   fontSize: 23,
                   fontWeight: 600,
                   color: palette.text,
-                  lineHeight: 29,
+                  lineHeight: 30,
                   numberOfLines: 2,
                 }}
               >
                 {title()}
               </Text>
               <Text
-                style={{ fontSize: 10, color: palette.text3, numberOfLines: 1 }}
+                style={{ fontSize: 12, color: palette.text3, numberOfLines: 1 }}
               >
-                {`任务 #${shortId(task()?.id ?? approval()!.task_id)} · ${actionTool()} · ${formatAgo(approval()!.requested_at)}`}
+                {`${task()?.id ? `TASK-${shortId(task()!.id).slice(-4).toUpperCase()} · ` : ""}${actionTool()} · ${formatAgo(approval()!.requested_at)}`}
               </Text>
 
               <View
                 style={{
-                  backgroundColor: palette.redSoft,
+                  backgroundColor: riskRequiresSecondCode(approval()!.risk)
+                    ? palette.redSoft
+                    : palette.waitSoft,
                   borderWidth: 1,
-                  borderColor: "#43211E",
-                  borderRadius: 8,
-                  paddingHorizontal: 9,
-                  paddingVertical: 7,
-                  gap: 3,
+                  borderColor: riskRequiresSecondCode(approval()!.risk)
+                    ? palette.redLine
+                    : palette.waitLine,
+                  borderRadius: 10,
+                  paddingHorizontal: 12,
+                  paddingVertical: 10,
+                  gap: 4,
                 }}
               >
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-                  <Icon name="timer" size={11} color={palette.red} />
-                  <T style={{ fontSize: 10, fontWeight: 600, color: palette.red }}>
-                    {ttl()}
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <Icon
+                    name={riskRequiresSecondCode(approval()!.risk) ? "triangle-alert" : "timer"}
+                    size={14}
+                    color={riskRequiresSecondCode(approval()!.risk) ? palette.red : palette.wait}
+                  />
+                  <T
+                    style={{
+                      flex: 1,
+                      fontSize: 12.5,
+                      fontWeight: 600,
+                      color: riskRequiresSecondCode(approval()!.risk) ? palette.red : palette.wait,
+                    }}
+                  >
+                    {riskRequiresSecondCode(approval()!.risk)
+                      ? `${approval()!.risk} · 批准后立即执行，无法撤销`
+                      : ttl()}
                   </T>
                 </View>
-                <T style={{ fontSize: 9, color: "#C98E88" }}>
-                  超时不会发送，也不会产生副作用
+                <T
+                  style={{
+                    fontSize: 11,
+                    lineHeight: 17,
+                    color: riskRequiresSecondCode(approval()!.risk) ? palette.red : palette.text2,
+                  }}
+                >
+                  {riskRequiresSecondCode(approval()!.risk)
+                    ? "本地删除不生成补偿器；只能从备份恢复。"
+                    : "超时不会发送，也不会产生副作用。"}
                 </T>
               </View>
 

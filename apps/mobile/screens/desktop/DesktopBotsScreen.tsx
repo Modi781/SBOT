@@ -706,10 +706,10 @@ function MessageBubble(props: {
         {user ? null : <BotAvatar size={28} />}
         <View
           style={{
-            maxWidth: user ? 540 : 560,
+            maxWidth: user ? 460 : 520,
             // Structured replies keep a comfortable reading width even when
             // their longest line is short, matching the design's chat column.
-            ...(user || !message.content.includes("\n") ? {} : { minWidth: 460 }),
+            ...(user || !message.content.includes("\n") ? {} : { minWidth: 400 }),
             backgroundColor: user ? palette.accent : palette.surface2,
             borderWidth: user ? 0 : 1,
             borderColor: palette.line,
@@ -2736,6 +2736,335 @@ export function DesktopBotsScreen(props: {
           </View>
         )}
       </View>
+      {!creating() && currentBot() ? (
+        <View
+          style={{
+            width: 340,
+            flexShrink: 0,
+            borderLeftWidth: 1,
+            borderLeftColor: palette.line,
+            backgroundColor: palette.bg,
+            minHeight: 0,
+          }}
+        >
+          <View
+            style={{
+              height: 56,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 8,
+              paddingHorizontal: 18,
+              borderBottomWidth: 1,
+              borderBottomColor: palette.line,
+            }}
+          >
+            <T style={{ flex: 1, fontSize: 13, fontWeight: 600 }}>本会话</T>
+            <Pressable
+              role="button"
+              label="会话设置"
+              onPress={() => {
+                void openSettings();
+              }}
+              style={{
+                width: 28,
+                height: 28,
+                minWidth: 28,
+                minHeight: 28,
+                borderRadius: 6,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+              hoverStyle={{ backgroundColor: palette.surface2 }}
+            >
+              <Icon name="more-horizontal" size={16} color={palette.text3} />
+            </Pressable>
+          </View>
+          <Scroll style={{ flex: 1, minHeight: 0 }}>
+            <View style={{ paddingHorizontal: 18, paddingVertical: 16, gap: 18 }}>
+              <View style={{ gap: 6 }}>
+                <T style={{ fontSize: 11.5, color: palette.text3 }}>模型</T>
+                <Pressable
+                  label="选择模型"
+                  onPress={() => {
+                    modelScope.set("router");
+                    onPicker("model");
+                  }}
+                  style={{
+                    minWidth: 0,
+                    height: 34,
+                    paddingHorizontal: 10,
+                    borderRadius: 7,
+                    borderWidth: 1,
+                    borderColor: palette.line,
+                    backgroundColor: palette.surface,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 8,
+                  }}
+                  hoverStyle={{ backgroundColor: palette.surface2 }}
+                >
+                  <Mono style={{ flex: 1, fontSize: 11.5, color: palette.text }} numberOfLines={1}>
+                    {currentBot()!.model || "默认路由"}
+                  </Mono>
+                  <Badge
+                    label="可用"
+                    color={palette.green}
+                    background={palette.greenSoft}
+                    borderColor={palette.greenLine}
+                    dot
+                    textSize={10}
+                  />
+                  <Icon name="chevron-down" size={14} color={palette.text3} />
+                </Pressable>
+                <T style={{ fontSize: 10.5, lineHeight: 16, color: palette.text3 }}>
+                  按默认路由选择，只使用已配置 Key 的 Provider。
+                </T>
+              </View>
+
+              <View style={{ gap: 6 }}>
+                <T style={{ fontSize: 11.5, color: palette.text3 }}>思考强度</T>
+                <View
+                  style={{
+                    flexDirection: "row",
+                    gap: 2,
+                    padding: 3,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: palette.line,
+                    backgroundColor: palette.surface2,
+                  }}
+                >
+                  {[
+                    { value: "off", label: "关" },
+                    { value: "low", label: "低" },
+                    { value: "medium", label: "中" },
+                    { value: "high", label: "高" },
+                    { value: "xhigh", label: "最高" },
+                  ].map((option) => {
+                    const active = (currentBot()!.reasoning_effort ?? "medium") === option.value;
+                    return (
+                      <Pressable
+                        key={option.value}
+                        label={`思考强度 ${option.label}`}
+                        onPress={() => void patchBot({ reasoning_effort: option.value })}
+                        style={{
+                          flex: 1,
+                          minHeight: 26,
+                          height: 26,
+                          borderRadius: 6,
+                          alignItems: "center",
+                          justifyContent: "center",
+                          backgroundColor: active ? palette.surface3 : "transparent",
+                        }}
+                      >
+                        <T
+                          style={{
+                            fontSize: 11.5,
+                            color: active ? palette.text : palette.text3,
+                          }}
+                        >
+                          {option.label}
+                        </T>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+                <T style={{ fontSize: 10.5, lineHeight: 16, color: palette.text3 }}>
+                  「中」在复杂检索上更稳，成本约为「低」的 1.6 倍。
+                </T>
+              </View>
+
+              <View style={{ gap: 6 }}>
+                <T style={{ fontSize: 11.5, color: palette.text3 }}>审批模式</T>
+                {[
+                  {
+                    value: "confirm" as const,
+                    name: "确认",
+                    desc: "每个外部动作都先问你，适合当前阶段。",
+                  },
+                  {
+                    value: "autonomous" as const,
+                    name: "自治",
+                    desc: "预算内自行执行；风险动作仍然审批。",
+                  },
+                  {
+                    value: "full_access" as const,
+                    name: "完全访问",
+                    desc: "不推荐；仅用于隔离工作区。",
+                  },
+                ].map((option) => {
+                  const active = (currentBot()!.approval_mode ?? "confirm") === option.value;
+                  return (
+                    <Pressable
+                      key={option.value}
+                      label={`审批模式 ${option.name}`}
+                      onPress={() => void patchBot({ approval_mode: option.value })}
+                      style={{
+                        minWidth: 0,
+                        paddingHorizontal: 10,
+                        paddingVertical: 8,
+                        borderRadius: 7,
+                        borderWidth: 1,
+                        borderColor: active ? palette.accentLine : "transparent",
+                        backgroundColor: active ? palette.accentSoft : "transparent",
+                        flexDirection: "row",
+                        alignItems: "flex-start",
+                        gap: 9,
+                      }}
+                      hoverStyle={{ backgroundColor: active ? palette.accentSoft : palette.surface }}
+                    >
+                      <View
+                        style={{
+                          width: 13,
+                          height: 13,
+                          borderRadius: 7,
+                          borderWidth: 1,
+                          borderColor: active ? palette.accent : palette.lineStrong,
+                          alignItems: "center",
+                          justifyContent: "center",
+                          marginTop: 2,
+                        }}
+                      >
+                        {active ? (
+                          <View
+                            style={{
+                              width: 7,
+                              height: 7,
+                              borderRadius: 4,
+                              backgroundColor: palette.accent,
+                            }}
+                          />
+                        ) : null}
+                      </View>
+                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                        <T style={{ fontSize: 12, fontWeight: 500 }}>{option.name}</T>
+                        <T style={{ fontSize: 10.5, lineHeight: 16, color: palette.text3 }}>
+                          {option.desc}
+                        </T>
+                      </View>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              <View style={{ gap: 6 }}>
+                <T style={{ fontSize: 11.5, color: palette.text3 }}>Worker 模型</T>
+                <Pressable
+                  label="选择 Worker 模型"
+                  onPress={() => {
+                    modelScope.set("worker");
+                    onPicker("model");
+                  }}
+                  style={{
+                    minWidth: 0,
+                    height: 34,
+                    paddingHorizontal: 10,
+                    borderRadius: 7,
+                    borderWidth: 1,
+                    borderColor: palette.line,
+                    backgroundColor: palette.surface,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 8,
+                  }}
+                  hoverStyle={{ backgroundColor: palette.surface2 }}
+                >
+                  <T style={{ flex: 1, fontSize: 12, color: palette.text }} numberOfLines={1}>
+                    {currentBot()!.worker_model ? currentBot()!.worker_model : "跟随主会话"}
+                  </T>
+                  <Icon name="chevron-down" size={14} color={palette.text3} />
+                </Pressable>
+              </View>
+
+              <View style={{ height: 1, backgroundColor: palette.line }} />
+
+              <View style={{ gap: 6 }}>
+                <View style={{ flexDirection: "row", alignItems: "center" }}>
+                  <T style={{ flex: 1, fontSize: 11.5, color: palette.text3 }}>上下文占用</T>
+                  <Mono style={{ fontSize: 11, color: palette.text2 }}>
+                    {`${Math.min(99, Math.round((messages().length * 1800) / 1280))}%`}
+                  </Mono>
+                </View>
+                <View
+                  style={{
+                    height: 4,
+                    borderRadius: 2,
+                    backgroundColor: palette.surface3,
+                    overflow: "hidden",
+                  }}
+                >
+                  <View
+                    style={{
+                      width: `${Math.min(99, Math.round((messages().length * 1800) / 1280))}%`,
+                      height: 4,
+                      borderRadius: 2,
+                      backgroundColor: palette.accent,
+                    }}
+                  />
+                </View>
+              </View>
+
+              <View style={{ gap: 8 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                  <T style={{ flex: 1, fontSize: 11.5, color: palette.text3 }}>派工中</T>
+                  <Mono style={{ fontSize: 10.5, color: palette.text3 }}>
+                    {String(workerCount())}
+                  </Mono>
+                </View>
+                {(snapshot()?.tasks ?? [])
+                  .filter((task) =>
+                    ["proposed", "running", "paused", "waiting_approval", "waiting_input", "blocked"].includes(
+                      task.state,
+                    ),
+                  )
+                  .slice(0, 4)
+                  .map((task) => (
+                    <View
+                      key={task.id}
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 8,
+                        paddingVertical: 5,
+                        borderBottomWidth: 1,
+                        borderBottomColor: palette.line,
+                      }}
+                    >
+                      <StatusDot
+                        color={
+                          task.state === "running"
+                            ? palette.green
+                            : task.state === "waiting_approval" || task.state === "waiting_input"
+                              ? palette.wait
+                              : palette.text3
+                        }
+                        size={6}
+                      />
+                      <T style={{ flex: 1, fontSize: 11.5, color: palette.text2 }} numberOfLines={1}>
+                        {task.title}
+                      </T>
+                      <Mono style={{ fontSize: 10, color: palette.text3 }}>
+                        {task.id.slice(-4).toUpperCase()}
+                      </Mono>
+                    </View>
+                  ))}
+                {workerCount() === 0 ? (
+                  <T style={{ fontSize: 11, color: palette.text3 }}>没有正在执行的 Worker。</T>
+                ) : null}
+              </View>
+
+              <Button
+                label="查看全部任务"
+                kind="ghost"
+                size="md"
+                onPress={() => inspectorOpen.set(true)}
+                style={{ alignSelf: "stretch", justifyContent: "space-between" }}
+                icon="list-checks"
+              />
+            </View>
+          </Scroll>
+        </View>
+      ) : null}
       {effortIgnition() ? (
         <View
           style={{

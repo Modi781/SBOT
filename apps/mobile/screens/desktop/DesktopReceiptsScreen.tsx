@@ -26,7 +26,7 @@ import {
   stateLabel,
 } from "../../lib/labels";
 import type { Receipt, ReceiptUndoResult } from "../../lib/types";
-import { fontSize, palette } from "../../theme";
+import { displayFamily, fontSize, palette } from "../../theme";
 
 interface AuditEntryView {
   id: string;
@@ -374,82 +374,100 @@ export function DesktopReceiptsScreen(props: {
   return (
     <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
       <View style={{ flex: 1, minWidth: 0, paddingHorizontal: 26, paddingVertical: 24, gap: 12 }}>
-        <View style={{ flexDirection: "row", alignItems: "flex-end", justifyContent: "space-between" }}>
-          <View style={{ gap: 6 }}>
-            <T style={{ fontSize: 25, fontWeight: 600, letterSpacing: -0.4 }}>回执与审计</T>
-            <T style={{ fontSize: fontSize.subtitle, color: palette.text2 }}>
-              每个副作用都可追溯；可逆动作可撤销，不可逆动作记录补偿方案。
+        <View style={{ flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between" }}>
+          <View style={{ gap: 5 }}>
+            <Mono style={{ fontSize: 10.5, letterSpacing: 1.4, color: palette.text3 }}>
+              RECEIPTS · 05
+            </Mono>
+            <T
+              style={{
+                fontFamily: displayFamily,
+                fontSize: 27,
+                lineHeight: 32,
+                fontWeight: 600,
+              }}
+            >
+              回执与撤销
+            </T>
+            <T style={{ fontSize: 13, color: palette.text2 }}>
+              {`今天 ${entries().filter((entry) => isToday(entry.ts)).length} 次有副作用动作。撤销窗口由补偿器决定，过期后只能人工处理。`}
             </T>
           </View>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingTop: 24 }}>
             <Button
               label="导出审计"
               kind="secondary"
-              size="sm"
+              size="md"
               icon="download"
               onPress={() => notice.set("审计导出需要目标路径；当前界面未提供路径选择。")}
             />
             <Button
               label="筛选"
               kind="secondary"
-              size="sm"
+              size="md"
               icon="filter"
               onPress={() => filtersOpen.set(!filtersOpen())}
             />
           </View>
         </View>
 
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 18,
-            paddingHorizontal: 10,
-            paddingVertical: 8,
-            borderRadius: 8,
-            borderWidth: 1,
-            borderColor: palette.line,
-            backgroundColor: palette.surface,
-          }}
-        >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-            <T style={{ fontSize: 13, fontWeight: 600 }}>
-              {entries().filter((entry) => isToday(entry.ts)).length}
-            </T>
-            <T style={{ fontSize: fontSize.caption, color: palette.text3 }}>今日动作</T>
-          </View>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-            <T style={{ fontSize: 13, fontWeight: 600, color: palette.green }}>
-              {entries().filter((entry) => undoable(entry)).length}
-            </T>
-            <T style={{ fontSize: fontSize.caption, color: palette.text3 }}>可撤销</T>
-          </View>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-            <T style={{ fontSize: 13, fontWeight: 600, color: palette.accent }}>
-              {undoneCount()}
-            </T>
-            <T style={{ fontSize: fontSize.caption, color: palette.text3 }}>已撤销</T>
-          </View>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-            <T style={{ fontSize: 13, fontWeight: 600 }}>{entries().length}</T>
-            <T style={{ fontSize: fontSize.caption, color: palette.text3 }}>审计事件</T>
-          </View>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-            <T style={{ fontSize: 13, fontWeight: 600, color: palette.green }}>
-              {undoFailureCount()}
-            </T>
-            <T style={{ fontSize: fontSize.caption, color: palette.text3 }}>撤销失败</T>
+        <View style={{ flexDirection: "row", gap: 10 }}>
+          {[
+            {
+              value: String(entries().filter((entry) => undoable(entry)).length),
+              label: "可撤销",
+              tone: palette.text,
+            },
+            { value: String(undoneCount()), label: "今日已撤销", tone: palette.text },
+            {
+              value: String(entries().filter((entry) => !undoable(entry)).length),
+              label: "不可撤销",
+              tone: palette.text,
+            },
+            {
+              value: `${entries().length ? Math.round((undoneCount() / entries().length) * 100) : 0}%`,
+              label: "本周撤销率",
+              tone: palette.text,
+            },
+          ].map((stat) => (
+            <View
+              key={stat.label}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: palette.line,
+                backgroundColor: palette.surface,
+                paddingHorizontal: 14,
+                paddingVertical: 12,
+                gap: 4,
+              }}
+            >
+              <T style={{ fontFamily: displayFamily, fontSize: 22, fontWeight: 600, color: stat.tone }}>
+                {stat.value}
+              </T>
+              <T style={{ fontSize: 10.5, color: palette.text3 }}>{stat.label}</T>
+            </View>
+          ))}
+        </View>
+
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 2 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Icon name="shield-check" size={12} color={palette.green} />
+            <T style={{ fontSize: 11, color: palette.text3 }}>只追加 · 不可篡改</T>
           </View>
           <View style={{ flex: 1 }} />
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Icon name="shield-check" size={11} color={palette.green} />
-            <T style={{ fontSize: fontSize.caption, color: palette.text3 }}>只追加 · 不可篡改</T>
-          </View>
+          {undoFailureCount() > 0 ? (
+            <T style={{ fontSize: 11, color: palette.red }}>{`${undoFailureCount()} 次撤销失败`}</T>
+          ) : null}
           {verify() ? (
             <Badge
               label={verify()!.ok ? "链校验通过" : "链校验失败"}
               color={verify()!.ok ? palette.green : palette.red}
               background={verify()!.ok ? palette.greenSoft : palette.redSoft}
+              borderColor={verify()!.ok ? palette.greenLine : palette.redLine}
+              dot
             />
           ) : null}
         </View>

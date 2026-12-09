@@ -339,7 +339,7 @@ stateDiagram-v2
 
 ### 5.5 设计系统与动效
 
-> 静态视觉基线见 `design/preview/24-设计系统.png`；动效基线见 `design/preview/25-动效系统.png` 与 `说明-25-动效系统.png`。
+> 静态视觉基线见 `design/index.html` 的「设计系统 · 石墨台账」；动效规范见同页「动效 · 只解释状态」。
 
 #### 5.5.1 设计令牌
 

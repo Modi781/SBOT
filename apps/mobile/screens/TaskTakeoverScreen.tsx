@@ -25,10 +25,12 @@ import {
   formatAgo,
   formatClock,
   formatCost,
+  formatCount,
+  formatDuration,
   stateColor,
   stateLabel,
 } from "../lib/labels";
-import { fontSize, palette, radius } from "../theme";
+import { displayFamily, fontSize, palette, radius } from "../theme";
 
 interface TraceStep {
   at: string;
@@ -146,6 +148,7 @@ export function TaskTakeoverScreen(props: {
   const notice = signal<string | null>(null);
   const busy = signal(false);
   const message = signal("");
+  const inputOpen = signal(false);
   let inFlight = false;
 
   async function load() {
@@ -296,6 +299,22 @@ export function TaskTakeoverScreen(props: {
     }
   }
 
+  async function pauseTask() {
+    if (busy()) return;
+    busy.set(true);
+    actionError.set(null);
+    notice.set(null);
+    try {
+      await props.rpc.call("task.pause", { task_id: props.taskId });
+      notice.set("已暂停任务；上下文与工具句柄保留。");
+      await load();
+    } catch (caught) {
+      reportFailure(caught);
+    } finally {
+      busy.set(false);
+    }
+  }
+
   async function resumeTask() {
     if (busy()) return;
     busy.set(true);
@@ -341,6 +360,22 @@ export function TaskTakeoverScreen(props: {
     }
   }
 
+  const elapsedMs = () => {
+    const start = Date.parse(task()?.created_at ?? "") || Date.now();
+    const end = terminal() ? Date.parse(task()?.ended_at ?? "") || Date.now() : Date.now();
+    return Math.max(0, end - start);
+  };
+  const timeBudget = 45 * 60_000;
+  const tokenBudget = 120_000;
+  const stepTone = (index: number) => {
+    if (terminal()) return "done";
+    if (index < 2) return "done";
+    if (index === 2) return "now";
+    return "wait";
+  };
+  const pauseLabel = () =>
+    ["paused", "blocked", "waiting_input"].includes(task()?.state ?? "") ? "继续" : "暂停";
+
   return (
     <View testID="task-takeover-screen" style={{ flex: 1, backgroundColor: palette.bg }}>
       <MobileHeaderBar
@@ -348,47 +383,28 @@ export function TaskTakeoverScreen(props: {
         onBack={props.onBack}
         right={
           <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
+            <Badge
+              label={terminal() ? "已结束" : "进行中"}
+              color={terminal() ? palette.text2 : palette.green}
+              background={terminal() ? palette.surface2 : palette.greenSoft}
+              borderColor={terminal() ? palette.line : palette.greenLine}
+              dot
+            />
             <View
               style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 4,
-                paddingHorizontal: 7,
-                paddingVertical: 3,
-                borderRadius: radius.xs + 1,
-                backgroundColor: terminal() ? palette.surface3 : palette.accentSoft,
-              }}
-            >
-              <Icon
-                name={terminal() ? "circle-check" : "hand"}
-                size={10}
-                color={terminal() ? palette.text2 : palette.accent}
-              />
-              <T
-                style={{
-                  fontSize: 9,
-                  fontWeight: 600,
-                  color: terminal() ? palette.text2 : palette.accent,
-                }}
-              >
-                {terminal() ? "已结束" : task()?.state === "running" ? "接管中" : "等待接管"}
-              </T>
-            </View>
-            <View
-              style={{
-                width: 26,
-                height: 26,
+                width: 44,
+                height: 44,
                 alignItems: "center",
                 justifyContent: "center",
               }}
             >
-              <Icon name="more-horizontal" size={15} color={palette.text2} />
+              <Icon name="more-horizontal" size={18} color={palette.text2} />
             </View>
           </View>
         }
       />
-      <Scroll style={{ flex: 1 }}>
-        <View style={{ paddingTop: 4, paddingHorizontal: 20, paddingBottom: 14, gap: 11 }}>
+      <Scroll style={{ flex: 1, minHeight: 0 }}>
+        <View style={{ paddingHorizontal: 18, paddingTop: 14, paddingBottom: 18, gap: 14 }}>
           {loading() && !detail() ? <LoadingState /> : null}
           {error() ? <ErrorBanner message={error()!} onRetry={() => void load()} /> : null}
           {loaded() && !task() ? (
@@ -401,199 +417,317 @@ export function TaskTakeoverScreen(props: {
           ) : null}
 
           {task() ? (
-            <View style={{ gap: 11 }}>
-              <Text
+            <View style={{ gap: 14 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <Badge
+                  label={stateLabel(task()!.state)}
+                  color={stateColor(task()!.state)}
+                  background={palette.greenSoft}
+                  borderColor={palette.greenLine}
+                  dot
+                />
+                <Mono style={{ fontSize: 10.5, color: palette.text3 }}>
+                  {`TASK-${task()!.id.slice(-8).toUpperCase()}`}
+                </Mono>
+                <View style={{ flex: 1 }} />
+                <Mono style={{ fontSize: 10.5, color: palette.text3 }}>
+                  {formatDuration(elapsedMs())}
+                </Mono>
+              </View>
+
+              <T
                 style={{
-                  fontSize: 20,
+                  fontFamily: displayFamily,
+                  fontSize: 22,
+                  lineHeight: 30,
                   fontWeight: 600,
-                  color: palette.text,
-                  lineHeight: 26,
-                  numberOfLines: 2,
                 }}
               >
                 {task()!.title}
-              </Text>
+              </T>
+              <T style={{ marginTop: -8, fontSize: 12, color: palette.text3 }}>
+                {`${task()!.mandate?.autonomy ?? "研究助理"} · ${runs().length || 1} 个 Worker · 风险上限 ${String(task()!.mandate?.risk_ceiling ?? "R2")}`}
+              </T>
 
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-                <StatusDot color={stateColor(task()!.state)} size={6} />
-                <Text
-                  style={{ fontSize: 9.5, color: palette.text2, numberOfLines: 1 }}
-                >
-                  {`${stateLabel(task()!.state)} · 上下文与工具句柄保留`}
-                </Text>
-              </View>
-
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
-                <MetaChip icon="laptop" label="MacBook Pro" />
-                <MetaChip icon="message-square" label="会话" />
-                <MetaChip icon="clock" label={formatAgo(task()!.created_at)} />
-                <MetaChip icon="dollar-sign" label={formatCost(costMicros())} />
-              </View>
-
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "flex-start",
-                  gap: 7,
-                  backgroundColor: palette.accentSoft,
-                  borderWidth: 1,
-                  borderColor: "#4A3A1A",
-                  borderRadius: 9,
-                  paddingHorizontal: 10,
-                  paddingVertical: 9,
-                }}
-              >
-                <Icon name="pause" size={12} color="#E8C98A" />
-                <T style={{ flex: 1, fontSize: 10, color: "#E8C98A", lineHeight: 15 }}>
-                  {terminal()
-                    ? "任务已结束。执行记录与回执仍然保留，可查看轨迹。"
-                    : "你已接管运行。可以直接修改计划、给 Worker 留言，随时交还。"}
-                </T>
-              </View>
-
-              <View
-                style={{
-                  backgroundColor: palette.surface,
-                  borderWidth: 1,
-                  borderColor: palette.line,
-                  borderRadius: radius.lg,
-                  paddingHorizontal: 10,
-                  paddingVertical: 8,
-                }}
-              >
-                {timeline().map((step) => (
-                  <TimelineRow step={step} />
-                ))}
-              </View>
-
-              <View
-                style={{
-                  backgroundColor: palette.surface,
-                  borderWidth: 1,
-                  borderColor: palette.line,
-                  borderRadius: 10,
-                  paddingHorizontal: 8,
-                  paddingVertical: 8,
-                  gap: 3,
-                }}
-              >
-                <View
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    paddingHorizontal: 2,
-                    paddingBottom: 3,
-                  }}
-                >
-                  <T style={{ flex: 1, fontSize: 10, fontWeight: 600, color: palette.text2 }}>
-                    当前计划
-                  </T>
-                  <Pressable
-                    label="编辑计划"
-                    onPress={() => notice.set("计划编辑将在 M2 开放。")}
-                    style={{ minHeight: 0, minWidth: 0, paddingHorizontal: 2 }}
-                  >
-                    <T style={{ fontSize: 8.5, fontWeight: 600, color: palette.accent }}>编辑</T>
-                  </Pressable>
-                </View>
-                {planItems().map((item, index) => {
-                  const done = index < planDoneCount();
-                  const editing = index === editingIndex();
+              <View style={{ flexDirection: "row", alignItems: "flex-start", paddingVertical: 2 }}>
+                {["评估", "派工", "执行", "汇总"].map((label, index) => {
+                  const tone = stepTone(index);
+                  const lineColor = tone === "done" ? palette.greenLine : palette.line;
                   return (
                     <View
-                      style={{
-                        height: 30,
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 7,
-                        paddingHorizontal: 6,
-                        borderRadius: 6,
-                        backgroundColor: editing ? palette.surface2 : "transparent",
-                      }}
+                      key={label}
+                      style={{ flex: 1, alignItems: "center", gap: 6, minWidth: 0 }}
                     >
                       <View
                         style={{
-                          width: 2,
-                          height: 14,
-                          borderRadius: 1,
-                          backgroundColor: editing ? palette.accent : "transparent",
-                        }}
-                      />
-                      <View
-                        style={{
-                          width: 14,
-                          height: 14,
-                          borderRadius: radius.xs,
-                          borderWidth: 1,
-                          borderColor: done ? palette.green : palette.lineStrong,
-                          backgroundColor: done ? palette.greenSoft : "transparent",
+                          flexDirection: "row",
                           alignItems: "center",
-                          justifyContent: "center",
+                          width: "100%",
                         }}
                       >
-                        {done ? <Icon name="check" size={9} color={palette.green} /> : null}
-                      </View>
-                      <Text
-                        style={{
-                          flex: 1,
-                          fontSize: 9.5,
-                          color: done ? palette.text2 : palette.text,
-                          fontWeight: editing ? 600 : 400,
-                          numberOfLines: 1,
-                        }}
-                      >
-                        {item}
-                      </Text>
-                      {editing ? (
-                        <Badge
-                          label="编辑中"
-                          color={palette.accent}
-                          background={palette.accentSoft}
-                          style={{ paddingHorizontal: 5, paddingVertical: 1 }}
+                        <View
+                          style={{
+                            flex: 1,
+                            height: 1,
+                            backgroundColor: index === 0 ? "transparent" : lineColor,
+                          }}
                         />
-                      ) : null}
+                        <View
+                          style={{
+                            width: 10,
+                            height: 10,
+                            borderRadius: 5,
+                            backgroundColor:
+                              tone === "done"
+                                ? palette.green
+                                : tone === "now"
+                                  ? palette.accent
+                                  : palette.surface3,
+                            borderWidth: tone === "wait" ? 1 : 0,
+                            borderColor: palette.lineStrong,
+                            ...(tone === "now" ? { boxShadow: `0 0 0 3px ${palette.accentSoft}` } : {}),
+                          }}
+                        />
+                        <View
+                          style={{
+                            flex: 1,
+                            height: 1,
+                            backgroundColor: index === 3 ? "transparent" : lineColor,
+                          }}
+                        />
+                      </View>
+                      <T
+                        style={{
+                          fontSize: 10,
+                          color: tone === "now" ? palette.text : palette.text3,
+                        }}
+                      >
+                        {label}
+                      </T>
                     </View>
                   );
                 })}
               </View>
 
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-                <Icon name="refresh-cw" size={10} color={palette.text3} />
-                <Text
-                  style={{ fontSize: 8.5, color: palette.text3, numberOfLines: 1 }}
-                >
-                  状态已同步桌面 · 其他控制端只读 · 高风险动作仍需审批
-                </Text>
+              <View style={{ flexDirection: "row", gap: 8 }}>
+                {[
+                  { value: formatDuration(elapsedMs()), unit: "", label: "已运行" },
+                  { value: String(toolCalls()), unit: "", label: "工具调用" },
+                  { value: formatCost(costMicros()), unit: "", label: "本次成本" },
+                ].map((stat) => (
+                  <View
+                    key={stat.label}
+                    style={{
+                      flex: 1,
+                      borderRadius: 12,
+                      borderWidth: 1,
+                      borderColor: palette.line,
+                      backgroundColor: palette.surface,
+                      paddingHorizontal: 12,
+                      paddingVertical: 11,
+                      gap: 3,
+                    }}
+                  >
+                    <T style={{ fontFamily: displayFamily, fontSize: 20, fontWeight: 600 }}>
+                      {stat.value}
+                      {stat.unit ? (
+                        <T style={{ fontSize: 11, color: palette.text3 }}>{stat.unit}</T>
+                      ) : null}
+                    </T>
+                    <T style={{ fontSize: 10.5, color: palette.text3 }}>{stat.label}</T>
+                  </View>
+                ))}
               </View>
 
-              <Pressable
-                label="查看任务轨迹"
-                onPress={() => notice.set("完整轨迹将在桌面控制台打开。")}
+              <View
                 style={{
-                  minHeight: 0,
-                  minWidth: 0,
+                  borderRadius: 12,
+                  borderWidth: 1,
+                  borderColor: palette.line,
+                  backgroundColor: palette.surface,
+                  paddingHorizontal: 13,
+                  paddingVertical: 11,
+                  gap: 10,
+                }}
+              >
+                <View style={{ gap: 5 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center" }}>
+                    <T style={{ flex: 1, fontSize: 11.5, color: palette.text2 }}>时间预算</T>
+                    <Mono style={{ fontSize: 11, color: palette.text }}>
+                      {`${formatDuration(elapsedMs())} / 45m`}
+                    </Mono>
+                  </View>
+                  <View
+                    style={{
+                      height: 4,
+                      borderRadius: 2,
+                      backgroundColor: palette.surface3,
+                      overflow: "hidden",
+                    }}
+                  >
+                    <View
+                      style={{
+                        width: `${Math.min(100, Math.round((elapsedMs() / timeBudget) * 100))}%`,
+                        height: 4,
+                        borderRadius: 2,
+                        backgroundColor: palette.accent,
+                      }}
+                    />
+                  </View>
+                </View>
+                <View style={{ gap: 5 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center" }}>
+                    <T style={{ flex: 1, fontSize: 11.5, color: palette.text2 }}>Token</T>
+                    <Mono style={{ fontSize: 11, color: palette.text }}>
+                      {`${formatCount(tokens())} / 120k`}
+                    </Mono>
+                  </View>
+                  <View
+                    style={{
+                      height: 4,
+                      borderRadius: 2,
+                      backgroundColor: palette.surface3,
+                      overflow: "hidden",
+                    }}
+                  >
+                    <View
+                      style={{
+                        width: `${Math.min(100, Math.round((tokens() / tokenBudget) * 100))}%`,
+                        height: 4,
+                        borderRadius: 2,
+                        backgroundColor: palette.accent,
+                      }}
+                    />
+                  </View>
+                </View>
+              </View>
+
+              <View style={{ gap: 6 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                  <T style={{ fontSize: 12.5, fontWeight: 600, color: palette.text2 }}>
+                    最近事件
+                  </T>
+                  <Mono style={{ fontSize: 10.5, color: palette.text3 }}>
+                    {String(timeline().length)}
+                  </Mono>
+                </View>
+                <View style={{ borderTopWidth: 1, borderTopColor: palette.line }}>
+                  {timeline()
+                    .slice(0, 3)
+                    .map((step, index) => (
+                      <View
+                        key={`${step.name}-${index}`}
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "flex-start",
+                          gap: 9,
+                          paddingVertical: 9,
+                          borderBottomWidth: 1,
+                          borderBottomColor: palette.line,
+                        }}
+                      >
+                        <Mono style={{ width: 46, fontSize: 10, color: palette.text3, paddingTop: 1 }}>
+                          {step.meta}
+                        </Mono>
+                        <View
+                          style={{
+                            width: 8,
+                            height: 8,
+                            borderRadius: 4,
+                            marginTop: 4,
+                            backgroundColor:
+                              step.tone === "active"
+                                ? palette.accent
+                                : step.tone === "done"
+                                  ? palette.green
+                                  : palette.surface3,
+                            borderWidth: step.tone === "waiting" ? 1 : 0,
+                            borderColor: palette.lineStrong,
+                          }}
+                        />
+                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                          <T style={{ fontSize: 12.5, color: palette.text }} numberOfLines={2}>
+                            {step.name}
+                          </T>
+                          <T style={{ fontSize: 10.5, color: palette.text3 }}>
+                            {step.tone === "active" ? "执行中 · 上下文保留" : "已完成 · 写入回执"}
+                          </T>
+                        </View>
+                      </View>
+                    ))}
+                </View>
+              </View>
+
+              <View
+                style={{
                   flexDirection: "row",
                   alignItems: "center",
                   gap: 8,
-                  backgroundColor: palette.surface,
+                  borderRadius: 10,
                   borderWidth: 1,
                   borderColor: palette.line,
-                  borderRadius: 9,
-                  paddingHorizontal: 10,
-                  paddingVertical: 8,
+                  backgroundColor: palette.surface,
+                  paddingHorizontal: 12,
+                  paddingVertical: 10,
                 }}
               >
-                <Icon name="flag" size={12} color={palette.text3} />
-                <View style={{ flex: 1, gap: 3 }}>
-                  <Text
-                    style={{ fontSize: 9.5, color: palette.text2, numberOfLines: 1 }}
+                <Icon name="pause" size={13} color={palette.text3} />
+                <T style={{ flex: 1, fontSize: 11, lineHeight: 17, color: palette.text3 }}>
+                  外部动作会暂停等待审批；暂停不会丢失当前上下文。
+                </T>
+              </View>
+
+              {inputOpen() ? (
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 8,
+                    borderRadius: 10,
+                    borderWidth: 1,
+                    borderColor: palette.lineStrong,
+                    backgroundColor: palette.surface,
+                    padding: 8,
+                  }}
+                >
+                  <Input
+                    testID="takeover-message"
+                    value={message()}
+                    onChange={(event) => message.set(event.value)}
+                    onSubmit={() => void sendMessage()}
+                    placeholder="给 Worker 留言，或修改计划…"
+                    accessibilityLabel="给 Worker 留言"
+                    style={{
+                      flex: 1,
+                      height: 34,
+                      backgroundColor: "transparent",
+                      color: palette.text,
+                      fontSize: 13,
+                      paddingHorizontal: 4,
+                      placeholderColor: palette.text3,
+                      caretColor: palette.accent,
+                    }}
+                  />
+                  <Pressable
+                    testID="takeover-send"
+                    label="发送留言"
+                    onPress={() => void sendMessage()}
+                    disabled={!message().trim() || busy()}
+                    style={{
+                      width: 32,
+                      height: 32,
+                      minWidth: 32,
+                      minHeight: 32,
+                      borderRadius: 16,
+                      backgroundColor: palette.accentFill,
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
                   >
-                    {`检查点 ${formatClock(checkpointTime()).slice(0, 5)} · ${planDoneCount()} / ${planItems().length} 个执行事件`}
-                  </Text>
-                  <Mono style={{ fontSize: 8, color: palette.text3 }}>{checkpointMeta()}</Mono>
+                    <Icon name="send" size={14} color="#FFFFFF" />
+                  </Pressable>
                 </View>
-                <T style={{ fontSize: 8.5, color: palette.text3 }}>查看轨迹</T>
-              </Pressable>
+              ) : null}
             </View>
           ) : null}
         </View>
@@ -601,119 +735,51 @@ export function TaskTakeoverScreen(props: {
 
       <View
         style={{
-          backgroundColor: palette.surface,
           borderTopWidth: 1,
           borderTopColor: palette.line,
-          paddingTop: 12,
-          paddingHorizontal: 20,
-          paddingBottom: 26,
+          backgroundColor: palette.bg,
+          paddingTop: 10,
+          paddingHorizontal: 16,
+          paddingBottom: 24,
           gap: 8,
         }}
       >
         {actionError() ? <ErrorBanner message={actionError()!} /> : null}
-        {notice() ? <T style={{ fontSize: 8.5, color: palette.text2 }}>{notice()}</T> : null}
-
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          <Input
-            testID="takeover-message"
-            value={message()}
-            onChange={(event) => message.set(event.value)}
-            onSubmit={() => void sendMessage()}
-            placeholder="给 Worker 留言，或修改计划…"
-            accessibilityLabel="给 Worker 留言"
-            style={{
-              flex: 1,
-              height: 42,
-              backgroundColor: palette.bg,
-              borderWidth: 1,
-              borderColor: palette.lineStrong,
-              borderRadius: 9,
-              color: palette.text,
-              fontSize: fontSize.body,
-              paddingHorizontal: 11,
-              placeholderColor: palette.text3,
-              caretColor: palette.accent,
-            }}
-          />
-          <Pressable
-            label="语音留言"
-            onPress={() => notice.set("语音留言将在 M2 开放。")}
-            style={{ width: 30, height: 30, minWidth: 30, minHeight: 30, alignItems: "center", justifyContent: "center" }}
-          >
-            <Icon name="mic" size={14} color={palette.text3} />
-          </Pressable>
-          <Pressable
-            testID="takeover-send"
-            label="发送留言"
-            onPress={() => void sendMessage()}
-            disabled={!message().trim() || busy()}
-            style={{
-              width: 30,
-              height: 30,
-              minWidth: 30,
-              minHeight: 30,
-              borderRadius: 15,
-              backgroundColor: palette.accent,
-              alignItems: "center",
-              justifyContent: "center",
-            }}
-          >
-            <Icon name="send" size={14} color={palette.accentInk} />
-          </Pressable>
-        </View>
-
+        {notice() ? <T style={{ fontSize: 11, color: palette.accent }}>{notice()}</T> : null}
         <View style={{ flexDirection: "row", gap: 8 }}>
-          <Pressable
-            testID="takeover-resume"
-            label="继续执行"
-            onPress={() => void resumeTask()}
-            disabled={busy() || !task() || terminal()}
-            style={{
-              flex: 1,
-              height: 42,
-              minHeight: 42,
-              borderRadius: radius.md,
-              borderWidth: 1,
-              borderColor: palette.green,
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "center",
-              gap: 6,
-            }}
-          >
-            <Icon name="play" size={12} color={palette.green} />
-            <T style={{ fontSize: fontSize.body, fontWeight: 600, color: palette.green }}>
-              继续执行
-            </T>
-          </Pressable>
           <Button
-            testID="takeover-hand-back"
-            label="交还 Agent"
-            kind="primary"
-            size="md"
-            icon="hand"
-            onPress={() => void handBack()}
+            testID="takeover-pause"
+            label={pauseLabel()}
+            kind="secondary"
+            size="lg"
+            icon={pauseLabel() === "继续" ? "play" : "pause"}
+            onPress={() =>
+              pauseLabel() === "继续" ? void resumeTask() : void pauseTask()
+            }
             disabled={busy() || !task() || terminal()}
-            style={{ flex: 1, height: 42, minHeight: 42 }}
+            style={{ flex: 1, justifyContent: "center" }}
+          />
+          <Button
+            testID="takeover-input"
+            label="接管输入"
+            kind="primary"
+            size="lg"
+            icon="hand"
+            onPress={() => inputOpen.set(!inputOpen())}
+            disabled={busy() || !task() || terminal()}
+            style={{ flex: 1, justifyContent: "center" }}
+          />
+          <Button
+            testID="takeover-stop"
+            label="停止"
+            kind="danger"
+            size="lg"
+            icon="square"
+            onPress={() => void stopTask()}
+            disabled={busy() || !task() || terminal()}
+            style={{ flex: 1, justifyContent: "center" }}
           />
         </View>
-
-        <Pressable
-          testID="takeover-stop"
-          label="停止任务并保留回执"
-          onPress={() => void stopTask()}
-          disabled={busy() || !task() || terminal()}
-          style={{
-            minHeight: 26,
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: 5,
-          }}
-        >
-          <Icon name="square" size={9} color={palette.red} />
-          <T style={{ fontSize: 9.5, color: palette.red }}>停止任务并保留回执</T>
-        </Pressable>
       </View>
     </View>
   );

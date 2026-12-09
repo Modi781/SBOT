@@ -19,7 +19,7 @@ import {
 import { RpcClient, RpcError } from "../../lib/rpc";
 import { usePolling } from "../../lib/poll";
 import { formatAgo, formatCost, shortId } from "../../lib/labels";
-import { fontSize, palette, setThemeMode } from "../../theme";
+import { displayFamily, fontSize, palette, setThemeMode } from "../../theme";
 import { ModelGatewayScreen } from "./ModelGatewayScreen";
 import { DesktopPolicyScreen } from "./DesktopPolicyScreen";
 import { DesktopMemorySettingsScreen } from "./DesktopMemorySettingsScreen";
@@ -31,6 +31,7 @@ import { DesktopOpsScreen } from "./DesktopOpsScreen";
 type SettingsTab =
   | "general"
   | "gateway"
+  | "policy"
   | "channels"
   | "devices"
   | "notifications"
@@ -251,6 +252,7 @@ interface AdvancedPrefs {
 const settingsTabs: Array<{ id: SettingsTab; label: string }> = [
   { id: "general", label: "常规" },
   { id: "gateway", label: "模型网关" },
+  { id: "policy", label: "策略与自治" },
   { id: "channels", label: "信道" },
   { id: "devices", label: "设备" },
   { id: "notifications", label: "通知" },
@@ -261,6 +263,7 @@ const settingsTabs: Array<{ id: SettingsTab; label: string }> = [
 const tabSubtitles: Record<SettingsTab, string> = {
   general: "外观、语言与区域、启动窗口与更新（更新 M2）。所有改动即时生效，可恢复默认。",
   gateway: "模型、成本与密钥。BYOK；密钥保存在本机，不出现在日志与上下文。",
+  policy: "自治等级、风险上限与需要人工确认的动作。策略在动作前生效。",
   channels: "管理已连接信道、默认路由、内容策略与静默时段。",
   devices: "本机权限、已配对设备、TLS 远程控制与设备凭据。",
   notifications: "免打扰、打断预算、通知类型矩阵与每日简报。",
@@ -269,10 +272,10 @@ const tabSubtitles: Record<SettingsTab, string> = {
 };
 
 const accentOptions = [
-  { value: "#F5B544", label: "琥珀" },
-  { value: "#5FD09B", label: "薄荷" },
-  { value: "#8AB4F8", label: "天际" },
-  { value: "#F2726A", label: "珊瑚" },
+  { value: "#8CA2FF", label: "靛蓝" },
+  { value: "#56C795", label: "薄荷" },
+  { value: "#F0B45C", label: "琥珀" },
+  { value: "#F0847C", label: "珊瑚" },
 ];
 
 const notificationRows = [
@@ -466,14 +469,14 @@ function SectionCard(props: {
         gap: 8,
       }}
     >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 14 }}>
-        <T style={{ fontSize: fontSize.caption, fontWeight: 600, color: palette.text2 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 18 }}>
+        <T style={{ fontSize: 12.5, fontWeight: 600, color: palette.text2 }}>
           {props.title}
         </T>
         <View style={{ flex: 1 }} />
         {props.right ??
           (props.note ? (
-            <T style={{ fontSize: 7.5, color: palette.text3, numberOfLines: 1 }}>
+            <T style={{ fontSize: 10.5, color: palette.text3, numberOfLines: 1 }}>
               {props.note}
             </T>
           ) : null)}
@@ -835,16 +838,16 @@ function SettingsLink(props: {
         minWidth: 0,
         flexDirection: "row",
         alignItems: "center",
-        gap: 9,
-        paddingVertical: 5,
+        gap: 11,
+        paddingVertical: 9,
       }}
     >
-      <Icon name={props.icon} size={13} color={palette.text2} />
-      <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-        <T style={{ fontSize: 9, fontWeight: 500 }}>{props.title}</T>
-        <T style={{ fontSize: 7.5, color: palette.text3, numberOfLines: 1 }}>{props.detail}</T>
+      <Icon name={props.icon} size={15} color={palette.text2} />
+      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+        <T style={{ fontSize: 12.5, fontWeight: 500 }}>{props.title}</T>
+        <T style={{ fontSize: 11, color: palette.text3, numberOfLines: 1 }}>{props.detail}</T>
       </View>
-      <Icon name="chevron-right" size={11} color={palette.text3} />
+      <Icon name="chevron-right" size={14} color={palette.text3} />
     </Pressable>
   );
 }
@@ -876,7 +879,7 @@ export function DesktopSettingsScreen(props: {
   const appearance = signal<AppearancePrefs>({
     theme: "深色",
     density: "紧凑",
-    accent: "#F5B544",
+    accent: "#8CA2FF",
     motion: "完整",
   });
 
@@ -1148,7 +1151,7 @@ export function DesktopSettingsScreen(props: {
   }
 
   function resetAppearance() {
-    appearance.set({ theme: "深色", density: "紧凑", accent: "#F5B544", motion: "完整" });
+    appearance.set({ theme: "深色", density: "紧凑", accent: "#8CA2FF", motion: "完整" });
     notice.set("外观已恢复默认；点击完成保存。");
   }
 
@@ -2943,47 +2946,20 @@ export function DesktopSettingsScreen(props: {
     <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
       <View
         style={{
-          flex: 1,
-          minWidth: 0,
-          paddingHorizontal: 24,
-          paddingVertical: 20,
-          gap: 12,
+          width: 214,
+          flexShrink: 0,
+          borderRightWidth: 1,
+          borderRightColor: palette.line,
+          paddingHorizontal: 12,
+          paddingTop: 18,
+          paddingBottom: 16,
+          gap: 14,
         }}
       >
-        <View
-          style={{
-            width: "100%",
-            maxWidth: 852,
-            flexDirection: "row",
-            alignItems: "flex-end",
-            justifyContent: "space-between",
-          }}
-        >
-          <View style={{ flex: 1, minWidth: 0, gap: 5 }}>
-            <T role="header" style={{ fontSize: 25, fontWeight: 600, letterSpacing: -0.5 }}>
-              设置
-            </T>
-            <T style={{ fontSize: 11.5, color: palette.text2, numberOfLines: 2 }}>
-              {tabSubtitles[tab()]}
-            </T>
-          </View>
-          <T style={{ fontSize: 8, color: palette.text3, flexShrink: 0 }}>
-            {`v${version()} · 已是最新`}
-          </T>
-        </View>
-
-        <View
-          style={{
-            width: "100%",
-            maxWidth: 852,
-            height: 31,
-            flexDirection: "row",
-            gap: 4,
-            padding: 3,
-            borderRadius: 7,
-            backgroundColor: palette.surface2,
-          }}
-        >
+        <Mono style={{ paddingHorizontal: 10, fontSize: 10.5, letterSpacing: 1.4, color: palette.text3 }}>
+          SETTINGS
+        </Mono>
+        <View style={{ gap: 2 }}>
           {settingsTabs.map((item) => {
             const active = item.id === tab();
             return (
@@ -2998,21 +2974,23 @@ export function DesktopSettingsScreen(props: {
                   actionError.set(null);
                 }}
                 style={{
-                  minHeight: 0,
+                  minHeight: 32,
                   minWidth: 0,
-                  height: 25,
-                  paddingHorizontal: 12,
-                  borderRadius: 5,
-                  backgroundColor: active ? palette.surface3 : "transparent",
+                  height: 32,
+                  paddingHorizontal: 10,
+                  borderRadius: 7,
+                  backgroundColor: active ? palette.surface2 : "transparent",
+                  flexDirection: "row",
                   alignItems: "center",
-                  justifyContent: "center",
+                  justifyContent: "flex-start",
                 }}
+                hoverStyle={{ backgroundColor: active ? palette.surface2 : palette.surface }}
               >
                 <T
                   style={{
-                    fontSize: 9.5,
-                    fontWeight: active ? 600 : 400,
-                    color: active ? palette.text : palette.text3,
+                    fontSize: 12.5,
+                    fontWeight: active ? 500 : 400,
+                    color: active ? palette.text : palette.text2,
                   }}
                 >
                   {item.label}
@@ -3021,6 +2999,41 @@ export function DesktopSettingsScreen(props: {
             );
           })}
         </View>
+        <View style={{ flex: 1 }} />
+        <T style={{ paddingHorizontal: 10, fontSize: 10.5, color: palette.text3 }}>
+          {`v${version()} · 已是最新`}
+        </T>
+      </View>
+
+      <View
+        style={{
+          flex: 1,
+          minWidth: 0,
+          paddingHorizontal: 24,
+          paddingVertical: 20,
+          gap: 12,
+        }}
+      >
+        {tab() === "gateway" || tab() === "policy" ? null : (
+          <View style={{ width: "100%", maxWidth: 852, gap: 5 }}>
+            <Mono style={{ fontSize: 10.5, letterSpacing: 1.4, color: palette.text3 }}>
+              {`SETTINGS / ${(settingsTabs.find((item) => item.id === tab())?.label ?? "").toUpperCase()}`}
+            </Mono>
+            <T
+              style={{
+                fontFamily: displayFamily,
+                fontSize: 27,
+                lineHeight: 32,
+                fontWeight: 600,
+              }}
+            >
+              {settingsTabs.find((item) => item.id === tab())?.label ?? "设置"}
+            </T>
+            <T style={{ fontSize: 13, lineHeight: 20, color: palette.text2, maxWidth: 620 }}>
+              {tabSubtitles[tab()]}
+            </T>
+          </View>
+        )}
 
         {loading() && !loaded() ? <LoadingState compact /> : null}
         {error() ? <ErrorBanner message={error()!} onRetry={() => void load()} /> : null}
@@ -3033,6 +3046,14 @@ export function DesktopSettingsScreen(props: {
               embedded
               rpc={props.rpc}
               onBack={() => subpage.set(null)}
+              onAuthRequired={props.onAuthRequired}
+            />
+          </View>
+        ) : tab() === "policy" ? (
+          <View style={{ flex: 1, minHeight: 0 }}>
+            <DesktopPolicyScreen
+              rpc={props.rpc}
+              onBack={() => tab.set("general")}
               onAuthRequired={props.onAuthRequired}
             />
           </View>
@@ -3052,7 +3073,7 @@ export function DesktopSettingsScreen(props: {
         )}
       </View>
 
-      {showInspector() && tab() !== "gateway" ? renderInspector() : null}
+      {showInspector() && tab() !== "gateway" && tab() !== "policy" ? renderInspector() : null}
     </View>
   );
 }

@@ -1,8 +1,8 @@
-// 01 · 桌面 · 注意力收件箱 — the cockpit's default screen. The list is
-// organised by what the user must do; the right inspector carries the full
-// context and the approval actions.
+// 02 · 桌面 · 注意力收件箱 — grouped by what the user must do, not by
+// conversation. The list stays broad; the right inspector carries the full
+// context and the decision bar for the selected item.
 
-import { Scroll, View, signal, windowSize } from "nsh";
+import { Scroll, View, signal } from "nsh";
 import { Icon, type IconName } from "../../components/icons";
 import {
   Badge,
@@ -14,13 +14,11 @@ import {
   Mono,
   Pressable,
   RiskBadge,
-  SectionHeader,
-  StatusDot,
   T,
 } from "../../components/design";
 import { RpcClient, RpcError } from "../../lib/rpc";
 import { usePolling } from "../../lib/poll";
-import { formatAgo, isActiveState, isDoneState, stateLabel } from "../../lib/labels";
+import { formatAgo, isDoneState, stateLabel } from "../../lib/labels";
 import type {
   Approval,
   ApprovalListResult,
@@ -29,158 +27,115 @@ import type {
   Task,
   TaskListResult,
 } from "../../lib/types";
-import { fontSize, monoFamily, palette, radius } from "../../theme";
+import { displayFamily, fontSize, palette } from "../../theme";
 
 function approvalIcon(approval: Approval): IconName {
   const tool = String(approval.action?.tool ?? "");
   if (tool.includes("mail") || tool.includes("smtp") || tool.includes("im.")) return "mail";
-  if (tool.includes("git") || tool.includes("pr")) return "git-pull-request";
-  if (tool.includes("file") || tool.includes("doc")) return "file-text";
+  if (tool.includes("git") || tool.includes("pr")) return "git-branch";
+  if (tool.includes("file") || tool.includes("doc") || tool.includes("fs.")) return "file-text";
   return "circle-dot";
 }
 
-function riskTone(risk: string) {
-  return risk === "R3" || risk === "R4" ? palette.red : palette.accent;
+function shortId(id: string): string {
+  return id.replace(/[^a-zA-Z0-9]/g, "").slice(-6).toUpperCase();
 }
 
-function DecisionCard(props: {
-  approval: Approval;
-  task?: Task;
-  selected: boolean;
-  onSelect: () => void;
-  onApprove: () => void;
-  onReject: () => void;
+function groupIcon(category: "decision" | "input" | "silent" | "done" | "anomaly"): {
+  icon: IconName;
+  color: string;
+  background: string;
+  line: string;
+} {
+  switch (category) {
+    case "decision":
+      return { icon: "mail", color: palette.wait, background: palette.waitSoft, line: palette.waitLine };
+    case "input":
+      return { icon: "circle-help", color: palette.accent, background: palette.accentSoft, line: palette.accentLine };
+    case "silent":
+      return { icon: "volume-x", color: palette.text2, background: palette.surface2, line: palette.line };
+    case "done":
+      return { icon: "check", color: palette.green, background: palette.greenSoft, line: palette.greenLine };
+    default:
+      return { icon: "triangle-alert", color: palette.red, background: palette.redSoft, line: palette.redLine };
+  }
+}
+
+function QueueRow(props: {
+  title: string;
+  sub: string;
+  time: string;
+  icon: IconName;
+  tone: { color: string; background: string; line: string };
+  selected?: boolean;
+  trailing?: string;
+  onPress: () => void;
 }) {
-  const summary =
-    props.approval.action?.summary ||
-    props.approval.action?.impact ||
-    props.approval.action?.preview ||
-    "等待确认后才能继续。";
   return (
     <Pressable
-      label={`选择审批 ${props.task?.title ?? ""}`}
-      onPress={props.onSelect}
+      label={`打开 ${props.title}`}
+      onPress={props.onPress}
       style={{
-        minHeight: 0,
         minWidth: 0,
-        backgroundColor: palette.surface,
-        borderWidth: 1,
-        borderColor: props.selected ? "#4A3A1A" : palette.line,
-        borderRadius: 12,
-        padding: 12,
-        gap: 8,
+        minHeight: 54,
+        paddingHorizontal: 10,
+        paddingVertical: 8,
+        borderRadius: 8,
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 11,
+        backgroundColor: props.selected ? palette.surface2 : "transparent",
+        borderBottomWidth: 1,
+        borderBottomColor: palette.line,
       }}
-      hoverStyle={{ backgroundColor: palette.surface2 }}
+      hoverStyle={{ backgroundColor: palette.surface }}
     >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-        <View
-          style={{
-            width: 30,
-            height: 30,
-            borderRadius: 8,
-            backgroundColor: palette.accentSoft,
-            alignItems: "center",
-            justifyContent: "center",
-          }}
-        >
-          <Icon name={approvalIcon(props.approval)} size={15} color={palette.accent} />
-        </View>
-        <View style={{ flex: 1, gap: 2 }}>
-          <T style={{ fontSize: 14, fontWeight: 600 }} numberOfLines={1}>
-            {props.task?.title ?? "待审批动作"}
-          </T>
-          <T style={{ fontSize: fontSize.body, color: palette.text3 }} numberOfLines={1}>
-            {`${props.approval.action?.tool ?? "动作"} · ${formatAgo(props.approval.requested_at)} · ${props.task ? stateLabel(props.task.state) : "待审批"}`}
-          </T>
-        </View>
-        <Badge
-          label={`${props.approval.risk} 外部副作用`}
-          color={riskTone(String(props.approval.risk))}
-          background={String(props.approval.risk) === "R3" ? palette.redSoft : palette.accentSoft}
-        />
-        <Mono style={{ fontSize: fontSize.caption, color: palette.red }}>
-          {props.approval.expires_at ? `${formatAgo(props.approval.expires_at)}失效` : ""}
-        </Mono>
-      </View>
       <View
         style={{
-          flexDirection: "row",
+          width: 34,
+          height: 34,
+          borderRadius: 8,
           alignItems: "center",
-          gap: 8,
-          backgroundColor: palette.surface2,
-          borderRadius: 7,
-          paddingHorizontal: 11,
-          paddingVertical: 9,
+          justifyContent: "center",
+          backgroundColor: props.tone.background,
+          borderWidth: 1,
+          borderColor: props.tone.line,
+          flexShrink: 0,
         }}
       >
-        <Icon name="file-text" size={13} color={palette.text3} />
-        <T style={{ flex: 1, fontSize: fontSize.body, color: palette.text2 }} numberOfLines={1}>
-          {summary}
-        </T>
+        <Icon name={props.icon} size={16} color={props.tone.color} />
       </View>
-      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-        <T style={{ fontSize: fontSize.meta, color: palette.text3 }} numberOfLines={1}>
-          {`为什么需要你：外部副作用 · 策略 policy#${props.approval.id.replace(/[^a-zA-Z0-9]/g, "").slice(-2)}`}
+      <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+        <T style={{ fontSize: 14, fontWeight: 500, lineHeight: 19 }} numberOfLines={1}>
+          {props.title}
         </T>
-        <View style={{ flexDirection: "row", gap: 6 }}>
-          <Button label="批准" kind="primary" size="sm" onPress={props.onApprove} />
-          <Button label="修改后批准" kind="secondary" size="sm" onPress={props.onSelect} />
-          <Button label="拒绝" kind="quiet" size="sm" onPress={props.onReject} />
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <T style={{ fontSize: 11.5, color: palette.text3 }} numberOfLines={1}>
+            {props.sub}
+          </T>
         </View>
       </View>
+      {props.trailing ? (
+        <Mono style={{ fontSize: 10.5, color: palette.text3 }}>{props.trailing}</Mono>
+      ) : null}
+      <Mono style={{ fontSize: 10.5, color: palette.text3 }}>{props.time}</Mono>
+      <Icon name="chevron-right" size={14} color="#4C5561" />
     </Pressable>
   );
 }
 
-function SilentRow(props: { task: Task; onSelect: () => void }) {
+function Fact(props: { label: string; value: string; tone?: string; mono?: boolean }) {
   return (
-    <Pressable
-      label={`查看 ${props.task.title}`}
-      onPress={props.onSelect}
-      style={{
-        minHeight: 0,
-        minWidth: 0,
-        height: 28,
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 9,
-      }}
-    >
-      <Icon name="volume-x" size={13} color={palette.text3} />
-      <T style={{ flex: 1, fontSize: fontSize.body, color: palette.text2 }} numberOfLines={1}>
-        {props.task.title}
-      </T>
-      <T style={{ fontSize: fontSize.meta, color: palette.text3 }}>{stateLabel(props.task.state)}</T>
-      <Mono style={{ fontSize: fontSize.caption, color: palette.text3 }}>
-        {formatAgo(props.task.created_at)}
-      </Mono>
-    </Pressable>
-  );
-}
-
-function DoneRow(props: { task: Task; onOpenReceipt: () => void }) {
-  return (
-    <Pressable
-      label={`打开回执 ${props.task.title}`}
-      onPress={props.onOpenReceipt}
-      style={{
-        minHeight: 0,
-        minWidth: 0,
-        height: 30,
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 9,
-      }}
-    >
-      <Icon name="circle-check" size={13} color={palette.green} />
-      <T style={{ flex: 1, fontSize: fontSize.body }} numberOfLines={1}>
-        {props.task.title}
-      </T>
-      <Mono style={{ fontSize: fontSize.caption, color: palette.text3 }}>
-        {formatAgo(props.task.ended_at ?? props.task.created_at)}
-      </Mono>
-      <T style={{ fontSize: fontSize.meta, color: palette.accent }}>打开回执 →</T>
-    </Pressable>
+    <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 12 }}>
+      <T style={{ width: 88, fontSize: 12, color: palette.text3 }}>{props.label}</T>
+      {props.mono ? (
+        <Mono style={{ flex: 1, fontSize: 12, color: props.tone ?? palette.text }}>
+          {props.value}
+        </Mono>
+      ) : (
+        <T style={{ flex: 1, fontSize: 12, color: props.tone ?? palette.text }}>{props.value}</T>
+      )}
+    </View>
   );
 }
 
@@ -199,8 +154,9 @@ export function DesktopInboxScreen(props: {
   const tasks = signal<Task[]>([]);
   const approvals = signal<Approval[]>([]);
   const summary = signal<InboxSummary | null>(null);
-  const selected = signal<string | null>(null);
+  const selectedKey = signal<string | null>(null);
   const actionError = signal<string | null>(null);
+  const busy = signal(false);
   let inFlight = false;
 
   async function load() {
@@ -213,11 +169,11 @@ export function DesktopInboxScreen(props: {
         props.rpc.call<ApprovalListResult>("approval.list", { state: "pending", limit: 50 }),
         props.rpc.call<InboxSummary>("inbox.summary", {}).catch(() => null),
       ]);
-      tasks.set(taskResult.tasks ?? []);
-      approvals.set(approvalResult.approvals ?? []);
-      summary.set(summaryResult);
       const pending = (approvalResult.approvals ?? []).filter((item) => item.state === "pending");
-      if (!selected() && pending.length) selected.set(pending[0].id);
+      tasks.set(taskResult.tasks ?? []);
+      approvals.set(pending);
+      summary.set(summaryResult);
+      if (!selectedKey() && pending.length) selectedKey.set(`approval:${pending[0].id}`);
       error.set(null);
       loaded.set(true);
     } catch (caught) {
@@ -234,34 +190,48 @@ export function DesktopInboxScreen(props: {
 
   usePolling(load);
 
-  const pending = () => approvals().filter((item) => item.state === "pending");
-  const selectedApproval = () => approvals().find((item) => item.id === selected()) ?? pending()[0];
   const taskById = (id: string) => tasks().find((task) => task.id === id);
+  const pending = () => approvals();
+  const needInput = () => tasks().filter((task) => task.state === "waiting_input");
+  const silent = () =>
+    tasks().filter(
+      (task) => task.state === "waiting_approval" && !pending().some((item) => item.task_id === task.id),
+    );
+  const completed = () => tasks().filter((task) => isDoneState(task.state));
+  const anomalies = () => tasks().filter((task) => task.state === "failed");
+  const selectedApproval = () => {
+    const key = selectedKey();
+    if (key?.startsWith("approval:")) {
+      const id = key.slice(9);
+      return pending().find((item) => item.id === id);
+    }
+    return undefined;
+  };
   const selectedTask = () => {
+    const key = selectedKey();
+    if (key?.startsWith("task:")) return taskById(key.slice(5));
     const approval = selectedApproval();
     return approval ? taskById(approval.task_id) : undefined;
   };
-  const waitingApproval = () => tasks().filter((task) => task.state === "waiting_approval");
-  const completed = () => tasks().filter((task) => isDoneState(task.state));
-  const anomalies = () => tasks().filter((task) => task.state === "failed");
-  const running = () => tasks().filter((task) => isActiveState(task.state));
-  const groups = () => summary()?.groups ?? [];
-  const groupCount = (category: string) =>
-    groups().find((group) => group.category === category)?.count ?? 0;
+  const selectionTitle = () => selectedTask()?.title ?? String(selectedApproval()?.action?.summary ?? "");
 
   async function respond(decision: "approve" | "reject") {
     const approval = selectedApproval();
-    if (!approval) return;
+    if (!approval || busy()) return;
     if (String(approval.risk) === "R3" || String(approval.risk) === "R4") {
-      actionError.set("R3 高风险动作需要 6 位确认码，请在手机控制端完成。");
+      props.onOpenApproval(approval.id);
       return;
     }
+    busy.set(true);
+    actionError.set(null);
     try {
       await props.rpc.call<ApprovalRespondResult>("approval.respond", {
         approval_id: approval.id,
-        decision: decision === "approve" ? { kind: "approve" } : { kind: "reject", reason: "桌面端拒绝" },
+        decision:
+          decision === "approve"
+            ? { kind: "approve" }
+            : { kind: "reject", reason: "桌面收件箱拒绝" },
       });
-      actionError.set(null);
       await load();
     } catch (caught) {
       if (caught instanceof RpcError && caught.authRequired) {
@@ -269,271 +239,488 @@ export function DesktopInboxScreen(props: {
         return;
       }
       actionError.set(caught instanceof Error ? caught.message : String(caught));
+    } finally {
+      busy.set(false);
     }
   }
 
-  const showInspector = () => windowSize().width >= 1160;
+  const budget = () => summary()?.interruption_budget ?? 5;
+  const used = () => summary()?.interruptions_today ?? 0;
+  const dnd = () => summary()?.do_not_disturb === true;
+  const risk = String(selectedApproval()?.risk ?? "R2");
+  const requiresSecond = risk === "R3" || risk === "R4";
+  const args = selectedApproval()?.action?.arguments;
+  const argsText =
+    typeof args === "object" && args !== null
+      ? Object.entries(args as Record<string, unknown>)
+          .slice(0, 3)
+          .map(([key, value]) => `${key} ${String(value)}`)
+          .join(" · ")
+      : "—";
 
   return (
-    <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
-      <View style={{ flex: 1, minWidth: 0, paddingHorizontal: 26, paddingVertical: 24, gap: 14 }}>
-        <View style={{ flexDirection: "row", alignItems: "flex-end", justifyContent: "space-between" }}>
-          <View style={{ gap: 6 }}>
-            <T style={{ fontSize: fontSize.screen, fontWeight: 600, letterSpacing: -0.4 }}>收件箱</T>
-            <T style={{ fontSize: fontSize.subtitle, color: palette.text2 }}>
-              按「需要你做什么」组织，而不是按会话。
-            </T>
+    <View style={{ flex: 1, flexDirection: "row", minHeight: 0, backgroundColor: palette.bg }}>
+      <View style={{ flex: 1, minWidth: 0, flexDirection: "column" }}>
+        <View style={{ paddingHorizontal: 28, paddingTop: 22, gap: 14 }}>
+          <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 16 }}>
+            <View style={{ flex: 1 }}>
+              <Mono style={{ fontSize: 10.5, letterSpacing: 1.4, color: palette.text3 }}>
+                ATTENTION · 02
+              </Mono>
+              <T
+                style={{
+                  marginTop: 6,
+                  fontFamily: displayFamily,
+                  fontSize: 27,
+                  lineHeight: 32,
+                  fontWeight: 600,
+                }}
+              >
+                收件箱
+              </T>
+              <T style={{ marginTop: 6, fontSize: 13, lineHeight: 20, color: palette.text2, maxWidth: 620 }}>
+                按你需要做的事分组，而不是按会话。已静默的内容不会出现在默认视图里。
+              </T>
+            </View>
+            <Button label="每日简报" kind="secondary" size="md" icon="file-text" onPress={props.onOpenBrief} />
           </View>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-            <Mono style={{ fontSize: fontSize.meta, color: palette.text3 }}>
-              {`${pending().length} 项需要决定 · ${waitingApproval().length} 项已静默 / 待批准`}
-            </Mono>
-            <Button label="每日简报" kind="secondary" size="sm" onPress={props.onOpenBrief} />
+
+          <View
+            style={{
+              paddingHorizontal: 14,
+              paddingVertical: 12,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: palette.line,
+              backgroundColor: palette.surface,
+              gap: 8,
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 14 }}>
+              <T style={{ fontSize: 12.5, fontWeight: 500, color: palette.text2 }}>
+                {`今天打断 ${used()} / ${budget()}`}
+              </T>
+              <View
+                style={{
+                  flex: 1,
+                  height: 4,
+                  borderRadius: 2,
+                  backgroundColor: palette.surface3,
+                  overflow: "hidden",
+                }}
+              >
+                <View
+                  style={{
+                    width: `${Math.min(100, Math.round((used() / Math.max(1, budget())) * 100))}%`,
+                    height: 4,
+                    borderRadius: 2,
+                    backgroundColor: palette.wait,
+                  }}
+                />
+              </View>
+              <T style={{ fontSize: 11.5, color: palette.text3 }}>{`本次会话已用 ${used()} 次`}</T>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                <Icon name="bell" size={12} color={palette.text3} />
+                <T style={{ fontSize: 11.5, color: palette.text3 }}>
+                  {dnd() ? "免打扰 22:00 — 08:00 已开启" : "免打扰按时段生效"}
+                </T>
+              </View>
+            </View>
+          </View>
+
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Chip label="全部" count={pending().length + needInput().length + silent().length + completed().length + anomalies().length} active onPress={() => undefined} />
+            <Chip label="需要你决定" count={pending().length} onPress={() => undefined} />
+            <Chip label="需要你补充" count={needInput().length} onPress={() => undefined} />
+            <Chip label="已静默" count={silent().length} onPress={() => undefined} />
+            <Chip label="已完成" count={completed().length} onPress={() => undefined} />
+            <Chip label="异常" count={anomalies().length} tone="danger" onPress={() => undefined} />
+            <View style={{ flex: 1 }} />
+            <T style={{ fontSize: 11.5, color: palette.text3 }}>按风险排序 ⌄</T>
           </View>
         </View>
 
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          <Chip label="全部" active onPress={() => undefined} />
-          <Chip label="需决定" count={pending().length} onPress={() => undefined} />
-          <Chip label="需补充" count={groupCount("needs_input")} onPress={() => undefined} />
-          <Chip label="已静默 / 待批准" count={waitingApproval().length} onPress={() => undefined} />
-          <Chip label="已完成" count={completed().length} onPress={() => undefined} />
-          <Chip label="异常" count={anomalies().length} tone="danger" onPress={() => undefined} />
-          <View style={{ flex: 1 }} />
-          <T style={{ fontSize: fontSize.body, color: palette.text3 }}>按风险排序 ⌄</T>
-        </View>
-
+        {error() ? (
+          <View style={{ paddingHorizontal: 28, paddingTop: 12 }}>
+            <ErrorBanner message={error()!} onRetry={() => void load()} />
+          </View>
+        ) : null}
         {loading() && !loaded() ? <LoadingState /> : null}
-        {error() ? <ErrorBanner message={error()!} onRetry={() => void load()} /> : null}
-        {actionError() ? <ErrorBanner message={actionError()!} /> : null}
 
-        <Scroll style={{ flex: 1 }}>
-          <View style={{ gap: 10, paddingBottom: 12 }}>
+        <Scroll style={{ flex: 1, minHeight: 0, paddingHorizontal: 18, paddingTop: 6, paddingBottom: 16 }}>
+          <View style={{ gap: 14 }}>
             {pending().length ? (
-              <View style={{ gap: 8 }}>
-                <SectionHeader label="需要你决定" count={pending().length} tone="accent" />
-                {pending().map((approval) => (
-                  <DecisionCard
-                    approval={approval}
-                    task={taskById(approval.task_id)}
-                    selected={selected() === approval.id}
-                    onSelect={() => selected.set(approval.id)}
-                    onApprove={() => {
-                      selected.set(approval.id);
-                      void respond("approve");
-                    }}
-                    onReject={() => {
-                      selected.set(approval.id);
-                      void respond("reject");
-                    }}
+              <View>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 10, paddingVertical: 6 }}>
+                  <T style={{ fontSize: 12.5, fontWeight: 600, color: palette.text2 }}>
+                    需要你决定
+                  </T>
+                  <Mono style={{ fontSize: 10.5, color: palette.text3 }}>{pending().length}</Mono>
+                </View>
+                {pending().map((approval) => {
+                  const task = taskById(approval.task_id);
+                  const tool = String(approval.action?.tool ?? "动作");
+                  return (
+                    <QueueRow
+                      key={approval.id}
+                      title={task?.title ?? String(approval.action?.summary ?? "待审批动作")}
+                      sub={`${tool} · ${approval.action?.summary ?? approval.action?.impact ?? "外部副作用"} · ${shortId(approval.task_id)}`}
+                      time={formatAgo(approval.requested_at)}
+                      icon={approvalIcon(approval)}
+                      tone={groupIcon("decision")}
+                      selected={selectedKey() === `approval:${approval.id}`}
+                      trailing={String(approval.risk)}
+                      onPress={() => {
+                        selectedKey.set(`approval:${approval.id}`);
+                        actionError.set(null);
+                      }}
+                    />
+                  );
+                })}
+              </View>
+            ) : null}
+
+            {needInput().length ? (
+              <View>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 10, paddingVertical: 6 }}>
+                  <T style={{ fontSize: 12.5, fontWeight: 600, color: palette.text2 }}>
+                    需要你补充
+                  </T>
+                  <Mono style={{ fontSize: 10.5, color: palette.text3 }}>{needInput().length}</Mono>
+                </View>
+                {needInput().map((task) => (
+                  <QueueRow
+                    key={task.id}
+                    title={task.title}
+                    sub={`${stateLabel(task.state)} · ${task.mandate?.goal ?? "等待补充上下文"}`}
+                    time={formatAgo(task.created_at)}
+                    icon={groupIcon("input").icon}
+                    tone={groupIcon("input")}
+                    selected={selectedKey() === `task:${task.id}`}
+                    onPress={() => selectedKey.set(`task:${task.id}`)}
                   />
                 ))}
               </View>
             ) : null}
 
-            {waitingApproval().length ? (
-              <View style={{ gap: 7, marginTop: 4 }}>
-                <SectionHeader label="已静默 / 待批准" count={waitingApproval().length} />
-                {waitingApproval().map((task) => (
-                  <SilentRow task={task} onSelect={() => props.onOpenTask(task.id)} />
+            {silent().length ? (
+              <View>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 10, paddingVertical: 6 }}>
+                  <T style={{ fontSize: 12.5, fontWeight: 600, color: palette.text2 }}>已静默</T>
+                  <Mono style={{ fontSize: 10.5, color: palette.text3 }}>{silent().length}</Mono>
+                </View>
+                {silent().map((task) => (
+                  <QueueRow
+                    key={task.id}
+                    title={task.title}
+                    sub={`${stateLabel(task.state)} · 审批已静默，按打断预算合并提醒`}
+                    time={formatAgo(task.created_at)}
+                    icon="volume-x"
+                    tone={groupIcon("silent")}
+                    selected={selectedKey() === `task:${task.id}`}
+                    onPress={() => selectedKey.set(`task:${task.id}`)}
+                  />
                 ))}
               </View>
             ) : null}
 
             {completed().length ? (
-              <View style={{ gap: 6, marginTop: 4 }}>
-                <SectionHeader label="已完成" count={completed().length} />
-                {completed()
-                  .slice(0, 4)
-                  .map((task) => (
-                    <DoneRow
-                      task={task}
-                      onOpenReceipt={() => props.onOpenReceipt(task.id)}
-                    />
-                  ))}
+              <View>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 10, paddingVertical: 6 }}>
+                  <T style={{ fontSize: 12.5, fontWeight: 600, color: palette.text2 }}>已完成</T>
+                  <Mono style={{ fontSize: 10.5, color: palette.text3 }}>{completed().length}</Mono>
+                  <View style={{ flex: 1 }} />
+                  <T style={{ fontSize: 11, color: palette.text3 }}>查看回执 ›</T>
+                </View>
+                {completed().slice(0, 5).map((task) => (
+                  <QueueRow
+                    key={task.id}
+                    title={task.title}
+                    sub={`${stateLabel(task.state)} · 交付物与回执已生成`}
+                    time={formatAgo(task.ended_at ?? task.created_at)}
+                    icon="check"
+                    tone={groupIcon("done")}
+                    selected={selectedKey() === `task:${task.id}`}
+                    onPress={() => props.onOpenReceipt(task.id)}
+                  />
+                ))}
               </View>
             ) : null}
 
             {anomalies().length ? (
-              <View style={{ gap: 7, marginTop: 4 }}>
-                <SectionHeader label="异常" count={anomalies().length} />
-                <View
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 9,
-                    backgroundColor: palette.redSoft,
-                    borderWidth: 1,
-                    borderColor: "#43211E",
-                    borderRadius: 9,
-                    paddingHorizontal: 12,
-                    paddingVertical: 10,
-                  }}
-                >
-                  <Icon name="triangle-alert" size={14} color={palette.red} />
-                  <T style={{ flex: 1, fontSize: fontSize.body, color: "#F3B0AA" }}>
-                    {`${anomalies().length} 个任务失败，执行设备可能离线。`}
-                  </T>
-                  <Pressable
-                    label="查看异常"
-                    onPress={() => props.onOpenTask(anomalies()[0].id)}
-                    style={{ minHeight: 0, minWidth: 0 }}
-                  >
-                    <T style={{ fontSize: fontSize.meta, color: palette.red }}>查看设备</T>
-                  </Pressable>
+              <View>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 10, paddingVertical: 6 }}>
+                  <T style={{ fontSize: 12.5, fontWeight: 600, color: palette.text2 }}>异常</T>
+                  <Mono style={{ fontSize: 10.5, color: palette.text3 }}>{anomalies().length}</Mono>
                 </View>
+                {anomalies().map((task) => (
+                  <QueueRow
+                    key={task.id}
+                    title={task.title}
+                    sub="执行设备可能离线，任务已停止并保留回执"
+                    time={formatAgo(task.ended_at ?? task.created_at)}
+                    icon="triangle-alert"
+                    tone={groupIcon("anomaly")}
+                    selected={selectedKey() === `task:${task.id}`}
+                    onPress={() => selectedKey.set(`task:${task.id}`)}
+                  />
+                ))}
               </View>
             ) : null}
 
-            {loaded() && !pending().length && !waitingApproval().length && !completed().length ? (
+            {loaded() &&
+            !pending().length &&
+            !needInput().length &&
+            !silent().length &&
+            !completed().length &&
+            !anomalies().length ? (
               <EmptyState
                 icon="inbox"
                 title="收件箱是空的"
                 detail="Agent 正在后台工作；需要你介入时会出现在这里。"
-                action={<Button label="远程控制" kind="secondary" size="sm" onPress={props.onOpenPairing} />}
+                action={
+                  <Button label="远程控制" kind="secondary" size="sm" onPress={props.onOpenPairing} />
+                }
               />
             ) : null}
           </View>
         </Scroll>
       </View>
 
-      {showInspector() ? (
-        <View
-          style={{
-            width: 324,
-            flexShrink: 0,
-            backgroundColor: palette.surface,
-            borderLeftWidth: 1,
-            borderLeftColor: palette.line,
-            paddingHorizontal: 18,
-            paddingVertical: 20,
-            gap: 14,
-          }}
-        >
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-            <T style={{ fontSize: fontSize.body, fontWeight: 600, color: palette.text2, letterSpacing: 0.8 }}>
-              上下文检查器
-            </T>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-              <StatusDot color={palette.green} />
-              <Mono style={{ fontSize: fontSize.micro, color: palette.text3 }}>
-                {`${running().length} 运行中`}
-              </Mono>
-            </View>
-          </View>
+      <View
+        style={{
+          width: 404,
+          flexShrink: 0,
+          borderLeftWidth: 1,
+          borderLeftColor: palette.line,
+          flexDirection: "column",
+          minHeight: 0,
+        }}
+      >
+        {selectedApproval() || selectedTask() ? (
+          <>
+            <Scroll style={{ flex: 1, minHeight: 0 }}>
+              <View style={{ paddingHorizontal: 22, paddingTop: 20, paddingBottom: 18, gap: 14 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  {selectedApproval() ? (
+                    <Badge
+                      label="等待你决定"
+                      color={palette.wait}
+                      background={palette.waitSoft}
+                      borderColor={palette.waitLine}
+                      dot
+                    />
+                  ) : (
+                    <Badge
+                      label={stateLabel(selectedTask()?.state)}
+                      color={palette.accent}
+                      background={palette.accentSoft}
+                      borderColor={palette.accentLine}
+                      dot
+                    />
+                  )}
+                  {selectedApproval() ? <RiskBadge risk={risk} /> : null}
+                  <View style={{ flex: 1 }} />
+                  <Mono style={{ fontSize: 10, color: palette.text3 }}>
+                    {selectedApproval()
+                      ? `APP-${shortId(selectedApproval()!.id)}`
+                      : `TASK-${shortId(selectedTask()!.id)}`}
+                  </Mono>
+                </View>
 
-          {selectedApproval() ? (
-            <Scroll style={{ flex: 1 }}>
-              <View style={{ gap: 14 }}>
-                <View
+                <T
                   style={{
-                    backgroundColor: palette.surface2,
-                    borderWidth: 1,
-                    borderColor: palette.line,
-                    borderRadius: 12,
-                    padding: 15,
-                    gap: 12,
+                    fontFamily: displayFamily,
+                    fontSize: 20,
+                    lineHeight: 27,
+                    fontWeight: 600,
                   }}
                 >
-                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-                    <RiskBadge risk={String(selectedApproval()!.risk)} />
-                    <Mono style={{ fontSize: fontSize.micro, color: palette.text3 }}>
-                      {selectedApproval()!.id.slice(-6)}
-                    </Mono>
-                  </View>
-                  <T style={{ fontSize: fontSize.title, fontWeight: 600, letterSpacing: -0.2 }}>
-                    {selectedTask()?.title ?? "待审批动作"}
-                  </T>
-                  <T style={{ fontSize: fontSize.body, color: palette.text2, lineHeight: 18 }}>
-                    {selectedApproval()!.action?.impact ||
-                      selectedApproval()!.action?.summary ||
-                      "外部副作用动作，需要你的确认后才会执行。"}
-                  </T>
-                  <View
-                    style={{
-                      backgroundColor: palette.bg,
-                      borderRadius: 8,
-                      padding: 11,
-                      gap: 6,
-                    }}
-                  >
-                    <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
-                      <Mono style={{ fontSize: fontSize.micro, color: palette.text3 }}>工具</Mono>
-                      <Mono style={{ fontSize: fontSize.caption, color: palette.text2 }}>
-                        {String(selectedApproval()!.action?.tool ?? "—")}
-                      </Mono>
-                    </View>
-                    <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
-                      <Mono style={{ fontSize: fontSize.micro, color: palette.text3 }}>请求时间</Mono>
-                      <Mono style={{ fontSize: fontSize.caption, color: palette.text2 }}>
-                        {formatAgo(selectedApproval()!.requested_at)}
-                      </Mono>
-                    </View>
-                    <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
-                      <Mono style={{ fontSize: fontSize.micro, color: palette.text3 }}>过期</Mono>
-                      <Mono style={{ fontSize: fontSize.caption, color: palette.red }}>
-                        {selectedApproval()!.expires_at
-                          ? formatAgo(selectedApproval()!.expires_at)
-                          : "—"}
-                      </Mono>
-                    </View>
-                    <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
-                      <Mono style={{ fontSize: fontSize.micro, color: palette.text3 }}>可撤销</Mono>
-                      <Mono style={{ fontSize: fontSize.caption, color: palette.text2 }}>
-                        {selectedApproval()!.action?.reversible === false ? "不可逆 · 写审计" : "可撤销 · 24h"}
-                      </Mono>
-                    </View>
-                  </View>
-                  <View style={{ gap: 6 }}>
-                    <Button
-                      label="批准并继续"
-                      kind="primary"
-                      size="md"
-                      onPress={() => void respond("approve")}
-                    />
-                    <Button
-                      label="修改后批准"
-                      kind="secondary"
-                      size="md"
-                      onPress={() => selected.set(selectedApproval()!.id)}
-                    />
-                    <Button label="拒绝" kind="quiet" size="md" onPress={() => void respond("reject")} />
-                  </View>
-                  <T style={{ fontSize: fontSize.micro, color: palette.text3 }}>
-                    批准使用独立 6 位确认码 · 命令进入审计日志
-                  </T>
-                </View>
+                  {selectionTitle()}
+                </T>
+                <T style={{ marginTop: -6, fontSize: 11.5, color: palette.text3 }}>
+                  {selectedApproval()
+                    ? `TASK-${shortId(selectedApproval()!.task_id).slice(-4)} · 来自任务线程 · ${formatAgo(selectedApproval()!.requested_at)}`
+                    : `TASK-${shortId(selectedTask()!.id).slice(-4)} · ${stateLabel(selectedTask()!.state)} · ${formatAgo(selectedTask()!.created_at)}`}
+                </T>
 
-                <View style={{ gap: 6 }}>
-                  <T style={{ fontSize: fontSize.body, fontWeight: 600, color: palette.text3, letterSpacing: 0.6 }}>
-                    审批记录
-                  </T>
-                  <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
-                    <T style={{ fontSize: fontSize.caption, color: palette.text3 }}>发起</T>
-                    <Mono style={{ fontSize: fontSize.caption, color: palette.text2 }}>
-                      {formatAgo(selectedApproval()!.requested_at)}
-                    </Mono>
-                  </View>
-                  <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
-                    <T style={{ fontSize: fontSize.caption, color: palette.text3 }}>策略</T>
-                    <Mono style={{ fontSize: fontSize.caption, color: palette.text2 }}>
-                      {`policy#${selectedApproval()!.id.replace(/[^a-zA-Z0-9]/g, "").slice(-2)}`}
-                    </Mono>
-                  </View>
-                  <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
-                    <T style={{ fontSize: fontSize.caption, color: palette.text3 }}>状态</T>
-                    <Mono style={{ fontSize: fontSize.caption, color: palette.accent }}>
-                      {stateLabel(selectedApproval()!.state)}
-                    </Mono>
-                  </View>
-                </View>
+                {selectedApproval() ? (
+                  <>
+                    <View style={{ gap: 7 }}>
+                      <T style={{ fontSize: 12.5, fontWeight: 600, color: palette.text2 }}>
+                        待执行动作
+                      </T>
+                      <View
+                        style={{
+                          borderRadius: 8,
+                          borderWidth: 1,
+                          borderColor: palette.line,
+                          backgroundColor: palette.surface,
+                          paddingHorizontal: 13,
+                          paddingVertical: 10,
+                          gap: 6,
+                        }}
+                      >
+                        <View style={{ flexDirection: "row", gap: 10 }}>
+                          <Mono style={{ width: 48, fontSize: 11, color: palette.text3 }}>tool</Mono>
+                          <Mono style={{ flex: 1, fontSize: 12, color: palette.text }}>
+                            {String(selectedApproval()!.action?.tool ?? "—")}
+                          </Mono>
+                        </View>
+                        <View style={{ flexDirection: "row", gap: 10 }}>
+                          <Mono style={{ width: 48, fontSize: 11, color: palette.text3 }}>args</Mono>
+                          <Mono style={{ flex: 1, fontSize: 11.5, color: palette.text2 }} numberOfLines={3}>
+                            {argsText}
+                          </Mono>
+                        </View>
+                      </View>
+                    </View>
+
+                    <View style={{ gap: 7 }}>
+                      <T style={{ fontSize: 12.5, fontWeight: 600, color: palette.text2 }}>
+                        消息草稿
+                      </T>
+                      <View
+                        style={{
+                          borderRadius: 8,
+                          borderWidth: 1,
+                          borderColor: palette.line,
+                          backgroundColor: palette.surface2,
+                          padding: 13,
+                          gap: 6,
+                        }}
+                      >
+                        <T style={{ fontSize: 12.5, lineHeight: 20, color: palette.text2 }}>
+                          {String(
+                            selectedApproval()!.action?.preview ??
+                              selectedApproval()!.action?.summary ??
+                              "按下批准后，该动作会立即执行。",
+                          )}
+                        </T>
+                      </View>
+                    </View>
+
+                    <View style={{ gap: 8 }}>
+                      <T style={{ fontSize: 12.5, fontWeight: 600, color: palette.text2 }}>
+                        影响范围
+                      </T>
+                      <Fact label="目标" value={String(selectedApproval()!.action?.summary ?? "外部副作用")} />
+                      <Fact label="可见范围" value="同一工作区内的成员与执行设备" />
+                      <Fact
+                        label="可逆性"
+                        value={selectedApproval()!.action?.reversible === false ? "不可撤销 · 写入审计" : "可撤销 · 24 小时窗口"}
+                        tone={selectedApproval()!.action?.reversible === false ? palette.red : palette.green}
+                      />
+                      <Fact label="预算" value="本次动作成本计入任务，超出预算先暂停" />
+                    </View>
+
+                    <View style={{ gap: 6 }}>
+                      <T style={{ fontSize: 12.5, fontWeight: 600, color: palette.text2 }}>
+                        为什么需要你
+                      </T>
+                      <T style={{ fontSize: 12, lineHeight: 19, color: palette.text3 }}>
+                        {String(
+                          selectedApproval()!.action?.impact ??
+                            "这是外部可见的副作用，策略把它定为需要人工确认；批准后才会进入执行队列。",
+                        )}
+                      </T>
+                    </View>
+                  </>
+                ) : (
+                  <>
+                    <View style={{ gap: 7 }}>
+                      <T style={{ fontSize: 12.5, fontWeight: 600, color: palette.text2 }}>任务目标</T>
+                      <View
+                        style={{
+                          borderRadius: 8,
+                          borderWidth: 1,
+                          borderColor: palette.line,
+                          backgroundColor: palette.surface,
+                          padding: 13,
+                        }}
+                      >
+                        <T style={{ fontSize: 12.5, lineHeight: 20, color: palette.text2 }}>
+                          {selectedTask()!.mandate?.goal ?? selectedTask()!.title}
+                        </T>
+                      </View>
+                    </View>
+                    <View style={{ gap: 8 }}>
+                      <T style={{ fontSize: 12.5, fontWeight: 600, color: palette.text2 }}>任务事实</T>
+                      <Fact label="状态" value={stateLabel(selectedTask()!.state)} />
+                      <Fact label="创建" value={formatAgo(selectedTask()!.created_at)} mono />
+                      <Fact label="结束" value={selectedTask()!.ended_at ? formatAgo(selectedTask()!.ended_at) : "仍在运行"} mono />
+                      <Fact label="自治" value={String(selectedTask()!.mandate?.autonomy ?? "确认后执行")} />
+                    </View>
+                  </>
+                )}
               </View>
             </Scroll>
-          ) : (
-            <EmptyState icon="check-check" title="没有待审批动作" detail="Agent 在策略范围内自主执行。" compact />
-          )}
-        </View>
-      ) : null}
+
+            <View
+              style={{
+                borderTopWidth: 1,
+                borderTopColor: palette.line,
+                paddingHorizontal: 20,
+                paddingVertical: 12,
+                gap: 8,
+              }}
+            >
+              {actionError() ? <ErrorBanner message={actionError()!} /> : null}
+              {selectedApproval() ? (
+                <View style={{ flexDirection: "row", gap: 8 }}>
+                  <Button
+                    label="拒绝"
+                    kind="danger"
+                    size="md"
+                    onPress={() => void respond("reject")}
+                    disabled={busy()}
+                    style={{ flex: 1 }}
+                  />
+                  <Button
+                    label="稍后"
+                    kind="secondary"
+                    size="md"
+                    onPress={() => {
+                      const current = selectedApproval();
+                      const next = pending().find((item) => item.id !== current?.id);
+                      selectedKey.set(next ? `approval:${next.id}` : null);
+                    }}
+                    disabled={busy()}
+                    style={{ flex: 1, backgroundColor: "transparent" }}
+                  />
+                  <Button
+                    label={requiresSecond ? "去审批" : "批准发送"}
+                    kind="primary"
+                    size="md"
+                    onPress={() => (requiresSecond ? props.onOpenApproval(selectedApproval()!.id) : void respond("approve"))}
+                    disabled={busy()}
+                    style={{ flex: 1.4 }}
+                  />
+                </View>
+              ) : (
+                <View style={{ flexDirection: "row", gap: 8 }}>
+                  <Button
+                    label="查看任务"
+                    kind="secondary"
+                    size="md"
+                    onPress={() => props.onOpenTask(selectedTask()!.id)}
+                    style={{ flex: 1 }}
+                  />
+                  <Button
+                    label="打开回执"
+                    kind="primary"
+                    size="md"
+                    onPress={() => props.onOpenReceipt(selectedTask()!.id)}
+                    style={{ flex: 1 }}
+                  />
+                </View>
+              )}
+            </View>
+          </>
+        ) : (
+          <EmptyState icon="check-check" title="没有待处理事项" detail="Agent 在策略范围内自主执行。" />
+        )}
+      </View>
     </View>
   );
 }

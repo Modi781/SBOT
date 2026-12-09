@@ -345,7 +345,7 @@ export function DesktopPolicyScreen(props: {
   };
 
   return (
-    <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
+    <View testID="desktop-policy-screen" style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
       <View style={{ flex: 1, minWidth: 0, paddingHorizontal: 24, paddingVertical: 20, gap: 12 }}>
         <View
           style={{

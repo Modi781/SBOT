@@ -115,27 +115,27 @@ export function Button(props: {
 }) {
   const kind = props.kind ?? "secondary";
   const size = props.size ?? "sm";
-  const height = size === "lg" ? touchTarget : size === "md" ? 36 : 28;
-  const horizontal = size === "lg" ? 18 : size === "md" ? 14 : 12;
+  const height = size === "lg" ? touchTarget : size === "md" ? 34 : 28;
+  const horizontal = size === "lg" ? 18 : size === "md" ? 13 : 10;
   const background =
     kind === "primary"
-      ? palette.accent
+      ? palette.accentFill
       : kind === "danger"
-        ? palette.redSoft
+        ? "transparent"
         : kind === "ghost" || kind === "quiet"
           ? "transparent"
-          : palette.surface3;
+          : palette.surface2;
   const borderColor =
     kind === "primary"
-      ? palette.accent
+      ? "transparent"
       : kind === "danger"
-        ? "#43211E"
+        ? palette.redLine
         : kind === "ghost" || kind === "quiet"
           ? "transparent"
           : palette.lineStrong;
   const textColor =
     kind === "primary"
-      ? palette.accentInk
+      ? "#FFFFFF"
       : kind === "danger"
         ? palette.red
         : kind === "quiet"
@@ -151,24 +151,24 @@ export function Button(props: {
         height,
         minHeight: height,
         paddingHorizontal: horizontal,
-        borderRadius: radius.sm + 1,
+        borderRadius: 7,
         borderWidth: kind === "secondary" || kind === "danger" ? 1 : 0,
         borderColor,
         backgroundColor: background,
         flexDirection: "row",
         alignItems: "center",
         justifyContent: "center",
-        gap: 6,
+        gap: 7,
         alignSelf: "flex-start",
         ...(props.style ?? {}),
       }}
     >
-      {props.icon ? <Icon name={props.icon} size={13} color={textColor} /> : null}
+      {props.icon ? <Icon name={props.icon} size={15} color={textColor} /> : null}
       <T
         style={{
           fontFamily,
-          fontSize: size === "lg" ? fontSize.body + 1 : fontSize.body,
-          fontWeight: 600,
+          fontSize: size === "lg" ? fontSize.body : 13,
+          fontWeight: 500,
           color: textColor,
         }}
       >
@@ -214,9 +214,11 @@ export function Badge(props: {
   label: string;
   color?: string;
   background?: string;
+  borderColor?: string;
   mono?: boolean;
   /** Compact badges can opt into a slightly larger glyph than the default. */
   textSize?: number;
+  dot?: boolean;
   style?: ViewStyle;
   testID?: string;
 }) {
@@ -225,19 +227,25 @@ export function Badge(props: {
       testID={props.testID}
       style={{
         alignSelf: "flex-start",
-        paddingHorizontal: 6,
-        paddingVertical: 2,
-        borderRadius: radius.xs + 1,
-        backgroundColor: props.background ?? palette.surface3,
+        height: 22,
+        paddingHorizontal: 8,
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 6,
+        borderRadius: radius.pill,
+        borderWidth: 1,
+        borderColor: props.borderColor ?? "transparent",
+        backgroundColor: props.background ?? palette.surface2,
         ...(props.style ?? {}),
       }}
     >
+      {props.dot ? <StatusDot color={props.color ?? palette.text2} size={5} /> : null}
       {props.mono ? (
-        <Mono style={{ fontSize: props.textSize ?? fontSize.micro, color: props.color ?? palette.text2 }}>
+        <Mono style={{ fontSize: props.textSize ?? fontSize.meta, color: props.color ?? palette.text2 }}>
           {props.label}
         </Mono>
       ) : (
-        <T style={{ fontSize: props.textSize ?? fontSize.micro, fontWeight: 600, color: props.color ?? palette.text2 }}>
+        <T style={{ fontSize: props.textSize ?? fontSize.meta, fontWeight: 500, color: props.color ?? palette.text2 }}>
           {props.label}
         </T>
       )}
@@ -247,11 +255,14 @@ export function Badge(props: {
 
 export function RiskBadge(props: { risk: string; style?: ViewStyle }) {
   const high = props.risk === "R3" || props.risk === "R4";
+  const mid = props.risk === "R2";
   return (
     <Badge
-      label={`${props.risk}${high ? " 高风险" : " 外部副作用"}`}
-      color={high ? palette.red : palette.accent}
-      background={high ? palette.redSoft : palette.accentSoft}
+      label={`${props.risk}${high ? " 高风险" : mid ? " 外部副作用" : " 只读"}`}
+      color={high ? palette.red : mid ? palette.wait : palette.text2}
+      background={high ? palette.redSoft : mid ? palette.waitSoft : palette.surface2}
+      borderColor={high ? palette.redLine : mid ? palette.waitLine : palette.line}
+      dot
       style={props.style}
     />
   );
@@ -326,7 +337,7 @@ export function Card(props: {
   const background =
     props.tone === "raised" ? palette.surface2 : props.tone === "accent" ? palette.accentSoft : palette.surface;
   const border =
-    props.tone === "accent" ? "#4A3A1A" : props.tone === "danger" ? "#43211E" : palette.line;
+    props.tone === "accent" ? palette.accentLine : props.tone === "danger" ? palette.redLine : palette.line;
   return (
     <View
       testID={props.testID}
@@ -334,9 +345,9 @@ export function Card(props: {
         backgroundColor: background,
         borderWidth: 1,
         borderColor: border,
-        borderRadius: radius.lg,
-        padding: 12,
-        gap: 8,
+        borderRadius: 8,
+        padding: 14,
+        gap: 10,
         ...(props.style ?? {}),
       }}
     >
@@ -363,10 +374,10 @@ export function SectionHeader(props: {
     >
       <T
         style={{
-          fontSize: fontSize.label + 0.5,
+          fontSize: 12.5,
           fontWeight: 600,
-          letterSpacing: 0.7,
-          color: props.tone === "accent" ? palette.accent : palette.text3,
+          letterSpacing: 0.02,
+          color: props.tone === "accent" ? palette.accent : palette.text2,
         }}
       >
         {props.label}
@@ -392,15 +403,15 @@ export function Avatar(props: { initial: string; size?: number; testID?: string 
       style={{
         width: size,
         height: size,
-        borderRadius: size / 2,
-        backgroundColor: "#2C3037",
+        borderRadius: 8,
+        backgroundColor: palette.surface3,
         borderWidth: 1,
         borderColor: palette.lineStrong,
         alignItems: "center",
         justifyContent: "center",
       }}
     >
-      <T style={{ fontSize: size * 0.42, fontWeight: 600, color: palette.text }}>{props.initial}</T>
+      <T style={{ fontSize: size * 0.4, fontWeight: 600, color: palette.text2 }}>{props.initial}</T>
     </View>
   );
 }
@@ -418,22 +429,17 @@ export function EmptyState(props: {
       style={{
         alignItems: "center",
         justifyContent: "center",
-        paddingVertical: props.compact ? 20 : 34,
-        paddingHorizontal: 20,
+        paddingVertical: props.compact ? 24 : 40,
+        paddingHorizontal: 24,
         gap: 8,
-        borderRadius: radius.lg,
-        borderWidth: 1,
-        borderColor: palette.line,
-        borderStyle: "dashed",
-        backgroundColor: palette.surface,
       }}
     >
-      {props.icon ? <Icon name={props.icon} size={22} color={palette.text3} /> : null}
-      <T style={{ fontSize: fontSize.body + 2, fontWeight: 600, color: palette.text }}>
+      {props.icon ? <Icon name={props.icon} size={26} color="#4C5561" /> : null}
+      <T style={{ fontSize: 13, fontWeight: 500, color: palette.text2 }}>
         {props.title}
       </T>
       {props.detail ? (
-        <T style={{ fontSize: fontSize.caption + 1, color: palette.text2, textAlign: "center" }}>
+        <T style={{ fontSize: fontSize.meta, color: palette.text3, textAlign: "center" }}>
           {props.detail}
         </T>
       ) : null}
@@ -472,12 +478,12 @@ export function ErrorBanner(props: { message: string; onRetry?: () => void; test
         paddingVertical: 8,
         borderRadius: radius.md,
         borderWidth: 1,
-        borderColor: "#43211E",
+        borderColor: palette.redLine,
         backgroundColor: palette.redSoft,
       }}
     >
-      <Icon name="triangle-alert" size={13} color={palette.red} />
-      <T style={{ flex: 1, fontSize: fontSize.caption + 1, color: "#F3B0AA" }}>{props.message}</T>
+      <Icon name="triangle-alert" size={14} color={palette.red} />
+      <T style={{ flex: 1, fontSize: fontSize.meta, color: palette.red }}>{props.message}</T>
       {props.onRetry ? (
         <Pressable
           label="重试"
@@ -494,12 +500,12 @@ export function ErrorBanner(props: { message: string; onRetry?: () => void; test
 export function Field(props: { label: string; hint?: string; children?: JSX.Element }) {
   return (
     <View style={{ gap: 5 }}>
-      <T style={{ fontSize: fontSize.caption + 1, fontWeight: 600, color: palette.text2 }}>
+      <T style={{ fontSize: fontSize.meta, fontWeight: 500, color: palette.text3 }}>
         {props.label}
       </T>
       {props.children}
       {props.hint ? (
-        <T style={{ fontSize: fontSize.caption, color: palette.text3 }}>{props.hint}</T>
+        <T style={{ fontSize: fontSize.meta, color: palette.text3 }}>{props.hint}</T>
       ) : null}
     </View>
   );
@@ -517,27 +523,27 @@ export function Toggle(props: {
       label={props.label}
       role="button"
       onPress={() => props.onChange(!props.value)}
-      style={{ minHeight: 0, minWidth: 0, width: 34, height: 20 }}
+      style={{ minHeight: 0, minWidth: 0, width: 40, height: 22 }}
     >
       <View
         style={{
-          width: 34,
-          height: 20,
-          borderRadius: 10,
-          backgroundColor: props.value ? palette.accent : palette.surface3,
+          width: 40,
+          height: 22,
+          borderRadius: 11,
+          backgroundColor: props.value ? palette.accentFill : palette.surface3,
           borderWidth: 1,
-          borderColor: props.value ? palette.accent : palette.lineStrong,
+          borderColor: props.value ? palette.accentFill : palette.lineStrong,
           justifyContent: "center",
-          paddingHorizontal: 2,
+          paddingHorizontal: 3,
           alignItems: props.value ? "flex-end" : "flex-start",
         }}
       >
         <View
           style={{
-            width: 14,
-            height: 14,
-            borderRadius: 7,
-            backgroundColor: props.value ? palette.accentInk : palette.text2,
+            width: 16,
+            height: 16,
+            borderRadius: 8,
+            backgroundColor: "#FFFFFF",
           }}
         />
       </View>
