@@ -427,7 +427,7 @@ Core 在 NAT 后默认没有公网入站；每个 Source 必须显式选择接�
 
 **会话设置与阅读状态**
 
-- `bot.update` 修改名称、指令、模型、`reasoning_effort`（low/medium/high）和 `approval_mode`；模型与思考强度直接进入该 Bot 的模型请求。
+- `bot.update` 修改名称、指令、模型、`reasoning_effort`（`off/minimal/low/medium/high/xhigh/max`）和 `approval_mode`；思考档位以 `Provider + Model` 的 `reasoning.levels` 为准，Bot 发请求前会按实际模型校验并 clamp 到最近档位，模型不支持思考时不发送。
 - `approval_mode` 在策略评估之后套用：`confirm` 把 R1+ 的 allow 升为 ask；`autonomous` 保持策略默认；`full_access` 跳过 R3 以下的 ask。拒绝规则、工作区风险上限和 R3 二次确认在任何模式下都保留。
 - Worker 通过 `Mandate.approval_mode` 继承派工 Bot 的模式；用户直接创建的任务默认 `autonomous`。
 - `bot.get` 支持 `before` + `limit` 游标分页，返回 `has_more` 与最新已读水位；`bot.list` 额外返回每个 Bot 的预览、最后消息时间和未读数。

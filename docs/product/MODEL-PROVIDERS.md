@@ -234,6 +234,10 @@ Go 订阅与按量付费使用不同的 Base URL。SBOT 的 `opencode-go` 预设
 | `capabilities.parallel_tool_calls` | 是否支持并行工具调用 |
 | `capabilities.vision` | 是否支持图像输入 |
 | `capabilities.reasoning` | 是否返回推理内容/支持思考参数 |
+| `reasoning.levels` | 该模型支持的思考档位（`off/minimal/low/medium/high/xhigh/max`） |
+| `reasoning.default_level` | 模型默认档位（可选） |
+| `reasoning.supports_toggle` | 是否还能显式关闭思考（可选） |
+| `reasoning.source` | 档位来源：`provider` / `catalog` / `manual` / `unknown` |
 | `capabilities.json_mode` | 是否支持 JSON/结构化输出 |
 | `capabilities.embeddings` | 是否支持嵌入 |
 | `pricing` | 输入/输出/缓存/推理 token 单价（可选） |
@@ -242,13 +246,31 @@ Go 订阅与按量付费使用不同的 Base URL。SBOT 的 `opencode-go` 预设
 ### 5.2 能力来源与优先级
 
 ```text
-显式配置 > 动态发现 > 预设默认 > 保守未知
+手动配置 > Provider 动态发现 > 内置目录/预设 > 通用回退
 ```
 
-- **显式配置**：用户/工作区覆盖，最高优先级。
-- **动态发现**：OpenCode Go `/inference/v1/models`；OpenAI 兼容 `/models`；Gemini `/models`。Anthropic 无列表接口，使用配置/预设。
-- **预设默认**：随 SBOT 版本维护的少量模型条目；允许过期，需可覆盖。
+- **手动配置**：用户在模型设置里填写，`reasoning.source=manual`，刷新 Provider 时不覆盖。
+- **Provider 动态发现**：打开 Provider 详情后从 `/models` 拉取。OpenCode Go 读取 `capabilities.reasoning.effort/toggle/default`；OpenRouter 读取 `reasoning.supported_efforts/default_effort`；其他兼容端点有同样字段时复用。
+- **内置目录/预设**：随 SBOT 版本维护的少量已核实模型条目，`reasoning.source=catalog`。
+- **通用回退**：支持思考但没有档位元数据的模型，UI 使用 `low/medium/high` 并标记为未验证；完全不支持思考的模型不展示档位。
 - **保守未知**：未识别的模型默认 `streaming=true`、其余能力 `false`，必须显式开启。
+
+同一个模型在不同渠道可能暴露不同档位，因此档位属于 `Provider + Model`，不能只按模型 ID 做全局表。
+
+### 5.2.1 思考档位来源与映射
+
+| 来源 | 读取字段 |
+|---|---|
+| OpenCode Go | `capabilities.reasoning.effort`、`toggle`、`default` |
+| OpenRouter | `reasoning.supported_efforts`、`reasoning.default_effort` |
+| 内置预设 | `ReasoningSpec.levels/default_level` |
+| 手动配置 | Provider 详情页的“思考档位”编辑 |
+
+请求时只发送模型声明的档位；切模型时按档位顺序 clamp 到最近的可用档位。协议映射：
+
+- OpenAI Chat / Responses：`reasoning_effort` 或 `reasoning.effort`，`off` 发送为 `none`。
+- Anthropic：`output_config.effort`。
+- Gemini 3+：`thinkingLevel`；Gemini 2.x：`thinkingBudget`。
 
 ### 5.3 能力校验（产品规则）
 
@@ -259,6 +281,7 @@ Go 订阅与按量付费使用不同的 Base URL。SBOT 的 `opencode-go` 预设
 | 请求带工具，但模型 `tool_calls=false` | 拒绝，提示切换模型或关闭工具 |
 | 请求带图片，但 `vision=false` | 拒绝，提示上传/切换 |
 | 请求要求 JSON Schema，但 `json_mode=false` | 拒绝或降级为提示词约束（按工作区策略） |
+| 请求档位不在模型 `reasoning.levels` 中 | Bot 按最近档位降级；直接 API 调用快速失败并列出 supported levels |
 | 上下文超过 `context_window` | 拒绝并提示压缩/换模型；网关可提供压缩建议 |
 | 请求嵌入，但 Provider 不支持 | 返回明确 `unsupported`，不回退到聊天模型 |
 
@@ -310,6 +333,11 @@ display_name = "DeepSeek V4.1 Flash"
 context_window = 1000000
 max_output_tokens = 128000
 capabilities = { streaming = true, tool_calls = true, reasoning = true, vision = true, json_mode = true }
+
+# 可选：该模型支持的思考档位；缺省时 UI 回退到 low/medium/high。
+[providers.models.reasoning]
+levels = ["low", "high", "max"]
+source = "catalog"
 
 [[providers]]
 id = "deepseek"

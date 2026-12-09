@@ -31,6 +31,10 @@ vision = true
 reasoning = true
 json_mode = true
 embeddings = false
+# Optional: model-specific thinking levels. Omit to fall back to low/medium/high.
+[providers.models.reasoning]
+levels = ["low", "high", "max"]
+source = "catalog"
 
 [[providers.models]]
 id = "deepseek-v4.1"
