@@ -7591,6 +7591,15 @@ impl Engine {
             BotKind::User => crate::bot::tools(),
             BotKind::Watchdog => crate::bot::watchdog_tools(),
         };
+        // The Bot's saved effort may predate a model switch. Resolve it against
+        // the actual model so an unsupported value is never sent downstream.
+        let reasoning_effort = bot.reasoning_effort.and_then(|effort| {
+            self.deps
+                .gateway
+                .resolve(&model)
+                .ok()
+                .and_then(|resolved| resolved.spec.resolve_reasoning_level(effort))
+        });
         let mut answer = None;
         for _ in 0..crate::bot::BOT_MAX_STEPS {
             let mut request = CompletionRequest::new(chat.clone())
@@ -7598,7 +7607,7 @@ impl Engine {
                 .with_temperature(0.2)
                 .with_max_tokens(4096)
                 .with_session_id(format!("bot-{}", bot.id));
-            if let Some(effort) = bot.reasoning_effort {
+            if let Some(effort) = reasoning_effort {
                 request = request.with_reasoning_effort(effort);
             }
             let completion = match tokio::time::timeout(

@@ -390,6 +390,30 @@ impl Gateway {
                 "model '{reference}' does not support JSON mode"
             )));
         }
+        if let Some(effort) = request.reasoning_effort {
+            if !capabilities.reasoning {
+                return Err(ModelError::unsupported(format!(
+                    "model '{reference}' does not support reasoning"
+                )));
+            }
+            let levels = resolved.spec.reasoning_levels();
+            if levels.is_empty() {
+                return Err(ModelError::unsupported(format!(
+                    "model '{reference}' does not expose named reasoning levels"
+                )));
+            }
+            if !levels.contains(&effort) {
+                let supported = levels
+                    .iter()
+                    .map(|level| level.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(ModelError::unsupported(format!(
+                    "model '{reference}' does not support reasoning effort '{}'; supported: {supported}",
+                    effort.as_str()
+                )));
+            }
+        }
         if resolved.spec.context_window > 0 {
             let estimated = crate::types::estimate_tokens(request);
             if estimated > resolved.spec.context_window as usize {
@@ -998,6 +1022,37 @@ mod tests {
             pricing,
             reasoning: None,
         }
+    }
+
+    #[test]
+    fn reasoning_effort_must_match_the_model_levels() {
+        use crate::config::{ReasoningSource, ReasoningSpec};
+        use sbot_domain::ReasoningEffort;
+
+        let mut gateway = Gateway::empty();
+        gateway.register_provider(Arc::new(MockProvider::echo().with_id("alpha")));
+        let mut model = spec("chat", 100_000, true, false, false, None);
+        model.capabilities.reasoning = true;
+        model.reasoning = Some(ReasoningSpec {
+            levels: vec![ReasoningEffort::High, ReasoningEffort::Max],
+            default_level: None,
+            supports_toggle: false,
+            source: ReasoningSource::Catalog,
+        });
+        gateway.register_model("alpha", model);
+        let resolved = gateway.resolve("alpha/chat").expect("model");
+
+        let supported =
+            CompletionRequest::new(vec![]).with_reasoning_effort(ReasoningEffort::High);
+        assert!(gateway.validate_request(&resolved, &supported).is_ok());
+
+        let unsupported =
+            CompletionRequest::new(vec![]).with_reasoning_effort(ReasoningEffort::Medium);
+        let error = gateway
+            .validate_request(&resolved, &unsupported)
+            .expect_err("unsupported level");
+        assert!(matches!(error, ModelError::Unsupported { .. }));
+        assert!(error.to_string().contains("supported: high, max"));
     }
 
     fn gateway_with_mocks() -> (Gateway, Arc<MockProvider>, Arc<MockProvider>) {

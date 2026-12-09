@@ -30,8 +30,8 @@ use sbot_engine::{
 use sbot_memory::{MemoryPort, MemoryService, MemorySettings, StoreMemoryRepository};
 use sbot_model::{
     Capabilities, ChatRole, CompletionEvent, CompletionRequest, EmbeddingRequest, Gateway,
-    MockProvider, ModelError, ModelProvider, ModelSpec, Pricing, RetryConfig, Role, ToolCall,
-    Usage,
+    MockProvider, ModelError, ModelProvider, ModelSpec, Pricing, ReasoningSource, ReasoningSpec,
+    RetryConfig, Role, ToolCall, Usage,
 };
 use sbot_policy::PolicyEngine;
 use sbot_store::Store;
@@ -2760,6 +2760,68 @@ fn bot_private_memory(workspace: WorkspaceId, bot_id: sbot_domain::BotId, conten
         updated_at: at,
     }
 }
+
+#[tokio::test]
+async fn bot_turn_clamps_reasoning_effort_to_the_selected_model() {
+    let provider = Arc::new(MockProvider::scripted(vec![vec![
+        CompletionEvent::TextDelta("ok".to_owned()),
+        CompletionEvent::Done,
+    ]]));
+    let harness = build_harness_full(provider.clone(), "mock", |gateway| {
+        let mut spec = test_spec();
+        spec.reasoning = Some(ReasoningSpec {
+            levels: vec![ReasoningEffort::Max],
+            default_level: None,
+            supports_toggle: false,
+            source: ReasoningSource::Catalog,
+        });
+        gateway.register_model("mock", spec);
+    }, |config| {
+        config.bot_model = Some("mock/test".to_owned());
+    })
+    .await;
+    let bot = harness
+        .engine
+        .create_bot(CreateBotRequest {
+            workspace_id: Some(harness.workspace),
+            name: "Clamp".to_owned(),
+            instructions: String::new(),
+            model: Some("mock/test".to_owned()),
+            worker_model: None,
+        })
+        .await
+        .expect("bot");
+    harness
+        .engine
+        .update_bot(UpdateBotRequest {
+            bot_id: bot.id,
+            name: None,
+            instructions: None,
+            model: None,
+            worker_model: None,
+            reasoning_effort: Some("high".to_owned()),
+            approval_mode: None,
+        })
+        .await
+        .expect("update");
+    harness
+        .engine
+        .send_bot_message(bot.id, "plan".to_owned())
+        .await
+        .expect("message");
+
+    for _ in 0..100 {
+        if !provider.requests().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        provider.requests()[0].reasoning_effort,
+        Some(ReasoningEffort::Max)
+    );
+}
+
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bot_turn_recalls_own_private_memory_only() {

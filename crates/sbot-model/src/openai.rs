@@ -183,7 +183,10 @@ impl OpenAiCompatProvider {
             body["max_tokens"] = json!(max_tokens);
         }
         if let Some(effort) = request.reasoning_effort {
-            body["reasoning_effort"] = json!(effort.as_str());
+            body["reasoning_effort"] = json!(match effort {
+                ReasoningEffort::Off => "none",
+                other => other.as_str(),
+            });
         }
         if request.json_mode {
             body["response_format"] = json!({ "type": "json_object" });
@@ -848,6 +851,11 @@ mod tests {
             .with_reasoning_effort(sbot_domain::ReasoningEffort::High);
         let body = provider.request_body(&request).expect("body");
         assert_eq!(body["reasoning_effort"], "high");
+
+        let off = CompletionRequest::new(vec![ChatMessage::user("plan")])
+            .with_reasoning_effort(sbot_domain::ReasoningEffort::Off);
+        let body = provider.request_body(&off).expect("body");
+        assert_eq!(body["reasoning_effort"], "none");
     }
 
     #[test]

@@ -135,7 +135,12 @@ impl OpenAiResponsesProvider {
             body["max_output_tokens"] = json!(max_tokens);
         }
         if let Some(effort) = request.reasoning_effort {
-            body["reasoning"] = json!({ "effort": effort.as_str() });
+            body["reasoning"] = json!({
+                "effort": match effort {
+                    sbot_domain::ReasoningEffort::Off => "none",
+                    other => other.as_str(),
+                }
+            });
         }
         if request.json_mode {
             body["text"] = json!({ "format": { "type": "json_object" } });
@@ -1068,6 +1073,16 @@ mod tests {
         assert_eq!(body["tools"][0]["name"], "get_weather");
         assert_eq!(body["tools"][0]["parameters"]["type"], "object");
         assert!(body["tools"][0].get("function").is_none());
+    }
+
+    #[test]
+    fn request_body_maps_off_reasoning_to_none() {
+        let provider = OpenAiResponsesProvider::new("test", "https://api.test/v1", None)
+            .with_default_model("gpt-test");
+        let request = CompletionRequest::new(vec![ChatMessage::user("plan")])
+            .with_reasoning_effort(sbot_domain::ReasoningEffort::Off);
+        let body = provider.request_body(&request).expect("body");
+        assert_eq!(body["reasoning"]["effort"], "none");
     }
 
     #[test]

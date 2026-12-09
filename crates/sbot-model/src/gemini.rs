@@ -109,9 +109,15 @@ impl GeminiProvider {
             .ok_or_else(|| ModelError::invalid_request("a model id is required"))
     }
 
+    /// Gemini 3+ uses a discrete thinking level; 2.x uses a token budget.
+    fn uses_thinking_level(model: &str) -> bool {
+        let id = model.trim_start_matches("models/").to_ascii_lowercase();
+        id.starts_with("gemini-3") || id.starts_with("gemini-4")
+    }
+
     /// Build the JSON body for `generateContent`.
     pub fn request_body(&self, request: &CompletionRequest) -> Result<Value, ModelError> {
-        self.resolve_model(request)?;
+        let model = self.resolve_model(request)?;
         let (system, contents) = convert_messages(&request.messages)?;
 
         let mut body = json!({ "contents": contents });
@@ -136,17 +142,24 @@ impl GeminiProvider {
             generation.insert("maxOutputTokens".into(), json!(max_tokens));
         }
         if let Some(effort) = request.reasoning_effort {
-            // Gemini exposes a token budget instead of named effort levels.
-            let budget = match effort {
-                sbot_domain::ReasoningEffort::Off => 0,
-                sbot_domain::ReasoningEffort::Minimal => 512,
-                sbot_domain::ReasoningEffort::Low => 1024,
-                sbot_domain::ReasoningEffort::Medium => 4096,
-                sbot_domain::ReasoningEffort::High => 8192,
-                sbot_domain::ReasoningEffort::XHigh => 12288,
-                sbot_domain::ReasoningEffort::Max => 16384,
-            };
-            generation.insert("thinkingConfig".into(), json!({ "thinkingBudget": budget }));
+            if Self::uses_thinking_level(model) && effort != sbot_domain::ReasoningEffort::Off {
+                generation.insert(
+                    "thinkingConfig".into(),
+                    json!({ "thinkingLevel": effort.as_str() }),
+                );
+            } else {
+                // Gemini 2.x exposes a token budget instead of named levels.
+                let budget = match effort {
+                    sbot_domain::ReasoningEffort::Off => 0,
+                    sbot_domain::ReasoningEffort::Minimal => 512,
+                    sbot_domain::ReasoningEffort::Low => 1024,
+                    sbot_domain::ReasoningEffort::Medium => 4096,
+                    sbot_domain::ReasoningEffort::High => 8192,
+                    sbot_domain::ReasoningEffort::XHigh => 12288,
+                    sbot_domain::ReasoningEffort::Max => 16384,
+                };
+                generation.insert("thinkingConfig".into(), json!({ "thinkingBudget": budget }));
+            }
         }
         if request.json_mode {
             generation.insert("responseMimeType".into(), json!("application/json"));
@@ -719,6 +732,32 @@ mod tests {
             provider.request_body(&request),
             Err(ModelError::InvalidRequest { .. })
         ));
+    }
+
+    #[test]
+    fn request_body_uses_levels_for_gemini_3_and_budgets_for_2_5() {
+        let level = GeminiProvider::new("gemini", "https://api.test/v1beta", None)
+            .with_default_model("gemini-3-flash");
+        let request = CompletionRequest::new(vec![ChatMessage::user("plan")])
+            .with_reasoning_effort(sbot_domain::ReasoningEffort::High);
+        let body = level.request_body(&request).expect("body");
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "high"
+        );
+        assert!(
+            body["generationConfig"]["thinkingConfig"]
+                .get("thinkingBudget")
+                .is_none()
+        );
+
+        let budget = GeminiProvider::new("gemini", "https://api.test/v1beta", None)
+            .with_default_model("gemini-2.5-pro");
+        let body = budget.request_body(&request).expect("body");
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            8192
+        );
     }
 
     #[test]
