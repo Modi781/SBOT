@@ -143,7 +143,18 @@ impl AnthropicProvider {
         if !request.tools.is_empty() {
             body["tools"] = Value::Array(request.tools.iter().map(tool_to_anthropic).collect());
         }
-        if let Some(temperature) = request.temperature {
+        if let Some(effort) = request.reasoning_effort {
+            let effort = match effort {
+                sbot_domain::ReasoningEffort::Off => None,
+                sbot_domain::ReasoningEffort::Minimal => Some("low"),
+                other => Some(other.as_str()),
+            };
+            if let Some(effort) = effort {
+                body["output_config"] = json!({ "effort": effort });
+            } else if let Some(temperature) = request.temperature {
+                body["temperature"] = json!(temperature);
+            }
+        } else if let Some(temperature) = request.temperature {
             body["temperature"] = json!(temperature);
         }
         Ok(body)
@@ -501,6 +512,25 @@ mod tests {
         assert_eq!(body["tools"][0]["name"], "get_weather");
         assert_eq!(body["tools"][0]["input_schema"]["type"], "object");
         assert_eq!(body["temperature"], 0.25);
+    }
+
+    #[test]
+    fn request_body_maps_reasoning_to_output_config_effort() {
+        let provider = AnthropicProvider::new("anthropic", "https://api.anthropic.com", None)
+            .with_default_model("claude-test");
+        let request = CompletionRequest::new(vec![ChatMessage::user("plan")])
+            .with_temperature(0.5)
+            .with_reasoning_effort(sbot_domain::ReasoningEffort::High);
+        let body = provider.request_body(&request).expect("body");
+        assert_eq!(body["output_config"]["effort"], "high");
+        assert!(body.get("temperature").is_none());
+
+        let off = CompletionRequest::new(vec![ChatMessage::user("plan")])
+            .with_temperature(0.5)
+            .with_reasoning_effort(sbot_domain::ReasoningEffort::Off);
+        let body = provider.request_body(&off).expect("body");
+        assert!(body.get("output_config").is_none());
+        assert_eq!(body["temperature"], 0.5);
     }
 
     #[test]
