@@ -269,7 +269,7 @@ Go 订阅与按量付费使用不同的 Base URL。SBOT 的 `opencode-go` 预设
 请求时只发送模型声明的档位；切模型时按档位顺序 clamp 到最近的可用档位。协议映射：
 
 - OpenAI Chat / Responses：`reasoning_effort` 或 `reasoning.effort`，`off` 发送为 `none`。
-- Anthropic：`output_config.effort`。
+- Anthropic：`output_config.effort`；不支持该字段的旧模型请保持默认档位。
 - Gemini 3+：`thinkingLevel`；Gemini 2.x：`thinkingBudget`。
 
 ### 5.3 能力校验（产品规则）
