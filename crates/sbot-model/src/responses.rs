@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use crate::config::{AuthKind, ConfigError, Protocol, ProviderConfig};
 use crate::error::{ModelError, sanitize_error_text};
 use crate::http::{ensure_success, join_url, network_error};
+use crate::openai::reasoning_from_openai_model;
 use crate::pipeline::{RequestContext, RequestKind, RequestPipeline};
 use crate::sse::SseDecoder;
 use crate::types::{
@@ -947,6 +948,7 @@ impl ModelProvider for OpenAiResponsesProvider {
                         Some(RemoteModel {
                             id: id.to_owned(),
                             display_name,
+                            reasoning: reasoning_from_openai_model(model),
                         })
                     })
                     .collect()

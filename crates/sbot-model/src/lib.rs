@@ -46,6 +46,8 @@ pub use types::{
 pub struct RemoteModel {
     pub id: String,
     pub display_name: Option<String>,
+    /// Thinking-level metadata advertised by the endpoint, when present.
+    pub reasoning: Option<config::ReasoningSpec>,
 }
 
 /// A protocol adapter that can stream completions and produce embeddings.

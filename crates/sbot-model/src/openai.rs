@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use futures_util::stream::{BoxStream, Stream, StreamExt};
 use serde_json::{Value, json};
 
-use crate::config::{AuthKind, ConfigError, Protocol, ProviderConfig};
+use crate::config::{AuthKind, ConfigError, Protocol, ProviderConfig, ReasoningSource, ReasoningSpec};
 use crate::error::{ModelError, sanitize_error_text};
 use crate::http::{ensure_success, join_url, network_error};
 use crate::pipeline::{RequestContext, RequestKind, RequestPipeline};
@@ -21,8 +21,80 @@ use crate::types::{
     ToolDefinition, Usage,
 };
 use crate::{ModelProvider, RemoteModel};
+use sbot_domain::ReasoningEffort;
 
 const X_API_KEY_HEADER: &str = "x-api-key";
+
+/// Extract thinking-level metadata from an OpenAI-compatible model entry.
+///
+/// OpenCode Go exposes it under `capabilities.reasoning`; OpenRouter uses a
+/// top-level `reasoning` object. Unknown shapes are intentionally ignored.
+pub(crate) fn reasoning_from_openai_model(model: &Value) -> Option<ReasoningSpec> {
+    let reasoning = model
+        .pointer("/capabilities/reasoning")
+        .or_else(|| model.get("reasoning"))?;
+    if reasoning.get("supported").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+
+    let toggle = reasoning
+        .get("toggle")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut levels = Vec::new();
+    if let Some(values) = reasoning
+        .get("effort")
+        .or_else(|| reasoning.get("supported_efforts"))
+        .and_then(Value::as_array)
+    {
+        for value in values {
+            let name = value.as_str().or_else(|| {
+                value
+                    .get("effort")
+                    .and_then(Value::as_str)
+                    .or_else(|| value.get("value").and_then(Value::as_str))
+            });
+            let Some(name) = name else { continue };
+            let Some(level) = ReasoningEffort::from_wire(&name.trim().to_ascii_lowercase()) else {
+                continue;
+            };
+            if !levels.contains(&level) {
+                levels.push(level);
+            }
+        }
+    }
+    levels.sort_by_key(|level| level.rank());
+
+    let default_level = reasoning
+        .get("default_effort")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            let default = reasoning.get("default")?;
+            (default.get("type").and_then(Value::as_str) == Some("effort"))
+                .then(|| default.get("value").and_then(Value::as_str))
+                .flatten()
+        })
+        .and_then(|value| ReasoningEffort::from_wire(&value.trim().to_ascii_lowercase()))
+        .filter(|level| levels.contains(level));
+
+    let has_metadata = reasoning
+        .get("supported")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || !levels.is_empty()
+        || toggle
+        || default_level.is_some();
+    if !has_metadata {
+        return None;
+    }
+
+    Some(ReasoningSpec {
+        levels,
+        default_level,
+        supports_toggle: toggle,
+        source: ReasoningSource::Provider,
+    })
+}
 
 /// Provider speaking the OpenAI Chat Completions protocol.
 pub struct OpenAiCompatProvider {
@@ -594,6 +666,7 @@ impl ModelProvider for OpenAiCompatProvider {
                         Some(RemoteModel {
                             id: id.to_owned(),
                             display_name,
+                            reasoning: reasoning_from_openai_model(model),
                         })
                     })
                     .collect()
@@ -664,6 +737,78 @@ mod tests {
                 "required": ["city"],
             }),
         }
+    }
+
+    #[test]
+    fn parses_opencode_go_reasoning_metadata() {
+        let model = json!({
+            "id": "deepseek-v4.1-flash",
+            "capabilities": {
+                "reasoning": {
+                    "supported": true,
+                    "effort": ["low", "high", "max"],
+                    "default": { "type": "effort", "value": "high" }
+                }
+            }
+        });
+        let reasoning = reasoning_from_openai_model(&model).expect("reasoning");
+        assert_eq!(
+            reasoning.levels,
+            vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::High,
+                ReasoningEffort::Max
+            ]
+        );
+        assert_eq!(reasoning.default_level, Some(ReasoningEffort::High));
+        assert!(!reasoning.supports_toggle);
+        assert_eq!(reasoning.source, ReasoningSource::Provider);
+    }
+
+    #[test]
+    fn parses_openrouter_reasoning_metadata() {
+        let model = json!({
+            "id": "anthropic/claude",
+            "reasoning": {
+                "supported_efforts": ["max", "low", "high"],
+                "default_effort": "high"
+            }
+        });
+        let reasoning = reasoning_from_openai_model(&model).expect("reasoning");
+        assert_eq!(
+            reasoning.levels,
+            vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::High,
+                ReasoningEffort::Max
+            ]
+        );
+        assert_eq!(reasoning.default_level, Some(ReasoningEffort::High));
+    }
+
+    #[test]
+    fn reasoning_metadata_handles_toggle_and_none_alias() {
+        let model = json!({
+            "capabilities": {
+                "reasoning": {
+                    "supported": true,
+                    "toggle": true,
+                    "effort": ["none", "high"]
+                }
+            }
+        });
+        let reasoning = reasoning_from_openai_model(&model).expect("reasoning");
+        assert_eq!(
+            reasoning.levels,
+            vec![ReasoningEffort::Off, ReasoningEffort::High]
+        );
+        assert!(reasoning.supports_toggle);
+    }
+
+    #[test]
+    fn ignores_plain_openai_model_entries() {
+        let model = json!({ "id": "gpt-4.1", "object": "model" });
+        assert_eq!(reasoning_from_openai_model(&model), None);
     }
 
     #[test]

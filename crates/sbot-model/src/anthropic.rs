@@ -434,6 +434,7 @@ impl ModelProvider for AnthropicProvider {
                         Some(RemoteModel {
                             id: id.to_owned(),
                             display_name,
+                            reasoning: None,
                         })
                     })
                     .collect()

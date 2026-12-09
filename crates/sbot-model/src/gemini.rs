@@ -536,6 +536,7 @@ impl ModelProvider for GeminiProvider {
                         Some(RemoteModel {
                             id: id.to_owned(),
                             display_name,
+                            reasoning: None,
                         })
                     })
                     .collect()
