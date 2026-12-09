@@ -46,6 +46,7 @@ fn spec(id: &str) -> ModelSpec {
             embeddings: false,
         },
         pricing: None,
+        reasoning: None,
     }
 }
 

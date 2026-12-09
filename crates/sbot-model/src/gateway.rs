@@ -957,6 +957,7 @@ fn conservative_spec(model_id: &str) -> ModelSpec {
         enabled: true,
         capabilities: Capabilities::default(),
         pricing: None,
+        reasoning: None,
     }
 }
 
@@ -995,6 +996,7 @@ mod tests {
                 embeddings,
             },
             pricing,
+            reasoning: None,
         }
     }
 

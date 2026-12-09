@@ -290,6 +290,7 @@ fn bench_spec() -> ModelSpec {
             embeddings: false,
         },
         pricing: None,
+        reasoning: None,
     }
 }
 

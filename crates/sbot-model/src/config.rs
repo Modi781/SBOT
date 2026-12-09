@@ -9,6 +9,7 @@ use std::path::Path;
 
 use reqwest::header::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
+use sbot_domain::ReasoningEffort;
 use thiserror::Error;
 
 use crate::types::Role;
@@ -159,6 +160,52 @@ impl Default for Capabilities {
     }
 }
 
+/// Model-level thinking-level metadata.
+///
+/// `levels` is empty when the endpoint only advertises thinking support
+/// without a level ladder. `source` records where the values came from so a
+/// manual edit is never overwritten by a later `/models` refresh.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReasoningSpec {
+    pub levels: Vec<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_level: Option<ReasoningEffort>,
+    /// Whether the endpoint also accepts an explicit off/on toggle.
+    pub supports_toggle: bool,
+    pub source: ReasoningSource,
+}
+
+impl Default for ReasoningSpec {
+    fn default() -> Self {
+        Self {
+            levels: Vec::new(),
+            default_level: None,
+            supports_toggle: false,
+            source: ReasoningSource::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningSource {
+    #[default]
+    Unknown,
+    /// Discovered from the provider's `/models` endpoint.
+    Provider,
+    /// Seeded from a built-in preset or static catalog.
+    Catalog,
+    /// Configured by the user; discovery must not overwrite it.
+    Manual,
+}
+
+const DEFAULT_REASONING_LEVELS: [ReasoningEffort; 3] = [
+    ReasoningEffort::Low,
+    ReasoningEffort::Medium,
+    ReasoningEffort::High,
+];
+
 /// One model in the capability catalog.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -173,6 +220,9 @@ pub struct ModelSpec {
     pub max_output_tokens: u32,
     pub capabilities: Capabilities,
     pub pricing: Option<Pricing>,
+    /// Optional thinking-level ladder for this model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<ReasoningSpec>,
 }
 
 impl ModelSpec {
@@ -181,6 +231,44 @@ impl ModelSpec {
             &self.id
         } else {
             &self.display_name
+        }
+    }
+
+    /// Levels the UI may offer. A reasoning-capable model without metadata
+    /// keeps the historical low/medium/high choices instead of silently
+    /// losing the control.
+    pub fn reasoning_levels(&self) -> &[ReasoningEffort] {
+        if !self.capabilities.reasoning {
+            return &[];
+        }
+        match self.reasoning.as_ref() {
+            Some(spec) => &spec.levels,
+            None => &DEFAULT_REASONING_LEVELS,
+        }
+    }
+
+    /// Declared default, if it is still valid for this model.
+    pub fn default_reasoning_level(&self) -> Option<ReasoningEffort> {
+        self.reasoning
+            .as_ref()
+            .and_then(|spec| spec.default_level)
+            .filter(|level| self.reasoning_levels().contains(level))
+    }
+
+    /// Keep a requested level when supported, otherwise choose the closest
+    /// supported level. Returns `None` for models without an effort ladder.
+    pub fn resolve_reasoning_level(
+        &self,
+        requested: ReasoningEffort,
+    ) -> Option<ReasoningEffort> {
+        let levels = self.reasoning_levels();
+        if levels.is_empty() {
+            return None;
+        }
+        if levels.contains(&requested) {
+            Some(requested)
+        } else {
+            requested.nearest(levels)
         }
     }
 }
@@ -377,6 +465,29 @@ impl ProviderConfig {
                     "provider '{}' model '{}' has invalid pricing",
                     self.id, model.id
                 )));
+            }
+            if let Some(reasoning) = model.reasoning.as_ref() {
+                let mut levels = HashSet::new();
+                for level in &reasoning.levels {
+                    if !levels.insert(*level) {
+                        return Err(ConfigError::Invalid(format!(
+                            "provider '{}' model '{}' repeats reasoning level '{}'",
+                            self.id,
+                            model.id,
+                            level.as_str()
+                        )));
+                    }
+                }
+                if let Some(default) = reasoning.default_level
+                    && !levels.contains(&default)
+                {
+                    return Err(ConfigError::Invalid(format!(
+                        "provider '{}' model '{}' has default reasoning level '{}' outside its supported levels",
+                        self.id,
+                        model.id,
+                        default.as_str()
+                    )));
+                }
             }
         }
         Ok(())
@@ -938,6 +1049,7 @@ impl Preset {
                     enabled: true,
                     capabilities: capabilities(true, true, true, true, true),
                     pricing: None,
+                    reasoning: opencode_go_reasoning("deepseek-v4.1-flash"),
                 },
                 ModelSpec {
                     id: "kimi-k3".into(),
@@ -947,6 +1059,7 @@ impl Preset {
                     enabled: true,
                     capabilities: capabilities(true, true, true, true, true),
                     pricing: None,
+                    reasoning: opencode_go_reasoning("kimi-k3"),
                 },
                 ModelSpec {
                     id: "minimax-m3.1-flash".into(),
@@ -954,8 +1067,9 @@ impl Preset {
                     context_window: 200_000,
                     max_output_tokens: 16_384,
                     enabled: true,
-                    capabilities: capabilities(true, true, false, false, true),
+                    capabilities: capabilities(true, true, false, true, true),
                     pricing: None,
+                    reasoning: opencode_go_reasoning("minimax-m3.1-flash"),
                 },
             ],
             Self::Deepseek => vec![
@@ -967,6 +1081,7 @@ impl Preset {
                     enabled: true,
                     capabilities: capabilities(true, true, false, true, true),
                     pricing: None,
+                    reasoning: None,
                 },
                 ModelSpec {
                     id: "deepseek-v4-pro".into(),
@@ -976,6 +1091,7 @@ impl Preset {
                     enabled: true,
                     capabilities: capabilities(true, true, false, true, true),
                     pricing: None,
+                    reasoning: None,
                 },
             ],
             Self::OpenAi => vec![
@@ -987,6 +1103,7 @@ impl Preset {
                     enabled: true,
                     capabilities: capabilities(true, true, true, true, true),
                     pricing: None,
+                    reasoning: None,
                 },
                 ModelSpec {
                     id: "gpt-5.5".into(),
@@ -996,6 +1113,7 @@ impl Preset {
                     enabled: true,
                     capabilities: capabilities(true, true, true, true, true),
                     pricing: None,
+                    reasoning: None,
                 },
                 ModelSpec {
                     id: "text-embedding-3-small".into(),
@@ -1009,6 +1127,7 @@ impl Preset {
                         ..Capabilities::default()
                     },
                     pricing: None,
+                    reasoning: None,
                 },
             ],
             Self::Anthropic => vec![
@@ -1020,6 +1139,7 @@ impl Preset {
                     enabled: true,
                     capabilities: capabilities(true, true, true, true, true),
                     pricing: None,
+                    reasoning: None,
                 },
                 ModelSpec {
                     id: "claude-opus-4-1".into(),
@@ -1029,6 +1149,7 @@ impl Preset {
                     enabled: true,
                     capabilities: capabilities(true, true, true, true, true),
                     pricing: None,
+                    reasoning: None,
                 },
             ],
             Self::Gemini => vec![
@@ -1040,6 +1161,7 @@ impl Preset {
                     enabled: true,
                     capabilities: capabilities(true, true, true, true, true),
                     pricing: None,
+                    reasoning: None,
                 },
                 ModelSpec {
                     id: "gemini-2.5-flash".into(),
@@ -1049,6 +1171,7 @@ impl Preset {
                     enabled: true,
                     capabilities: capabilities(true, true, true, true, true),
                     pricing: None,
+                    reasoning: None,
                 },
             ],
             Self::OpenRouter => vec![
@@ -1060,6 +1183,7 @@ impl Preset {
                     enabled: true,
                     capabilities: capabilities(true, true, true, true, true),
                     pricing: None,
+                    reasoning: None,
                 },
                 ModelSpec {
                     id: "anthropic/claude-sonnet-4-5".into(),
@@ -1069,6 +1193,7 @@ impl Preset {
                     enabled: true,
                     capabilities: capabilities(true, true, true, true, true),
                     pricing: None,
+                    reasoning: None,
                 },
                 ModelSpec {
                     id: "deepseek/deepseek-v4-pro".into(),
@@ -1078,6 +1203,7 @@ impl Preset {
                     enabled: true,
                     capabilities: capabilities(true, true, false, true, true),
                     pricing: None,
+                    reasoning: None,
                 },
             ],
             Self::Ollama => vec![
@@ -1089,6 +1215,7 @@ impl Preset {
                     enabled: true,
                     capabilities: capabilities(true, false, false, false, true),
                     pricing: None,
+                    reasoning: None,
                 },
                 ModelSpec {
                     id: "llama3.3:70b".into(),
@@ -1098,6 +1225,7 @@ impl Preset {
                     enabled: true,
                     capabilities: capabilities(true, false, false, false, true),
                     pricing: None,
+                    reasoning: None,
                 },
             ],
             Self::Qwen => vec![
@@ -1109,6 +1237,7 @@ impl Preset {
                     enabled: true,
                     capabilities: capabilities(true, false, false, true, true),
                     pricing: None,
+                    reasoning: None,
                 },
                 ModelSpec {
                     id: "qwen-plus".into(),
@@ -1118,6 +1247,7 @@ impl Preset {
                     enabled: true,
                     capabilities: capabilities(true, false, false, false, true),
                     pricing: None,
+                    reasoning: None,
                 },
             ],
             Self::Moonshot => vec![
@@ -1129,6 +1259,7 @@ impl Preset {
                     enabled: true,
                     capabilities: capabilities(true, false, false, true, true),
                     pricing: None,
+                    reasoning: None,
                 },
                 ModelSpec {
                     id: "moonshot-v1-128k".into(),
@@ -1138,6 +1269,7 @@ impl Preset {
                     enabled: true,
                     capabilities: capabilities(true, false, false, false, true),
                     pricing: None,
+                    reasoning: None,
                 },
             ],
             Self::Zhipu => vec![ModelSpec {
@@ -1148,6 +1280,7 @@ impl Preset {
                 enabled: true,
                 capabilities: capabilities(true, false, false, true, true),
                 pricing: None,
+                reasoning: None,
             }],
             Self::SiliconFlow => vec![ModelSpec {
                 id: "deepseek-ai/DeepSeek-V3".into(),
@@ -1157,6 +1290,7 @@ impl Preset {
                 enabled: true,
                 capabilities: capabilities(true, false, false, false, true),
                 pricing: None,
+                reasoning: None,
             }],
             Self::Volcengine => vec![ModelSpec {
                 id: "doubao-seed-1.6".into(),
@@ -1166,6 +1300,7 @@ impl Preset {
                 enabled: true,
                 capabilities: capabilities(true, false, true, true, true),
                 pricing: None,
+                reasoning: None,
             }],
         }
     }
@@ -1186,6 +1321,38 @@ fn capabilities(
         reasoning,
         json_mode,
         embeddings: false,
+    }
+}
+
+fn catalog_reasoning(levels: &[ReasoningEffort]) -> ReasoningSpec {
+    ReasoningSpec {
+        levels: levels.to_vec(),
+        default_level: None,
+        supports_toggle: false,
+        source: ReasoningSource::Catalog,
+    }
+}
+
+/// Verified thinking levels exposed by the OpenCode Go model endpoint.
+///
+/// Kept in one place so the preset and the stored-document migration cannot
+/// drift apart.
+pub(crate) fn opencode_go_reasoning(model_id: &str) -> Option<ReasoningSpec> {
+    match model_id {
+        "deepseek-v4.1-flash" => Some(catalog_reasoning(&[
+            ReasoningEffort::Low,
+            ReasoningEffort::High,
+            ReasoningEffort::Max,
+        ])),
+        "kimi-k3" => Some(catalog_reasoning(&[ReasoningEffort::Max])),
+        "minimax-m3.1-flash" => Some(catalog_reasoning(&[
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::XHigh,
+            ReasoningEffort::Max,
+        ])),
+        _ => None,
     }
 }
 
@@ -1255,6 +1422,64 @@ worker = "opencode-go/deepseek-v4.1-flash"
         let roles = config.role_map().expect("roles");
         assert_eq!(roles[&Role::Router], "opencode-go/deepseek-v4.1-flash");
         assert_eq!(roles.len(), 2);
+    }
+
+    #[test]
+    fn parses_model_reasoning_levels() {
+        let config = GatewayConfig::from_toml_str(
+            r#"
+[[providers]]
+id = "custom"
+protocol = "openai_chat"
+base_url = "https://example.com/v1"
+
+[[providers.models]]
+id = "thinking-model"
+capabilities = { reasoning = true }
+
+[providers.models.reasoning]
+levels = ["low", "high", "max"]
+default_level = "high"
+source = "catalog"
+"#,
+        )
+        .expect("valid reasoning config");
+        let model = config.model_spec("custom", "thinking-model").expect("model");
+        let reasoning = model.reasoning.as_ref().expect("reasoning");
+        assert_eq!(
+            reasoning.levels,
+            vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::High,
+                ReasoningEffort::Max
+            ]
+        );
+        assert_eq!(reasoning.default_level, Some(ReasoningEffort::High));
+        assert_eq!(reasoning.source, ReasoningSource::Catalog);
+        assert_eq!(
+            model.resolve_reasoning_level(ReasoningEffort::Medium),
+            Some(ReasoningEffort::High)
+        );
+    }
+
+    #[test]
+    fn rejects_reasoning_default_outside_supported_levels() {
+        let error = GatewayConfig::from_toml_str(
+            r#"
+[[providers]]
+id = "custom"
+protocol = "openai_chat"
+base_url = "https://example.com/v1"
+
+[[providers.models]]
+id = "thinking-model"
+[providers.models.reasoning]
+levels = ["low", "high"]
+default_level = "max"
+"#,
+        )
+        .expect_err("invalid default");
+        assert!(error.to_string().contains("default reasoning level"));
     }
 
     #[test]

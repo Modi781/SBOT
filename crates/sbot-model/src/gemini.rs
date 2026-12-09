@@ -138,9 +138,13 @@ impl GeminiProvider {
         if let Some(effort) = request.reasoning_effort {
             // Gemini exposes a token budget instead of named effort levels.
             let budget = match effort {
+                sbot_domain::ReasoningEffort::Off => 0,
+                sbot_domain::ReasoningEffort::Minimal => 512,
                 sbot_domain::ReasoningEffort::Low => 1024,
                 sbot_domain::ReasoningEffort::Medium => 4096,
                 sbot_domain::ReasoningEffort::High => 8192,
+                sbot_domain::ReasoningEffort::XHigh => 12288,
+                sbot_domain::ReasoningEffort::Max => 16384,
             };
             generation.insert("thinkingConfig".into(), json!({ "thinkingBudget": budget }));
         }

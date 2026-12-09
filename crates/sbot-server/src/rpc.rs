@@ -5823,6 +5823,7 @@ fn model_spec(view: ModelSpecView) -> sbot_model::ModelSpec {
             cached_input_per_mtok: pricing.cached_input_per_mtok,
             reasoning_per_mtok: pricing.reasoning_per_mtok,
         }),
+        reasoning: None,
     }
 }
 

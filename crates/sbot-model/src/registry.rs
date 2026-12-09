@@ -11,7 +11,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    AuthKind, ConfigError, GatewayConfig, OPENCODE_SESSION_HEADER, ProviderConfig, SBOT_USER_AGENT,
+    AuthKind, ConfigError, GatewayConfig, OPENCODE_SESSION_HEADER, ProviderConfig,
+    ReasoningSource, SBOT_USER_AGENT, opencode_go_reasoning,
 };
 use crate::gateway::Gateway;
 use crate::types::Role;
@@ -124,6 +125,22 @@ impl ModelGatewayRecord {
                     provider.models[index].id = OPENCODE_GO_UTILITY_MODEL.to_owned();
                     provider.models[index].display_name = "MiniMax M3.1 Flash".to_owned();
                     index += 1;
+                }
+            }
+            for model in &mut provider.models {
+                // A manual ladder is a user decision; only fill missing or
+                // empty metadata from the verified preset.
+                let needs_levels = model
+                    .reasoning
+                    .as_ref()
+                    .is_none_or(|spec| spec.levels.is_empty() && spec.source != ReasoningSource::Manual);
+                if needs_levels && let Some(spec) = opencode_go_reasoning(&model.id) {
+                    model.reasoning = Some(spec);
+                    changed = true;
+                }
+                if model.reasoning.is_some() && !model.capabilities.reasoning {
+                    model.capabilities.reasoning = true;
+                    changed = true;
                 }
             }
         }
@@ -325,6 +342,22 @@ mod tests {
         assert_eq!(
             record.config.default_model.as_deref(),
             Some("opencode-go/minimax-m3.1-flash")
+        );
+        let minimax = provider
+            .models
+            .iter()
+            .find(|model| model.id == OPENCODE_GO_UTILITY_MODEL)
+            .expect("utility model");
+        assert!(minimax.capabilities.reasoning);
+        assert_eq!(
+            minimax.reasoning.as_ref().expect("reasoning").levels,
+            vec![
+                sbot_domain::ReasoningEffort::Low,
+                sbot_domain::ReasoningEffort::Medium,
+                sbot_domain::ReasoningEffort::High,
+                sbot_domain::ReasoningEffort::XHigh,
+                sbot_domain::ReasoningEffort::Max,
+            ]
         );
         assert!(!record.migrate(), "migration must be idempotent");
         record.validate().expect("migrated record validates");

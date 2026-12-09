@@ -118,29 +118,67 @@ impl std::fmt::Display for ApprovalMode {
 ///
 /// Providers that have no effort knob ignore it; adapters that do map it to
 /// their own field (for example `reasoning_effort` or a thinking budget).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningEffort {
+    #[serde(alias = "none")]
+    Off,
+    Minimal,
     Low,
     Medium,
     High,
+    #[serde(rename = "xhigh", alias = "x_high")]
+    XHigh,
+    Max,
 }
 
 impl ReasoningEffort {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Off => "off",
+            Self::Minimal => "minimal",
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
         }
     }
 
     pub fn from_wire(value: &str) -> Option<Self> {
         Some(match value {
+            "off" | "none" => Self::Off,
+            "minimal" => Self::Minimal,
             "low" => Self::Low,
             "medium" => Self::Medium,
             "high" => Self::High,
+            "xhigh" | "x_high" => Self::XHigh,
+            "max" => Self::Max,
             _ => return None,
+        })
+    }
+
+    /// Position on the shared effort ladder, used to clamp across models.
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Minimal => 1,
+            Self::Low => 2,
+            Self::Medium => 3,
+            Self::High => 4,
+            Self::XHigh => 5,
+            Self::Max => 6,
+        }
+    }
+
+    /// Closest supported level. Ties prefer the higher level because losing
+    /// reasoning depth is more surprising than gaining it.
+    pub fn nearest(self, candidates: &[Self]) -> Option<Self> {
+        candidates.iter().copied().min_by_key(|candidate| {
+            (
+                candidate.rank().abs_diff(self.rank()),
+                std::cmp::Reverse(candidate.rank()),
+            )
         })
     }
 }
@@ -209,5 +247,37 @@ mod tests {
     #[test]
     fn risk_serde_matches_wire_labels() {
         assert_eq!(serde_json::to_string(&RiskLevel::R2).unwrap(), "\"R2\"");
+    }
+
+    #[test]
+    fn reasoning_effort_uses_stable_wire_names() {
+        assert_eq!(ReasoningEffort::Off.as_str(), "off");
+        assert_eq!(ReasoningEffort::XHigh.as_str(), "xhigh");
+        assert_eq!(
+            serde_json::to_string(&ReasoningEffort::XHigh).unwrap(),
+            "\"xhigh\""
+        );
+        assert_eq!(
+            serde_json::from_str::<ReasoningEffort>("\"none\"").unwrap(),
+            ReasoningEffort::Off
+        );
+        assert_eq!(
+            ReasoningEffort::from_wire("none"),
+            Some(ReasoningEffort::Off)
+        );
+        assert_eq!(ReasoningEffort::from_wire("nope"), None);
+    }
+
+    #[test]
+    fn reasoning_effort_nearest_prefers_the_closest_higher_level() {
+        use ReasoningEffort::{High, Low, Max, Medium};
+        assert_eq!(
+            Medium.nearest(&[Low, High, Max]),
+            Some(High),
+            "ties must prefer the higher level"
+        );
+        assert_eq!(Low.nearest(&[High, Max]), Some(High));
+        assert_eq!(High.nearest(&[Low, Medium]), Some(Medium));
+        assert_eq!(High.nearest(&[]), None);
     }
 }

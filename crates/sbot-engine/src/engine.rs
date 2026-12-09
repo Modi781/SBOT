@@ -8675,7 +8675,7 @@ impl EngineApi for Engine {
                 } else {
                     Some(ReasoningEffort::from_wire(&effort.to_ascii_lowercase()).ok_or_else(|| {
                     EngineError::Validation(format!(
-                        "unknown reasoning effort '{effort}'; expected low, medium or high"
+                        "unknown reasoning effort '{effort}'; expected off, minimal, low, medium, high, xhigh or max"
                     ))
                 })?)
                 };
@@ -11473,6 +11473,7 @@ mod skill_extraction_tests {
                 embeddings: false,
             },
             pricing: None,
+            reasoning: None,
         }
     }
 

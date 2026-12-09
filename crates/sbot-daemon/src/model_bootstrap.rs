@@ -555,6 +555,7 @@ pub fn mock_bootstrap() -> ModelBootstrap {
                 embeddings: false,
             },
             pricing: None,
+            reasoning: None,
         },
     );
     gateway.set_default_model(MOCK_MODEL);
@@ -778,6 +779,7 @@ display_name = "Local Test"
             max_output_tokens: 1_000,
             capabilities: Capabilities::default(),
             pricing: None,
+            reasoning: None,
         });
         let mut config = GatewayConfig::default();
         config.default_model = Some("local/test".to_owned());

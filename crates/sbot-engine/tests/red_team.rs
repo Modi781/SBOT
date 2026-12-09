@@ -61,6 +61,7 @@ fn test_spec() -> ModelSpec {
             embeddings: false,
         },
         pricing: None,
+        reasoning: None,
     }
 }
 
