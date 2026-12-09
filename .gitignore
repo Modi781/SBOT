@@ -1,4 +1,5 @@
 .openidea/
+.zcode/
 /target
 *.db
 *.db-shm
