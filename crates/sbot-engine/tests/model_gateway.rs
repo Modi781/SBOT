@@ -294,7 +294,13 @@ async fn fetch_models_reads_the_saved_endpoint() {
     async fn models() -> axum::Json<serde_json::Value> {
         axum::Json(serde_json::json!({
             "data": [
-                { "id": "chat", "name": "Chat" },
+                {
+                    "id": "chat",
+                    "name": "Chat",
+                    "capabilities": {
+                        "reasoning": { "supported": true, "effort": ["low", "high", "max"] }
+                    }
+                },
                 { "id": "embed" }
             ]
         }))
@@ -325,5 +331,17 @@ async fn fetch_models_reads_the_saved_endpoint() {
     assert_eq!(models.len(), 2);
     assert_eq!(models[0].id, "chat");
     assert_eq!(models[0].display_name.as_deref(), Some("Chat"));
+    assert_eq!(
+        models[0]
+            .reasoning
+            .as_ref()
+            .expect("reasoning")
+            .levels,
+        vec![
+            sbot_domain::ReasoningEffort::Low,
+            sbot_domain::ReasoningEffort::High,
+            sbot_domain::ReasoningEffort::Max,
+        ]
+    );
     assert_eq!(models[1].id, "embed");
 }

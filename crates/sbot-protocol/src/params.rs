@@ -11,9 +11,10 @@ use sbot_domain::{
     BotBinding, BotBindingId, BotMessageId, ChannelId, ChannelKind, ContextPack, ContextPackId,
     ContextSource, DelegationId, DelegationScope, EventEnvelope, Feedback, FeedbackId,
     FeedbackKind, FeedbackState, MemberRole, Memory, Notification, Project, ProjectId, ProjectItem,
-    ProjectItemKind, ProjectPolicy, ProjectStatus, Receipt, RiskLevel, Run, RunState, Skill,
-    SkillId, SkillPermissions, SkillState, SkillStep, Subscription, SubscriptionId,
-    SubscriptionKind, SubscriptionState, Task, TaskId, TaskState, Thread, ThreadId, Trigger,
+    ProjectItemKind, ProjectPolicy, ProjectStatus, Receipt, ReasoningEffort, RiskLevel, Run,
+    RunState, Skill, SkillId, SkillPermissions, SkillState, SkillStep, Subscription,
+    SubscriptionId, SubscriptionKind, SubscriptionState, Task, TaskId, TaskState, Thread, ThreadId,
+    Trigger,
     TriggerId, Watch, WatchAction, WatchCondition, WatchFeedback, WatchHit, WatchHitId, WatchId,
     Workspace, WorkspaceId, WorkspaceMember,
 };
@@ -2636,6 +2637,23 @@ pub struct ModelSpecView {
     pub capabilities: ModelCapabilitiesView,
     #[serde(default)]
     pub pricing: Option<ModelPricingView>,
+    /// Thinking-level metadata discovered or configured for this model.
+    #[serde(default)]
+    pub reasoning: Option<ReasoningSpecView>,
+}
+
+/// Wire shape for model-level thinking levels.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReasoningSpecView {
+    #[serde(default)]
+    pub levels: Vec<ReasoningEffort>,
+    #[serde(default)]
+    pub default_level: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub supports_toggle: bool,
+    /// `unknown`, `provider`, `catalog` or `manual`.
+    #[serde(default)]
+    pub source: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2806,6 +2824,8 @@ pub struct ModelCatalogEntry {
     pub id: String,
     #[serde(default)]
     pub display_name: Option<String>,
+    #[serde(default)]
+    pub reasoning: Option<ReasoningSpecView>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

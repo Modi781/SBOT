@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use sbot_model::{
     AuthKind, ChatMessage, CompletionRequest, Gateway, GatewayConfig, KeySource,
-    MODEL_GATEWAY_SETTING_KEY, ModelGatewayRecord, ModelSpec, Protocol, ProviderConfig, Role,
+    MODEL_GATEWAY_SETTING_KEY, ModelGatewayRecord, ModelSpec, Protocol, ProviderConfig,
+    ReasoningSpec, Role,
 };
 use sbot_store::Store;
 
@@ -91,6 +92,7 @@ pub struct ModelProbeResult {
 pub struct RemoteModel {
     pub id: String,
     pub display_name: Option<String>,
+    pub reasoning: Option<ReasoningSpec>,
 }
 
 pub struct ModelGatewayService {
@@ -481,6 +483,7 @@ impl ModelGatewayService {
                     .map(|model| RemoteModel {
                         id: model.id,
                         display_name: model.display_name,
+                        reasoning: model.reasoning,
                     })
                     .collect()
             })

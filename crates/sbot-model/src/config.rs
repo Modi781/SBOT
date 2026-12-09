@@ -200,6 +200,27 @@ pub enum ReasoningSource {
     Manual,
 }
 
+impl ReasoningSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Provider => "provider",
+            Self::Catalog => "catalog",
+            Self::Manual => "manual",
+        }
+    }
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Some(match value {
+            "unknown" => Self::Unknown,
+            "provider" => Self::Provider,
+            "catalog" => Self::Catalog,
+            "manual" => Self::Manual,
+            _ => return None,
+        })
+    }
+}
+
 const DEFAULT_REASONING_LEVELS: [ReasoningEffort; 3] = [
     ReasoningEffort::Low,
     ReasoningEffort::Medium,

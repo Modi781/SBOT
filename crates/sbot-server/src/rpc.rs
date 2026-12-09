@@ -4029,6 +4029,7 @@ async fn handle(
                     .map(|model| ModelCatalogEntry {
                         id: model.id,
                         display_name: model.display_name,
+                        reasoning: model.reasoning.map(reasoning_view),
                     })
                     .collect(),
             })
@@ -5801,6 +5802,25 @@ fn model_provider_input(
     })
 }
 
+fn reasoning_spec(view: ReasoningSpecView) -> sbot_model::ReasoningSpec {
+    sbot_model::ReasoningSpec {
+        levels: view.levels,
+        default_level: view.default_level,
+        supports_toggle: view.supports_toggle,
+        source: sbot_model::ReasoningSource::from_wire(&view.source)
+            .unwrap_or_default(),
+    }
+}
+
+fn reasoning_view(spec: sbot_model::ReasoningSpec) -> ReasoningSpecView {
+    ReasoningSpecView {
+        levels: spec.levels,
+        default_level: spec.default_level,
+        supports_toggle: spec.supports_toggle,
+        source: spec.source.as_str().to_owned(),
+    }
+}
+
 fn model_spec(view: ModelSpecView) -> sbot_model::ModelSpec {
     sbot_model::ModelSpec {
         id: view.id,
@@ -5823,7 +5843,7 @@ fn model_spec(view: ModelSpecView) -> sbot_model::ModelSpec {
             cached_input_per_mtok: pricing.cached_input_per_mtok,
             reasoning_per_mtok: pricing.reasoning_per_mtok,
         }),
-        reasoning: None,
+        reasoning: view.reasoning.map(reasoning_spec),
     }
 }
 
@@ -5870,6 +5890,7 @@ fn model_gateway_view(view: sbot_engine::ModelGatewayView) -> ModelGatewayGetRes
                             cached_input_per_mtok: pricing.cached_input_per_mtok,
                             reasoning_per_mtok: pricing.reasoning_per_mtok,
                         }),
+                        reasoning: model.reasoning.map(reasoning_view),
                     })
                     .collect(),
             })
@@ -9028,7 +9049,14 @@ mod tests {
                     "capabilities": {
                         "streaming": true,
                         "tool_calls": true,
+                        "reasoning": true,
                         "json_mode": true
+                    },
+                    "reasoning": {
+                        "levels": ["low", "high", "max"],
+                        "default_level": "high",
+                        "supports_toggle": true,
+                        "source": "manual"
                     }
                 }]
             },
@@ -9057,6 +9085,18 @@ mod tests {
             "x-conversation-id"
         );
         assert_eq!(result["providers"][0]["user_agent"], "agent/1.0");
+        assert_eq!(
+            result["providers"][0]["models"][0]["reasoning"]["levels"],
+            json!(["low", "high", "max"])
+        );
+        assert_eq!(
+            result["providers"][0]["models"][0]["reasoning"]["default_level"],
+            "high"
+        );
+        assert_eq!(
+            result["providers"][0]["models"][0]["reasoning"]["source"],
+            "manual"
+        );
 
         let response = call(
             &state,
@@ -9081,6 +9121,14 @@ mod tests {
         assert_eq!(
             persisted["config"]["providers"][0]["user_agent"],
             "agent/1.0"
+        );
+        assert_eq!(
+            persisted["config"]["providers"][0]["models"][0]["reasoning"]["levels"],
+            json!(["low", "high", "max"])
+        );
+        assert_eq!(
+            persisted["config"]["providers"][0]["models"][0]["reasoning"]["source"],
+            "manual"
         );
         assert!(
             persisted["config"]["providers"][0].get("api_key").is_none(),
