@@ -20,17 +20,23 @@ import { RpcClient, RpcError } from "../../lib/rpc";
 import {
   AUTH_OPTIONS,
   PROTOCOL_OPTIONS,
+  REASONING_LEVEL_OPTIONS,
+  cloneReasoning,
   formatTokens,
   inferModelSpec,
   keySourceLabel,
   protocolLongLabel,
   providerLabel,
+  reasoningLevelLabel,
+  reasoningSourceLabel,
   splitModelRef,
   toProviderInput,
   type ModelGatewayView,
   type ModelProvider,
   type ModelSpec,
   type ModelTestResult,
+  type ReasoningLevel,
+  type ReasoningSpec,
   type RemoteModel,
 } from "../../lib/modelGateway";
 import { fontSize, palette, radius } from "../../theme";
@@ -235,13 +241,32 @@ export function ModelProviderScreen(props: {
   }
 
   function addRemoteModel(remote: RemoteModel) {
-    if (draft().models.some((model) => model.id === remote.id)) {
-      notice.set(`${remote.id} 已在目录中`);
-      return;
+    const index = draft().models.findIndex((model) => model.id === remote.id);
+    if (index >= 0) {
+      const existing = draft().models[index];
+      if (!remote.reasoning) {
+        notice.set(`${remote.id} 的远端没有思考档位信息`);
+        return;
+      }
+      if (existing.reasoning?.source === "manual") {
+        notice.set(`${remote.id} 的档位是手动配置，未被覆盖`);
+        return;
+      }
+      updateModel(index, {
+        reasoning: cloneReasoning(remote.reasoning),
+        capabilities: { ...existing.capabilities, reasoning: true },
+      });
+      notice.set(`${remote.id} 的思考档位已更新；保存后生效。`);
+    } else {
+      const spec = inferModelSpec(remote.id, current().template_id ?? current().id);
+      spec.display_name = remote.display_name?.trim() || spec.display_name;
+      if (remote.reasoning) {
+        spec.reasoning = cloneReasoning(remote.reasoning);
+        spec.capabilities = { ...spec.capabilities, reasoning: true };
+      }
+      update({ models: [...draft().models, spec] });
+      notice.set(`${remote.id} 已加入草稿；保存后生效。`);
     }
-    const spec = inferModelSpec(remote.id);
-    spec.display_name = remote.display_name?.trim() || spec.display_name;
-    update({ models: [...draft().models, spec] });
     remoteModels.set((remoteModels() ?? []).filter((model) => model.id !== remote.id));
   }
 
@@ -278,6 +303,56 @@ export function ModelProviderScreen(props: {
     if (!result) return palette.text3;
     if (result.ok) return palette.green;
     return result.category === "disabled" ? palette.text3 : palette.red;
+  }
+
+  function updateReasoning(next: ReasoningSpec | null) {
+    const model = modelDraft();
+    if (!model) return;
+    modelDraft.set({
+      ...model,
+      reasoning: next,
+      capabilities: next
+        ? { ...model.capabilities, reasoning: true }
+        : model.capabilities,
+    });
+  }
+
+  function toggleReasoningLevel(level: ReasoningLevel) {
+    const model = modelDraft();
+    if (!model) return;
+    const current = model.reasoning;
+    const levels = current ? [...current.levels] : [];
+    const index = levels.indexOf(level);
+    if (index >= 0) levels.splice(index, 1);
+    else levels.push(level);
+    levels.sort(
+      (left, right) =>
+        REASONING_LEVEL_OPTIONS.findIndex((option) => option.value === left) -
+        REASONING_LEVEL_OPTIONS.findIndex((option) => option.value === right),
+    );
+    if (levels.length === 0) {
+      updateReasoning(null);
+      return;
+    }
+    updateReasoning({
+      levels,
+      default_level:
+        current?.default_level && levels.includes(current.default_level)
+          ? current.default_level
+          : null,
+      supports_toggle: current?.supports_toggle ?? false,
+      source: "manual",
+    });
+  }
+
+  function setDefaultReasoningLevel(level: ReasoningLevel | null) {
+    const model = modelDraft();
+    if (!model?.reasoning) return;
+    updateReasoning({
+      ...model.reasoning,
+      default_level: level,
+      source: "manual",
+    });
   }
 
   function renderModelEditor(): JSX.Element | null {
@@ -350,6 +425,117 @@ export function ModelProviderScreen(props: {
               })
             }
           />
+        </View>
+        <View style={{ gap: 5 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <T style={{ fontSize: 8, color: palette.text2, fontWeight: 500 }}>思考档位</T>
+            <T testID="model-reasoning-source" style={{ fontSize: 7.5, color: palette.text3 }}>
+              {reasoningSourceLabel(model.reasoning?.source)}
+            </T>
+            <T style={{ flex: 1, fontSize: 7.5, color: palette.text3, textAlign: "right" }}>
+              {model.reasoning?.levels.length
+                ? `${model.reasoning.levels.length} 档`
+                : model.capabilities.reasoning
+                  ? "未声明 · 默认低/中/高"
+                  : "模型未启用推理"}
+            </T>
+          </View>
+          {model.capabilities.reasoning ? (
+            <>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
+                {REASONING_LEVEL_OPTIONS.map((option) => {
+                  const active = model.reasoning?.levels.includes(option.value) ?? false;
+                  return (
+                    <Pressable
+                      key={option.value}
+                      testID={`model-reasoning-level-${option.value}`}
+                      label={`思考档位 ${option.label}`}
+                      onPress={() => toggleReasoningLevel(option.value)}
+                      style={{
+                        minHeight: 0,
+                        minWidth: 0,
+                        height: 22,
+                        paddingHorizontal: 8,
+                        alignItems: "center",
+                        justifyContent: "center",
+                        borderRadius: 6,
+                        borderWidth: 1,
+                        borderColor: active ? palette.accent : palette.line,
+                        backgroundColor: active ? palette.accentSoft : "transparent",
+                      }}
+                    >
+                      <T style={{ fontSize: 7.5, color: active ? palette.accent : palette.text2 }}>
+                        {option.label}
+                      </T>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              {model.reasoning?.levels.length ? (
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5, alignItems: "center" }}>
+                  <T style={{ fontSize: 7.5, color: palette.text3 }}>默认</T>
+                  <Pressable
+                    testID="model-reasoning-default-none"
+                    label="默认档位不指定"
+                    onPress={() => setDefaultReasoningLevel(null)}
+                    style={{
+                      minHeight: 0,
+                      minWidth: 0,
+                      height: 20,
+                      paddingHorizontal: 7,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      borderRadius: 5,
+                      borderWidth: 1,
+                      borderColor: model.reasoning?.default_level
+                        ? palette.line
+                        : palette.accent,
+                    }}
+                  >
+                    <T
+                      style={{
+                        fontSize: 7,
+                        color: model.reasoning?.default_level ? palette.text2 : palette.accent,
+                      }}
+                    >
+                      不指定
+                    </T>
+                  </Pressable>
+                  {model.reasoning.levels.map((level) => {
+                    const active = model.reasoning?.default_level === level;
+                    return (
+                      <Pressable
+                        key={level}
+                        testID={`model-reasoning-default-${level}`}
+                        label={`设为默认 ${reasoningLevelLabel(level)}`}
+                        onPress={() => setDefaultReasoningLevel(level)}
+                        style={{
+                          minHeight: 0,
+                          minWidth: 0,
+                          height: 20,
+                          paddingHorizontal: 7,
+                          alignItems: "center",
+                          justifyContent: "center",
+                          borderRadius: 5,
+                          borderWidth: 1,
+                          borderColor: active ? palette.accent : palette.line,
+                          backgroundColor: active ? palette.accentSoft : "transparent",
+                        }}
+                      >
+                        <T style={{ fontSize: 7, color: active ? palette.accent : palette.text2 }}>
+                          {reasoningLevelLabel(level)}
+                        </T>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              ) : null}
+            </>
+          ) : (
+            <T style={{ fontSize: 7, color: palette.text3 }}>
+              先在“能力”里启用推理，再选择模型支持的档位；留空表示使用通用低/中/高。
+            </T>
+          )}
         </View>
       </View>
     );
@@ -627,26 +813,36 @@ export function ModelProviderScreen(props: {
                     </Pressable>
                   </View>
                   <ScrollList maxHeight={180}>
-                    {remoteModels()!.map((remote) => (
-                      <View
-                        style={{
-                          flexDirection: "row",
-                          alignItems: "center",
-                          gap: 8,
-                          height: 28,
-                          paddingHorizontal: 9,
-                        }}
-                      >
-                        <T style={{ flex: 1, fontSize: 8, numberOfLines: 1 }}>{remote.id}</T>
-                        <Pressable
-                          label={`添加 ${remote.id}`}
-                          onPress={() => addRemoteModel(remote)}
-                          style={{ minHeight: 0, minWidth: 0 }}
+                    {remoteModels()!.map((remote) => {
+                      const exists = current().models.some((model) => model.id === remote.id);
+                      const levels = remote.reasoning?.levels
+                        .map(reasoningLevelLabel)
+                        .join(" / ");
+                      return (
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 8,
+                            height: 28,
+                            paddingHorizontal: 9,
+                          }}
                         >
-                          <T style={{ fontSize: 7.5, color: palette.accent }}>添加</T>
-                        </Pressable>
-                      </View>
-                    ))}
+                          <T style={{ flex: 1, fontSize: 8, numberOfLines: 1 }}>
+                            {levels ? `${remote.id} · ${levels}` : remote.id}
+                          </T>
+                          <Pressable
+                            label={`${exists ? "应用档位" : "添加"} ${remote.id}`}
+                            onPress={() => addRemoteModel(remote)}
+                            style={{ minHeight: 0, minWidth: 0 }}
+                          >
+                            <T style={{ fontSize: 7.5, color: palette.accent }}>
+                              {exists ? "应用档位" : "添加"}
+                            </T>
+                          </Pressable>
+                        </View>
+                      );
+                    })}
                   </ScrollList>
                 </View>
               ) : null}
@@ -851,6 +1047,7 @@ function cloneModel(model: ModelSpec): ModelSpec {
     ...model,
     capabilities: { ...model.capabilities },
     pricing: model.pricing ? { ...model.pricing } : null,
+    reasoning: cloneReasoning(model.reasoning),
   };
 }
 

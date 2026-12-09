@@ -271,7 +271,16 @@ function resultFor(
       return {
         provider_id: params.provider_id,
         models: [
-          { id: "deepseek-flash", display_name: "DeepSeek Flash" },
+          {
+            id: "deepseek-flash",
+            display_name: "DeepSeek Flash",
+            reasoning: {
+              levels: ["low", "high", "max"],
+              default_level: "high",
+              supports_toggle: false,
+              source: "provider",
+            },
+          },
           { id: "deepseek-v4-pro" },
         ],
       };
@@ -1122,6 +1131,17 @@ test("opencode go preset fills the generic compatibility headers", async () => {
   expect(provider?.base_url).toBe("https://opencode.ai/zen/go/v1");
   expect(provider?.session_header).toBe("x-opencode-session");
   expect(provider?.user_agent).toBe("sbot/0.1.0");
+  const models = provider?.models as Array<Record<string, unknown>>;
+  const deepseek = models.find((model) => model.id === "deepseek-v4.1-flash");
+  expect(deepseek?.reasoning).toEqual({
+    levels: ["low", "high", "max"],
+    default_level: null,
+    supports_toggle: false,
+    source: "catalog",
+  });
+  expect(
+    (deepseek?.capabilities as Record<string, unknown> | undefined)?.reasoning,
+  ).toBe(true);
 });
 
 test("model provider detail saves a key, fetches models and tests", async () => {
@@ -1173,9 +1193,18 @@ test("model provider detail saves a key, fetches models and tests", async () => 
   );
   const saves = state.calls.filter((call) => call.method === "model.provider.save");
   const models = (saves[1]?.params?.provider as Record<string, unknown> | undefined)?.models;
+  const savedModels = models as Array<Record<string, unknown>> | undefined;
+  expect(savedModels?.map((model) => model.id)).toContain("deepseek-flash");
+  const remoteModel = savedModels?.find((model) => model.id === "deepseek-flash");
+  expect(remoteModel?.reasoning).toEqual({
+    levels: ["low", "high", "max"],
+    default_level: "high",
+    supports_toggle: false,
+    source: "provider",
+  });
   expect(
-    (models as Array<Record<string, unknown>> | undefined)?.map((model) => model.id),
-  ).toContain("deepseek-flash");
+    (remoteModel?.capabilities as Record<string, unknown> | undefined)?.reasoning,
+  ).toBe(true);
 
   await app.press("label:测试连接");
   await app.waitUntil(() =>

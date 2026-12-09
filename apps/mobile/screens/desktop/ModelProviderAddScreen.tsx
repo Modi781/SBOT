@@ -92,7 +92,7 @@ export function ModelProviderAddScreen(props: {
     baseUrl.set(preset.base_url);
     auth.set(preset.auth);
     apiKeyEnv.set(preset.api_key_env ?? "");
-    models.set(preset.models.map(inferModelSpec));
+    models.set(preset.models.map((id) => inferModelSpec(id, preset.id)));
     error.set(null);
     notice.set(null);
   }
@@ -104,7 +104,7 @@ export function ModelProviderAddScreen(props: {
       notice.set(`${id} 已在目录中`);
       return;
     }
-    models.set([...models(), inferModelSpec(id)]);
+    models.set([...models(), inferModelSpec(id, selected()?.id)]);
     modelInput.set("");
   }
 

@@ -16,6 +16,78 @@ export interface ModelCapabilities {
   embeddings: boolean;
 }
 
+/** Canonical thinking-level ladder shared with the daemon. */
+export type ReasoningLevel =
+  | "off"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max";
+
+export type ReasoningSource = "unknown" | "provider" | "catalog" | "manual";
+
+export interface ReasoningSpec {
+  levels: ReasoningLevel[];
+  default_level?: ReasoningLevel | null;
+  supports_toggle: boolean;
+  source: ReasoningSource;
+}
+
+export const REASONING_LEVEL_OPTIONS: Array<{
+  value: ReasoningLevel;
+  label: string;
+  desc: string;
+  bars: number;
+}> = [
+  { value: "off", label: "关闭", desc: "不启用思考", bars: 0 },
+  { value: "minimal", label: "极低", desc: "最少推理", bars: 1 },
+  { value: "low", label: "低", desc: "更快，适合简单调度", bars: 2 },
+  { value: "medium", label: "中", desc: "质量与速度平衡", bars: 3 },
+  { value: "high", label: "高", desc: "更多推理，适合复杂规划", bars: 4 },
+  { value: "xhigh", label: "极高", desc: "更深的推理预算", bars: 5 },
+  { value: "max", label: "最高", desc: "模型允许的最大推理", bars: 6 },
+];
+
+export function reasoningLevelLabel(level: ReasoningLevel | null | undefined): string {
+  return REASONING_LEVEL_OPTIONS.find((option) => option.value === level)?.label ?? "默认";
+}
+
+export function reasoningLevelRank(level: ReasoningLevel): number {
+  return REASONING_LEVEL_OPTIONS.findIndex((option) => option.value === level);
+}
+
+export function reasoningSourceLabel(source: string | null | undefined): string {
+  if (source === "provider") return "来自 Provider";
+  if (source === "catalog") return "内置目录";
+  if (source === "manual") return "手动配置";
+  return "未声明";
+}
+
+/** Levels the daemon will accept for this model, including its fallback. */
+export function modelReasoningLevels(model: ModelSpec): ReasoningLevel[] {
+  if (!model.capabilities.reasoning) return [];
+  if (model.reasoning) return [...model.reasoning.levels];
+  return ["low", "medium", "high"];
+}
+
+export function modelDefaultReasoningLevel(model: ModelSpec): ReasoningLevel | null {
+  const level = model.reasoning?.default_level ?? null;
+  return level && modelReasoningLevels(model).includes(level) ? level : null;
+}
+
+export function cloneReasoning(spec: ReasoningSpec | null | undefined): ReasoningSpec | null {
+  return spec
+    ? {
+        levels: [...spec.levels],
+        default_level: spec.default_level ?? null,
+        supports_toggle: spec.supports_toggle,
+        source: spec.source,
+      }
+    : null;
+}
+
 export interface ModelPricing {
   input_per_mtok: number;
   output_per_mtok: number;
@@ -31,6 +103,7 @@ export interface ModelSpec {
   max_output_tokens: number;
   capabilities: ModelCapabilities;
   pricing?: ModelPricing | null;
+  reasoning?: ReasoningSpec | null;
 }
 
 export interface ModelProvider {
@@ -93,6 +166,7 @@ export interface ModelTestResult {
 export interface RemoteModel {
   id: string;
   display_name?: string | null;
+  reasoning?: ReasoningSpec | null;
 }
 
 export interface ProviderPreset {
@@ -270,8 +344,31 @@ const EMPTY_CAPABILITIES: ModelCapabilities = {
   embeddings: false,
 };
 
+function catalogReasoning(levels: ReasoningLevel[]): ReasoningSpec {
+  return {
+    levels,
+    default_level: null,
+    supports_toggle: false,
+    source: "catalog",
+  };
+}
+
+/** Verified OpenCode Go levels; keep in sync with the Rust preset. */
+const OPENCODE_GO_REASONING: Record<string, ReasoningSpec> = {
+  "deepseek-v4.1-flash": catalogReasoning(["low", "high", "max"]),
+  "kimi-k3": catalogReasoning(["max"]),
+  "minimax-m3.1-flash": catalogReasoning(["low", "medium", "high", "xhigh", "max"]),
+};
+
+function presetReasoning(providerId: string | undefined, modelId: string): ReasoningSpec | null {
+  if (providerId === "opencode-go" || providerId === "opencode-go-responses") {
+    return cloneReasoning(OPENCODE_GO_REASONING[modelId]);
+  }
+  return null;
+}
+
 /** Conservative per-model defaults used when an ID is added manually. */
-export function inferModelSpec(id: string): ModelSpec {
+function inferModelSpecBase(id: string): ModelSpec {
   const value = id.trim().toLowerCase();
   const base = {
     id: id.trim(),
@@ -318,6 +415,22 @@ export function inferModelSpec(id: string): ModelSpec {
     return { ...base, context_window: 256_000, max_output_tokens: 32_000 };
   }
   return { ...base, context_window: 128_000, max_output_tokens: 8_192 };
+}
+
+/**
+ * Infer a model spec, then overlay verified preset metadata when the provider
+ * template is known. Without the overlay the UI would keep `reasoning=false`
+ * for the OpenCode Go models and never show the effort control.
+ */
+export function inferModelSpec(id: string, providerId?: string): ModelSpec {
+  const spec = inferModelSpecBase(id);
+  const reasoning = presetReasoning(providerId, spec.id);
+  if (!reasoning) return spec;
+  return {
+    ...spec,
+    capabilities: { ...spec.capabilities, reasoning: true },
+    reasoning,
+  };
 }
 
 export function providerLabel(provider: Pick<ModelProvider, "display_name" | "id">): string {
@@ -411,6 +524,7 @@ export function toProviderInput(provider: ModelProvider): ModelProviderInput {
       ...model,
       capabilities: { ...model.capabilities },
       pricing: model.pricing ?? null,
+      reasoning: cloneReasoning(model.reasoning),
     })),
   };
 }
@@ -419,7 +533,16 @@ export function toProviderInput(provider: ModelProvider): ModelProviderInput {
 export function providerGroups(view: ModelGatewayView): Array<{
   id: string;
   name: string;
-  models: Array<{ id: string; name: string; vision?: boolean; reasoning?: boolean }>;
+  models: Array<{
+    id: string;
+    name: string;
+    vision?: boolean;
+    reasoning?: boolean;
+    reasoning_levels: ReasoningLevel[];
+    default_reasoning_level: ReasoningLevel | null;
+    reasoning_toggle: boolean;
+    reasoning_source: string;
+  }>;
 }> {
   return view.providers
     .filter((provider) => provider.enabled)
@@ -433,6 +556,10 @@ export function providerGroups(view: ModelGatewayView): Array<{
           name: model.display_name || model.id,
           vision: model.capabilities.vision,
           reasoning: model.capabilities.reasoning,
+          reasoning_levels: modelReasoningLevels(model),
+          default_reasoning_level: modelDefaultReasoningLevel(model),
+          reasoning_toggle: model.reasoning?.supports_toggle ?? false,
+          reasoning_source: model.reasoning?.source ?? "unknown",
         })),
     }))
     .filter((group) => group.models.length > 0);
