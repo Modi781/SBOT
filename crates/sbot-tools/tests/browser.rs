@@ -115,6 +115,12 @@ async fn handle_socket(mut socket: WebSocket) {
                 let expression = request["params"]["expression"].as_str().unwrap_or_default();
                 let value = if expression.contains("document.title") {
                     json!({ "title": "Mock Page", "url": "http://example.test/landing" })
+                } else if expression.contains("typed:") {
+                    json!({ "typed": !expression.contains("#missing"), "tag": "input" })
+                } else if expression.contains("resolve({ found:") {
+                    json!({ "found": !expression.contains("#missing") })
+                } else if expression.contains("window.scrollX") {
+                    json!({ "x": 0.0, "y": 120.0, "mode": "element" })
                 } else if expression.contains("scrollIntoView") {
                     if expression.contains("#missing") {
                         json!({ "clicked": false })
@@ -183,6 +189,60 @@ fn full_registry(endpoint: &str) -> ToolRegistry {
 fn unused_local_port() -> u16 {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.local_addr().unwrap().port()
+}
+
+#[tokio::test]
+async fn type_wait_scroll_and_evaluate_are_exposed() {
+    let mock = start_mock_cdp().await;
+    let dir = tempfile::tempdir().unwrap();
+    let registry = browser_registry(&mock.endpoint);
+    let ctx = context(dir.path());
+
+    let typed = registry
+        .execute(
+            "browser.type",
+            ctx.clone(),
+            json!({ "selector": "#name", "text": "hello" }),
+        )
+        .await
+        .unwrap();
+    let typed: Value = serde_json::from_str(&typed.content).unwrap();
+    assert_eq!(typed["typed"], true);
+    assert_eq!(typed["tag"], "input");
+
+    let waited = registry
+        .execute(
+            "browser.wait",
+            ctx.clone(),
+            json!({ "selector": "#ready", "timeout_ms": 500 }),
+        )
+        .await
+        .unwrap();
+    let waited: Value = serde_json::from_str(&waited.content).unwrap();
+    assert_eq!(waited["found"], true);
+
+    let scrolled = registry
+        .execute(
+            "browser.scroll",
+            ctx.clone(),
+            json!({ "selector": "#footer" }),
+        )
+        .await
+        .unwrap();
+    let scrolled: Value = serde_json::from_str(&scrolled.content).unwrap();
+    assert_eq!(scrolled["scrolled"], true);
+    assert_eq!(scrolled["y"], 120.0);
+
+    let evaluated = registry
+        .execute(
+            "browser.evaluate",
+            ctx,
+            json!({ "expression": "document.title" }),
+        )
+        .await
+        .unwrap();
+    let evaluated: Value = serde_json::from_str(&evaluated.content).unwrap();
+    assert_eq!(evaluated["result"]["title"], "Mock Page");
 }
 
 #[tokio::test]

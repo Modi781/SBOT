@@ -4,13 +4,13 @@ use chrono::Duration;
 use rusqlite::{Connection, params};
 use sbot_domain::{
     ActionRequest, Approval, ApprovalDecision, ApprovalDelegation, ApprovalState, Artifact,
-    AutonomyLevel, Channel, ChannelKind, ContextPack, ContextPackId, ContextPackState,
-    ContextSource, ContextSourceKind, DelegationId, DelegationScope, DelegationState, Device,
-    DeviceStatus, EmailDraft, EmailDraftState, EventKind, Feedback, FeedbackId, FeedbackKind,
-    FeedbackState, Mandate, MemberRole, MemberStatus, Memory, MemoryKind, MemoryScope,
-    MemorySource, MemoryState, MemoryTier, Notification, NotificationCategory, NotificationState,
-    OutboxEntry, OutboxState, Project, ProjectId, ProjectItem, ProjectItemKind, ProjectPolicy,
-    ProjectStatus, Receipt, RiskLevel, Run, RunState, Sensitivity, Skill, SkillId,
+    AutonomyLevel, Bot, BotId, BotKind, Channel, ChannelKind, ContextPack, ContextPackId,
+    ContextPackState, ContextSource, ContextSourceKind, DelegationId, DelegationScope,
+    DelegationState, Device, DeviceStatus, EmailDraft, EmailDraftState, EventKind, Feedback,
+    FeedbackId, FeedbackKind, FeedbackState, Mandate, MemberRole, MemberStatus, Memory, MemoryKind,
+    MemoryScope, MemorySource, MemoryState, MemoryTier, Notification, NotificationCategory,
+    NotificationState, OutboxEntry, OutboxState, Project, ProjectId, ProjectItem, ProjectItemKind,
+    ProjectPolicy, ProjectStatus, Receipt, RiskLevel, Run, RunState, Sensitivity, Skill, SkillId,
     SkillPermissions, SkillState, SkillStep, Subscription, SubscriptionId, SubscriptionKind,
     SubscriptionState, Task, TaskReport, TaskState, Thread, Trigger, TriggerContent,
     TriggerDisposition, UndoState, Watch, WatchAction, WatchCondition, WatchFeedback, WatchHit,
@@ -1412,6 +1412,79 @@ async fn set_task_device_preserves_state_and_emits_binding_event() {
         .await
         .unwrap_err();
     assert!(matches!(err, StoreError::NotFound { kind: "task", .. }));
+}
+
+#[tokio::test]
+async fn bot_approvals_join_tasks_and_filter_by_state() {
+    let store = Store::open_in_memory().unwrap();
+    let (workspace, _channel, thread) = seed(&store).await;
+    let bot = store
+        .create_bot(Bot {
+            id: BotId::new(),
+            workspace_id: workspace.id,
+            name: "Approvals".to_owned(),
+            instructions: String::new(),
+            model: None,
+            worker_model: None,
+            reasoning_effort: None,
+            approval_mode: Default::default(),
+            is_default: true,
+            kind: BotKind::User,
+            created_at: now_ms(),
+            updated_at: now_ms(),
+        })
+        .await
+        .unwrap();
+
+    let mut owned = task(workspace.id, Some(thread.id));
+    owned.bot_id = Some(bot.id);
+    let owned_run = run(owned.id);
+    let (owned, owned_run) = store.create_task_with_run(owned, owned_run).await.unwrap();
+    store
+        .update_task_state(owned.id, TaskState::Running, None)
+        .await
+        .unwrap();
+    store
+        .update_task_state(owned.id, TaskState::WaitingApproval, None)
+        .await
+        .unwrap();
+    store
+        .create_approval(approval(workspace.id, owned.id, owned_run.id))
+        .await
+        .unwrap();
+
+    let other = task(workspace.id, None);
+    let other_run = run(other.id);
+    let (other, other_run) = store.create_task_with_run(other, other_run).await.unwrap();
+    store
+        .update_task_state(other.id, TaskState::Running, None)
+        .await
+        .unwrap();
+    store
+        .update_task_state(other.id, TaskState::WaitingApproval, None)
+        .await
+        .unwrap();
+    store
+        .create_approval(approval(workspace.id, other.id, other_run.id))
+        .await
+        .unwrap();
+
+    let pending = store
+        .list_bot_approvals(bot.id, Some(ApprovalState::Pending), 10)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].task_id, owned.id);
+
+    let all = store.list_bot_approvals(bot.id, None, 10).await.unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].task_id, owned.id);
+
+    let empty = store
+        .list_bot_approvals(bot.id, Some(ApprovalState::Approved), 10)
+        .await
+        .unwrap();
+    assert!(empty.is_empty());
 }
 
 #[tokio::test]

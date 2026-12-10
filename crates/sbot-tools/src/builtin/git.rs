@@ -1,10 +1,10 @@
 //! Git tools confined to repositories inside the workspace.
 //!
+//! The read-only tools are mounted by the Router only; workers use
+//! `shell.exec` for git, including staging and commits.
+//!
 //! Risk map:
 //! - `git.status` / `git.diff` / `git.log` / `git.show`: R0, read-only.
-//! - `git.add`: R1, stages workspace paths; the index can be inspected with
-//!   `git.status` (no reset tool is exposed).
-//! - `git.commit`: R2, creates a repository history entry.
 //!
 //! Commands are executed as argv (never through a shell) with a scrubbed
 //! environment, `GIT_TERMINAL_PROMPT=0`, a bounded runtime and capped output.
@@ -31,11 +31,9 @@ use crate::tool::Tool;
 use crate::types::{ToolOutput, ToolStart};
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
-const COMMIT_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_STREAM_BYTES: usize = 256 * 1024;
 const MAX_ERROR_BYTES: usize = 8 * 1024;
-const MAX_COMMIT_MESSAGE_BYTES: usize = 10_000;
 const DEFAULT_LOG_LIMIT: u32 = 20;
 const MAX_LOG_LIMIT: u32 = 1_000;
 const DEFAULT_REV: &str = "HEAD";
@@ -46,8 +44,6 @@ const STATUS_NAME: &str = "git.status";
 const DIFF_NAME: &str = "git.diff";
 const LOG_NAME: &str = "git.log";
 const SHOW_NAME: &str = "git.show";
-const ADD_NAME: &str = "git.add";
-const COMMIT_NAME: &str = "git.commit";
 
 // ---------------------------------------------------------------------------
 // Argument types
@@ -89,24 +85,6 @@ struct ShowArgs {
 
 fn default_rev() -> String {
     DEFAULT_REV.to_owned()
-}
-
-#[derive(Debug, Deserialize)]
-struct AddArgs {
-    #[serde(default)]
-    repo: Option<String>,
-    paths: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CommitArgs {
-    #[serde(default)]
-    repo: Option<String>,
-    message: String,
-    #[serde(default)]
-    paths: Option<Vec<String>>,
-    #[serde(default)]
-    all: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -222,26 +200,6 @@ fn resolve_repo_path(
     }
     let ws = resolve_workspace_path(&ctx.workspace_root, input)?;
     strip_repo_prefix(repo, tool, &ws.absolute, input)
-}
-
-/// Like [`resolve_repo_path`], but also rejects absolute paths: `git.add`
-/// accepts only workspace-relative paths.
-fn resolve_add_path(
-    ctx: &ToolContext,
-    repo: &Repo,
-    tool: &str,
-    input: &str,
-) -> Result<String, ToolError> {
-    if input.is_empty() {
-        return Err(ToolError::invalid(tool, "paths must not be empty"));
-    }
-    if Path::new(input).is_absolute() {
-        return Err(ToolError::invalid(
-            tool,
-            format!("paths must be workspace-relative: {input}"),
-        ));
-    }
-    resolve_repo_path(ctx, repo, tool, input)
 }
 
 fn strip_repo_prefix(
@@ -728,281 +686,6 @@ impl Tool for GitShowTool {
                 "duration_ms": run.duration_ms,
             }),
         ))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// git.add
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Default, Clone, Copy)]
-pub struct GitAddTool;
-
-impl GitAddTool {
-    pub const fn new() -> Self {
-        Self
-    }
-}
-
-#[async_trait::async_trait]
-impl Tool for GitAddTool {
-    fn name(&self) -> &str {
-        ADD_NAME
-    }
-
-    fn description(&self) -> &str {
-        "Stage workspace-relative paths in a repository, then return the resulting status."
-    }
-
-    fn schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "repo": {
-                    "type": "string",
-                    "description": "Workspace-relative repository path; defaults to the workspace root."
-                },
-                "paths": {
-                    "type": "array",
-                    "minItems": 1,
-                    "items": { "type": "string" },
-                    "description": "Workspace-relative paths to stage; '.' stages the repository root."
-                }
-            },
-            "required": ["paths"],
-            "additionalProperties": false
-        })
-    }
-
-    fn risk(&self, _args: &Value) -> RiskLevel {
-        RiskLevel::R1
-    }
-
-    async fn start(&self, ctx: ToolContext, args: Value) -> Result<ToolStart, ToolError> {
-        let args: AddArgs = parse_args(ADD_NAME, args)?;
-        if args.paths.is_empty() {
-            return Err(ToolError::invalid(
-                ADD_NAME,
-                "paths must contain at least one entry",
-            ));
-        }
-        let repo = resolve_repo(&ctx, ADD_NAME, args.repo.as_deref()).await?;
-
-        let mut pathspecs = Vec::with_capacity(args.paths.len());
-        for path in &args.paths {
-            pathspecs.push(resolve_add_path(&ctx, &repo, ADD_NAME, path)?);
-        }
-
-        let mut argv: Vec<String> = vec!["add".to_owned(), "--".to_owned()];
-        argv.extend(pathspecs.iter().cloned());
-        let run = run_git(
-            &ctx,
-            ADD_NAME,
-            &repo.absolute,
-            &argv,
-            GIT_TIMEOUT.min(ctx.timeout),
-        )
-        .await?;
-        ensure_success(ADD_NAME, &run)?;
-
-        let status = run_git(
-            &ctx,
-            ADD_NAME,
-            &repo.absolute,
-            &["status", "--porcelain=v1", "-b"],
-            GIT_TIMEOUT.min(ctx.timeout),
-        )
-        .await?;
-        ensure_success(ADD_NAME, &status)?;
-        let text = String::from_utf8_lossy(&status.stdout);
-        let summary = parse_status(&text, status.stdout_truncated);
-        let body = json!({
-            "branch": &summary.branch,
-            "detached": summary.detached,
-            "entries": &summary.entries,
-        });
-        let (content, capped) = cap_json(&body);
-        let truncated = status.stdout_truncated || capped;
-
-        Ok(completed(
-            content,
-            json!({
-                "repo": repo.relative,
-                "paths": args.paths,
-                "repo_paths": pathspecs,
-                "count": summary.count,
-                "exit_code": run.status.code(),
-                "truncated": truncated,
-                "duration_ms": run.duration_ms,
-            }),
-        ))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// git.commit
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Default, Clone, Copy)]
-pub struct GitCommitTool;
-
-impl GitCommitTool {
-    pub const fn new() -> Self {
-        Self
-    }
-}
-
-#[async_trait::async_trait]
-impl Tool for GitCommitTool {
-    fn name(&self) -> &str {
-        COMMIT_NAME
-    }
-
-    fn description(&self) -> &str {
-        "Stage paths (or all changes), create a commit, and return the commit hash and subject. Requires configured git user.name/user.email."
-    }
-
-    fn schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "repo": {
-                    "type": "string",
-                    "description": "Workspace-relative repository path; defaults to the workspace root."
-                },
-                "message": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": MAX_COMMIT_MESSAGE_BYTES,
-                    "description": "Commit message (1..10000 bytes)."
-                },
-                "paths": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Optional workspace-relative paths to stage before committing."
-                },
-                "all": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "Stage all changes (git add -A) before committing."
-                }
-            },
-            "required": ["message"],
-            "additionalProperties": false
-        })
-    }
-
-    fn risk(&self, _args: &Value) -> RiskLevel {
-        RiskLevel::R2
-    }
-
-    async fn start(&self, ctx: ToolContext, args: Value) -> Result<ToolStart, ToolError> {
-        let args: CommitArgs = parse_args(COMMIT_NAME, args)?;
-        if args.message.trim().is_empty() {
-            return Err(ToolError::invalid(COMMIT_NAME, "message must not be empty"));
-        }
-        if args.message.len() > MAX_COMMIT_MESSAGE_BYTES {
-            return Err(ToolError::invalid(
-                COMMIT_NAME,
-                format!("message must be at most {MAX_COMMIT_MESSAGE_BYTES} bytes"),
-            ));
-        }
-        if args.message.contains('\0') {
-            return Err(ToolError::invalid(
-                COMMIT_NAME,
-                "message must not contain NUL",
-            ));
-        }
-
-        let repo = resolve_repo(&ctx, COMMIT_NAME, args.repo.as_deref()).await?;
-        let timeout = GIT_TIMEOUT.min(ctx.timeout);
-
-        let mut staged_paths = Vec::new();
-        if args.all {
-            let run = run_git(&ctx, COMMIT_NAME, &repo.absolute, &["add", "-A"], timeout).await?;
-            ensure_success(COMMIT_NAME, &run)?;
-        } else if let Some(paths) = args.paths.as_ref().filter(|paths| !paths.is_empty()) {
-            for path in paths {
-                staged_paths.push(resolve_add_path(&ctx, &repo, COMMIT_NAME, path)?);
-            }
-            let mut argv: Vec<String> = vec!["add".to_owned(), "--".to_owned()];
-            argv.extend(staged_paths.iter().cloned());
-            let run = run_git(&ctx, COMMIT_NAME, &repo.absolute, &argv, timeout).await?;
-            ensure_success(COMMIT_NAME, &run)?;
-        }
-
-        let commit = run_git(
-            &ctx,
-            COMMIT_NAME,
-            &repo.absolute,
-            &["commit", "-m", args.message.as_str()],
-            COMMIT_TIMEOUT.min(ctx.timeout),
-        )
-        .await?;
-        ensure_success(COMMIT_NAME, &commit)?;
-
-        let hash = run_git(
-            &ctx,
-            COMMIT_NAME,
-            &repo.absolute,
-            &["rev-parse", "HEAD"],
-            timeout,
-        )
-        .await?;
-        ensure_success(COMMIT_NAME, &hash)?;
-        let hash = String::from_utf8_lossy(&hash.stdout).trim().to_owned();
-        if hash.is_empty() {
-            return Err(ToolError::Internal(format!(
-                "{COMMIT_NAME}: git rev-parse HEAD returned no hash"
-            )));
-        }
-
-        let summary = run_git(
-            &ctx,
-            COMMIT_NAME,
-            &repo.absolute,
-            &["log", "-1", "--pretty=format:%h%x09%s", "HEAD"],
-            timeout,
-        )
-        .await?;
-        ensure_success(COMMIT_NAME, &summary)?;
-        let summary_text = String::from_utf8_lossy(&summary.stdout);
-        let (short_hash, subject) = summary_text
-            .trim_end()
-            .split_once('\t')
-            .unwrap_or((summary_text.trim(), ""));
-        let short_hash = short_hash.to_owned();
-        let subject = subject.to_owned();
-
-        let body = json!({
-            "hash": hash,
-            "short_hash": short_hash,
-            "summary": subject,
-            "repo": repo.relative,
-            "all": args.all,
-            "paths": staged_paths,
-        });
-        let (content, capped) = cap_json(&body);
-
-        Ok(ToolStart::Completed(ToolOutput {
-            content,
-            metadata: json!({
-                "repo": repo.relative,
-                "hash": hash,
-                "short_hash": short_hash,
-                "summary": subject,
-                "all": args.all,
-                "paths": staged_paths,
-                "truncated": capped,
-                "exit_code": commit.status.code(),
-                "duration_ms": commit.duration_ms,
-            }),
-            affected: Some(repo.relative),
-            preview: None,
-            reversible: false,
-            compensator: None,
-            cost_micros: 0,
-        }))
     }
 }
 

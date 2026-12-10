@@ -22,7 +22,7 @@ use sbot_server::{
     TunnelTokenStore,
 };
 use sbot_store::Store;
-use sbot_tools::ToolRegistry;
+use sbot_tools::{McpClient, McpServerConfig, McpTransportConfig, ToolRegistry};
 use sbot_watchdog::WatchdogConfig;
 use tokio_util::sync::CancellationToken;
 
@@ -146,6 +146,47 @@ async fn main() -> Result<()> {
     };
 
     let mut tools = ToolRegistry::builtin();
+    // External MCP tools become ordinary registry entries, so policy, approval
+    // and audit apply exactly like built-in tools.
+    for server in &config.mcp {
+        let transport = match (&server.url, &server.command) {
+            (Some(url), _) => McpTransportConfig::Http {
+                url: url.clone(),
+                headers: server.headers.clone(),
+            },
+            (None, Some(command)) => McpTransportConfig::Stdio {
+                command: command.clone(),
+                args: server.args.clone(),
+                env: server.env.clone(),
+                cwd: server.cwd.clone(),
+            },
+            (None, None) => {
+                tracing::warn!(server = %server.name, "mcp server needs url or command");
+                continue;
+            }
+        };
+        let mcp = McpServerConfig {
+            name: server.name.clone(),
+            transport,
+            request_timeout: sbot_tools::mcp::DEFAULT_REQUEST_TIMEOUT,
+            call_timeout: server
+                .call_timeout_secs
+                .map(std::time::Duration::from_secs)
+                .unwrap_or(sbot_tools::mcp::DEFAULT_CALL_TIMEOUT),
+            restart_on_failure: true,
+            max_restarts: sbot_tools::mcp::DEFAULT_MAX_RESTARTS,
+        };
+        match McpClient::connect(mcp).await {
+            Ok(client) => {
+                let count = client.tools().len();
+                client.register_with(&mut tools);
+                tracing::info!(server = %server.name, tools = count, "mcp server connected");
+            }
+            Err(err) => {
+                tracing::warn!(server = %server.name, error = %err, "mcp server connection failed");
+            }
+        }
+    }
     if let Some(hub) = &executors {
         tools.set_remote(hub.clone());
     }
@@ -195,6 +236,7 @@ async fn main() -> Result<()> {
         autonomy: AutonomyLevel::L2,
         risk_ceiling: RiskLevel::R2,
         memory_budget_tokens: 6_000,
+        network_allowlist: config.engine.network_allowlist.clone(),
         context_budget_chars: sbot_engine::budget::DEFAULT_CONTEXT_BUDGET_CHARS,
         undo_window: std::time::Duration::from_secs(24 * 60 * 60),
         attention: attention.clone(),

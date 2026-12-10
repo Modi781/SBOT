@@ -2,7 +2,7 @@
 
 use rusqlite::{Connection, params};
 use sbot_domain::{
-    Approval, ApprovalDecision, ApprovalId, ApprovalState, Artifact, EventKind, ProjectItem,
+    Approval, ApprovalDecision, ApprovalId, ApprovalState, Artifact, BotId, EventKind, ProjectItem,
     ProjectItemKind, Run, RunId, RunState, Task, TaskId, TaskReport, TaskState, ThreadId,
     WorkspaceId,
 };
@@ -20,6 +20,9 @@ const RUN_COLUMNS: &str = "id, task_id, state, model, started_at, ended_at, repo
 const APPROVAL_COLUMNS: &str = "id, workspace_id, task_id, run_id, action_json, risk,
      policy_rule_id, state, requested_at, expires_at, decided_at, decided_by, delegation_id,
      decision_json, second_confirmed";
+const APPROVAL_COLUMNS_QUALIFIED: &str = "a.id, a.workspace_id, a.task_id, a.run_id, \
+     a.action_json, a.risk, a.policy_rule_id, a.state, a.requested_at, a.expires_at, \
+     a.decided_at, a.decided_by, a.delegation_id, a.decision_json, a.second_confirmed";
 const ARTIFACT_COLUMNS: &str = "id, task_id, kind, uri, metadata_json, created_at";
 
 /// One task-to-thread binding. `primary` owns the reply target; `context`
@@ -827,6 +830,43 @@ impl Store {
                      ORDER BY requested_at DESC, id DESC"
                 ),
                 params![workspace_id.as_str()],
+                rows::approval,
+            ),
+        })
+        .await
+    }
+
+    /// List approvals for tasks owned by one bot, newest request first.
+    pub async fn list_bot_approvals(
+        &self,
+        bot_id: BotId,
+        state: Option<ApprovalState>,
+        limit: usize,
+    ) -> Result<Vec<Approval>, StoreError> {
+        let limit = codec::sql_limit(limit);
+        self.with_read(|conn| match state {
+            Some(state) => codec::query_vec(
+                conn,
+                &format!(
+                    "SELECT {APPROVAL_COLUMNS_QUALIFIED} FROM approvals a
+                     JOIN tasks t ON t.id = a.task_id
+                     WHERE t.bot_id = ?1 AND a.state = ?2
+                     ORDER BY a.requested_at DESC, a.id DESC
+                     LIMIT ?3"
+                ),
+                params![bot_id.as_str(), codec::wire(&state)?, limit],
+                rows::approval,
+            ),
+            None => codec::query_vec(
+                conn,
+                &format!(
+                    "SELECT {APPROVAL_COLUMNS_QUALIFIED} FROM approvals a
+                     JOIN tasks t ON t.id = a.task_id
+                     WHERE t.bot_id = ?1
+                     ORDER BY a.requested_at DESC, a.id DESC
+                     LIMIT ?2"
+                ),
+                params![bot_id.as_str(), limit],
                 rows::approval,
             ),
         })

@@ -1,13 +1,15 @@
 //! Filesystem tools confined to the workspace root.
 //!
 //! Risk map:
-//! - `fs.read` / `fs.list`: R0, read-only.
-//! - `fs.write`: R1, reversible through the `fs.restore` compensator.
+//! - `fs.read` / `fs.read_many` / `fs.list` / `fs.search`: R0, read-only.
+//! - `fs.write` / `fs.replace`: R1, reversible through the `fs.restore`
+//!   compensator.
 //! - `fs.restore`: R1, undo of an already-approved R1 write; accepts only
 //!   backups under `.sbot/undo`, so it cannot be used to write arbitrary files.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use globset::Glob;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
@@ -632,6 +634,383 @@ impl Tool for FsListTool {
             preview: None,
             reversible: false,
             compensator: None,
+            cost_micros: 0,
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// fs.search
+// ---------------------------------------------------------------------------
+
+const SEARCH_NAME: &str = "fs.search";
+const SEARCH_DEFAULT_RESULTS: usize = 50;
+const SEARCH_MAX_RESULTS: usize = 200;
+const SEARCH_MAX_FILES: usize = 2_000;
+const SEARCH_MAX_FILE_BYTES: u64 = 1024 * 1024;
+const SEARCH_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+const SEARCH_MAX_LINE_CHARS: usize = 300;
+/// Directories that are large, generated or private by default. Searching
+/// them makes every code query slower without adding useful results.
+const SEARCH_SKIP_DIRS: [&str; 8] = [
+    ".git",
+    "target",
+    "node_modules",
+    ".sbot",
+    ".venv",
+    "dist",
+    "build",
+    ".next",
+];
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FsSearchTool;
+
+impl FsSearchTool {
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchArgs {
+    query: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    glob: Option<String>,
+    #[serde(default)]
+    max_results: Option<usize>,
+    #[serde(default)]
+    case_sensitive: Option<bool>,
+}
+
+#[async_trait::async_trait]
+impl Tool for FsSearchTool {
+    fn name(&self) -> &str {
+        SEARCH_NAME
+    }
+
+    fn description(&self) -> &str {
+        "Search file contents inside the workspace line by line. Returns path, line number and the matching line. Skips .git, target, node_modules and similar generated directories."
+    }
+
+    fn schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Literal text to find. Case-insensitive by default."
+                },
+                "path": {
+                    "type": "string",
+                    "description": "Optional workspace-relative directory to search; defaults to the workspace root."
+                },
+                "glob": {
+                    "type": "string",
+                    "description": "Optional file glob such as `*.rs` or `src/**/*.toml`."
+                },
+                "max_results": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": SEARCH_MAX_RESULTS,
+                    "description": "Maximum matching lines to return (default 50)."
+                },
+                "case_sensitive": {
+                    "type": "boolean",
+                    "description": "Match case exactly (default false)."
+                }
+            },
+            "required": ["query"],
+            "additionalProperties": false
+        })
+    }
+
+    fn risk(&self, _args: &Value) -> RiskLevel {
+        RiskLevel::R0
+    }
+
+    async fn start(&self, ctx: ToolContext, args: Value) -> Result<ToolStart, ToolError> {
+        let args: SearchArgs = parse_args(SEARCH_NAME, args)?;
+        let query = args.query.trim();
+        if query.is_empty() {
+            return Err(ToolError::invalid(SEARCH_NAME, "query must not be empty"));
+        }
+        let root =
+            resolve_workspace_path(&ctx.workspace_root, args.path.as_deref().unwrap_or("."))?;
+        let metadata = tokio::fs::metadata(&root.absolute)
+            .await
+            .map_err(|err| ToolError::io(root.relative.clone(), err))?;
+        if !metadata.is_dir() {
+            return Err(ToolError::invalid(
+                SEARCH_NAME,
+                format!("not a directory: {}", root.relative),
+            ));
+        }
+        let matcher = match args
+            .glob
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            Some(pattern) => Some(
+                Glob::new(pattern)
+                    .map_err(|err| ToolError::invalid(SEARCH_NAME, format!("invalid glob: {err}")))?
+                    .compile_matcher(),
+            ),
+            None => None,
+        };
+        let limit = args
+            .max_results
+            .unwrap_or(SEARCH_DEFAULT_RESULTS)
+            .clamp(1, SEARCH_MAX_RESULTS);
+        let case_sensitive = args.case_sensitive.unwrap_or(false);
+        let needle = if case_sensitive {
+            query.to_owned()
+        } else {
+            query.to_lowercase()
+        };
+
+        let mut stack = vec![(root.absolute.clone(), String::new())];
+        let mut hits = Vec::new();
+        let mut files_scanned = 0usize;
+        let mut bytes_scanned = 0u64;
+        let mut truncated = false;
+
+        'walk: while let Some((dir, prefix)) = stack.pop() {
+            let mut entries = match tokio::fs::read_dir(&dir).await {
+                Ok(entries) => entries,
+                // An unreadable subdirectory should not fail the whole search.
+                Err(_) if !prefix.is_empty() => continue,
+                Err(err) => return Err(ToolError::io(root.relative.clone(), err)),
+            };
+            while let Some(entry) = entries
+                .next_entry()
+                .await
+                .map_err(|err| ToolError::io(dir.display().to_string(), err))?
+            {
+                let file_type = match entry.file_type().await {
+                    Ok(file_type) => file_type,
+                    Err(_) => continue,
+                };
+                let name = entry.file_name().to_string_lossy().to_string();
+                let relative = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                if file_type.is_dir() {
+                    if !SEARCH_SKIP_DIRS.contains(&name.as_str()) {
+                        stack.push((entry.path(), relative));
+                    }
+                    continue;
+                }
+                if !file_type.is_file() {
+                    // Symlinks are skipped so the walk cannot escape the root.
+                    continue;
+                }
+                if matcher
+                    .as_ref()
+                    .is_some_and(|matcher| !matcher.is_match(&relative))
+                {
+                    continue;
+                }
+                files_scanned += 1;
+                if files_scanned > SEARCH_MAX_FILES {
+                    truncated = true;
+                    break 'walk;
+                }
+                let file = match tokio::fs::File::open(entry.path()).await {
+                    Ok(file) => file,
+                    Err(_) => continue,
+                };
+                let mut bytes = Vec::new();
+                if file
+                    .take(SEARCH_MAX_FILE_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
+                if bytes.len() as u64 > SEARCH_MAX_FILE_BYTES {
+                    truncated = true;
+                    bytes.truncate(SEARCH_MAX_FILE_BYTES as usize);
+                }
+                bytes_scanned = bytes_scanned.saturating_add(bytes.len() as u64);
+                if bytes_scanned > SEARCH_MAX_TOTAL_BYTES {
+                    truncated = true;
+                    break 'walk;
+                }
+                // NUL bytes mark binary content; searching it is noise.
+                if bytes.contains(&0) {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&bytes);
+                for (index, line) in text.lines().enumerate() {
+                    let matched = if case_sensitive {
+                        line.contains(&needle)
+                    } else {
+                        line.to_lowercase().contains(&needle)
+                    };
+                    if !matched {
+                        continue;
+                    }
+                    let (text, _) = super::truncate_utf8(line.trim(), SEARCH_MAX_LINE_CHARS);
+                    hits.push(json!({
+                        "path": relative,
+                        "line": index + 1,
+                        "text": text,
+                    }));
+                    if hits.len() >= limit {
+                        truncated = true;
+                        break 'walk;
+                    }
+                }
+            }
+        }
+
+        Ok(ToolStart::Completed(ToolOutput::new(
+            json!({
+                "matches": hits,
+                "files_scanned": files_scanned,
+                "truncated": truncated,
+            })
+            .to_string(),
+        )))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// fs.replace
+// ---------------------------------------------------------------------------
+
+const REPLACE_NAME: &str = "fs.replace";
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FsReplaceTool;
+
+impl FsReplaceTool {
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ReplaceArgs {
+    path: String,
+    old: String,
+    new: String,
+    #[serde(default)]
+    replace_all: bool,
+}
+
+#[async_trait::async_trait]
+impl Tool for FsReplaceTool {
+    fn name(&self) -> &str {
+        REPLACE_NAME
+    }
+
+    fn description(&self) -> &str {
+        "Replace one exact string in a UTF-8 file and keep a backup for undo. Prefer this over rewriting the whole file with fs.write."
+    }
+
+    fn schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Workspace-relative file path."
+                },
+                "old": {
+                    "type": "string",
+                    "description": "Exact text to replace. It must appear exactly once unless replace_all is true."
+                },
+                "new": {
+                    "type": "string",
+                    "description": "Replacement text."
+                },
+                "replace_all": {
+                    "type": "boolean",
+                    "description": "Replace every occurrence instead of requiring a unique match (default false)."
+                }
+            },
+            "required": ["path", "old", "new"],
+            "additionalProperties": false
+        })
+    }
+
+    fn risk(&self, _args: &Value) -> RiskLevel {
+        RiskLevel::R1
+    }
+
+    async fn start(&self, ctx: ToolContext, args: Value) -> Result<ToolStart, ToolError> {
+        let args: ReplaceArgs = parse_args(REPLACE_NAME, args)?;
+        if args.old.is_empty() {
+            return Err(ToolError::invalid(REPLACE_NAME, "old must not be empty"));
+        }
+        if args.old == args.new {
+            return Err(ToolError::invalid(
+                REPLACE_NAME,
+                "old and new are identical",
+            ));
+        }
+        let ws = resolve_workspace_path(&ctx.workspace_root, &args.path)?;
+        let (relative, _, bytes, truncated) =
+            read_workspace_file(&ctx.workspace_root, &args.path, MAX_READ_BYTES).await?;
+        if truncated {
+            return Err(ToolError::invalid(
+                REPLACE_NAME,
+                format!("{relative} is larger than {MAX_READ_BYTES} bytes"),
+            ));
+        }
+        let content = String::from_utf8(bytes)
+            .map_err(|_| ToolError::invalid(REPLACE_NAME, format!("not UTF-8: {relative}")))?;
+        let occurrences = content.matches(&args.old).count();
+        if occurrences == 0 {
+            return Err(ToolError::invalid(
+                REPLACE_NAME,
+                format!("old text not found in {relative}"),
+            ));
+        }
+        if occurrences > 1 && !args.replace_all {
+            return Err(ToolError::invalid(
+                REPLACE_NAME,
+                format!(
+                    "old text appears {occurrences} times in {relative}; add context or set replace_all"
+                ),
+            ));
+        }
+        let replacements = if args.replace_all { occurrences } else { 1 };
+        let updated = if args.replace_all {
+            content.replace(&args.old, &args.new)
+        } else {
+            content.replacen(&args.old, &args.new, 1)
+        };
+        let previous = content.as_bytes();
+        let backup_path = write_backup(&ctx, &ws, Some(previous)).await?;
+        tokio::fs::write(&ws.absolute, updated.as_bytes())
+            .await
+            .map_err(|err| ToolError::io(relative.clone(), err))?;
+        let preview = diff_preview(&relative, Some(previous), updated.as_bytes());
+
+        Ok(ToolStart::Completed(ToolOutput {
+            content: format!(
+                "replaced {replacements} occurrence(s) in {relative} (undo backup: {backup_path})"
+            ),
+            metadata: json!({
+                "path": relative,
+                "replacements": replacements,
+                "bytes_written": updated.len(),
+                "previous_sha256": sha256_hex(previous),
+                "backup_path": backup_path,
+            }),
+            affected: Some(relative.clone()),
+            preview: Some(preview),
+            reversible: true,
+            compensator: Some(RESTORE_NAME.to_owned()),
             cost_micros: 0,
         }))
     }

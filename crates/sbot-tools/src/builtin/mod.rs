@@ -15,12 +15,15 @@ use serde_json::Value;
 use crate::error::ToolError;
 
 pub use browser::{
-    BrowserClickTool, BrowserExtractTool, BrowserNavigateTool, BrowserScreenshotTool, BrowserTools,
+    BrowserClickTool, BrowserEvaluateTool, BrowserExtractTool, BrowserNavigateTool,
+    BrowserScreenshotTool, BrowserScrollTool, BrowserTools, BrowserTypeTool, BrowserWaitTool,
     CDP_URL_ENV, DEFAULT_CDP_URL, RESTORE_TOOL,
 };
 pub use context::ReadObjectTool;
-pub use fs::{FsListTool, FsReadManyTool, FsReadTool, FsRestoreTool, FsWriteTool};
-pub use git::{GitAddTool, GitCommitTool, GitDiffTool, GitLogTool, GitShowTool, GitStatusTool};
+pub use fs::{
+    FsListTool, FsReadManyTool, FsReadTool, FsReplaceTool, FsRestoreTool, FsSearchTool, FsWriteTool,
+};
+pub use git::{GitDiffTool, GitLogTool, GitShowTool, GitStatusTool};
 pub use http::HttpRequestTool;
 pub use shell::{ShellExecTool, classify_shell_command};
 

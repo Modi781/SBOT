@@ -83,6 +83,9 @@ run_timeout_secs = 600
 approval_ttl_r2_secs = 1800
 approval_ttl_r3_secs = 600
 watchdog_interval_secs = 60
+# Optional HTTP egress allowlist. Entries match exact hosts or subdomains.
+# Empty allows any public host; private and loopback addresses stay blocked.
+# network_allowlist = ["api.github.com", "docs.rs"]
 # workspace_root = "~/sbot-workspace"
 
 [attention]
@@ -90,3 +93,17 @@ interruption_budget_per_day = 5
 dnd_start = "22:00"
 dnd_end = "08:00"
 snooze_hours = [1, 12, 24]
+
+# External MCP servers. Their tools are registered as `mcp.<server>.<tool>`
+# and inherit normal policy, approval and audit rules.
+# [[mcp]]
+# name = "filesystem"
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/dir"]
+# env = { LOG_LEVEL = "info" }
+# call_timeout_secs = 120
+#
+# [[mcp]]
+# name = "docs"
+# url = "https://mcp.example.com"
+# headers = { Authorization = "Bearer <token>" }

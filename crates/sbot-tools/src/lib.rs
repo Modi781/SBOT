@@ -1,6 +1,7 @@
 //! Tool runtime: async tool trait, registry, workspace path sandbox and the
-//! built-in tool set (`fs.*`, `shell.exec`, `git.*`, `http.request`,
-//! `browser.*`, and `read_object`).
+//! built-in tool set (`fs.*`, `shell.exec`, `http.request`, `browser.*`, and
+//! `read_object`). The read-only `git.*` tools stay in this crate but are
+//! mounted by the Router only; workers use `shell.exec` for git.
 //!
 //! Risk classification is intentionally deterministic and colocated with each
 //! tool's [`Tool::risk`] implementation. The policy layer consumes the returned
@@ -25,9 +26,9 @@ pub mod types;
 
 pub use builtin::{
     BrowserClickTool, BrowserExtractTool, BrowserNavigateTool, BrowserScreenshotTool, BrowserTools,
-    CDP_URL_ENV, DEFAULT_CDP_URL, FsListTool, FsReadTool, FsRestoreTool, FsWriteTool, GitAddTool,
-    GitCommitTool, GitDiffTool, GitLogTool, GitShowTool, GitStatusTool, HttpRequestTool,
-    RESTORE_TOOL, ShellExecTool, classify_shell_command,
+    CDP_URL_ENV, DEFAULT_CDP_URL, FsListTool, FsReadTool, FsRestoreTool, FsWriteTool, GitDiffTool,
+    GitLogTool, GitShowTool, GitStatusTool, HttpRequestTool, RESTORE_TOOL, ShellExecTool,
+    classify_shell_command,
 };
 pub use context::{
     DEFAULT_TOOL_TIMEOUT, ToolCompletion, ToolContext, ToolContextBuilder, ToolReporter,

@@ -20,7 +20,7 @@ Worker 调用文件、Shell、Git、HTTP、浏览器等工具执行，危险动�
 | 收件箱 | 需要你决定/补充/异常的任务聚合，通知确认与稍后提醒 |
 | 记忆 | 工作区/情节/语义记忆、关键词召回、候选审核、导入导出 |
 | 模型网关 | OpenAI Chat、OpenAI Responses、Anthropic、Gemini、Mock；Provider 管理与角色模型 |
-| 工具 | 文件、Shell、Git、HTTP、浏览器、上下文对象 |
+| 工具 | 文件、Shell（含 Git）、HTTP、浏览器、上下文对象 |
 | 远程访问 | Cloudflare Quick/Named Tunnel、配对二维码 + 6 位码、能力令牌、WebSocket 事件流 |
 | 设备与执行器 | 设备注册、心跳、撤销、配额、远程执行器与 mTLS 证书 |
 | 客户端 | `/m/` NSH Web（桌面宽屏与手机浏览器共用）、GPUI 桌面壳、CLI |
@@ -46,7 +46,7 @@ flowchart LR
   Core --> Bot["Bot = 主 Agent"]
   Bot --> W1["Worker"]
   Bot --> W2["Worker"]
-  W1 --> Tools["fs / shell / git / http / browser"]
+  W1 --> Tools["fs / shell / http / browser"]
   Core --> Store["SQLite + 事件日志"]
   Core --> Gateway["模型网关"]
   Core -. 可选 .-> Executor["远程执行器"]

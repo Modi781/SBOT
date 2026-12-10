@@ -4,6 +4,7 @@
 //! file: loopback bind, `~/.sbot` data dir, current directory as workspace and
 //! the mock model unless a provider key is configured.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -27,6 +28,8 @@ pub struct DaemonConfig {
     pub engine: EngineConfig,
     pub attention: AttentionConfig,
     pub executor: ExecutorConfig,
+    /// External MCP servers whose tools are registered on the worker registry.
+    pub mcp: Vec<McpServerDecl>,
 }
 
 impl Default for DaemonConfig {
@@ -43,6 +46,7 @@ impl Default for DaemonConfig {
             engine: EngineConfig::default(),
             attention: AttentionConfig::default(),
             executor: ExecutorConfig::default(),
+            mcp: Vec::new(),
         }
     }
 }
@@ -329,6 +333,8 @@ pub struct EngineConfig {
     pub max_cost_micros_per_task: Option<u64>,
     /// Per-run tool-call ceiling; unset disables the check.
     pub max_tool_calls_per_task: Option<u32>,
+    /// Domains `http.request` may reach. Empty allows any public host.
+    pub network_allowlist: Vec<String>,
 }
 
 impl Default for EngineConfig {
@@ -345,8 +351,26 @@ impl Default for EngineConfig {
             max_tokens_per_task: None,
             max_cost_micros_per_task: None,
             max_tool_calls_per_task: None,
+            network_allowlist: Vec::new(),
         }
     }
+}
+
+/// One external MCP server. `url` selects HTTP transport; otherwise
+/// `command`/`args` spawn a stdio child (argv only, never a shell).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpServerDecl {
+    pub name: String,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    /// Passed to the child process and never logged.
+    pub env: BTreeMap<String, String>,
+    pub cwd: Option<PathBuf>,
+    pub url: Option<String>,
+    /// HTTP headers such as `Authorization`; never logged.
+    pub headers: BTreeMap<String, String>,
+    pub call_timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -503,6 +527,34 @@ mod tests {
         assert_eq!(config.engine.concurrency, 8);
         assert_eq!(config.engine.max_steps, 12);
         assert_eq!(config.tunnel.mode, "quick");
+    }
+
+    #[test]
+    fn mcp_servers_parse_stdio_and_http_declarations() {
+        let config = DaemonConfig::from_toml(
+            r#"
+            [[mcp]]
+            name = "local"
+            command = "npx"
+            args = ["-y", "server"]
+            env = { TOKEN = "secret" }
+
+            [[mcp]]
+            name = "remote"
+            url = "https://mcp.example.com"
+            headers = { Authorization = "Bearer secret" }
+            call_timeout_secs = 30
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.mcp.len(), 2);
+        assert_eq!(config.mcp[0].command.as_deref(), Some("npx"));
+        assert_eq!(config.mcp[0].args, vec!["-y", "server"]);
+        assert_eq!(
+            config.mcp[1].url.as_deref(),
+            Some("https://mcp.example.com")
+        );
+        assert_eq!(config.mcp[1].call_timeout_secs, Some(30));
     }
 
     #[test]

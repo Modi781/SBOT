@@ -1,5 +1,9 @@
 # ADR-0027：不可逆动作的补偿展示与失败告警
 
+> 后续变更：Worker 不再注册 git 工具，`git.add`/`git.commit` 已删除，
+> `ToolRegistry::requires_compensation` 机制随之移除；git 写入统一走 `shell.exec`
+> 的 R2 审批。本 ADR 保留当时的历史决策。
+
 | 项目 | 内容 |
 |---|---|
 | 状态 | Accepted |

@@ -40,7 +40,7 @@ const LOOP_HINT_THRESHOLD: usize = 3;
 /// Most recent trace steps included as facts.
 const RECENT_STEP_FACTS: usize = 3;
 
-const MODEL_SYSTEM_PROMPT: &str = "You explain an agent task failure to a non-technical operator in 2-4 sentences. Use only the supplied facts. Do not invent actions. Return plain text.";
+const MODEL_SYSTEM_PROMPT: &str = "You explain an agent task failure to a non-technical operator in 2-4 sentences. Use only the supplied facts. Do not invent actions. Write in the language of the task. Return plain text.";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Diagnosis {

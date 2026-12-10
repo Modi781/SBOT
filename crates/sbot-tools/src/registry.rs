@@ -9,9 +9,10 @@ use serde_json::{Value, json};
 use sbot_domain::RiskLevel;
 
 use crate::builtin::{
-    BrowserClickTool, BrowserExtractTool, BrowserNavigateTool, BrowserScreenshotTool, FsListTool,
-    FsReadManyTool, FsReadTool, FsRestoreTool, FsWriteTool, GitAddTool, GitCommitTool, GitDiffTool,
-    GitLogTool, GitShowTool, GitStatusTool, HttpRequestTool, ReadObjectTool, ShellExecTool,
+    BrowserClickTool, BrowserEvaluateTool, BrowserExtractTool, BrowserNavigateTool,
+    BrowserScreenshotTool, BrowserScrollTool, BrowserTypeTool, BrowserWaitTool, FsListTool,
+    FsReadManyTool, FsReadTool, FsReplaceTool, FsRestoreTool, FsSearchTool, FsWriteTool,
+    HttpRequestTool, ReadObjectTool, ShellExecTool,
 };
 use crate::context::ToolContext;
 use crate::error::ToolError;
@@ -39,22 +40,22 @@ impl ToolRegistry {
         registry
             .register(FsReadTool)
             .register(FsReadManyTool)
+            .register(FsSearchTool)
+            .register(FsReplaceTool)
             .register(FsWriteTool)
             .register(FsListTool)
             .register(FsRestoreTool)
             .register(ReadObjectTool)
             .register(ShellExecTool)
             .register(HttpRequestTool)
-            .register(GitStatusTool)
-            .register(GitDiffTool)
-            .register(GitLogTool)
-            .register(GitShowTool)
-            .register(GitAddTool)
-            .register(GitCommitTool)
             .register(BrowserNavigateTool::new())
             .register(BrowserExtractTool::new())
             .register(BrowserScreenshotTool::new())
-            .register(BrowserClickTool::new());
+            .register(BrowserClickTool::new())
+            .register(BrowserTypeTool::new())
+            .register(BrowserWaitTool::new())
+            .register(BrowserScrollTool::new())
+            .register(BrowserEvaluateTool::new());
         registry
     }
 
@@ -133,7 +134,7 @@ impl ToolRegistry {
     /// tools without undo support return `None`.
     pub fn compensator(&self, name: &str) -> Option<&'static str> {
         match name {
-            "fs.write" | "browser.screenshot" => Some("fs.restore"),
+            "fs.write" | "fs.replace" | "browser.screenshot" => Some("fs.restore"),
             _ => None,
         }
     }
@@ -142,14 +143,6 @@ impl ToolRegistry {
     /// already covered by the receipt that produced them.
     pub fn is_compensator(&self, name: &str) -> bool {
         name == "fs.restore"
-    }
-
-    /// Mutating R1 tools without an implemented compensator. These are
-    /// escalated to R2 so approval shows that no automatic undo exists.
-    /// `browser.navigate` is deliberately absent: its effect is transient and
-    /// not persisted.
-    pub fn requires_compensation(&self, name: &str) -> bool {
-        matches!(name, "git.add")
     }
 
     /// Execute `name` under `ctx`.
@@ -259,7 +252,7 @@ mod tests {
     #[test]
     fn compensable_tools_map_to_fs_restore() {
         let registry = ToolRegistry::builtin();
-        for name in ["fs.write", "browser.screenshot"] {
+        for name in ["fs.write", "fs.replace", "browser.screenshot"] {
             assert_eq!(registry.compensator(name), Some("fs.restore"), "{name}");
         }
     }
@@ -279,21 +272,5 @@ mod tests {
         }
         assert!(registry.is_compensator("fs.restore"));
         assert!(!registry.is_compensator("fs.write"));
-    }
-
-    #[test]
-    fn mutating_tools_without_compensation_require_compensation() {
-        let registry = ToolRegistry::builtin();
-        assert!(registry.requires_compensation("git.add"));
-        assert_eq!(registry.compensator("git.add"), None);
-        for name in [
-            "fs.write",
-            "browser.navigate",
-            "fs.read",
-            "fs.restore",
-            "does.not.exist",
-        ] {
-            assert!(!registry.requires_compensation(name), "{name}");
-        }
     }
 }

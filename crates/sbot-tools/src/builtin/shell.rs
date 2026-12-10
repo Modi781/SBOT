@@ -3,6 +3,10 @@
 //!
 //! Risk classification (documented, deterministic):
 //! - Base risk is **R2** because arbitrary commands can modify the workspace.
+//! - **R0** for a narrow read-only git inspection grammar (`git status`,
+//!   `git diff`, `git log`, `git show`) without shell operators, quoting
+//!   tricks, `-C`/`--git-dir`, config overrides or external diff/textconv
+//!   options. Environment overrides and backgrounding force R2.
 //! - Escalated to **R3** when the command matches any destructive pattern:
 //!   `rm -rf` (recursive + force in any flag spelling), `sudo`, `mkfs*`,
 //!   `dd if=`, `git push --force`/`-f`, `curl|wget ... | sh` (and bash/zsh/
@@ -104,7 +108,22 @@ impl Tool for ShellExecTool {
             .and_then(Value::as_str)
             .or_else(|| args.get("cmd").and_then(Value::as_str))
             .unwrap_or_default();
-        classify_shell_command(command)
+        let risk = classify_shell_command(command);
+        if risk == RiskLevel::R0
+            && (args
+                .get("background")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || args
+                    .get("env")
+                    .and_then(Value::as_object)
+                    .is_some_and(|env| !env.is_empty()))
+        {
+            // A read-only command with environment overrides or backgrounding
+            // is no longer a plain inspection.
+            return RiskLevel::R2;
+        }
+        risk
     }
 
     async fn start(&self, ctx: ToolContext, args: Value) -> Result<ToolStart, ToolError> {
@@ -493,9 +512,79 @@ fn build_output(
 pub fn classify_shell_command(command: &str) -> RiskLevel {
     if is_destructive_shell(command) {
         RiskLevel::R3
+    } else if is_readonly_git_command(command) {
+        RiskLevel::R0
     } else {
         RiskLevel::R2
     }
+}
+
+/// Whether the command is a single, plain read-only git inspection.
+///
+/// This intentionally accepts only a narrow grammar: no shell operators,
+/// quotes, variable expansion, `-C`/`--git-dir`/`--work-tree` redirection or
+/// options that can execute external diff/textconv programs. Anything else
+/// stays R2 and needs approval.
+fn is_readonly_git_command(command: &str) -> bool {
+    let command = command.trim();
+    if command.is_empty()
+        || command.len() > 2_048
+        || command.chars().any(|ch| {
+            matches!(
+                ch,
+                '\'' | '"'
+                    | '`'
+                    | ';'
+                    | '|'
+                    | '&'
+                    | '<'
+                    | '>'
+                    | '$'
+                    | '('
+                    | ')'
+                    | '{'
+                    | '}'
+                    | '\\'
+                    | '\n'
+                    | '\r'
+                    | '#'
+            )
+        })
+    {
+        return false;
+    }
+    let tokens = command.split_whitespace().collect::<Vec<_>>();
+    if tokens.len() < 2 || tokens[0] != "git" {
+        return false;
+    }
+    if !matches!(tokens[1], "status" | "diff" | "log" | "show") {
+        return false;
+    }
+    const BLOCKED_FLAGS: [&str; 15] = [
+        "--git-dir",
+        "--work-tree",
+        "--exec-path",
+        "--config-env",
+        "--config",
+        "--no-index",
+        "--output",
+        "--ext-diff",
+        "--textconv",
+        "--open-files-in-pager",
+        "--paginate",
+        "--upload-pack",
+        "--receive-pack",
+        "--super-prefix",
+        "--exec",
+    ];
+    !tokens.iter().skip(2).any(|token| {
+        (token.starts_with("-c") || token.starts_with("-C")) && !token.starts_with("--")
+            || BLOCKED_FLAGS.iter().any(|flag| {
+                token
+                    .strip_prefix(flag)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+            })
+    })
 }
 
 fn is_destructive_shell(command: &str) -> bool {

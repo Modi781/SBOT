@@ -2767,18 +2767,23 @@ async fn bot_turn_clamps_reasoning_effort_to_the_selected_model() {
         CompletionEvent::TextDelta("ok".to_owned()),
         CompletionEvent::Done,
     ]]));
-    let harness = build_harness_full(provider.clone(), "mock", |gateway| {
-        let mut spec = test_spec();
-        spec.reasoning = Some(ReasoningSpec {
-            levels: vec![ReasoningEffort::Max],
-            default_level: None,
-            supports_toggle: false,
-            source: ReasoningSource::Catalog,
-        });
-        gateway.register_model("mock", spec);
-    }, |config| {
-        config.bot_model = Some("mock/test".to_owned());
-    })
+    let harness = build_harness_full(
+        provider.clone(),
+        "mock",
+        |gateway| {
+            let mut spec = test_spec();
+            spec.reasoning = Some(ReasoningSpec {
+                levels: vec![ReasoningEffort::Max],
+                default_level: None,
+                supports_toggle: false,
+                source: ReasoningSource::Catalog,
+            });
+            gateway.register_model("mock", spec);
+        },
+        |config| {
+            config.bot_model = Some("mock/test".to_owned());
+        },
+    )
     .await;
     let bot = harness
         .engine
@@ -5212,6 +5217,123 @@ async fn bot_cockpit_updates_settings_pages_and_marks_read() {
     assert_eq!(conversations.len(), 1);
     assert_eq!(conversations[0].unread, 0);
     assert_eq!(conversations[0].preview, "message 4");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_memory_update_and_delete_tools_edit_only_owned_memories() {
+    let memory_id = MemoryId::new();
+    let provider = Arc::new(MockProvider::scripted(vec![
+        vec![
+            CompletionEvent::TextDelta("updating".to_owned()),
+            CompletionEvent::ToolCall(ToolCall {
+                id: "call-update".to_owned(),
+                name: "memory.update".to_owned(),
+                arguments: json!({ "memory_id": memory_id, "content": "新的内容" }),
+            }),
+            CompletionEvent::Done,
+        ],
+        vec![
+            CompletionEvent::TextDelta("已更新".to_owned()),
+            CompletionEvent::Done,
+        ],
+        vec![
+            CompletionEvent::TextDelta("deleting".to_owned()),
+            CompletionEvent::ToolCall(ToolCall {
+                id: "call-delete".to_owned(),
+                name: "memory.delete".to_owned(),
+                arguments: json!({ "memory_id": memory_id }),
+            }),
+            CompletionEvent::Done,
+        ],
+        vec![
+            CompletionEvent::TextDelta("已删除".to_owned()),
+            CompletionEvent::Done,
+        ],
+    ]));
+    let harness = build_harness_with(provider, "mock", |config| {
+        config.bot_model = Some("mock/test".to_owned());
+    })
+    .await;
+    let bot = harness
+        .engine
+        .create_bot(CreateBotRequest {
+            workspace_id: Some(harness.workspace),
+            name: "Memory".to_owned(),
+            instructions: String::new(),
+            model: None,
+            worker_model: None,
+        })
+        .await
+        .expect("bot");
+    let created = sbot_domain::now();
+    harness
+        .store
+        .insert_memory(Memory {
+            id: memory_id,
+            workspace_id: harness.workspace,
+            project_id: None,
+            scope: MemoryScope::Bot,
+            scope_id: bot.id.to_string(),
+            tier: MemoryTier::Semantic,
+            kind: MemoryKind::Fact,
+            title: "旧标题".to_owned(),
+            content: "旧内容".to_owned(),
+            source: MemorySource::Native,
+            source_ref: Some(format!("bot:{}", bot.id)),
+            confidence: 0.9,
+            sensitivity: Sensitivity::Internal,
+            state: MemoryState::Active,
+            pinned: false,
+            superseded_by: None,
+            valid_from: Some(created),
+            valid_to: None,
+            created_at: created,
+            updated_at: created,
+        })
+        .await
+        .expect("memory");
+
+    harness
+        .engine
+        .send_bot_message(bot.id, "更新那条记忆".to_owned())
+        .await
+        .expect("update message");
+    let mut updated = false;
+    for _ in 0..100 {
+        let memory = harness
+            .store
+            .get_memory(memory_id)
+            .await
+            .expect("get")
+            .unwrap();
+        if memory.content == "新的内容" {
+            updated = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(updated, "memory.update must change the owned memory");
+
+    harness
+        .engine
+        .send_bot_message(bot.id, "删掉那条记忆".to_owned())
+        .await
+        .expect("delete message");
+    let mut deleted = false;
+    for _ in 0..100 {
+        let memory = harness
+            .store
+            .get_memory(memory_id)
+            .await
+            .expect("get")
+            .unwrap();
+        if memory.state == MemoryState::Deleted {
+            deleted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(deleted, "memory.delete must soft-delete the owned memory");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

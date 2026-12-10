@@ -162,14 +162,6 @@ pub async fn extract_skill(
             .cloned()
             .unwrap_or_else(|| json!({}));
         let mut risk = tools.risk(&tool, &raw_arguments);
-        // Mirror the execution-time escalation rules so the draft declares the
-        // same risk the run actually faced.
-        if risk == RiskLevel::R1
-            && tools.requires_compensation(&tool)
-            && tools.compensator(&tool).is_none()
-        {
-            risk = RiskLevel::R2;
-        }
         if !collect_handles(&raw_arguments).is_empty() {
             risk = risk.max(RiskLevel::R3);
         }

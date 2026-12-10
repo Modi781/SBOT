@@ -70,6 +70,11 @@ pub struct PolicyRule {
     /// Highest action risk this rule covers. Higher-risk actions fall
     /// through to the next rule or to the engine defaults.
     pub risk: RiskLevel,
+    /// Lowest action risk this rule covers; defaults to R0. Set this to keep
+    /// a broad rule (for example `ask` on every shell command) from also
+    /// matching lower-risk actions handled by a narrower allow rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_risk: Option<RiskLevel>,
     #[serde(rename = "match")]
     pub r#match: MatchSpec,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -182,6 +187,12 @@ impl PolicyConfig {
                 return Err(PolicyError::Config(format!(
                     "rule `{}` of effect `{}` must carry a reason",
                     rule.id, rule.effect
+                )));
+            }
+            if rule.min_risk.is_some_and(|min| min > rule.risk) {
+                return Err(PolicyError::Config(format!(
+                    "rule `{}` has min_risk above risk",
+                    rule.id
                 )));
             }
 

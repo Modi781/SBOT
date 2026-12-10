@@ -41,7 +41,10 @@ use sbot_policy::{
     PolicyContext, PolicyDecision, PolicyEngine, SecondConfirmation, TokenIssuer, arguments_digest,
 };
 use sbot_store::{Store, StoreError};
-use sbot_tools::{ToolCompletion, ToolContext, ToolHandle, ToolRegistry, ToolReporter};
+use sbot_tools::{
+    GitDiffTool, GitLogTool, GitShowTool, GitStatusTool, ToolCompletion, ToolContext, ToolHandle,
+    ToolRegistry, ToolReporter,
+};
 use sbot_watchdog::{RunObservation, Watchdog, WatchdogAction, WatchdogConfig};
 
 use crate::api::{
@@ -91,6 +94,8 @@ const FALLBACK_TITLE_CHARS: usize = 60;
 const RECOVERY_REASON: &str = "daemon restarted before completion";
 /// Follow-up used when a task is safely replayed after a restart.
 const RECOVERY_PROMPT: &str = "The daemon restarted before this run completed. Continue the task from its goal. Before repeating any side-effecting action, inspect the current state (files, receipts, external systems) and avoid duplicates.";
+/// Read-only context tool rounds the Router may use before it must return JSON.
+const ROUTER_MAX_TOOL_ROUNDS: usize = 2;
 /// Recovery stops automatic replay once a tool call may have side effects.
 const RECOVERY_SIDE_EFFECT_REASON: &str =
     "daemon restarted after a tool call; verify side effects before retrying";
@@ -121,6 +126,9 @@ pub struct EngineConfig {
     pub autonomy: AutonomyLevel,
     pub risk_ceiling: RiskLevel,
     pub memory_budget_tokens: usize,
+    /// Domains `http.request` may reach. Empty allows any public host while
+    /// private/loopback addresses stay blocked.
+    pub network_allowlist: Vec<String>,
     /// Character budget for the assembled system prompt.
     pub context_budget_chars: usize,
     pub undo_window: Duration,
@@ -167,6 +175,7 @@ impl Default for EngineConfig {
             autonomy: AutonomyLevel::L2,
             risk_ceiling: RiskLevel::R2,
             memory_budget_tokens: 6_000,
+            network_allowlist: Vec::new(),
             context_budget_chars: crate::budget::DEFAULT_CONTEXT_BUDGET_CHARS,
             undo_window: Duration::from_secs(24 * 60 * 60),
             attention: AttentionConfig::default(),
@@ -465,6 +474,8 @@ impl EngineMetrics {
 /// background loops.
 pub struct Engine {
     deps: EngineDeps,
+    /// Read-only git tools exposed to the Router only; workers use shell.
+    router_tools: ToolRegistry,
     config: EngineConfig,
     workspace: RwLock<Option<WorkspaceId>>,
     idempotency: Mutex<HashMap<String, TaskId>>,
@@ -585,6 +596,15 @@ impl Engine {
         let attention = AttentionGate::new(config.attention.clone());
         let engine = Arc::new(Self {
             deps,
+            router_tools: {
+                let mut tools = ToolRegistry::new();
+                tools
+                    .register(GitStatusTool)
+                    .register(GitDiffTool)
+                    .register(GitLogTool)
+                    .register(GitShowTool);
+                tools
+            },
             config,
             workspace: RwLock::new(None),
             idempotency: Mutex::new(HashMap::new()),
@@ -1075,61 +1095,113 @@ impl Engine {
             .or_else(|| self.config.bot_model.clone())
             .unwrap_or_else(|| "router".to_owned());
         let started = Instant::now();
-        let request =
-            CompletionRequest::new(vec![ChatMessage::system(prompt), ChatMessage::user(batch)])
-                .with_temperature(0.0)
-                .with_max_tokens(self.config.bot_route_max_tokens)
-                .with_session_id(format!("bot-{}", bot.id));
-        let reply = tokio::time::timeout(
-            self.config.bot_route_timeout,
-            self.deps.gateway.complete(&model, request),
-        )
-        .await;
-        let (verdicts, fallback, error) = match reply {
-            Ok(Ok(completion)) => {
-                let verdicts = crate::inbound::parse_route_reply(&completion.text, &ids);
-                let fallback = verdicts.iter().any(|verdict| verdict.fallback);
-                let error = verdicts.iter().find_map(|verdict| verdict.error.clone());
-                (verdicts, fallback, error)
-            }
-            Ok(Err(err)) => (
-                crate::inbound::fallback_verdicts(&ids, err.code()),
-                true,
-                Some(err.code().to_owned()),
-            ),
-            Err(_) => (
-                crate::inbound::fallback_verdicts(&ids, "route timeout"),
-                true,
-                Some("route timeout".to_owned()),
-            ),
-        };
-        let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        self.audit(
-            bot.workspace_id,
-            "inbound_batch",
-            bot.id.to_string(),
-            json!({
-                "bot_id": bot.id,
-                "batch_size": route_items.len(),
-                "model": model,
-                "fallback": fallback,
-                "error": error,
-                "latency_ms": latency_ms,
-            }),
-        )
-        .await;
-        if fallback {
-            self.audit(
-                bot.workspace_id,
-                "inbound_fallback",
-                bot.id.to_string(),
-                json!({
-                    "bot_id": bot.id,
-                    "error": error,
-                }),
-            )
+        let batch_threads = route_items
+            .iter()
+            .map(|(_, trigger, _, _)| trigger.thread_id)
+            .collect::<Vec<_>>();
+        let route_result = self
+            .complete_routing(&bot, &model, prompt, batch, &ids, &batch_threads)
             .await;
-        }
+        let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let verdicts = match route_result {
+            Ok(verdicts) => {
+                self.audit(
+                    bot.workspace_id,
+                    "inbound_batch",
+                    bot.id.to_string(),
+                    json!({
+                        "bot_id": bot.id,
+                        "batch_size": route_items.len(),
+                        "model": model,
+                        "latency_ms": latency_ms,
+                    }),
+                )
+                .await;
+                verdicts
+            }
+            Err(error) => {
+                self.audit(
+                    bot.workspace_id,
+                    "inbound_batch",
+                    bot.id.to_string(),
+                    json!({
+                        "bot_id": bot.id,
+                        "batch_size": route_items.len(),
+                        "model": model,
+                        "error": &error,
+                        "latency_ms": latency_ms,
+                    }),
+                )
+                .await;
+                self.audit(
+                    bot.workspace_id,
+                    "inbound_retry",
+                    bot.id.to_string(),
+                    json!({
+                        "bot_id": bot.id,
+                        "batch_size": route_items.len(),
+                        "error": &error,
+                    }),
+                )
+                .await;
+                // A routing failure must not become an implicit accept: that
+                // would create workers for arbitrary channel noise. Retry the
+                // batch with bounded exponential backoff instead.
+                for (job, trigger, _thread, _channel) in &route_items {
+                    let delay_secs = (1_i64 << job.attempts.min(5)).min(60);
+                    let retry_at = now() + chrono::Duration::seconds(delay_secs);
+                    match self
+                        .deps
+                        .store
+                        .retry_inbound_job(&job.id, &error, retry_at)
+                        .await
+                    {
+                        Ok(sbot_store::InboundJobState::Failed) => {
+                            // After the final attempt the event is surfaced to
+                            // the inbox instead of being silently dropped.
+                            if let Err(err) = self
+                                .deps
+                                .store
+                                .update_trigger_disposition(
+                                    trigger.id,
+                                    TriggerDisposition::Filtered,
+                                )
+                                .await
+                            {
+                                tracing::warn!(error = %err, trigger_id = %trigger.id, "failed to mark trigger filtered");
+                            }
+                            if let Err(err) = self
+                                .create_notification(
+                                    bot.workspace_id,
+                                    NotificationCategory::Anomaly,
+                                    "Inbound routing failed".to_owned(),
+                                    format!(
+                                        "Could not route an inbound message from {} after {} attempts: {error}",
+                                        trigger.actor.as_deref().unwrap_or("unknown"),
+                                        job.attempts
+                                    ),
+                                    "router",
+                                    json!({
+                                        "trigger_id": trigger.id,
+                                        "job_id": job.id,
+                                        "attempts": job.attempts,
+                                        "error": error,
+                                    }),
+                                )
+                                .await
+                            {
+                                tracing::warn!(error = %err, trigger_id = %trigger.id, "failed to notify inbound routing failure");
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            tracing::warn!(error = %err, "failed to retry inbound job");
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        };
 
         let verdict_map = verdicts
             .into_iter()
@@ -1164,6 +1236,258 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// Router tool definitions: fixed context tools plus the read-only git
+    /// registry that workers do not receive.
+    fn router_tool_definitions(&self) -> Vec<ToolDefinition> {
+        let mut tools = crate::inbound::router_tools();
+        tools.extend(
+            self.router_tools
+                .list()
+                .into_iter()
+                .map(|tool| ToolDefinition {
+                    name: tool.name().to_owned(),
+                    description: tool.description().to_owned(),
+                    parameters: tool.schema(),
+                }),
+        );
+        tools
+    }
+
+    /// Run the routing model with a bounded read-only tool loop.
+    ///
+    /// The Router may inspect thread/task/memory context, but never gets an
+    /// execution tool. Provider errors and an exhausted budget are returned to
+    /// the caller so the inbound job can be retried.
+    async fn complete_routing(
+        &self,
+        bot: &Bot,
+        model: &str,
+        prompt: String,
+        batch: String,
+        ids: &[TriggerId],
+        batch_threads: &[ThreadId],
+    ) -> Result<Vec<crate::inbound::RouteVerdict>, String> {
+        let tools = self.router_tool_definitions();
+        let mut chat = vec![ChatMessage::system(prompt), ChatMessage::user(batch)];
+        for round in 0..=ROUTER_MAX_TOOL_ROUNDS {
+            if round == ROUTER_MAX_TOOL_ROUNDS {
+                chat.push(ChatMessage::user(
+                    "Tool budget exhausted. Do not call tools; return the routing JSON now."
+                        .to_owned(),
+                ));
+            }
+            let mut request = CompletionRequest::new(chat.clone())
+                .with_temperature(0.0)
+                .with_max_tokens(self.config.bot_route_max_tokens)
+                .with_session_id(format!("bot-{}", bot.id));
+            if round < ROUTER_MAX_TOOL_ROUNDS {
+                request = request.with_tools(tools.clone());
+            }
+            let completion = tokio::time::timeout(
+                self.config.bot_route_timeout,
+                self.deps.gateway.complete(model, request),
+            )
+            .await
+            .map_err(|_| "route timeout".to_owned())?
+            .map_err(|err| err.code().to_owned())?;
+            if completion.tool_calls.is_empty() {
+                return crate::inbound::parse_route_reply(&completion.text, ids);
+            }
+            chat.push(ChatMessage {
+                role: ChatRole::Assistant,
+                content: (!completion.text.is_empty()).then_some(completion.text),
+                tool_call_id: None,
+                tool_calls: completion.tool_calls.clone(),
+                name: None,
+            });
+            for call in completion.tool_calls {
+                let result = self.execute_router_tool(bot, batch_threads, &call).await;
+                chat.push(tool_message(&call, result));
+            }
+        }
+        Err("router tool loop exhausted".to_owned())
+    }
+
+    /// Execute one read-only Router tool. Every tool is scoped to the bot and
+    /// the threads in the current batch.
+    async fn execute_router_tool(
+        &self,
+        bot: &Bot,
+        batch_threads: &[ThreadId],
+        call: &ToolCall,
+    ) -> String {
+        match call.name.as_str() {
+            "thread.recent" => {
+                self.router_thread_recent(bot, batch_threads, &call.arguments)
+                    .await
+            }
+            "task.list" => {
+                self.router_task_list(bot, batch_threads, &call.arguments)
+                    .await
+            }
+            "task.report" => self.router_task_report(bot, &call.arguments).await,
+            "memory.search" => {
+                let Some(query) = call
+                    .arguments
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                else {
+                    return json!({ "error": "query must not be empty" }).to_string();
+                };
+                self.bot_memory_search(bot, query).await
+            }
+            other => {
+                if self.router_tools.contains(other) {
+                    let ctx = match ToolContext::builder(self.config.workspace_root.clone())
+                        .timeout(TOOL_TIMEOUT)
+                        .allow_private_network(false)
+                        .network_allowlist(self.config.network_allowlist.clone())
+                        .build()
+                    {
+                        Ok(ctx) => ctx,
+                        Err(err) => return json!({ "error": err.to_string() }).to_string(),
+                    };
+                    return match self
+                        .router_tools
+                        .execute(other, ctx, call.arguments.clone())
+                        .await
+                    {
+                        Ok(output) => crate::bot::clip(&output.content, 8_000).to_owned(),
+                        Err(err) => json!({ "error": err.to_string() }).to_string(),
+                    };
+                }
+                json!({ "error": format!("unknown router tool: {other}") }).to_string()
+            }
+        }
+    }
+
+    /// Recent messages on one batch thread.
+    async fn router_thread_recent(
+        &self,
+        bot: &Bot,
+        batch_threads: &[ThreadId],
+        args: &Value,
+    ) -> String {
+        let thread_id = match router_batch_thread(batch_threads, args) {
+            Ok(thread_id) => thread_id,
+            Err(error) => return json!({ "error": error }).to_string(),
+        };
+        let thread = match self.deps.store.get_thread(thread_id).await {
+            Ok(Some(thread)) if thread.workspace_id == bot.workspace_id => thread,
+            Ok(Some(_)) => {
+                return json!({ "error": "thread is outside this workspace" }).to_string();
+            }
+            Ok(None) => return json!({ "error": "thread not found" }).to_string(),
+            Err(err) => return json!({ "error": err.to_string() }).to_string(),
+        };
+        let limit = router_limit(args, 20);
+        let triggers = match self.deps.store.list_triggers(thread.id).await {
+            Ok(triggers) => triggers,
+            Err(err) => return json!({ "error": err.to_string() }).to_string(),
+        };
+        let start = triggers.len().saturating_sub(limit);
+        let messages = triggers[start..]
+            .iter()
+            .map(|trigger| {
+                json!({
+                    "trigger_id": trigger.id,
+                    "actor": trigger.actor,
+                    "received_at": trigger.received_at,
+                    "disposition": trigger.disposition.as_str(),
+                    "text": crate::bot::clip(&trigger.content.text, 500),
+                })
+            })
+            .collect::<Vec<_>>();
+        json!({ "thread_id": thread.id, "messages": messages }).to_string()
+    }
+
+    /// Recent tasks on one batch thread, limited to this bot and user tasks.
+    async fn router_task_list(
+        &self,
+        bot: &Bot,
+        batch_threads: &[ThreadId],
+        args: &Value,
+    ) -> String {
+        let thread_id = match router_batch_thread(batch_threads, args) {
+            Ok(thread_id) => thread_id,
+            Err(error) => return json!({ "error": error }).to_string(),
+        };
+        let thread = match self.deps.store.get_thread(thread_id).await {
+            Ok(Some(thread)) if thread.workspace_id == bot.workspace_id => thread,
+            Ok(Some(_)) => {
+                return json!({ "error": "thread is outside this workspace" }).to_string();
+            }
+            Ok(None) => return json!({ "error": "thread not found" }).to_string(),
+            Err(err) => return json!({ "error": err.to_string() }).to_string(),
+        };
+        let limit = router_limit(args, 10);
+        let tasks = match self
+            .deps
+            .store
+            .list_tasks_for_thread(thread.id, limit)
+            .await
+        {
+            Ok(tasks) => tasks,
+            Err(err) => return json!({ "error": err.to_string() }).to_string(),
+        };
+        let tasks = tasks
+            .into_iter()
+            .filter(|task| task.bot_id.is_none() || task.bot_id == Some(bot.id))
+            .map(|task| {
+                json!({
+                    "task_id": task.id,
+                    "title": task.title,
+                    "state": task.state.as_str(),
+                    "goal": crate::bot::clip(&task.mandate.goal, 300),
+                    "ended_at": task.ended_at,
+                })
+            })
+            .collect::<Vec<_>>();
+        json!({ "thread_id": thread.id, "tasks": tasks }).to_string()
+    }
+
+    /// Latest run report of a task dispatched by this bot.
+    async fn router_task_report(&self, bot: &Bot, args: &Value) -> String {
+        let Some(task_id) = args
+            .get("task_id")
+            .and_then(Value::as_str)
+            .and_then(|value| value.parse::<TaskId>().ok())
+        else {
+            return json!({ "error": "task_id must be a valid id" }).to_string();
+        };
+        let task = match self.deps.store.get_task(task_id).await {
+            Ok(Some(task))
+                if task.workspace_id == bot.workspace_id && task.bot_id == Some(bot.id) =>
+            {
+                task
+            }
+            Ok(Some(_)) => {
+                return json!({ "error": "task is not owned by this bot" }).to_string();
+            }
+            Ok(None) => return json!({ "error": "task not found" }).to_string(),
+            Err(err) => return json!({ "error": err.to_string() }).to_string(),
+        };
+        let runs = match self.deps.store.list_runs(task.id).await {
+            Ok(runs) => runs,
+            Err(err) => return json!({ "error": err.to_string() }).to_string(),
+        };
+        let latest = runs.last();
+        json!({
+            "task_id": task.id,
+            "title": task.title,
+            "state": task.state.as_str(),
+            "goal": crate::bot::clip(&task.mandate.goal, 2_000),
+            "run_state": latest.map(|run| run.state),
+            "report_summary": latest
+                .and_then(|run| run.report.as_ref())
+                .map(|report| crate::bot::clip(&report.summary, 2_000)),
+            "ended_at": latest.and_then(|run| run.ended_at),
+        })
+        .to_string()
     }
 
     /// Direct-pass an already-persisted pending trigger.
@@ -1260,7 +1584,10 @@ impl Engine {
                         scope: verdict.scope.clone(),
                         workspace_id: Some(trigger.workspace_id),
                         title,
-                        input: trigger.content.text.clone(),
+                        input: verdict
+                            .goal
+                            .clone()
+                            .unwrap_or_else(|| trigger.content.text.clone()),
                         autonomy: verdict
                             .autonomy
                             .map(|level| level.min(self.config.autonomy)),
@@ -1306,8 +1633,6 @@ impl Engine {
                         "decision": verdict.decision.as_str(),
                         "trigger_id": trigger.id,
                         "task_id": created.task.id,
-                        "fallback": verdict.fallback,
-                        "error": verdict.error.as_deref(),
                     }),
                 )
                 .await;
@@ -1336,8 +1661,6 @@ impl Engine {
                     json!({
                         "decision": verdict.decision.as_str(),
                         "trigger_id": trigger.id,
-                        "fallback": verdict.fallback,
-                        "error": verdict.error.as_deref(),
                     }),
                 )
                 .await;
@@ -1384,8 +1707,6 @@ impl Engine {
                         "decision": verdict.decision.as_str(),
                         "trigger_id": trigger.id,
                         "task_ids": stopped,
-                        "fallback": verdict.fallback,
-                        "error": verdict.error.as_deref(),
                     }),
                 )
                 .await;
@@ -4667,17 +4988,6 @@ impl Engine {
                 }
 
                 let tool_risk = self.deps.tools.risk(&call.name, &args);
-                // M1-G4: irreversible local mutations without an implemented
-                // compensator are never silently R1; escalate them to R2 so
-                // the approval flow runs and the card can flag manual repair.
-                let tool_risk = if tool_risk == RiskLevel::R1
-                    && self.deps.tools.requires_compensation(&call.name)
-                    && self.deps.tools.compensator(&call.name).is_none()
-                {
-                    RiskLevel::R2
-                } else {
-                    tool_risk
-                };
                 // Any credential handle forces R3: approval plus the one-time
                 // second confirmation, regardless of the tool's own risk.
                 let risk = if credential_handles.is_empty() {
@@ -4962,10 +5272,13 @@ impl Engine {
                read-only inspection into a single shell command when practical.\n\
              - Keep changes minimal and inside the workspace. Do not touch unrelated files.\n\
              - If blocked, report the blocker precisely instead of looping or retrying blindly.\n\
+             - You cannot ask the user questions. If the task is ambiguous, make the most\n\
+               reasonable assumption, state it in the report, and continue.\n\
              - Do not claim actions you did not take.\n\n\
              Final answer (the run's report):\n\
              - What you did and where (paths/commands), the evidence, and anything unresolved.\n\
              - If the task is a question, answer it first, then cite the evidence.\n\
+             - Write in the language of the task instructions.\n\
              - Be concise; skip process narration unless it changes the conclusion.\n\n",
         );
         prompt.push_str("Provenance:\n");
@@ -5721,6 +6034,7 @@ impl Engine {
             .cancel(control.cancel.child_token())
             .timeout(TOOL_TIMEOUT)
             .allow_private_network(false)
+            .network_allowlist(self.config.network_allowlist.clone())
             .reporter(reporter.clone())
             .build();
         let started = std::time::Instant::now();
@@ -6626,6 +6940,7 @@ impl Engine {
                 .run_id(latest_run)
                 .timeout(TOOL_TIMEOUT)
                 .allow_private_network(false)
+                .network_allowlist(self.config.network_allowlist.clone())
                 .build()
             {
                 Ok(ctx) => ctx,
@@ -8087,6 +8402,9 @@ impl Engine {
             }
             "context.expand" => self.expand_context_ref(bot.workspace_id, &args).await,
             "memory.save" => self.bot_memory_save(bot, &args).await,
+            "memory.update" => self.bot_memory_update(bot, &args).await,
+            "memory.delete" => self.bot_memory_delete(bot, &args).await,
+            "approval.list" => self.bot_approval_list(bot, &args).await,
             "memory.search" => {
                 let Some(query) = args
                     .get("query")
@@ -8096,35 +8414,7 @@ impl Engine {
                 else {
                     return json!({ "error": "query must not be empty" }).to_string();
                 };
-                let recalled = match tokio::time::timeout(
-                    RECALL_TIMEOUT,
-                    self.deps.memory.recall_for_bot(
-                        bot.workspace_id,
-                        bot.id,
-                        query,
-                        self.config.memory_budget_tokens,
-                    ),
-                )
-                .await
-                {
-                    Ok(result) => result,
-                    Err(_) => return json!({ "error": "memory search timed out" }).to_string(),
-                };
-                let entries: Vec<Value> = recalled
-                    .core
-                    .iter()
-                    .chain(recalled.relevant.iter())
-                    .map(|entry| {
-                        json!({
-                            "memory_id": entry.memory.id,
-                            "title": entry.memory.title,
-                            "content": entry.memory.content,
-                            "kind": entry.memory.kind.as_str(),
-                            "confidence": entry.memory.confidence,
-                        })
-                    })
-                    .collect();
-                json!({ "memories": entries }).to_string()
+                self.bot_memory_search(bot, query).await
             }
             "memory.timeline" => {
                 let Some(entity_query) = args
@@ -8553,6 +8843,213 @@ impl Engine {
             Err(err) => json!({ "error": err.to_string() }).to_string(),
         }
     }
+
+    /// Search this bot's long-term memory. Shared by the Bot and Router tools.
+    async fn bot_memory_search(&self, bot: &Bot, query: &str) -> String {
+        let recalled = match tokio::time::timeout(
+            RECALL_TIMEOUT,
+            self.deps.memory.recall_for_bot(
+                bot.workspace_id,
+                bot.id,
+                query,
+                self.config.memory_budget_tokens,
+            ),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => return json!({ "error": "memory search timed out" }).to_string(),
+        };
+        let entries: Vec<Value> = recalled
+            .core
+            .iter()
+            .chain(recalled.relevant.iter())
+            .map(|entry| {
+                json!({
+                    "memory_id": entry.memory.id,
+                    "title": entry.memory.title,
+                    "content": entry.memory.content,
+                    "kind": entry.memory.kind.as_str(),
+                    "confidence": entry.memory.confidence,
+                })
+            })
+            .collect();
+        json!({ "memories": entries }).to_string()
+    }
+
+    /// Update a memory owned by this bot.
+    async fn bot_memory_update(&self, bot: &Bot, args: &Value) -> String {
+        let Some(memory_id) = args
+            .get("memory_id")
+            .and_then(Value::as_str)
+            .and_then(|value| value.parse::<MemoryId>().ok())
+        else {
+            return json!({ "error": "memory_id must be a valid id" }).to_string();
+        };
+        let title = args
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let content = args
+            .get("content")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if title.is_none() && content.is_none() {
+            return json!({ "error": "title or content is required" }).to_string();
+        }
+        let mut memory = match self.deps.store.get_memory(memory_id).await {
+            Ok(Some(memory)) => memory,
+            Ok(None) => return json!({ "error": "memory not found" }).to_string(),
+            Err(err) => return json!({ "error": err.to_string() }).to_string(),
+        };
+        if !bot_owns_memory(bot, &memory) {
+            return json!({ "error": "memory is not owned by this bot" }).to_string();
+        }
+        if let Some(title) = title {
+            memory.title = crate::bot::clip(title, 200);
+        }
+        if let Some(content) = content {
+            memory.content = crate::bot::clip(content, 4_000);
+        }
+        match self
+            .deps
+            .store
+            .update_memory_audited(
+                memory,
+                format!("bot:{}", bot.id),
+                Some("bot memory.update".to_owned()),
+            )
+            .await
+        {
+            Ok(memory) => json!({
+                "memory_id": memory.id,
+                "title": memory.title,
+                "updated": true,
+            })
+            .to_string(),
+            Err(err) => json!({ "error": err.to_string() }).to_string(),
+        }
+    }
+
+    /// Soft-delete a memory owned by this bot. Hard deletion stays in the RPC
+    /// and UI surface so the bot cannot erase audit history.
+    async fn bot_memory_delete(&self, bot: &Bot, args: &Value) -> String {
+        let Some(memory_id) = args
+            .get("memory_id")
+            .and_then(Value::as_str)
+            .and_then(|value| value.parse::<MemoryId>().ok())
+        else {
+            return json!({ "error": "memory_id must be a valid id" }).to_string();
+        };
+        let mut memory = match self.deps.store.get_memory(memory_id).await {
+            Ok(Some(memory)) => memory,
+            Ok(None) => return json!({ "error": "memory not found" }).to_string(),
+            Err(err) => return json!({ "error": err.to_string() }).to_string(),
+        };
+        if !bot_owns_memory(bot, &memory) {
+            return json!({ "error": "memory is not owned by this bot" }).to_string();
+        }
+        memory.state = MemoryState::Deleted;
+        match self
+            .deps
+            .store
+            .update_memory_audited(
+                memory,
+                format!("bot:{}", bot.id),
+                Some("bot memory.delete".to_owned()),
+            )
+            .await
+        {
+            Ok(memory) => json!({
+                "memory_id": memory.id,
+                "deleted": true,
+            })
+            .to_string(),
+            Err(err) => json!({ "error": err.to_string() }).to_string(),
+        }
+    }
+
+    /// List approvals for worker tasks dispatched by this bot.
+    async fn bot_approval_list(&self, bot: &Bot, args: &Value) -> String {
+        let state = match args.get("state").and_then(Value::as_str) {
+            Some(raw) => {
+                match serde_json::from_value::<ApprovalState>(Value::String(raw.to_owned())) {
+                    Ok(state) => state,
+                    Err(_) => {
+                        return json!({ "error": "invalid approval state" }).to_string();
+                    }
+                }
+            }
+            None => ApprovalState::Pending,
+        };
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok())
+            .unwrap_or(10)
+            .clamp(1, 50);
+        match self
+            .deps
+            .store
+            .list_bot_approvals(bot.id, Some(state), limit)
+            .await
+        {
+            Ok(approvals) => json!({
+                "approvals": approvals
+                    .into_iter()
+                    .map(|approval| json!({
+                        "approval_id": approval.id,
+                        "task_id": approval.task_id,
+                        "tool": approval.action.tool,
+                        "summary": approval.action.summary,
+                        "risk": approval.risk,
+                        "state": approval.state,
+                        "requested_at": approval.requested_at,
+                        "expires_at": approval.expires_at,
+                    }))
+                    .collect::<Vec<_>>(),
+            })
+            .to_string(),
+            Err(err) => json!({ "error": err.to_string() }).to_string(),
+        }
+    }
+}
+
+/// Whether a memory row is scoped to this bot and can be edited by it.
+fn bot_owns_memory(bot: &Bot, memory: &Memory) -> bool {
+    memory.workspace_id == bot.workspace_id
+        && memory.scope == MemoryScope::Bot
+        && memory.scope_id == bot.id.to_string()
+}
+
+/// Resolve the thread a Router tool may inspect. An explicit id must belong to
+/// the current batch; otherwise a single-thread batch defaults to that thread.
+fn router_batch_thread(batch_threads: &[ThreadId], args: &Value) -> Result<ThreadId, String> {
+    if let Some(raw) = args.get("thread_id").and_then(Value::as_str) {
+        let thread_id = raw
+            .parse::<ThreadId>()
+            .map_err(|_| "thread_id must be a valid id")?;
+        if !batch_threads.contains(&thread_id) {
+            return Err("thread_id is not part of this batch".to_owned());
+        }
+        return Ok(thread_id);
+    }
+    match batch_threads {
+        [only] => Ok(*only),
+        [] => Err("this batch has no thread".to_owned()),
+        _ => Err("thread_id is required for a multi-thread batch".to_owned()),
+    }
+}
+
+/// Bound a Router tool result limit.
+fn router_limit(args: &Value, default: usize) -> usize {
+    args.get("limit")
+        .and_then(Value::as_u64)
+        .and_then(|value| usize::try_from(value).ok())
+        .unwrap_or(default)
+        .clamp(1, 50)
 }
 
 impl Engine {
@@ -8758,10 +9255,10 @@ impl EngineApi for Engine {
                     None
                 } else {
                     Some(ReasoningEffort::from_wire(&effort.to_ascii_lowercase()).ok_or_else(|| {
-                    EngineError::Validation(format!(
-                        "unknown reasoning effort '{effort}'; expected off, minimal, low, medium, high, xhigh or max"
-                    ))
-                })?)
+                        EngineError::Validation(format!(
+                            "unknown reasoning effort '{effort}'; expected off, minimal, low, medium, high, xhigh or max"
+                        ))
+                    })?)
                 };
         }
         if let Some(mode) = request.approval_mode {

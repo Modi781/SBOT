@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::BoxStream;
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use sbot_domain::{
@@ -20,8 +20,8 @@ use sbot_engine::{
 };
 use sbot_memory::{MemoryPort, MemoryService, MemorySettings, StoreMemoryRepository};
 use sbot_model::{
-    Capabilities, CompletionEvent, CompletionRequest, EmbeddingRequest, Gateway, ModelError,
-    ModelProvider, ModelSpec, Role,
+    Capabilities, ChatRole, CompletionEvent, CompletionRequest, EmbeddingRequest, Gateway,
+    ModelError, ModelProvider, ModelSpec, Role, ToolCall,
 };
 use sbot_policy::PolicyEngine;
 use sbot_store::Store;
@@ -243,6 +243,114 @@ async fn audit_detail(harness: &Harness, action: &str) -> serde_json::Value {
         .detail
 }
 
+async fn wait_for_audit(harness: &Harness, action: &str) -> serde_json::Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(entry) = harness
+            .store
+            .list_audit(harness.workspace, 500)
+            .await
+            .expect("audit")
+            .into_iter()
+            .find(|entry| entry.action == action)
+        {
+            return entry.detail;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for audit action {action}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Router mock that inspects one read-only tool, then accepts every trigger.
+struct ToolThenBatchRouter {
+    tool: &'static str,
+    arguments: Value,
+    calls: Mutex<usize>,
+    requests: Mutex<Vec<CompletionRequest>>,
+}
+
+impl ToolThenBatchRouter {
+    fn new() -> Arc<Self> {
+        Self::with_tool("thread.recent", json!({}))
+    }
+
+    fn with_tool(tool: &'static str, arguments: Value) -> Arc<Self> {
+        Arc::new(Self {
+            tool,
+            arguments,
+            calls: Mutex::new(0),
+            requests: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn requests(&self) -> Vec<CompletionRequest> {
+        self.requests.lock().expect("requests").clone()
+    }
+}
+
+#[async_trait]
+impl ModelProvider for ToolThenBatchRouter {
+    fn id(&self) -> &str {
+        "router"
+    }
+
+    async fn stream(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<BoxStream<'static, Result<CompletionEvent, ModelError>>, ModelError> {
+        let mut calls = self.calls.lock().expect("calls");
+        *calls += 1;
+        let first = *calls == 1;
+        self.requests
+            .lock()
+            .expect("requests")
+            .push(request.clone());
+        drop(calls);
+        if first {
+            let events = vec![
+                CompletionEvent::ToolCall(ToolCall {
+                    id: "call-context".to_owned(),
+                    name: self.tool.to_owned(),
+                    arguments: self.arguments.clone(),
+                }),
+                CompletionEvent::Done,
+            ];
+            return Ok(futures::stream::iter(events.into_iter().map(Ok)).boxed());
+        }
+        let ids = request
+            .messages
+            .iter()
+            .map(|message| message.content_text().to_owned())
+            .flat_map(|text| {
+                text.split("trigger_id: ")
+                    .skip(1)
+                    .filter_map(|rest| rest.split_whitespace().next().map(str::to_owned))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let decisions = ids
+            .into_iter()
+            .map(|id| {
+                json!({
+                    "trigger_id": id,
+                    "decision": "accept",
+                    "title": "Inspected",
+                    "goal": "Inspect first",
+                })
+            })
+            .collect::<Vec<_>>();
+        let body = json!({ "decisions": decisions }).to_string();
+        Ok(futures::stream::iter(reply(&body).into_iter().map(Ok)).boxed())
+    }
+
+    async fn embed(&self, _request: EmbeddingRequest) -> Result<Vec<Vec<f32>>, ModelError> {
+        Ok(Vec::new())
+    }
+}
+
 /// Router mock that extracts trigger ids from the batch user message and
 /// answers one decision per id.
 struct BatchRouter {
@@ -422,7 +530,7 @@ async fn bot_routes_accepted_trigger_to_worker() {
     );
     let batch = audit_detail(&harness, "inbound_batch").await;
     assert_eq!(batch["batch_size"], 1);
-    assert_eq!(batch["fallback"], false);
+    assert!(batch.get("error").is_none(), "{batch}");
     assert_eq!(router.requests().len(), 1);
 
     let messages = harness
@@ -518,7 +626,73 @@ async fn batch_router_merges_events_into_one_request() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn invalid_router_json_falls_back_to_accept() {
+async fn router_can_read_thread_context_before_deciding() {
+    let router = ToolThenBatchRouter::new();
+    let worker = Arc::new(SlowWorker {
+        delay: Duration::from_millis(10),
+    });
+    let harness = build_harness(router.clone(), worker).await;
+
+    harness
+        .engine
+        .submit_inbound(inbound("msg-context", "thread-context", "Inspect first"))
+        .await
+        .expect("inbound");
+    let task = wait_for_first_task(&harness, TaskState::Done).await;
+    assert_eq!(task.title, "Inspected");
+    assert_eq!(task.mandate.goal, "Inspect first");
+
+    let requests = router.requests();
+    assert_eq!(requests.len(), 2, "one tool round plus the final decision");
+    let tool_result = requests[1]
+        .messages
+        .iter()
+        .find(|message| message.role == ChatRole::Tool)
+        .expect("tool result in the second request");
+    let content = tool_result.content.as_deref().unwrap_or_default();
+    assert!(content.contains("thread_id"), "{content}");
+    assert!(content.contains("Inspect first"), "{content}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn router_can_read_git_status_before_deciding() {
+    let router = ToolThenBatchRouter::with_tool("git.status", json!({}));
+    let worker = Arc::new(SlowWorker {
+        delay: Duration::from_millis(10),
+    });
+    let harness = build_harness(router.clone(), worker).await;
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(harness._dir.path())
+        .output()
+        .expect("git is required for the router git tool test");
+    assert!(
+        init.status.success(),
+        "git init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    harness
+        .engine
+        .submit_inbound(inbound("msg-git", "thread-git", "Inspect the repo"))
+        .await
+        .expect("inbound");
+    let task = wait_for_first_task(&harness, TaskState::Done).await;
+    assert_eq!(task.title, "Inspected");
+
+    let requests = router.requests();
+    assert_eq!(requests.len(), 2);
+    let tool_result = requests[1]
+        .messages
+        .iter()
+        .find(|message| message.role == ChatRole::Tool)
+        .expect("git.status result in the second request");
+    let content = tool_result.content.as_deref().unwrap_or_default();
+    assert!(content.contains("branch"), "{content}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_router_json_is_retried_not_accepted() {
     let router = Arc::new(sbot_model::MockProvider::scripted_with_id(
         "router",
         vec![reply("definitely not json")],
@@ -534,15 +708,23 @@ async fn invalid_router_json_falls_back_to_accept() {
         .await
         .expect("inbound");
     assert_eq!(outcome.disposition, "queued");
-    let task = wait_for_first_task(&harness, TaskState::Done).await;
-    assert_eq!(task.title, "fix the build");
 
-    let fallback = audit_detail(&harness, "inbound_fallback").await;
-    assert_eq!(fallback["error"], "invalid JSON");
+    let retry = wait_for_audit(&harness, "inbound_retry").await;
+    assert_eq!(retry["error"], "invalid JSON");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        harness
+            .store
+            .list_tasks(harness.workspace, None, 100)
+            .await
+            .expect("tasks")
+            .is_empty(),
+        "a malformed routing reply must not create a worker"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn router_error_falls_back_to_accept() {
+async fn router_error_is_retried_not_accepted() {
     let worker = Arc::new(SlowWorker {
         delay: Duration::from_millis(10),
     });
@@ -553,15 +735,22 @@ async fn router_error_falls_back_to_accept() {
         .submit_inbound(inbound("msg-error", "thread-error", "do the thing"))
         .await
         .expect("inbound");
-    let task = wait_for_first_task(&harness, TaskState::Done).await;
-    assert!(task.bot_id.is_some());
 
-    let fallback = audit_detail(&harness, "inbound_fallback").await;
-    assert_eq!(fallback["error"], "model_auth_error");
+    let retry = wait_for_audit(&harness, "inbound_retry").await;
+    assert_eq!(retry["error"], "model_auth_error");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        harness
+            .store
+            .list_tasks(harness.workspace, None, 100)
+            .await
+            .expect("tasks")
+            .is_empty()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn router_timeout_falls_back_to_accept() {
+async fn router_timeout_is_retried_not_accepted() {
     let worker = Arc::new(SlowWorker {
         delay: Duration::from_millis(10),
     });
@@ -579,14 +768,22 @@ async fn router_timeout_falls_back_to_accept() {
         .submit_inbound(inbound("msg-timeout", "thread-timeout", "slow router"))
         .await
         .expect("inbound");
-    let task = wait_for_first_task(&harness, TaskState::Done).await;
-    assert!(task.bot_id.is_some());
-    let fallback = audit_detail(&harness, "inbound_fallback").await;
-    assert_eq!(fallback["error"], "route timeout");
+
+    let retry = wait_for_audit(&harness, "inbound_retry").await;
+    assert_eq!(retry["error"], "route timeout");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        harness
+            .store
+            .list_tasks(harness.workspace, None, 100)
+            .await
+            .expect("tasks")
+            .is_empty()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unavailable_decision_falls_back_to_accept() {
+async fn unavailable_decision_is_retried_not_accepted() {
     let router = BatchRouter::new("unavailable", None);
     let worker = Arc::new(SlowWorker {
         delay: Duration::from_millis(10),
@@ -602,10 +799,18 @@ async fn unavailable_decision_falls_back_to_accept() {
         ))
         .await
         .expect("inbound");
-    let task = wait_for_first_task(&harness, TaskState::Done).await;
-    assert_eq!(task.title, "router is down");
-    let batch = audit_detail(&harness, "inbound_batch").await;
-    assert_eq!(batch["fallback"], true);
+
+    let retry = wait_for_audit(&harness, "inbound_retry").await;
+    assert_eq!(retry["error"], "unknown decision: unavailable");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        harness
+            .store
+            .list_tasks(harness.workspace, None, 100)
+            .await
+            .expect("tasks")
+            .is_empty()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

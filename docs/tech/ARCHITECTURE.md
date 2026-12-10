@@ -457,7 +457,7 @@ Core 在 NAT 后默认没有公网入站；每个 Source 必须显式选择接�
 **实现**
 
 - 非直通事件先以 `TriggerDisposition::Pending` 持久化，并写入 `inbound_jobs`；Webhook/IMAP 立即返回 `queued`，不等待模型。
-- 每个 Bot 一个持久化队列 worker：按批窗口（默认 1.5s，最多 20 条）合并事件，一次有界模型调用返回每条事件的 `accept / stop / ignore` 决策；失败 fail-open 接受并记录 `inbound_fallback`。
+- 每个 Bot 一个持久化队列 worker：按批窗口（默认 1.5s，最多 20 条）合并事件，一次有界路由回合返回每条事件的 `accept / stop / ignore` 决策；Router 可在决策前调用最多两轮只读上下文工具（`thread.recent` / `task.list` / `task.report` / `memory.search` / 只读 `git.status|diff|log|show`），但没有执行工具。失败按指数退避重试并记录 `inbound_retry`，达到上限后标记 `Filtered` 并写入收件箱 Anomaly 通知，不会把未知事件当作 accept。
 - 上一批推理期间到达的事件进入下一批；崩溃后重新认领 `claimed` 与丢失队列行的 `pending` Trigger。
 - 策略版本变化使在途批次失效并重排；上下文超限时摘要旧任务、Spill 全文、保留 ID 供链式召回。
 - accepted / ignored / direct / stopped 都会写一条紧凑 `BotMessage(event)`，保持单个 Router 的全局连续性。
@@ -578,18 +578,12 @@ pub trait Tool: Send + Sync {
 
 | 类别 | v1 工具 | 风险 |
 |---|---|---|
-| 文件 | `fs.read` / `fs.read_many` / `fs.write` / `fs.list` / `fs.restore` | R0–R1 |
-| 终端 | `shell.exec`、`git.*` | R1–R3 |
-| 网络 | `http.request` | R0–R2 |
-| 浏览器 | `browser.navigate` / `extract` / `click` / `screenshot` | R1–R2 |
+| 文件 | `fs.read` / `fs.read_many` / `fs.write` / `fs.replace` / `fs.list` / `fs.search` / `fs.restore` | R0–R1 |
+| 终端 | `shell.exec`（简单只读 git 检查为 R0，其余 R2–R3） | R0–R3 |
+| 网络 | `http.request`（可配置域名 allowlist） | R0–R2 |
+| 浏览器 | `browser.navigate` / `extract` / `click` / `screenshot` / `type` / `wait` / `scroll` / `evaluate` | R0–R2 |
 | 上下文 | `read_object` | R0 |
-| 后续（v1 不注册） | 文档、日历、定时器、PTY、剪贴板/截图、设备、MCP、技能 | — |
-
-**MCP 客户端（v1 不注册，以下为后续设计）**
-
-- 支持 stdio 与 SSE/HTTP；启动时握手、列工具、映射 schema。
-- 每个工具声明风险与所需能力；未声明默认 R2。
-- 进程隔离；超时、重启、日志脱敏。
+| 外部 | MCP（`mcp.<server>.<tool>`，启动时按配置注册） | 按注解，默认 R2 |
 - 工具结果视为不可信内容，打标签。
 
 **技能（Skill，v1 不启用）**

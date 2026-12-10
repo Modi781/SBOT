@@ -56,6 +56,9 @@ struct RunArgs {
     /// Comma-separated tool allowlist; defaults to every built-in tool.
     #[arg(long)]
     tools: Option<String>,
+    /// Comma-separated HTTP egress allowlist; empty allows any public host.
+    #[arg(long, value_delimiter = ',')]
+    network_allowlist: Vec<String>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -134,6 +137,7 @@ async fn run(args: RunArgs) -> Result<()> {
         ca_pem,
         client_cert_pem,
         client_key_pem,
+        network_allowlist: args.network_allowlist.clone(),
         tools: std::sync::Arc::new(registry),
     };
     let cancel = CancellationToken::new();

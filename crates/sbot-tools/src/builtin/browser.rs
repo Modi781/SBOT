@@ -7,11 +7,12 @@
 //! session. Everything after that is JSON-RPC over one WebSocket per command.
 //!
 //! Risk map:
-//! - `browser.extract`: R0, read-only page text.
-//! - `browser.navigate`: R1, navigates the user's browser.
+//! - `browser.extract` / `browser.wait`: R0, read-only page inspection.
+//! - `browser.navigate` / `browser.scroll`: R1, changes the visible page.
 //! - `browser.screenshot`: R1, writes a workspace file with an `fs.restore`
 //!   backup.
-//! - `browser.click`: R2, external side effects in the page.
+//! - `browser.click` / `browser.type` / `browser.evaluate`: R2, external side
+//!   effects in the page (evaluate also requires explicit policy approval).
 //!
 //! Safety:
 //! - Navigation accepts only `http`/`https` URLs without embedded credentials.
@@ -76,6 +77,14 @@ const NAVIGATE_NAME: &str = "browser.navigate";
 const EXTRACT_NAME: &str = "browser.extract";
 const SCREENSHOT_NAME: &str = "browser.screenshot";
 const CLICK_NAME: &str = "browser.click";
+const TYPE_NAME: &str = "browser.type";
+const WAIT_NAME: &str = "browser.wait";
+const SCROLL_NAME: &str = "browser.scroll";
+const EVALUATE_NAME: &str = "browser.evaluate";
+
+const MAX_EVALUATE_EXPRESSION_BYTES: usize = 8 * 1024;
+const MAX_EVALUATE_RESULT_CHARS: usize = 64 * 1024;
+const DEFAULT_WAIT_SELECTOR_MS: u64 = 5_000;
 
 const NAVIGATE_STATE_EXPRESSION: &str = "({ title: document.title, url: location.href })";
 
@@ -151,6 +160,30 @@ impl BrowserTools {
         }
     }
 
+    pub fn type_text(&self) -> BrowserTypeTool {
+        BrowserTypeTool {
+            endpoint: self.endpoint.clone(),
+        }
+    }
+
+    pub fn wait(&self) -> BrowserWaitTool {
+        BrowserWaitTool {
+            endpoint: self.endpoint.clone(),
+        }
+    }
+
+    pub fn scroll(&self) -> BrowserScrollTool {
+        BrowserScrollTool {
+            endpoint: self.endpoint.clone(),
+        }
+    }
+
+    pub fn evaluate(&self) -> BrowserEvaluateTool {
+        BrowserEvaluateTool {
+            endpoint: self.endpoint.clone(),
+        }
+    }
+
     /// Register all browser tools, replacing same-named entries.
     pub fn register<'a>(&self, registry: &'a mut ToolRegistry) -> &'a mut ToolRegistry {
         registry
@@ -158,6 +191,10 @@ impl BrowserTools {
             .register(self.extract())
             .register(self.screenshot())
             .register(self.click())
+            .register(self.type_text())
+            .register(self.wait())
+            .register(self.scroll())
+            .register(self.evaluate())
     }
 }
 
@@ -800,6 +837,528 @@ impl Tool for BrowserClickTool {
         session.close().await;
         result.map(ToolStart::Completed)
     }
+}
+
+// ---------------------------------------------------------------------------
+// browser.type
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct BrowserTypeTool {
+    endpoint: Endpoint,
+}
+
+impl BrowserTypeTool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_endpoint(endpoint: impl Into<String>) -> Self {
+        Self {
+            endpoint: Endpoint::with_url(endpoint),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TypeArgs {
+    selector: String,
+    text: String,
+    #[serde(default)]
+    clear: Option<bool>,
+    #[serde(default)]
+    submit: Option<bool>,
+}
+
+#[async_trait::async_trait]
+impl Tool for BrowserTypeTool {
+    fn name(&self) -> &str {
+        TYPE_NAME
+    }
+
+    fn description(&self) -> &str {
+        "Type text into the first input, textarea or contenteditable element matching a CSS selector. Replaces the current value unless clear=false."
+    }
+
+    fn schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "selector": {
+                    "type": "string",
+                    "maxLength": MAX_SELECTOR_BYTES,
+                    "description": "CSS selector of the input element."
+                },
+                "text": {
+                    "type": "string",
+                    "description": "Text to type."
+                },
+                "clear": {
+                    "type": "boolean",
+                    "description": "Replace the current value instead of appending (default true)."
+                },
+                "submit": {
+                    "type": "boolean",
+                    "description": "Submit the surrounding form after typing (default false)."
+                }
+            },
+            "required": ["selector", "text"],
+            "additionalProperties": false
+        })
+    }
+
+    fn risk(&self, _args: &Value) -> RiskLevel {
+        RiskLevel::R2
+    }
+
+    async fn start(&self, _ctx: ToolContext, args: Value) -> Result<ToolStart, ToolError> {
+        let args: TypeArgs = parse_args(TYPE_NAME, args)?;
+        let selector = validate_selector(TYPE_NAME, Some(&args.selector))?
+            .unwrap_or_else(|| unreachable!("selector is always present"));
+        let selector_json = json_string(TYPE_NAME, &selector)?;
+        let text_json = json_string(TYPE_NAME, &args.text)?;
+        let clear = args.clear.unwrap_or(true);
+        let submit = args.submit.unwrap_or(false);
+        let expression = format!(
+            "(() => {{ const el = document.querySelector({selector_json}); \
+             if (!el) return {{ typed: false }}; \
+             const text = {text_json}; \
+             el.focus(); \
+             if (el.isContentEditable) {{ \
+               const current = {clear} ? '' : String(el.textContent ?? ''); \
+               el.textContent = current + text; \
+             }} else {{ \
+               const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; \
+               const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set; \
+               const current = {clear} ? '' : String(el.value ?? ''); \
+               const next = current + text; \
+               if (setter) setter.call(el, next); else el.value = next; \
+             }} \
+             el.dispatchEvent(new Event('input', {{ bubbles: true }})); \
+             el.dispatchEvent(new Event('change', {{ bubbles: true }})); \
+             if ({submit}) {{ \
+               const form = el.form; \
+               if (form && typeof form.requestSubmit === 'function') {{ form.requestSubmit(); }} \
+               else {{ el.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', bubbles: true }})); }} \
+             }} \
+             return {{ typed: true, tag: String(el.tagName || '').toLowerCase() }}; }})()"
+        );
+        let value = evaluate_page(TYPE_NAME, &self.endpoint.resolve(), expression, false).await?;
+        let typed = value.get("typed").and_then(Value::as_bool).unwrap_or(false);
+        if !typed {
+            return Err(ToolError::NotFound(format!(
+                "element not found for selector {selector}"
+            )));
+        }
+        let tag = truncate_chars(
+            value.get("tag").and_then(Value::as_str).unwrap_or_default(),
+            MAX_CLICK_TEXT_CHARS,
+        );
+        Ok(ToolStart::Completed(ToolOutput {
+            content: serde_json::to_string_pretty(&json!({
+                "typed": true,
+                "selector": selector,
+                "tag": tag,
+            }))
+            .map_err(|err| ToolError::Internal(format!("serialize type result: {err}")))?,
+            metadata: json!({
+                "status": "typed",
+                "selector": selector,
+                "chars": args.text.chars().count(),
+            }),
+            affected: None,
+            preview: None,
+            reversible: false,
+            compensator: None,
+            cost_micros: 0,
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// browser.wait
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct BrowserWaitTool {
+    endpoint: Endpoint,
+}
+
+impl BrowserWaitTool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_endpoint(endpoint: impl Into<String>) -> Self {
+        Self {
+            endpoint: Endpoint::with_url(endpoint),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct WaitSelectorArgs {
+    #[serde(default)]
+    selector: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+#[async_trait::async_trait]
+impl Tool for BrowserWaitTool {
+    fn name(&self) -> &str {
+        WAIT_NAME
+    }
+
+    fn description(&self) -> &str {
+        "Wait until a CSS selector appears or visible page text is present. Returns found=false on timeout instead of failing."
+    }
+
+    fn schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "selector": {
+                    "type": "string",
+                    "maxLength": MAX_SELECTOR_BYTES,
+                    "description": "Optional CSS selector to wait for."
+                },
+                "text": {
+                    "type": "string",
+                    "description": "Optional visible text to wait for."
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "minimum": 100,
+                    "maximum": 25_000,
+                    "description": "Maximum wait time (default 5000 ms)."
+                }
+            },
+            "additionalProperties": false
+        })
+    }
+
+    fn risk(&self, _args: &Value) -> RiskLevel {
+        RiskLevel::R0
+    }
+
+    async fn start(&self, _ctx: ToolContext, args: Value) -> Result<ToolStart, ToolError> {
+        let args: WaitSelectorArgs = parse_args(WAIT_NAME, args)?;
+        let selector = validate_selector(WAIT_NAME, args.selector.as_deref())?;
+        let text = args
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if selector.is_none() && text.is_none() {
+            return Err(ToolError::invalid(
+                WAIT_NAME,
+                "selector or text is required",
+            ));
+        }
+        let timeout_ms = args
+            .timeout_ms
+            .unwrap_or(DEFAULT_WAIT_SELECTOR_MS)
+            .clamp(100, 25_000);
+        let mut conditions = Vec::new();
+        if let Some(selector) = selector.as_deref() {
+            conditions.push(format!(
+                "!!document.querySelector({})",
+                json_string(WAIT_NAME, selector)?
+            ));
+        }
+        if let Some(text) = text {
+            conditions.push(format!(
+                "document.body ? document.body.innerText.includes({}) : false",
+                json_string(WAIT_NAME, text)?
+            ));
+        }
+        let condition = conditions.join(" && ");
+        let expression = format!(
+            "new Promise((resolve) => {{ const deadline = Date.now() + {timeout_ms}; \
+             const check = () => {{ if ({condition}) {{ resolve({{ found: true }}); return; }} \
+             if (Date.now() >= deadline) {{ resolve({{ found: false }}); return; }} \
+             setTimeout(check, 100); }}; check(); }})"
+        );
+        let value = evaluate_page(WAIT_NAME, &self.endpoint.resolve(), expression, true).await?;
+        let found = value.get("found").and_then(Value::as_bool).unwrap_or(false);
+        Ok(ToolStart::Completed(ToolOutput {
+            content: serde_json::to_string_pretty(&json!({
+                "found": found,
+                "selector": selector,
+                "text": text,
+                "timeout_ms": timeout_ms,
+            }))
+            .map_err(|err| ToolError::Internal(format!("serialize wait result: {err}")))?,
+            metadata: json!({
+                "status": if found { "found" } else { "timeout" },
+                "timeout_ms": timeout_ms,
+            }),
+            affected: None,
+            preview: None,
+            reversible: false,
+            compensator: None,
+            cost_micros: 0,
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// browser.scroll
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct BrowserScrollTool {
+    endpoint: Endpoint,
+}
+
+impl BrowserScrollTool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_endpoint(endpoint: impl Into<String>) -> Self {
+        Self {
+            endpoint: Endpoint::with_url(endpoint),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ScrollArgs {
+    #[serde(default)]
+    selector: Option<String>,
+    #[serde(default)]
+    x: Option<f64>,
+    #[serde(default)]
+    y: Option<f64>,
+    #[serde(default)]
+    to_top: Option<bool>,
+    #[serde(default)]
+    to_bottom: Option<bool>,
+}
+
+#[async_trait::async_trait]
+impl Tool for BrowserScrollTool {
+    fn name(&self) -> &str {
+        SCROLL_NAME
+    }
+
+    fn description(&self) -> &str {
+        "Scroll the current page: to an element, to the top or bottom, or by an offset. Without arguments it scrolls down one viewport."
+    }
+
+    fn schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "selector": {
+                    "type": "string",
+                    "maxLength": MAX_SELECTOR_BYTES,
+                    "description": "Optional CSS selector to scroll into view."
+                },
+                "x": { "type": "number", "description": "Horizontal offset in pixels." },
+                "y": { "type": "number", "description": "Vertical offset in pixels." },
+                "to_top": { "type": "boolean", "description": "Scroll to the top of the document." },
+                "to_bottom": { "type": "boolean", "description": "Scroll to the bottom of the document." }
+            },
+            "additionalProperties": false
+        })
+    }
+
+    fn risk(&self, _args: &Value) -> RiskLevel {
+        RiskLevel::R1
+    }
+
+    async fn start(&self, _ctx: ToolContext, args: Value) -> Result<ToolStart, ToolError> {
+        let args: ScrollArgs = parse_args(SCROLL_NAME, args)?;
+        let selector = validate_selector(SCROLL_NAME, args.selector.as_deref())?;
+        let (action, mode) = if let Some(selector) = selector.as_deref() {
+            (
+                format!(
+                    "document.querySelector({})?.scrollIntoView({{ block: 'center', inline: 'center' }});",
+                    json_string(SCROLL_NAME, selector)?
+                ),
+                "element",
+            )
+        } else if args.to_top.unwrap_or(false) {
+            ("window.scrollTo(0, 0);".to_owned(), "top")
+        } else if args.to_bottom.unwrap_or(false) {
+            (
+                "window.scrollTo(0, document.body ? document.body.scrollHeight : 0);".to_owned(),
+                "bottom",
+            )
+        } else {
+            (
+                format!(
+                    "window.scrollBy({}, {});",
+                    args.x.unwrap_or(0.0),
+                    args.y.unwrap_or(0.0)
+                ),
+                "offset",
+            )
+        };
+        let expression = format!(
+            "(() => {{ {action} return {{ x: window.scrollX, y: window.scrollY, mode: '{mode}' }}; }})()"
+        );
+        let value = evaluate_page(SCROLL_NAME, &self.endpoint.resolve(), expression, false).await?;
+        Ok(ToolStart::Completed(ToolOutput {
+            content: serde_json::to_string_pretty(&json!({
+                "scrolled": true,
+                "mode": value.get("mode").and_then(Value::as_str).unwrap_or(mode),
+                "x": value.get("x").and_then(Value::as_f64).unwrap_or(0.0),
+                "y": value.get("y").and_then(Value::as_f64).unwrap_or(0.0),
+            }))
+            .map_err(|err| ToolError::Internal(format!("serialize scroll result: {err}")))?,
+            metadata: json!({ "status": "scrolled", "mode": mode }),
+            affected: None,
+            preview: None,
+            reversible: false,
+            compensator: None,
+            cost_micros: 0,
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// browser.evaluate
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct BrowserEvaluateTool {
+    endpoint: Endpoint,
+}
+
+impl BrowserEvaluateTool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_endpoint(endpoint: impl Into<String>) -> Self {
+        Self {
+            endpoint: Endpoint::with_url(endpoint),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct EvaluateArgs {
+    expression: String,
+    #[serde(default)]
+    await_promise: Option<bool>,
+}
+
+#[async_trait::async_trait]
+impl Tool for BrowserEvaluateTool {
+    fn name(&self) -> &str {
+        EVALUATE_NAME
+    }
+
+    fn description(&self) -> &str {
+        "Evaluate a JavaScript expression in the current page and return its JSON value. Powerful: every call requires approval."
+    }
+
+    fn schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "expression": {
+                    "type": "string",
+                    "maxLength": MAX_EVALUATE_EXPRESSION_BYTES,
+                    "description": "JavaScript expression to evaluate in the page."
+                },
+                "await_promise": {
+                    "type": "boolean",
+                    "description": "Wait for a returned Promise to settle (default false)."
+                }
+            },
+            "required": ["expression"],
+            "additionalProperties": false
+        })
+    }
+
+    fn risk(&self, _args: &Value) -> RiskLevel {
+        RiskLevel::R2
+    }
+
+    async fn start(&self, _ctx: ToolContext, args: Value) -> Result<ToolStart, ToolError> {
+        let args: EvaluateArgs = parse_args(EVALUATE_NAME, args)?;
+        if args.expression.trim().is_empty() {
+            return Err(ToolError::invalid(
+                EVALUATE_NAME,
+                "expression must not be empty",
+            ));
+        }
+        if args.expression.len() > MAX_EVALUATE_EXPRESSION_BYTES {
+            return Err(ToolError::invalid(
+                EVALUATE_NAME,
+                format!("expression exceeds {MAX_EVALUATE_EXPRESSION_BYTES} bytes"),
+            ));
+        }
+        let value = evaluate_page(
+            EVALUATE_NAME,
+            &self.endpoint.resolve(),
+            args.expression.clone(),
+            args.await_promise.unwrap_or(false),
+        )
+        .await?;
+        let serialized = serde_json::to_string_pretty(&json!({ "result": value }))
+            .map_err(|err| ToolError::Internal(format!("serialize evaluate result: {err}")))?;
+        let (content, truncated) = truncate_utf8(&serialized, MAX_EVALUATE_RESULT_CHARS);
+        let mut content = content.to_owned();
+        if truncated {
+            content.push_str("\n[truncated]");
+        }
+        Ok(ToolStart::Completed(ToolOutput {
+            content,
+            metadata: json!({ "status": "evaluated", "truncated": truncated }),
+            affected: None,
+            preview: None,
+            reversible: false,
+            compensator: None,
+            cost_micros: 0,
+        }))
+    }
+}
+
+/// Evaluate one expression against the current page and return its JSON value.
+///
+/// Page content is never echoed into errors; exception details stay in the
+/// browser and only a generic failure is returned.
+async fn evaluate_page(
+    tool: &'static str,
+    endpoint: &str,
+    expression: String,
+    await_promise: bool,
+) -> Result<Value, ToolError> {
+    let mut session = CdpSession::connect(tool, endpoint).await?;
+    let result = async {
+        let evaluation = session
+            .call(
+                "Runtime.evaluate",
+                json!({
+                    "expression": expression,
+                    "returnByValue": true,
+                    "awaitPromise": await_promise,
+                }),
+            )
+            .await?;
+        if evaluation.get("exceptionDetails").is_some() {
+            return Err(ToolError::Internal(format!(
+                "{tool} failed: expression raised an exception"
+            )));
+        }
+        Ok(evaluation
+            .get("result")
+            .and_then(|result| result.get("value"))
+            .cloned()
+            .unwrap_or(Value::Null))
+    }
+    .await;
+    session.close().await;
+    result
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {

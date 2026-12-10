@@ -29,6 +29,7 @@ pub struct PolicyEngine {
 #[derive(Debug, Clone)]
 struct CompiledRule {
     rule: PolicyRule,
+    min_risk: RiskLevel,
     tool: Option<GlobMatcher>,
     path: Option<GlobMatcher>,
     domain: Option<GlobMatcher>,
@@ -240,6 +241,7 @@ fn rule_reason(rule: &PolicyRule) -> String {
 fn compile_rule(rule: &PolicyRule) -> Result<CompiledRule, PolicyError> {
     Ok(CompiledRule {
         rule: rule.clone(),
+        min_risk: rule.min_risk.unwrap_or(RiskLevel::R0),
         tool: compile_glob(&rule.id, "tool", rule.r#match.tool.as_deref())?,
         path: compile_glob(&rule.id, "path", rule.r#match.path.as_deref())?,
         domain: compile_glob(&rule.id, "domain", rule.r#match.domain.as_deref())?,
@@ -270,7 +272,7 @@ fn compile_glob(
 
 impl CompiledRule {
     fn matches(&self, context: &PolicyContext) -> bool {
-        if context.risk > self.rule.risk {
+        if context.risk > self.rule.risk || context.risk < self.min_risk {
             return false;
         }
         (match &self.tool {
@@ -589,6 +591,45 @@ mod tests {
         let mut write = context("fs.write", RiskLevel::R1);
         write.path = Some("notes/todo.md".to_owned());
         assert_allow(&engine.evaluate(&write), "allow-fs-write-workspace", false);
+        let mut replace = context("fs.replace", RiskLevel::R1);
+        replace.path = Some("src/lib.rs".to_owned());
+        assert_allow(
+            &engine.evaluate(&replace),
+            "allow-fs-replace-workspace",
+            false,
+        );
+        assert_allow(
+            &engine.evaluate(&context("fs.read_many", RiskLevel::R0)),
+            "allow-fs-read-many",
+            false,
+        );
+        assert_allow(
+            &engine.evaluate(&context("fs.search", RiskLevel::R0)),
+            "allow-fs-search",
+            false,
+        );
+        assert_allow(
+            &engine.evaluate(&context("read_object", RiskLevel::R0)),
+            "allow-read-object",
+            false,
+        );
+        let mut git_read = context("shell.exec", RiskLevel::R0);
+        git_read.command = Some("git status".to_owned());
+        assert_allow(&engine.evaluate(&git_read), "allow-shell-git-read", false);
+        assert_allow(
+            &engine.evaluate(&context("browser.extract", RiskLevel::R0)),
+            "allow-browser-extract",
+            false,
+        );
+        assert_allow(
+            &engine.evaluate(&context("browser.wait", RiskLevel::R0)),
+            "allow-browser-extract",
+            false,
+        );
+        assert_ask(
+            &engine.evaluate(&context("browser.evaluate", RiskLevel::R2)),
+            "ask-browser-evaluate",
+        );
 
         let mut shell = context("shell.exec", RiskLevel::R2);
         shell.command = Some("ls -la".to_owned());
@@ -602,6 +643,27 @@ mod tests {
         let mut email = context("email.send", RiskLevel::R2);
         email.domain = Some("mail.example.com".to_owned());
         assert_ask(&engine.evaluate(&email), "ask-email-send");
+    }
+
+    #[test]
+    fn min_risk_keeps_a_rule_from_shadowing_lower_risks() {
+        let engine = engine_with(
+            r#"
+            [[rules]]
+            id = "ask-high-shell"
+            effect = "ask"
+            risk = "R2"
+            min_risk = "R1"
+            reason = "mutating shell needs approval"
+            match = { tool = "shell.exec" }
+            "#,
+        );
+        let read = context("shell.exec", RiskLevel::R0);
+        assert_allow(&engine.evaluate(&read), DEFAULT_ALLOW_RULE_ID, false);
+        assert_ask(
+            &engine.evaluate(&context("shell.exec", RiskLevel::R2)),
+            "ask-high-shell",
+        );
     }
 
     #[test]

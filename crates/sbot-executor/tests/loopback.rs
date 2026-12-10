@@ -218,6 +218,7 @@ fn runtime_config(
         ca_pem: harness.authority.ca_pem().to_owned(),
         client_cert_pem: material.certificate_pem.clone(),
         client_key_pem: material.key_pem.clone(),
+        network_allowlist: Vec::new(),
         tools: Arc::new(registry),
     }
 }

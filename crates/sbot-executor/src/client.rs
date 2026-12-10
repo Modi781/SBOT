@@ -46,6 +46,8 @@ pub struct ExecutorRuntimeConfig {
     pub ca_pem: String,
     pub client_cert_pem: String,
     pub client_key_pem: String,
+    /// Optional HTTP egress allowlist applied by the remote tool context.
+    pub network_allowlist: Vec<String>,
     pub tools: Arc<ToolRegistry>,
 }
 
@@ -206,6 +208,7 @@ async fn run_once(
                                 spawn_call(
                                     Arc::clone(&config.tools),
                                     config.workspace_root.clone(),
+                                    Arc::new(config.network_allowlist.clone()),
                                     request,
                                     outbound.clone(),
                                     Arc::clone(&calls),
@@ -284,6 +287,7 @@ async fn run_once(
 fn spawn_call(
     tools: Arc<ToolRegistry>,
     workspace_root: PathBuf,
+    network_allowlist: Arc<Vec<String>>,
     request: ExecutorInvoke,
     outbound: mpsc::Sender<ExecutorFrame>,
     calls: Arc<Mutex<HashMap<String, CancellationToken>>>,
@@ -294,7 +298,14 @@ fn spawn_call(
         calls.insert(call_id.clone(), cancel.clone());
     }
     tokio::spawn(async move {
-        let result = execute_remote_call(tools.as_ref(), workspace_root, &request, cancel).await;
+        let result = execute_remote_call(
+            tools.as_ref(),
+            workspace_root,
+            &network_allowlist,
+            &request,
+            cancel,
+        )
+        .await;
         let frame = match result {
             Ok(output) => ExecutorFrame::Completed(ExecutorCompleted {
                 call_id: call_id.clone(),
@@ -315,6 +326,7 @@ fn spawn_call(
 async fn execute_remote_call(
     tools: &ToolRegistry,
     workspace_root: PathBuf,
+    network_allowlist: &[String],
     request: &ExecutorInvoke,
     cancel: CancellationToken,
 ) -> Result<ExecutorToolOutput, ExecutorToolError> {
@@ -325,6 +337,7 @@ async fn execute_remote_call(
         .run_id(request.run_id)
         .cancel(cancel.clone())
         .timeout(Duration::from_millis(request.timeout_ms))
+        .network_allowlist(network_allowlist.iter().cloned())
         .reporter(reporter.clone())
         .build()
         .map_err(|error| from_tool_error(&error))?;

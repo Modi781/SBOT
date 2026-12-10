@@ -17,10 +17,10 @@ M0 的入站路径只有确定性快筛，直接创建任务；M1 要求常驻�
    显式 `task.create`（CLI/Web）不经过 Router。
 2. Router prompt 包含工作区摘要（活跃任务数与标题、策略版本）、最近 5 条 Thread Trigger 与
    当前消息；要求只返回 JSON：
-   `{"decision":"accept|ignore|unavailable","title":"<=80","reason":"..."}`。
+   `{"decision":"accept|ignore|unavailable","title":"<=80","goal":"self-contained worker brief","reason":"..."}`。
 3. 防御式解析：去代码围栏、截取首个完整 JSON 对象；超时 4 秒。任一失败（无模型、非法
-   JSON、未知 decision、超时、Provider 错误）都 **fail-open accept**，保证用户消息不丢失；
-   记录 `router_fallback` 审计（只含类别/延迟，不含正文）。
+   JSON、未知 decision、超时、Provider 错误）都进入有界指数退避重试，达到上限后标记
+   `Filtered` 并向收件箱写 Anomaly 通知；记录 `inbound_retry` 审计（只含类别/延迟，不含正文）。
 4. Trigger 在决策后以最终 disposition 插入；重复外部 ID 返回 duplicate，不重复建任务。
 5. 每个 Thread 同一时刻只有一个 Router Eval（per-thread async lock）；锁外做模型调用，
    不持有全局锁。

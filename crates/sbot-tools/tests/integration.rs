@@ -76,6 +76,88 @@ async fn fs_roundtrip_read_write_list() {
 }
 
 #[tokio::test]
+async fn fs_search_finds_lines_and_skips_generated_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = ToolRegistry::builtin();
+    let ctx = context(dir.path());
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+    std::fs::write(
+        dir.path().join("src").join("main.rs"),
+        "fn main() {\n    let needle = 1;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("src").join("other.txt"), "needle\n").unwrap();
+    std::fs::write(dir.path().join(".git").join("hidden.rs"), "needle\n").unwrap();
+
+    let result = registry
+        .execute(
+            "fs.search",
+            ctx.clone(),
+            json!({ "query": "NEEDLE", "glob": "*.rs" }),
+        )
+        .await
+        .unwrap();
+    let output: Value = serde_json::from_str(&result.content).unwrap();
+    let matches = output["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0]["path"], "src/main.rs");
+    assert_eq!(matches[0]["line"], 2);
+    assert!(matches[0]["text"].as_str().unwrap().contains("needle"));
+    assert_eq!(output["files_scanned"].as_u64(), Some(1));
+}
+
+#[tokio::test]
+async fn fs_replace_requires_a_unique_match_and_is_reversible() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = ToolRegistry::builtin();
+    let ctx = context(dir.path());
+    std::fs::write(dir.path().join("code.txt"), "alpha\nbeta\nalpha\n").unwrap();
+
+    let ambiguous = registry
+        .execute(
+            "fs.replace",
+            ctx.clone(),
+            json!({ "path": "code.txt", "old": "alpha", "new": "gamma" }),
+        )
+        .await
+        .expect_err("ambiguous replacement must fail");
+    assert!(matches!(ambiguous, ToolError::InvalidArguments { .. }));
+
+    let replaced = registry
+        .execute(
+            "fs.replace",
+            ctx.clone(),
+            json!({
+                "path": "code.txt",
+                "old": "beta",
+                "new": "delta",
+                "replace_all": true
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replaced.metadata["replacements"].as_u64(), Some(1));
+    assert_eq!(
+        read_file(&registry, &ctx, "code.txt").await,
+        "alpha\ndelta\nalpha\n"
+    );
+
+    let backup = replaced.metadata["backup_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    registry
+        .execute("fs.restore", ctx.clone(), json!({ "backup": backup }))
+        .await
+        .unwrap();
+    assert_eq!(
+        read_file(&registry, &ctx, "code.txt").await,
+        "alpha\nbeta\nalpha\n"
+    );
+}
+
+#[tokio::test]
 async fn fs_write_backup_and_restore_is_idempotent() {
     let dir = tempfile::tempdir().unwrap();
     let registry = ToolRegistry::builtin();
@@ -426,7 +508,28 @@ fn shell_destructive_patterns_are_r3() {
     }
     assert_eq!(classify_shell_command("echo hello"), RiskLevel::R2);
     assert_eq!(classify_shell_command("rm -r build"), RiskLevel::R2);
-    assert_eq!(classify_shell_command("git status"), RiskLevel::R2);
+    assert_eq!(classify_shell_command("git status"), RiskLevel::R0);
+    assert_eq!(classify_shell_command("git diff --stat"), RiskLevel::R0);
+    assert_eq!(
+        classify_shell_command("git log --oneline -5"),
+        RiskLevel::R0
+    );
+    assert_eq!(classify_shell_command("git show HEAD"), RiskLevel::R0);
+    assert_eq!(classify_shell_command("git commit -m fix"), RiskLevel::R2);
+    assert_eq!(classify_shell_command("git -C /tmp status"), RiskLevel::R2);
+    assert_eq!(
+        classify_shell_command("git diff --no-index a b"),
+        RiskLevel::R2
+    );
+    assert_eq!(classify_shell_command("git diff; rm -rf /"), RiskLevel::R3);
+    assert_eq!(
+        ShellExecTool.risk(&json!({ "command": "git status", "env": { "GIT_DIR": "/tmp" } })),
+        RiskLevel::R2
+    );
+    assert_eq!(
+        ShellExecTool.risk(&json!({ "command": "git status", "background": true })),
+        RiskLevel::R2
+    );
     assert_eq!(
         ShellExecTool.risk(&json!({ "command": "rm -rf /" })),
         RiskLevel::R3
@@ -568,20 +671,20 @@ fn registry_exposes_model_definitions_and_lookup() {
         registry.names(),
         vec![
             "browser.click",
+            "browser.evaluate",
             "browser.extract",
             "browser.navigate",
             "browser.screenshot",
+            "browser.scroll",
+            "browser.type",
+            "browser.wait",
             "fs.list",
             "fs.read",
             "fs.read_many",
+            "fs.replace",
             "fs.restore",
+            "fs.search",
             "fs.write",
-            "git.add",
-            "git.commit",
-            "git.diff",
-            "git.log",
-            "git.show",
-            "git.status",
             "http.request",
             "read_object",
             "shell.exec",

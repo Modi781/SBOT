@@ -17,7 +17,7 @@ Router 创建的任务 `bot_id = None`，报告不进入 Bot 会话；Bot 的回
 
 1. **Bot 就是 Router**。每个 Bot 是一个独立 super-agent，拥有自己的会话、入站评估、Worker 池与私有记忆；工作区可以有多个 Bot，但每个 Bot 只有一个编排主 Agent。
 2. **绑定与默认**：入站按 Thread > Channel > 工作区默认 Bot 解析；没有 Bot 时惰性创建默认 Bot。Channel/Thread 绑定持久化在 `bot_bindings`，默认 Bot 用工作区唯一的部分索引保证。
-3. **持久化入站队列**：非直通 Trigger 以 `Pending` 落库并写入 `inbound_jobs`；每个 Bot 的队列 worker 按批窗口合并事件，一次有界模型调用返回逐条 `accept / stop / ignore`。失败 fail-open；崩溃后重领未决事件。
+3. **持久化入站队列**：非直通 Trigger 以 `Pending` 落库并写入 `inbound_jobs`；每个 Bot 的队列 worker 按批窗口合并事件，一次有界路由回合返回逐条 `accept / stop / ignore`。Router 可在决策前使用最多两轮只读上下文工具（线程消息、任务列表、任务报告、记忆搜索、只读 git 状态/差异/日志），但没有执行工具；Worker 不注册 git 工具，git 操作统一走 `shell.exec`。失败按指数退避重试，达到上限后标记 `Filtered` 并写收件箱通知，不会批量 accept；崩溃后重领未决事件。
 4. **事件可见性**：accepted / ignored / direct / stopped 都写 `BotMessage(event)`；Worker 终态与待审批报告继续以 `BotMessage(report)` 回流并触发 Bot 汇总回合。
 5. **回复归属**：Bot 拥有 Channel 回复。Bot 的 Assistant 消息携带 thread/channel/trigger，经 outbox 幂等投递；`task.bot_id` 非空的终态任务不再走旧的 Task 回复路径，避免双投；Bot 回合失败时写一条兜底 Assistant 消息。
 6. **多对多订阅**：`thread_task_subscriptions` 成为真实路由源；`primary` 拥有回复目标，`context` 只接收事件；Thread 直通扇出到所有活跃订阅者，启动时从 DB 重建。
