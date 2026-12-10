@@ -131,9 +131,7 @@ export function InboxScreen(props: {
   rpc: RpcClient;
   onOpenTask: (taskId: string) => void;
   onOpenApproval: (approvalId: string) => void;
-  onOpenBrief: () => void;
   onOpenReceipt: (taskId: string) => void;
-  onOpenVoice: () => void;
   onAuthRequired: () => void;
 }) {
   const loading = signal(true);
@@ -192,7 +190,7 @@ export function InboxScreen(props: {
 
   return (
     <View testID="inbox-screen" style={{ flex: 1, backgroundColor: palette.bg }}>
-      <MobileHeader onBell={props.onOpenBrief} />
+      <MobileHeader />
       <MobileTitle
         title="收件箱"
         meta={`${decisionCount()} 项等你决定 · 今天已打断 ${used()} 次`}
@@ -235,33 +233,15 @@ export function InboxScreen(props: {
                   }}
                 />
               </View>
-              <Pressable
-                testID="inbox-brief-button"
-                label="打开每日简报"
-                onPress={props.onOpenBrief}
-                style={{
-                  minHeight: 24,
-                  height: 24,
-                  minWidth: 0,
-                  paddingHorizontal: 4,
-                  borderRadius: 4,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 2,
-                }}
-              >
-                <T style={{ fontSize: 11, color: palette.text2 }}>简报</T>
-                <Icon name="chevron-right" size={12} color={palette.text3} />
-              </Pressable>
             </View>
             <T style={{ fontSize: 10.5, color: palette.text3 }}>
-              {dnd() ? "免打扰 22:00 — 08:00 已开启 · 超预算合并进简报" : "免打扰未开启 · 超预算合并进简报"}
+              {dnd() ? "免打扰 22:00 — 08:00 已开启" : "免打扰未开启"}
             </T>
           </View>
 
           {pending().length || needInput().length ? (
             <View style={{ gap: 8 }}>
-              <SectionHead label="需要你决定" count={pending().length + needInput().length} action="全部" onAction={props.onOpenBrief} />
+              <SectionHead label="需要你决定" count={pending().length + needInput().length} />
               {pending().map((approval) => {
                 const task = taskById(approval.task_id);
                 const risk = String(approval.risk);
@@ -309,7 +289,7 @@ export function InboxScreen(props: {
 
           {completed().length ? (
             <View style={{ gap: 8 }}>
-              <SectionHead label="已完成" count={completed().length} action="查看" onAction={props.onOpenBrief} />
+              <SectionHead label="已完成" count={completed().length} />
               {completed()
                 .slice(0, 4)
                 .map((task) => (
@@ -351,22 +331,6 @@ export function InboxScreen(props: {
             />
           ) : null}
 
-          <Pressable
-            label="打开语音助手"
-            onPress={props.onOpenVoice}
-            style={{
-              minHeight: 0,
-              minWidth: 0,
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "center",
-              gap: 6,
-              paddingVertical: 2,
-            }}
-          >
-            <Icon name="mic" size={13} color={palette.text3} />
-            <T style={{ fontSize: 11, color: palette.text3 }}>语音助手 · 长按说话</T>
-          </Pressable>
         </View>
       </Scroll>
     </View>

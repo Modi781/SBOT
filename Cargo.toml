@@ -13,10 +13,8 @@ members = [
     "crates/sbot-client",
     "crates/sbot-daemon",
     "crates/sbot-server",
-    "crates/sbot-relay",
     "crates/sbot-watchdog",
     "crates/sbot-executor",
-    "crates/sbot-watchdogd",
     "apps/cli",
     "xtask",
 ]
@@ -41,12 +39,9 @@ sbot-policy = { path = "crates/sbot-policy" }
 sbot-memory = { path = "crates/sbot-memory" }
 sbot-protocol = { path = "crates/sbot-protocol" }
 sbot-client = { path = "crates/sbot-client" }
-sbot-daemon = { path = "crates/sbot-daemon" }
 sbot-server = { path = "crates/sbot-server" }
-sbot-relay = { path = "crates/sbot-relay" }
 sbot-watchdog = { path = "crates/sbot-watchdog" }
 sbot-executor = { path = "crates/sbot-executor" }
-sbot-watchdogd = { path = "crates/sbot-watchdogd" }
 
 # Async/runtime
 tokio = { version = "1", features = ["full"] }

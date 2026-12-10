@@ -19,12 +19,9 @@ use chrono::{DateTime, TimeDelta, Utc};
 use clap::Parser;
 use sbot_client::{ClientConfig, ClientError, SbotClient, new_idempotency_key};
 use sbot_domain::{
-    Approval, ApprovalDecision, ApprovalDelegation, ApprovalId, ApprovalState, AutonomyLevel,
-    ChannelKind, ContextPack, ContextPackId, ContextSource, ContextSourceKind, DelegationScope,
-    FeedbackKind, MemberRole, Memory, MemoryId, MemoryKind, MemoryState, MemoryTier, Notification,
-    NotificationId, NotificationState, ProjectId, ProjectPolicy, ProjectStatus, Receipt, RiskLevel,
-    SkillId, SkillState, SubscriptionKind, SubscriptionState, TaskId, TaskReport, TaskState,
-    WatchAction, WatchCondition, WatchFeedback, WatchHitId, WatchId, WorkspaceId, WorkspaceMember,
+    Approval, ApprovalDecision, ApprovalId, ApprovalState, AutonomyLevel, Memory, MemoryId,
+    MemoryKind, MemoryState, MemoryTier, Notification, NotificationId, NotificationState, Receipt,
+    RiskLevel, TaskId, TaskReport, TaskState, WorkspaceId,
 };
 use sbot_protocol::methods;
 use sbot_protocol::params::*;
@@ -32,10 +29,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::cli::{
-    AuditCommand, BotCommand, Cli, Command, ContextCommand, DelegationCommand, DeviceCommand,
-    DiagnosticsCommand, EmailCommand, FeedbackCommand, InboxCommand, MemberCommand, MemoryCommand,
-    ProjectCommand, ReceiptCommand, SkillCommand, SubscriptionCommand, TaskCommand, ThreadCommand,
-    WatchCommand, WatchdogCommand, WatchdogRulesCommand, WorkspaceCommand,
+    AuditCommand, BotCommand, Cli, Command, DeviceCommand, InboxCommand, MemoryCommand,
+    ReceiptCommand, TaskCommand, WorkspaceCommand,
 };
 use crate::render::RenderedEvent;
 
@@ -118,10 +113,7 @@ async fn run() -> anyhow::Result<()> {
 fn needs_default_workspace(command: &Command) -> bool {
     !matches!(
         command,
-        Command::Workspaces
-            | Command::Workspace { .. }
-            | Command::Diagnostics { .. }
-            | Command::Watchdog { .. }
+        Command::Workspace { .. }
             | Command::Device {
                 command: DeviceCommand::Pair { .. }
                     | DeviceCommand::Status { .. }
@@ -204,7 +196,6 @@ async fn dispatch(ctx: Ctx, command: Command) -> anyhow::Result<()> {
             device,
             capabilities,
             memory,
-            project,
             detach,
         } => {
             cmd_run(
@@ -218,20 +209,12 @@ async fn dispatch(ctx: Ctx, command: Command) -> anyhow::Result<()> {
                     device,
                     capabilities,
                     memory,
-                    project,
                 },
                 detach,
             )
             .await
         }
         Command::Task { command } => cmd_task(&ctx, command).await,
-        Command::Email { command } => cmd_email(&ctx, command).await,
-        Command::Feedback { command } => cmd_feedback(&ctx, command).await,
-        Command::Subscriptions { command } => cmd_subscriptions(&ctx, command).await,
-        Command::Threads { command } => cmd_threads(&ctx, command).await,
-        Command::Watches { command } => cmd_watches(&ctx, command).await,
-        Command::Projects { command } => cmd_projects(&ctx, command).await,
-        Command::Skills { command } => cmd_skills(&ctx, command).await,
         Command::StopAll => cmd_stop_all(&ctx).await,
         Command::Approve {
             approval_id,
@@ -240,7 +223,6 @@ async fn dispatch(ctx: Ctx, command: Command) -> anyhow::Result<()> {
             modify_args,
             by,
             second_code,
-            delegation,
         } => {
             cmd_approve(
                 &ctx,
@@ -250,25 +232,16 @@ async fn dispatch(ctx: Ctx, command: Command) -> anyhow::Result<()> {
                 modify_args,
                 by,
                 second_code,
-                delegation,
             )
             .await
         }
         Command::Inbox { command } => cmd_inbox(&ctx, command).await,
         Command::Receipt { command } => cmd_receipt(&ctx, command).await,
-        Command::Context { command } => cmd_context(&ctx, command).await,
-        Command::Workspaces => cmd_workspaces(&ctx).await,
         Command::Workspace { command } => cmd_workspace(&ctx, command).await,
         Command::Memory { command } => cmd_memory(&ctx, command).await,
         Command::Bot { command } => cmd_bot(&ctx, command).await,
         Command::Device { command } => cmd_device(&ctx, command).await,
-        Command::Member { command } => cmd_member(&ctx, command).await,
-        Command::Delegation { command } => cmd_delegation(&ctx, command).await,
         Command::Status => cmd_status(&ctx).await,
-        Command::Onboard { complete } => cmd_onboard(&ctx, complete).await,
-        Command::Watchdog { command } => cmd_watchdog(&ctx, command).await,
-        Command::Brief => cmd_brief(&ctx).await,
-        Command::Diagnostics { command } => cmd_diagnostics(&ctx, command).await,
         Command::Audit { command } => cmd_audit(&ctx, command).await,
     }
 }
@@ -282,7 +255,6 @@ struct RunOverrides {
     device: Option<String>,
     capabilities: Vec<String>,
     memory: String,
-    project: Option<String>,
 }
 
 async fn cmd_run(
@@ -299,26 +271,13 @@ async fn cmd_run(
         device,
         capabilities,
         memory,
-        project,
     } = overrides;
-    let project_id = match project {
-        Some(value) => Some(
-            value
-                .parse::<ProjectId>()
-                .map_err(|_| anyhow!("invalid project id `{value}`"))?,
-        ),
-        None => None,
-    };
-    // Without a project the CLI keeps its documented L2/R2 defaults. With a
-    // project, omitted flags stay None so the project policy can apply.
     let autonomy = match autonomy {
         Some(raw) => Some(parse_autonomy(&raw)?),
-        None if project_id.is_some() => None,
         None => Some(AutonomyLevel::L2),
     };
     let risk = match risk_ceiling {
         Some(raw) => Some(parse_risk(&raw)?),
-        None if project_id.is_some() => None,
         None => Some(RiskLevel::R2),
     };
     let memory_mode = match memory.trim().to_ascii_lowercase().as_str() {
@@ -350,7 +309,7 @@ async fn cmd_run(
         approval_mode: None,
         idempotency_key: Some(new_idempotency_key()),
         context_pack_id: None,
-        project_id,
+        project_id: None,
         model,
         device,
         required_capabilities: capabilities,
@@ -1072,7 +1031,6 @@ async fn cmd_approve(
     modify_args: Option<String>,
     by: String,
     second_code: Option<String>,
-    delegation: Option<String>,
 ) -> anyhow::Result<()> {
     let second_code = second_code
         .map(|code| code.trim().to_owned())
@@ -1126,24 +1084,13 @@ async fn cmd_approve(
         );
     }
 
-    let delegation_id = delegation
-        .map(|id| id.trim().to_owned())
-        .filter(|id| !id.is_empty());
-    // With a delegation the server infers the delegate; only send `--by` when
-    // the caller supplied something other than the local default.
-    let decided_by = if delegation_id.is_some() && by == "local" {
-        None
-    } else {
-        Some(by)
-    };
     let result = ctx
         .client
         .respond_approval(ApprovalRespondParams {
             approval_id,
             decision,
-            decided_by,
+            decided_by: Some(by),
             second_code,
-            delegation_id,
         })
         .await
         .ctx(&ctx.server)?;
@@ -1546,156 +1493,6 @@ fn print_receipt(receipt: &Receipt, indent: &str, now: DateTime<Utc>) {
 // workspaces / memory / device / status / brief
 // ---------------------------------------------------------------------------
 
-async fn cmd_context(ctx: &Ctx, command: ContextCommand) -> anyhow::Result<()> {
-    match command {
-        ContextCommand::Create {
-            name,
-            files,
-            folders,
-            urls,
-        } => {
-            let mut sources = Vec::new();
-            for uri in files {
-                sources.push(ContextSource {
-                    kind: ContextSourceKind::File,
-                    uri,
-                    label: None,
-                });
-            }
-            for uri in folders {
-                sources.push(ContextSource {
-                    kind: ContextSourceKind::Folder,
-                    uri,
-                    label: None,
-                });
-            }
-            for uri in urls {
-                sources.push(ContextSource {
-                    kind: ContextSourceKind::Url,
-                    uri,
-                    label: None,
-                });
-            }
-            if sources.is_empty() {
-                bail!("provide at least one --file, --folder or --url source");
-            }
-            let result = ctx
-                .client
-                .create_context_pack(ContextPackCreateParams {
-                    workspace_id: ctx.workspace,
-                    name: Some(name),
-                    sources,
-                    task_id: None,
-                })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            println!(
-                "Created context pack {} ({} sources).",
-                result.context_pack.id,
-                result.context_pack.sources.len()
-            );
-            Ok(())
-        }
-        ContextCommand::List => {
-            let result = ctx
-                .client
-                .list_context_packs(ContextPackListParams {
-                    workspace_id: ctx.workspace,
-                })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            if result.context_packs.is_empty() {
-                println!("No context packs.");
-                return Ok(());
-            }
-            println!("{:<28} {:<10} {:<30} SOURCES", "ID", "STATE", "NAME");
-            for pack in result.context_packs {
-                println!(
-                    "{:<28} {:<10} {:<30} {}",
-                    pack.id,
-                    pack.state.as_str(),
-                    render::truncate(pack.name.as_deref().unwrap_or("-"), 30),
-                    pack.sources.len()
-                );
-            }
-            Ok(())
-        }
-        ContextCommand::Get { context_pack_id } => {
-            let context_pack_id = parse_context_pack_id(&context_pack_id)?;
-            let result = ctx
-                .client
-                .get_context_pack(ContextPackGetParams {
-                    workspace_id: None,
-                    context_pack_id,
-                })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            print_context_pack(&result.context_pack);
-            Ok(())
-        }
-        ContextCommand::Delete { context_pack_id } => {
-            let context_pack_id = parse_context_pack_id(&context_pack_id)?;
-            let result = ctx
-                .client
-                .delete_context_pack(ContextPackDeleteParams {
-                    workspace_id: None,
-                    context_pack_id,
-                })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(
-                    &json!({"deleted": result.deleted, "context_pack_id": context_pack_id}),
-                );
-            }
-            println!("Deleted context pack {context_pack_id}.");
-            Ok(())
-        }
-    }
-}
-
-fn print_context_pack(pack: &ContextPack) {
-    println!("Context pack {}  [{}]", pack.id, pack.state.as_str());
-    println!("  name: {}", pack.name.as_deref().unwrap_or("-"));
-    println!(
-        "  task: {}",
-        pack.task_id
-            .map_or_else(|| "-".to_owned(), |id| id.to_string())
-    );
-    println!("  sources: {}", pack.sources.len());
-    for source in &pack.sources {
-        match &source.label {
-            Some(label) => println!("  - {} {} ({label})", source.kind.as_str(), source.uri),
-            None => println!("  - {} {}", source.kind.as_str(), source.uri),
-        }
-    }
-}
-
-async fn cmd_workspaces(ctx: &Ctx) -> anyhow::Result<()> {
-    let result = ctx.client.list_workspaces().await.ctx(&ctx.server)?;
-    if ctx.out.json {
-        return ctx.out.result(&result);
-    }
-    if result.workspaces.is_empty() {
-        println!("No workspaces.");
-        return Ok(());
-    }
-    println!("{:<28} NAME", "ID");
-    for workspace in result.workspaces {
-        println!("{:<28} {}", workspace.id, workspace.name);
-    }
-    Ok(())
-}
-
 async fn cmd_workspace(ctx: &Ctx, command: WorkspaceCommand) -> anyhow::Result<()> {
     match command {
         WorkspaceCommand::Export { workspace_id, path } => {
@@ -1815,6 +1612,103 @@ async fn cmd_memory(ctx: &Ctx, command: MemoryCommand) -> anyhow::Result<()> {
                 return ctx.out.result(&result);
             }
             print_memories(&result.memories, Utc::now());
+            Ok(())
+        }
+        MemoryCommand::Timeline {
+            entity,
+            from,
+            to,
+            kind,
+            limit,
+        } => {
+            let parse_time = |value: Option<String>| -> anyhow::Result<Option<DateTime<Utc>>> {
+                match value {
+                    None => Ok(None),
+                    Some(raw) => DateTime::parse_from_rfc3339(&raw)
+                        .map(|time| Some(time.with_timezone(&Utc)))
+                        .with_context(|| format!("invalid RFC 3339 time `{raw}`")),
+                }
+            };
+            let kind = match kind {
+                None => None,
+                Some(raw) => Some(
+                    sbot_domain::MemoryEventKind::from_wire(&raw)
+                        .ok_or_else(|| anyhow!("invalid memory event kind `{raw}`"))?,
+                ),
+            };
+            let result = ctx
+                .client
+                .memory_timeline(MemoryTimelineParams {
+                    workspace_id: ctx.workspace,
+                    entity_id: None,
+                    entity: Some(entity),
+                    kind,
+                    from: parse_time(from)?,
+                    to: parse_time(to)?,
+                    limit,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            if let Some(entity) = &result.entity {
+                println!("{} ({})", entity.name, entity.id);
+            }
+            for event in &result.events {
+                println!(
+                    "{} [{}] {} — {}",
+                    event.occurred_at.to_rfc3339(),
+                    event.kind.as_str(),
+                    event.channel.as_deref().unwrap_or("-"),
+                    event.summary
+                );
+            }
+            Ok(())
+        }
+        MemoryCommand::Entity { query } => {
+            let result = ctx
+                .client
+                .memory_entity(MemoryEntityParams {
+                    workspace_id: ctx.workspace,
+                    query,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "{} ({}) {}",
+                result.entity.name,
+                result.entity.id,
+                result.entity.kind.as_str()
+            );
+            for alias in &result.aliases {
+                println!("  {}: {}", alias.kind.as_str(), alias.value);
+            }
+            Ok(())
+        }
+        MemoryCommand::Backfill { limit } => {
+            let result = ctx
+                .client
+                .backfill_memory_events(MemoryBackfillParams {
+                    workspace_id: ctx.workspace,
+                    limit,
+                })
+                .await
+                .ctx(&ctx.server)?;
+            if ctx.out.json {
+                return ctx.out.result(&result);
+            }
+            println!(
+                "Scanned {} triggers and {} drafts; inserted {} events, created {} entities, skipped {}.",
+                result.triggers_scanned,
+                result.drafts_scanned,
+                result.events_inserted,
+                result.entities_created,
+                result.skipped
+            );
             Ok(())
         }
         MemoryCommand::Episodes {
@@ -2219,1242 +2113,6 @@ fn print_memories(memories: &[Memory], now: DateTime<Utc>) {
             render::format_timestamp(memory.updated_at),
             render::format_relative(memory.updated_at, now)
         );
-    }
-}
-
-async fn cmd_email(ctx: &Ctx, command: EmailCommand) -> anyhow::Result<()> {
-    match command {
-        EmailCommand::Create {
-            to,
-            subject,
-            body,
-            in_reply_to,
-        } => {
-            let result = ctx
-                .client
-                .create_email_draft(EmailDraftCreateParams {
-                    workspace_id: ctx.workspace,
-                    to,
-                    subject,
-                    body,
-                    in_reply_to,
-                    references: Vec::new(),
-                })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            println!(
-                "Created email draft {} ({:?})",
-                result.draft.id, result.draft.state
-            );
-            Ok(())
-        }
-        EmailCommand::List { state, limit } => {
-            let state = state.as_deref().map(parse_email_draft_state).transpose()?;
-            let result = ctx
-                .client
-                .list_email_drafts(EmailDraftListParams {
-                    workspace_id: ctx.workspace,
-                    state,
-                    limit,
-                })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            println!("Email drafts ({})", result.drafts.len());
-            for draft in &result.drafts {
-                println!(
-                    "  {}  {:?}  {}  {}",
-                    draft.id, draft.state, draft.to_address, draft.subject
-                );
-            }
-            Ok(())
-        }
-        EmailCommand::Submit { draft_id } => {
-            let result = ctx
-                .client
-                .submit_email_draft(EmailDraftIdParams {
-                    draft_id: parse_email_draft_id(&draft_id)?,
-                })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            println!("Draft {} submitted for approval", result.draft.id);
-            Ok(())
-        }
-        EmailCommand::Approve {
-            draft_id,
-            approved_by,
-        } => {
-            let result = ctx
-                .client
-                .approve_email_draft(EmailDraftApproveParams {
-                    draft_id: parse_email_draft_id(&draft_id)?,
-                    approved_by,
-                })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            println!(
-                "Draft {} approved and queued for delivery ({:?})",
-                result.draft.id, result.draft.state
-            );
-            Ok(())
-        }
-        EmailCommand::Reject { draft_id, reason } => {
-            let result = ctx
-                .client
-                .reject_email_draft(EmailDraftRejectParams {
-                    draft_id: parse_email_draft_id(&draft_id)?,
-                    reason,
-                })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            println!("Draft {} rejected", result.draft.id);
-            Ok(())
-        }
-        EmailCommand::Cancel { draft_id, reason } => {
-            let result = ctx
-                .client
-                .cancel_email_draft(EmailDraftCancelParams {
-                    draft_id: parse_email_draft_id(&draft_id)?,
-                    reason,
-                })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            println!(
-                "Draft {} cancelled ({:?})",
-                result.draft.id, result.draft.state
-            );
-            Ok(())
-        }
-    }
-}
-
-async fn cmd_feedback(ctx: &Ctx, command: FeedbackCommand) -> anyhow::Result<()> {
-    match command {
-        FeedbackCommand::Add {
-            task_id,
-            kind,
-            comment,
-            run,
-        } => {
-            let task_id = parse_task_id(&task_id)?;
-            let kind = parse_feedback_kind(&kind)?;
-            let run_id = run
-                .as_deref()
-                .map(|raw| {
-                    raw.parse()
-                        .map_err(|error| anyhow!("invalid run id `{raw}`: {error}"))
-                })
-                .transpose()?;
-            let result = ctx
-                .client
-                .create_feedback(FeedbackCreateParams {
-                    workspace_id: ctx.workspace,
-                    task_id: Some(task_id),
-                    run_id,
-                    kind,
-                    comment,
-                    metadata: json!({"source": "cli"}),
-                })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            println!(
-                "Recorded feedback {} ({}) for task {} [{}]",
-                result.feedback.id,
-                result.feedback.kind.as_str(),
-                task_id,
-                result.feedback.state.as_str()
-            );
-            Ok(())
-        }
-        FeedbackCommand::List { task, limit } => {
-            let task_id = task.as_deref().map(parse_task_id).transpose()?;
-            let result = ctx
-                .client
-                .list_feedback(FeedbackListParams {
-                    workspace_id: ctx.workspace,
-                    task_id,
-                    limit,
-                })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            if result.feedback.is_empty() {
-                println!("No feedback.");
-                return Ok(());
-            }
-            let now = Utc::now();
-            println!(
-                "{:<28} {:<12} {:<10} {:<12} {:>10}  COMMENT",
-                "ID", "KIND", "STATE", "BY", "WHEN"
-            );
-            for feedback in result.feedback {
-                println!(
-                    "{:<28} {:<12} {:<10} {:<12} {:>10}  {}",
-                    feedback.id,
-                    feedback.kind.as_str(),
-                    feedback.state.as_str(),
-                    render::truncate(&feedback.created_by, 12),
-                    render::format_relative(feedback.created_at, now),
-                    render::truncate(feedback.comment.as_deref().unwrap_or("-"), 60)
-                );
-            }
-            Ok(())
-        }
-        FeedbackCommand::Process { feedback_id } => {
-            let feedback_id = feedback_id
-                .parse()
-                .map_err(|error| anyhow!("invalid feedback id `{feedback_id}`: {error}"))?;
-            let result = ctx
-                .client
-                .process_feedback(FeedbackProcessParams { feedback_id })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            match result.candidate {
-                Some(candidate) => println!(
-                    "Processed feedback {} -> candidate memory {} ({}, scope {}, id {})",
-                    result.feedback.id,
-                    candidate.id,
-                    candidate.state.as_str(),
-                    candidate.scope.as_str(),
-                    candidate.scope_id
-                ),
-                None => println!(
-                    "Processed feedback {}; a candidate already exists or none was created.",
-                    result.feedback.id
-                ),
-            }
-            println!("Review it in the memory console before it takes effect.");
-            Ok(())
-        }
-    }
-}
-
-async fn cmd_subscriptions(ctx: &Ctx, command: SubscriptionCommand) -> anyhow::Result<()> {
-    match command {
-        SubscriptionCommand::List { state, limit } => {
-            let state = state.as_deref().map(parse_subscription_state).transpose()?;
-            let result = ctx
-                .client
-                .list_subscriptions(SubscriptionListParams {
-                    workspace_id: ctx.workspace,
-                    state,
-                    limit,
-                })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            if result.subscriptions.is_empty() {
-                println!("No subscriptions.");
-                return Ok(());
-            }
-            let now = Utc::now();
-            println!(
-                "{:<28} {:<12} {:<10} {:<12} {:<8} {:<14} TARGET",
-                "ID", "KIND", "STATE", "ACTIVITY", "DIRECT", "THREAD"
-            );
-            for view in result.subscriptions {
-                let subscription = view.subscription;
-                let activity = subscription
-                    .last_activity_at
-                    .map(|at| render::format_relative(at, now))
-                    .unwrap_or_else(|| "never".to_owned());
-                let thread = subscription
-                    .thread_id
-                    .map(|id| render::truncate(&id.to_string(), 14))
-                    .unwrap_or_else(|| "—".to_owned());
-                println!(
-                    "{:<28} {:<12} {:<10} {:<12} {:<8} {:<14} {}",
-                    subscription.id,
-                    subscription.kind.as_str(),
-                    subscription.state.as_str(),
-                    activity,
-                    if view.direct_pass { "yes" } else { "no" },
-                    thread,
-                    render::truncate(&subscription.target, 48)
-                );
-            }
-            Ok(())
-        }
-        SubscriptionCommand::Add {
-            kind,
-            target,
-            thread,
-            label,
-        } => {
-            let kind = parse_subscription_kind(&kind)?;
-            let thread_id = thread
-                .as_deref()
-                .map(|raw| {
-                    raw.parse()
-                        .map_err(|error| anyhow!("invalid thread id `{raw}`: {error}"))
-                })
-                .transpose()?;
-            let result = ctx
-                .client
-                .create_subscription(SubscriptionCreateParams {
-                    workspace_id: ctx.workspace,
-                    kind,
-                    target,
-                    thread_id,
-                    label,
-                })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            println!(
-                "Subscribed {} to {} [{}]",
-                result.subscription.id,
-                result.subscription.target,
-                result.subscription.state.as_str()
-            );
-            Ok(())
-        }
-        SubscriptionCommand::Mute { subscription_id } => {
-            set_subscription_state(ctx, &subscription_id, SubscriptionState::Muted).await
-        }
-        SubscriptionCommand::Unmute { subscription_id } => {
-            set_subscription_state(ctx, &subscription_id, SubscriptionState::Active).await
-        }
-        SubscriptionCommand::Archive { subscription_id } => {
-            set_subscription_state(ctx, &subscription_id, SubscriptionState::Archived).await
-        }
-        SubscriptionCommand::Delete { subscription_id } => {
-            let subscription_id = parse_subscription_id(&subscription_id)?;
-            let result = ctx
-                .client
-                .delete_subscription(SubscriptionDeleteParams { subscription_id })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            println!(
-                "Deleted subscription {} ({})",
-                result.subscription.id,
-                result.subscription.kind.as_str()
-            );
-            Ok(())
-        }
-    }
-}
-
-async fn cmd_threads(ctx: &Ctx, command: ThreadCommand) -> anyhow::Result<()> {
-    match command {
-        ThreadCommand::Show { thread_id } => {
-            let thread_id = thread_id
-                .parse()
-                .map_err(|error| anyhow!("invalid thread id `{thread_id}`: {error}"))?;
-            let result = ctx
-                .client
-                .get_thread(ThreadGetParams { thread_id })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            println!("Thread {}", result.thread.id);
-            println!(
-                "  title       {}",
-                result.thread.title.as_deref().unwrap_or("—")
-            );
-            println!("  external    {}", result.thread.external_id);
-            match &result.channel {
-                Some(channel) => {
-                    println!("  channel     {} ({})", channel.id, channel.kind.as_str())
-                }
-                None => println!("  channel     {}", result.thread.channel_id),
-            }
-            println!(
-                "  created     {}",
-                render::format_timestamp(result.thread.created_at)
-            );
-            match result.direct_pass_task {
-                Some(task_id) => println!("  direct pass {task_id}"),
-                None => println!("  direct pass no active task"),
-            }
-            if let Some(project) = &result.project {
-                println!("  project     {} ({})", project.name, project.id);
-            }
-            if result.tasks.is_empty() {
-                println!("Tasks: none");
-            } else {
-                println!("Tasks ({}):", result.tasks.len());
-                for task in &result.tasks {
-                    println!(
-                        "  {:<28} {:<18} {}",
-                        task.id,
-                        render::state_badge(task.state),
-                        render::truncate(&task.title, 60)
-                    );
-                }
-            }
-            if result.triggers.is_empty() {
-                println!("Triggers: none");
-            } else {
-                println!("Triggers ({}, oldest first):", result.triggers.len());
-                for trigger in &result.triggers {
-                    let actor = trigger.actor.as_deref().unwrap_or("unknown");
-                    let suffix = if trigger.clipped { "…" } else { "" };
-                    println!(
-                        "  {} {:<16} {}{}",
-                        render::format_timestamp(trigger.received_at),
-                        actor,
-                        render::truncate(&trigger.text, 100),
-                        suffix
-                    );
-                }
-            }
-            if result.subscriptions.is_empty() {
-                println!("Subscriptions: none");
-            } else {
-                println!("Subscriptions ({}):", result.subscriptions.len());
-                for subscription in &result.subscriptions {
-                    println!(
-                        "  {:<28} {:<14} {:<10} {}",
-                        subscription.id,
-                        subscription.kind.as_str(),
-                        subscription.state.as_str(),
-                        subscription
-                            .label
-                            .as_deref()
-                            .unwrap_or(&subscription.target)
-                    );
-                }
-            }
-            Ok(())
-        }
-    }
-}
-
-async fn set_subscription_state(
-    ctx: &Ctx,
-    raw_id: &str,
-    state: SubscriptionState,
-) -> anyhow::Result<()> {
-    let subscription_id = parse_subscription_id(raw_id)?;
-    let result = ctx
-        .client
-        .update_subscription(SubscriptionUpdateParams {
-            subscription_id,
-            state,
-        })
-        .await
-        .ctx(&ctx.server)?;
-    if ctx.out.json {
-        return ctx.out.result(&result);
-    }
-    println!(
-        "Subscription {} is now {}",
-        result.subscription.id,
-        result.subscription.state.as_str()
-    );
-    Ok(())
-}
-
-fn parse_subscription_kind(value: &str) -> anyhow::Result<SubscriptionKind> {
-    SubscriptionKind::from_wire(&value.trim().to_ascii_lowercase()).ok_or_else(|| {
-        anyhow!("invalid subscription kind `{value}` (thread, pr, email_thread, group_topic)")
-    })
-}
-
-async fn cmd_watches(ctx: &Ctx, command: WatchCommand) -> anyhow::Result<()> {
-    match command {
-        WatchCommand::List { enabled, limit } => {
-            let result = ctx
-                .client
-                .list_watches(WatchListParams {
-                    workspace_id: ctx.workspace,
-                    enabled_only: enabled,
-                    limit,
-                })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            if result.watches.is_empty() {
-                println!("No watches.");
-                return Ok(());
-            }
-            let now = Utc::now();
-            println!(
-                "{:<28} {:<8} {:<10} {:>8} {:<10} NAME",
-                "ID", "STATE", "ACTION", "COOLDOWN", "CREATED"
-            );
-            for watch in result.watches {
-                println!(
-                    "{:<28} {:<8} {:<10} {:>7}s {:<10} {}",
-                    watch.id,
-                    if watch.enabled { "enabled" } else { "disabled" },
-                    watch.action.as_str(),
-                    watch.cooldown_secs,
-                    render::format_relative(watch.created_at, now),
-                    render::truncate(&watch.name, 48)
-                );
-            }
-            Ok(())
-        }
-        WatchCommand::Add {
-            name,
-            action,
-            channels,
-            actors,
-            keywords_all,
-            keywords_any,
-            cooldown,
-            max_hits_hour,
-            disabled,
-            case_sensitive,
-        } => {
-            let action = parse_watch_action(&action)?;
-            let channel_kinds = channels
-                .iter()
-                .map(|kind| parse_channel_kind(kind))
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            let condition = WatchCondition {
-                channel_kinds,
-                actors,
-                keywords_all,
-                keywords_any,
-                case_insensitive: !case_sensitive,
-            };
-            let result = ctx
-                .client
-                .create_watch(WatchCreateParams {
-                    workspace_id: ctx.workspace,
-                    name,
-                    condition,
-                    action,
-                    cooldown_secs: cooldown,
-                    max_hits_per_hour: max_hits_hour,
-                    enabled: !disabled,
-                })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            println!(
-                "Created watch {} ({}; {})",
-                result.watch.id,
-                result.watch.action.as_str(),
-                if result.watch.enabled {
-                    "enabled"
-                } else {
-                    "disabled"
-                }
-            );
-            Ok(())
-        }
-        WatchCommand::Test {
-            watch_id,
-            text,
-            channel,
-            actor,
-        } => {
-            let watch_id = parse_watch_id(&watch_id)?;
-            let channel_kind = channel.as_deref().map(parse_channel_kind).transpose()?;
-            let result = ctx
-                .client
-                .test_watch(WatchTestParams {
-                    watch_id,
-                    text,
-                    channel_kind,
-                    actor,
-                })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            println!(
-                "{}: {}",
-                if result.matched {
-                    "matched"
-                } else {
-                    "not matched"
-                },
-                result.reason
-            );
-            Ok(())
-        }
-        WatchCommand::Hits { watch, limit } => {
-            let watch_id = watch.as_deref().map(parse_watch_id).transpose()?;
-            let result = ctx
-                .client
-                .list_watch_hits(WatchHitsParams {
-                    workspace_id: ctx.workspace,
-                    watch_id,
-                    limit,
-                })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            if result.hits.is_empty() {
-                println!("No watch hits.");
-                return Ok(());
-            }
-            let now = Utc::now();
-            println!(
-                "{:<26} {:<28} {:<14} {:<10} {:<14} {:<10} TASK",
-                "HIT", "WATCH", "OUTCOME", "ACTION", "FEEDBACK", "WHEN"
-            );
-            for hit in result.hits {
-                println!(
-                    "{:<26} {:<28} {:<14} {:<10} {:<14} {:<10} {}",
-                    hit.id,
-                    render::truncate(&hit.watch_id.to_string(), 28),
-                    hit.outcome.as_str(),
-                    hit.action.as_str(),
-                    hit.feedback.map(|value| value.as_str()).unwrap_or("-"),
-                    render::format_relative(hit.matched_at, now),
-                    hit.task_id
-                        .map(|id| render::truncate(&id.to_string(), 26))
-                        .unwrap_or_else(|| "-".to_owned())
-                );
-            }
-            Ok(())
-        }
-        WatchCommand::HitFeedback { hit_id, feedback } => {
-            let hit_id = parse_watch_hit_id(&hit_id)?;
-            let feedback = parse_watch_feedback(&feedback)?;
-            let result = ctx
-                .client
-                .set_watch_hit_feedback(WatchHitFeedbackParams { hit_id, feedback })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            println!("Rated hit {} as {}.", result.hit.id, feedback.as_str());
-            Ok(())
-        }
-        WatchCommand::Delete { watch_id } => {
-            let watch_id = parse_watch_id(&watch_id)?;
-            let result = ctx
-                .client
-                .delete_watch(WatchDeleteParams { watch_id })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            println!("Deleted watch {} ({})", result.watch.id, result.watch.name);
-            Ok(())
-        }
-        WatchCommand::Toggle { watch_id, state } => {
-            let watch_id = parse_watch_id(&watch_id)?;
-            let enabled = match state.trim().to_ascii_lowercase().as_str() {
-                "on" | "enable" | "enabled" => true,
-                "off" | "disable" | "disabled" => false,
-                _ => bail!("invalid watch state `{state}` (on or off)"),
-            };
-            let result = ctx
-                .client
-                .update_watch(WatchUpdateParams {
-                    watch_id,
-                    name: None,
-                    condition: None,
-                    action: None,
-                    cooldown_secs: None,
-                    max_hits_per_hour: None,
-                    enabled: Some(enabled),
-                })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            println!(
-                "Watch {} is now {}",
-                result.watch.id,
-                if result.watch.enabled {
-                    "enabled"
-                } else {
-                    "disabled"
-                }
-            );
-            Ok(())
-        }
-    }
-}
-
-async fn cmd_projects(ctx: &Ctx, command: ProjectCommand) -> anyhow::Result<()> {
-    match command {
-        ProjectCommand::List { status, limit } => {
-            let status = status.as_deref().map(parse_project_status).transpose()?;
-            let result = ctx
-                .client
-                .list_projects(ProjectListParams {
-                    workspace_id: ctx.workspace,
-                    status,
-                    limit,
-                })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            if result.projects.is_empty() {
-                println!("No projects.");
-                return Ok(());
-            }
-            let now = Utc::now();
-            println!(
-                "{:<28} {:<10} {:<18} {:>7} {:<6} NAME",
-                "ID", "STATUS", "UPDATED", "MEMBERS", "RISK"
-            );
-            for project in result.projects {
-                println!(
-                    "{:<28} {:<10} {:<18} {:>7} {:<6} {}",
-                    project.id,
-                    project.status.as_str(),
-                    render::format_relative(project.updated_at, now),
-                    project.members.len(),
-                    project
-                        .policy
-                        .risk_ceiling
-                        .map(|risk| risk.to_string())
-                        .unwrap_or_else(|| "-".to_owned()),
-                    render::truncate(&project.name, 48)
-                );
-            }
-            Ok(())
-        }
-        ProjectCommand::Create {
-            name,
-            goal,
-            autonomy,
-            risk_ceiling,
-            memory_scope,
-            members,
-        } => {
-            let policy = ProjectPolicy {
-                autonomy: autonomy.as_deref().map(parse_autonomy).transpose()?,
-                risk_ceiling: risk_ceiling.as_deref().map(parse_risk).transpose()?,
-                memory_scope,
-            };
-            let result = ctx
-                .client
-                .create_project(ProjectCreateParams {
-                    workspace_id: ctx.workspace,
-                    name,
-                    goal,
-                    policy,
-                    members,
-                })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            println!(
-                "Created project {} ({} · {})",
-                result.project.id,
-                result.project.name,
-                result.project.status.as_str()
-            );
-            Ok(())
-        }
-        ProjectCommand::Show { project_id } => {
-            let project_id = parse_project_id(&project_id)?;
-            let result = ctx
-                .client
-                .get_project(ProjectIdParams { project_id })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            let project = &result.project;
-            println!("Project {} [{}]", project.id, project.status.as_str());
-            println!("  name:    {}", project.name);
-            if let Some(goal) = &project.goal {
-                println!("  goal:    {goal}");
-            }
-            println!(
-                "  members: {}",
-                if project.members.is_empty() {
-                    "-".to_owned()
-                } else {
-                    project.members.join(", ")
-                }
-            );
-            println!(
-                "  policy:  autonomy={} risk={} memory_scope={}",
-                project
-                    .policy
-                    .autonomy
-                    .map(|value| value.to_string())
-                    .unwrap_or_else(|| "inherit".to_owned()),
-                project
-                    .policy
-                    .risk_ceiling
-                    .map(|value| value.to_string())
-                    .unwrap_or_else(|| "inherit".to_owned()),
-                project.policy.memory_scope.as_deref().unwrap_or("-")
-            );
-            if result.items.is_empty() {
-                println!("  items:   none");
-            } else {
-                println!("  items:");
-                for item in result.items {
-                    println!(
-                        "    {:<13} {} ({})",
-                        item.kind.as_str(),
-                        item.item_id,
-                        item.id
-                    );
-                }
-            }
-            Ok(())
-        }
-        ProjectCommand::Archive { project_id } => set_project_status(ctx, &project_id, true).await,
-        ProjectCommand::Restore { project_id } => set_project_status(ctx, &project_id, false).await,
-        ProjectCommand::Delete { project_id } => {
-            let project_id = parse_project_id(&project_id)?;
-            let result = ctx
-                .client
-                .delete_project(ProjectIdParams { project_id })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            println!(
-                "Deleted project {} ({}); tasks keep their history",
-                result.project.id, result.project.name
-            );
-            Ok(())
-        }
-        ProjectCommand::Tasks { project_id, limit } => {
-            let project_id = parse_project_id(&project_id)?;
-            let result = ctx
-                .client
-                .list_project_tasks(ProjectTasksParams { project_id, limit })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            if result.tasks.is_empty() {
-                println!("No tasks in this project.");
-                return Ok(());
-            }
-            let now = Utc::now();
-            println!("{:<28} {:<14} {:<40} CREATED", "ID", "STATE", "TITLE");
-            for task in result.tasks {
-                println!(
-                    "{:<28} {:<14} {:<40} {}",
-                    task.id,
-                    render::state_badge(task.state),
-                    render::truncate(&task.title, 40),
-                    render::format_relative(task.created_at, now)
-                );
-            }
-            Ok(())
-        }
-    }
-}
-
-async fn set_project_status(ctx: &Ctx, raw_id: &str, archive: bool) -> anyhow::Result<()> {
-    let project_id = parse_project_id(raw_id)?;
-    let params = ProjectIdParams { project_id };
-    let result = if archive {
-        ctx.client.archive_project(params).await
-    } else {
-        ctx.client.restore_project(params).await
-    }
-    .ctx(&ctx.server)?;
-    if ctx.out.json {
-        return ctx.out.result(&result);
-    }
-    println!(
-        "Project {} is now {}",
-        result.project.id,
-        result.project.status.as_str()
-    );
-    Ok(())
-}
-
-async fn cmd_skills(ctx: &Ctx, command: SkillCommand) -> anyhow::Result<()> {
-    match command {
-        SkillCommand::Extract { task_id } => {
-            let task_id = parse_task_id(&task_id)?;
-            let result = ctx
-                .client
-                .extract_skill(SkillExtractParams { task_id })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            let skill = &result.skill;
-            println!(
-                "Extracted skill {} v{} ({})",
-                skill.id,
-                skill.version,
-                skill.state.as_str()
-            );
-            println!("  name:  {}", skill.name);
-            if let Some(description) = &skill.description {
-                println!("  about: {}", render::truncate(description, 80));
-            }
-            println!(
-                "  tools: {}",
-                if skill.permissions.tools.is_empty() {
-                    "-".to_owned()
-                } else {
-                    skill.permissions.tools.join(", ")
-                }
-            );
-            println!("  steps: {}", skill.steps.len());
-            Ok(())
-        }
-        SkillCommand::List { state, limit } => {
-            let state = state.as_deref().map(parse_skill_state).transpose()?;
-            let result = ctx
-                .client
-                .list_skills(SkillListParams {
-                    workspace_id: ctx.workspace,
-                    state,
-                    limit,
-                })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            if result.skills.is_empty() {
-                println!("No skills.");
-                return Ok(());
-            }
-            let now = Utc::now();
-            println!(
-                "{:<28} {:>7} {:<9} {:<4} {:>5} {:<30} NAME",
-                "ID", "VERSION", "STATE", "RISK", "STEPS", "UPDATED"
-            );
-            for skill in result.skills {
-                println!(
-                    "{:<28} {:>7} {:<9} {:<4} {:>5} {:<30} {}",
-                    skill.id,
-                    skill.version,
-                    skill.state.as_str(),
-                    skill
-                        .permissions
-                        .max_risk
-                        .map(|risk| risk.to_string())
-                        .unwrap_or_else(|| "-".to_owned()),
-                    skill.steps.len(),
-                    render::format_relative(skill.updated_at, now),
-                    render::truncate(&skill.name, 48)
-                );
-            }
-            Ok(())
-        }
-        SkillCommand::Show { skill_id } => {
-            let skill_id = parse_skill_id(&skill_id)?;
-            let result = ctx
-                .client
-                .get_skill(SkillIdParams { skill_id })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            let skill = &result.skill;
-            println!(
-                "Skill {} v{} [{}]",
-                skill.id,
-                skill.version,
-                skill.state.as_str()
-            );
-            println!("  key:      {}", skill.skill_key);
-            println!("  name:     {}", skill.name);
-            if let Some(description) = &skill.description {
-                println!("  about:    {description}");
-            }
-            println!("  created:  {} by {}", skill.created_by, skill.created_at);
-            println!(
-                "  source:   {}",
-                skill
-                    .source_task_id
-                    .map(|task_id| task_id.to_string())
-                    .unwrap_or_else(|| "-".to_owned())
-            );
-            println!(
-                "  project:  {}",
-                skill
-                    .project_id
-                    .map(|project_id| project_id.to_string())
-                    .unwrap_or_else(|| "-".to_owned())
-            );
-            println!(
-                "  tools:    {}",
-                if skill.permissions.tools.is_empty() {
-                    "-".to_owned()
-                } else {
-                    skill.permissions.tools.join(", ")
-                }
-            );
-            println!(
-                "  risk:     {} (approval required: {})",
-                skill
-                    .permissions
-                    .max_risk
-                    .map(|risk| risk.to_string())
-                    .unwrap_or_else(|| "-".to_owned()),
-                if skill.permissions.requires_approval {
-                    "yes"
-                } else {
-                    "no"
-                }
-            );
-            if skill.steps.is_empty() {
-                println!("  steps:    none");
-            } else {
-                println!("  steps:");
-                for (index, step) in skill.steps.iter().enumerate() {
-                    println!(
-                        "    {}. {:<16} risk={:<4} approved={:<5} {}",
-                        index + 1,
-                        step.tool,
-                        step.risk
-                            .map(|risk| risk.to_string())
-                            .unwrap_or_else(|| "-".to_owned()),
-                        match step.approved {
-                            Some(true) => "yes",
-                            Some(false) => "no",
-                            None => "-",
-                        },
-                        step.summary
-                    );
-                    println!(
-                        "       {}",
-                        render::truncate(&step.arguments.to_string(), 120)
-                    );
-                }
-            }
-            Ok(())
-        }
-        SkillCommand::Run {
-            skill_id,
-            input,
-            project,
-            device,
-        } => {
-            let skill_id = parse_skill_id(&skill_id)?;
-            let project_id = project.as_deref().map(parse_project_id).transpose()?;
-            let device = device.as_deref().map(parse_device_id).transpose()?;
-            let result = ctx
-                .client
-                .reuse_skill(SkillReuseParams {
-                    skill_id,
-                    input,
-                    project_id,
-                    device,
-                })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            println!(
-                "Started task {} {} from skill {}",
-                result.task.id,
-                render::state_badge(result.task.state),
-                skill_id
-            );
-            println!("  run:      {}", result.run.id);
-            println!("  title:    {}", result.task.title);
-            Ok(())
-        }
-        SkillCommand::Update {
-            skill_id,
-            name,
-            description,
-        } => {
-            if name.is_none() && description.is_none() {
-                bail!("provide --name and/or --description");
-            }
-            let skill_id = parse_skill_id(&skill_id)?;
-            let result = ctx
-                .client
-                .update_skill(SkillUpdateParams {
-                    skill_id,
-                    name,
-                    description,
-                    steps: None,
-                    permissions: None,
-                })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            println!(
-                "Updated skill {} ({} · {})",
-                result.skill.id,
-                result.skill.name,
-                result.skill.state.as_str()
-            );
-            Ok(())
-        }
-        SkillCommand::Activate { skill_id } => set_skill_state(ctx, &skill_id, true).await,
-        SkillCommand::NewVersion { skill_id } => {
-            let skill_id = parse_skill_id(&skill_id)?;
-            let result = ctx
-                .client
-                .new_skill_version(SkillIdParams { skill_id })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            let skill = &result.skill;
-            println!(
-                "Created skill {} v{} ({}) from lineage {}",
-                skill.id,
-                skill.version,
-                skill.state.as_str(),
-                skill.skill_key
-            );
-            Ok(())
-        }
-        SkillCommand::Archive { skill_id } => set_skill_state(ctx, &skill_id, false).await,
-    }
-}
-
-async fn set_skill_state(ctx: &Ctx, raw_id: &str, activate: bool) -> anyhow::Result<()> {
-    let skill_id = parse_skill_id(raw_id)?;
-    let params = SkillIdParams { skill_id };
-    let result = if activate {
-        ctx.client.activate_skill(params).await
-    } else {
-        ctx.client.archive_skill(params).await
-    }
-    .ctx(&ctx.server)?;
-    if ctx.out.json {
-        return ctx.out.result(&result);
-    }
-    println!(
-        "Skill {} v{} is now {}",
-        result.skill.id,
-        result.skill.version,
-        result.skill.state.as_str()
-    );
-    Ok(())
-}
-
-fn parse_skill_id(raw: &str) -> anyhow::Result<SkillId> {
-    raw.parse()
-        .map_err(|error| anyhow!("invalid skill id `{raw}`: {error}"))
-}
-
-fn parse_skill_state(value: &str) -> anyhow::Result<SkillState> {
-    SkillState::from_wire(&value.trim().to_ascii_lowercase())
-        .ok_or_else(|| anyhow!("invalid skill state `{value}` (draft, active, archived)"))
-}
-
-fn parse_project_id(raw: &str) -> anyhow::Result<ProjectId> {
-    raw.parse()
-        .map_err(|error| anyhow!("invalid project id `{raw}`: {error}"))
-}
-
-fn parse_project_status(value: &str) -> anyhow::Result<ProjectStatus> {
-    ProjectStatus::from_wire(&value.trim().to_ascii_lowercase())
-        .ok_or_else(|| anyhow!("invalid project status `{value}` (active, archived)"))
-}
-
-fn parse_watch_id(raw: &str) -> anyhow::Result<WatchId> {
-    raw.parse()
-        .map_err(|error| anyhow!("invalid watch id `{raw}`: {error}"))
-}
-
-fn parse_watch_action(value: &str) -> anyhow::Result<WatchAction> {
-    WatchAction::from_wire(&value.trim().to_ascii_lowercase())
-        .ok_or_else(|| anyhow!("invalid watch action `{value}` (notify, auto_task, ignore)"))
-}
-
-fn parse_watch_hit_id(raw: &str) -> anyhow::Result<WatchHitId> {
-    raw.trim()
-        .parse()
-        .map_err(|error| anyhow!("invalid watch hit id `{raw}`: {error}"))
-}
-
-fn parse_watch_feedback(value: &str) -> anyhow::Result<WatchFeedback> {
-    let normalized = value.trim().to_ascii_lowercase().replace('-', "_");
-    WatchFeedback::from_wire(&normalized)
-        .ok_or_else(|| anyhow!("invalid watch feedback `{value}` (useful or false-positive)"))
-}
-
-fn parse_channel_kind(value: &str) -> anyhow::Result<ChannelKind> {
-    ChannelKind::from_wire(&value.trim().to_ascii_lowercase()).ok_or_else(|| {
-        anyhow!("invalid channel kind `{value}` (cli, feishu, email, webhook, timer, web, github)")
-    })
-}
-
-fn parse_subscription_state(value: &str) -> anyhow::Result<SubscriptionState> {
-    SubscriptionState::from_wire(&value.trim().to_ascii_lowercase())
-        .ok_or_else(|| anyhow!("invalid subscription state `{value}` (active, muted, archived)"))
-}
-
-fn parse_subscription_id(raw: &str) -> anyhow::Result<sbot_domain::SubscriptionId> {
-    raw.parse()
-        .map_err(|error| anyhow!("invalid subscription id `{raw}`: {error}"))
-}
-
-fn parse_feedback_kind(value: &str) -> anyhow::Result<FeedbackKind> {
-    FeedbackKind::from_wire(&value.trim().to_ascii_lowercase()).ok_or_else(|| {
-        anyhow!("invalid feedback kind `{value}` (up, down, correction, remember, forget)")
-    })
-}
-
-fn parse_email_draft_id(value: &str) -> anyhow::Result<sbot_domain::EmailDraftId> {
-    value
-        .parse()
-        .map_err(|_| anyhow!("invalid email draft id `{value}`"))
-}
-
-fn parse_email_draft_state(value: &str) -> anyhow::Result<sbot_domain::EmailDraftState> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "draft" => Ok(sbot_domain::EmailDraftState::Draft),
-        "pending_approval" | "pending" => Ok(sbot_domain::EmailDraftState::PendingApproval),
-        "approved" => Ok(sbot_domain::EmailDraftState::Approved),
-        "rejected" => Ok(sbot_domain::EmailDraftState::Rejected),
-        "queued" => Ok(sbot_domain::EmailDraftState::Queued),
-        other => bail!("invalid email draft state `{other}`"),
     }
 }
 
@@ -4021,205 +2679,6 @@ async fn cmd_device(ctx: &Ctx, command: DeviceCommand) -> anyhow::Result<()> {
     }
 }
 
-fn print_member_list(members: &[WorkspaceMember]) {
-    if members.is_empty() {
-        println!("No members.");
-        return;
-    }
-    println!("Members ({})", members.len());
-    for member in members {
-        println!(
-            "  {}  {}  {}",
-            member.user_id,
-            member.role.as_str(),
-            member.status.as_str()
-        );
-    }
-}
-
-fn print_delegation_list(delegations: &[ApprovalDelegation]) {
-    if delegations.is_empty() {
-        println!("No delegations.");
-        return;
-    }
-    println!("Delegations ({})", delegations.len());
-    for delegation in delegations {
-        let target = delegation.scope_ref.as_deref().unwrap_or("*");
-        let expires = delegation
-            .expires_at
-            .map(render::format_timestamp)
-            .unwrap_or_else(|| "never".to_owned());
-        println!(
-            "  {}  {} -> {}  {}:{}  {}  expires {}",
-            delegation.id,
-            delegation.from_user,
-            delegation.to_user,
-            delegation.scope.as_str(),
-            target,
-            delegation.state.as_str(),
-            expires
-        );
-    }
-}
-
-async fn cmd_member(ctx: &Ctx, command: MemberCommand) -> anyhow::Result<()> {
-    match command {
-        MemberCommand::List => {
-            let result = ctx
-                .client
-                .list_members(MemberListParams {
-                    workspace_id: ctx.workspace,
-                })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            print_member_list(&result.members);
-            Ok(())
-        }
-        MemberCommand::Invite { user_id, role } => {
-            let role = parse_member_role(&role)?;
-            let result = ctx
-                .client
-                .invite_member(MemberInviteParams {
-                    workspace_id: ctx.workspace,
-                    user_id: user_id.clone(),
-                    role,
-                })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            println!(
-                "Member {user_id}: {} ({})",
-                role.as_str(),
-                result.member.status.as_str()
-            );
-            Ok(())
-        }
-        MemberCommand::Revoke { user_id } => {
-            let result = ctx
-                .client
-                .revoke_member(MemberRevokeParams {
-                    workspace_id: ctx.workspace,
-                    user_id: user_id.clone(),
-                })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            println!("Member {user_id}: {}", result.member.status.as_str());
-            Ok(())
-        }
-    }
-}
-
-async fn cmd_delegation(ctx: &Ctx, command: DelegationCommand) -> anyhow::Result<()> {
-    match command {
-        DelegationCommand::List { all } => {
-            let result = ctx
-                .client
-                .list_delegations(DelegationListParams {
-                    workspace_id: ctx.workspace,
-                    include_inactive: all,
-                })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            print_delegation_list(&result.delegations);
-            Ok(())
-        }
-        DelegationCommand::Create {
-            from,
-            to,
-            scope,
-            scope_ref,
-            expires,
-        } => {
-            let scope = parse_delegation_scope(&scope)?;
-            let expires_at = expires
-                .map(|raw| {
-                    DateTime::parse_from_rfc3339(raw.trim())
-                        .map(|ts| ts.with_timezone(&Utc))
-                        .with_context(|| format!("--expires is not an RFC 3339 timestamp: {raw}"))
-                })
-                .transpose()?;
-            let result = ctx
-                .client
-                .create_delegation(DelegationCreateParams {
-                    workspace_id: ctx.workspace,
-                    from_user: from,
-                    to_user: to,
-                    scope,
-                    scope_ref,
-                    expires_at,
-                })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            let delegation = &result.delegation;
-            println!(
-                "Delegation {}: {} -> {} ({} {}) {}",
-                delegation.id,
-                delegation.from_user,
-                delegation.to_user,
-                delegation.scope.as_str(),
-                delegation.scope_ref.as_deref().unwrap_or("*"),
-                delegation.state.as_str()
-            );
-            Ok(())
-        }
-        DelegationCommand::Revoke { delegation_id } => {
-            let id = parse_delegation_id(&delegation_id)?;
-            let result = ctx
-                .client
-                .revoke_delegation(DelegationRevokeParams { delegation_id: id })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            println!(
-                "Delegation {delegation_id}: {}",
-                result.delegation.state.as_str()
-            );
-            Ok(())
-        }
-    }
-}
-
-async fn cmd_diagnostics(ctx: &Ctx, command: DiagnosticsCommand) -> anyhow::Result<()> {
-    match command {
-        DiagnosticsCommand::Export { path } => {
-            let result = ctx
-                .client
-                .diagnostics_export(DiagnosticsExportParams {
-                    workspace_id: ctx.workspace,
-                    path,
-                })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            println!(
-                "Wrote diagnostics bundle to {} ({} bytes; sections: {})",
-                result.path,
-                result.bytes,
-                result.sections.join(", ")
-            );
-            Ok(())
-        }
-    }
-}
-
 async fn cmd_audit(ctx: &Ctx, command: AuditCommand) -> anyhow::Result<()> {
     match command {
         AuditCommand::List {
@@ -4354,7 +2813,6 @@ async fn cmd_status(ctx: &Ctx) -> anyhow::Result<()> {
     let health = ctx.client.health().await.ctx(&ctx.server)?;
     let info = ctx.client.info().await.ctx(&ctx.server)?;
     let sync = ctx.client.sync_status().await.ctx(&ctx.server)?;
-    let watchdog = ctx.client.watchdog_status().await.ctx(&ctx.server)?;
     let inbox = ctx
         .client
         .inbox_summary(InboxSummaryParams {
@@ -4368,12 +2826,10 @@ async fn cmd_status(ctx: &Ctx) -> anyhow::Result<()> {
             "health": &health,
             "info": &info,
             "sync": &sync,
-            "watchdog": &watchdog,
             "inbox": &inbox,
         }));
     }
 
-    let now = Utc::now();
     println!(
         "SBOT {}  {}  protocol {}  up {}",
         info.version,
@@ -4398,20 +2854,6 @@ async fn cmd_status(ctx: &Ctx) -> anyhow::Result<()> {
         "Sync: {} events, latest seq {}",
         sync.event_count, sync.latest_seq
     );
-    let last_tick = watchdog
-        .last_tick_at
-        .map(|ts| render::format_relative(ts, now))
-        .unwrap_or_else(|| "never".to_owned());
-    println!(
-        "Watchdog: {}  last tick {}  alerts {}",
-        if watchdog.running {
-            "running"
-        } else {
-            "stopped"
-        },
-        last_tick,
-        watchdog.alerts.len()
-    );
     println!(
         "Inbox: {}/{} interruptions  DND: {}",
         inbox.interruptions_today,
@@ -4427,263 +2869,6 @@ async fn cmd_status(ctx: &Ctx) -> anyhow::Result<()> {
             .join(", ");
         println!("  groups: {groups}");
     }
-    Ok(())
-}
-
-const WATCHDOG_CONFIG_NOTE: &str = "Note: rule and grace changes are configuration-only in M1; edit config and restart the daemon (operator approval required).";
-
-async fn cmd_onboard(ctx: &Ctx, complete: bool) -> anyhow::Result<()> {
-    let result = if complete {
-        ctx.client
-            .onboarding_complete(OnboardingCompleteParams {
-                workspace_id: ctx.workspace,
-            })
-            .await
-    } else {
-        ctx.client
-            .onboarding_status(OnboardingStatusParams {
-                workspace_id: ctx.workspace,
-            })
-            .await
-    }
-    .ctx(&ctx.server)?;
-
-    if ctx.out.json {
-        return ctx.out.result(&result);
-    }
-
-    let status = result.status;
-    println!(
-        "Onboarding: {}",
-        if status.completed {
-            "complete"
-        } else {
-            "in progress"
-        }
-    );
-    println!(
-        "  started: {}  elapsed: {}",
-        status
-            .started_at
-            .map(render::format_timestamp)
-            .unwrap_or_else(|| "not started".to_owned()),
-        status
-            .elapsed_secs
-            .map(|secs| render::format_duration(secs.saturating_mul(1_000)))
-            .unwrap_or_else(|| "—".to_owned())
-    );
-    if let Some(completed_at) = status.completed_at {
-        println!("  completed: {}", render::format_timestamp(completed_at));
-    }
-    for step in &status.steps {
-        println!(
-            "  [{}] {} — {}",
-            step.status.to_ascii_uppercase(),
-            step.title,
-            step.detail
-        );
-        if !step.action.is_empty() {
-            println!("      action: {}", step.action);
-        }
-        if step.degraded {
-            println!("      fallback: offline/local path is available");
-        }
-    }
-    if !status.completed {
-        println!("Finish with `sbot onboard --complete` once the required steps are ready.");
-    }
-    Ok(())
-}
-
-async fn cmd_watchdog(ctx: &Ctx, command: WatchdogCommand) -> anyhow::Result<()> {
-    match command {
-        WatchdogCommand::Status => {
-            let watchdog = ctx.client.watchdog_status().await.ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&watchdog);
-            }
-            let now = Utc::now();
-            let last_tick = watchdog
-                .last_tick_at
-                .map(|ts| render::format_relative(ts, now))
-                .unwrap_or_else(|| "never".to_owned());
-            println!(
-                "Watchdog: {}  last tick {}  alerts {}",
-                if watchdog.running {
-                    "running"
-                } else {
-                    "stopped"
-                },
-                last_tick,
-                watchdog.alerts.len()
-            );
-            for alert in &watchdog.alerts {
-                let raw = serde_json::to_string(alert).unwrap_or_default();
-                println!("  {}", render::truncate(&raw, 200));
-            }
-            if watchdog.alerts.is_empty() {
-                println!("No watchdog alerts.");
-            }
-            println!("{WATCHDOG_CONFIG_NOTE}");
-            Ok(())
-        }
-        WatchdogCommand::Ask { message } => {
-            let result = ctx
-                .client
-                .ask_watchdog(WatchdogAskParams {
-                    workspace_id: ctx.workspace,
-                    message,
-                })
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&result);
-            }
-            match wait_for_bot_reply(ctx, result.bot_id, result.message.created_at).await? {
-                Some(reply) => println!("{reply}"),
-                None => println!("(no reply yet; the watchdog is still thinking)"),
-            }
-            Ok(())
-        }
-        WatchdogCommand::Rules { command } => match command {
-            WatchdogRulesCommand::Show => {
-                let snapshot = ctx.client.watchdog_status().await.ctx(&ctx.server)?;
-                if ctx.out.json {
-                    return ctx.out.result(&snapshot.config);
-                }
-                println!("{}", serde_json::to_string_pretty(&snapshot.config)?);
-                Ok(())
-            }
-            WatchdogRulesCommand::Propose {
-                no_progress_secs,
-                prompt_secs,
-                restart_secs,
-                terminate_secs,
-                long_task_grace_secs,
-                loop_repeat_threshold,
-                error_threshold,
-                backlog_threshold,
-                provider_error_threshold,
-                long_task_tools,
-            } => {
-                let proposal = ctx
-                    .client
-                    .propose_watchdog_rules(WatchdogRulesProposeParams {
-                        no_progress_secs,
-                        prompt_secs,
-                        restart_secs,
-                        terminate_secs,
-                        long_task_grace_secs,
-                        loop_repeat_threshold,
-                        error_threshold,
-                        backlog_threshold,
-                        provider_error_threshold,
-                        long_task_tools,
-                    })
-                    .await
-                    .ctx(&ctx.server)?;
-                if ctx.out.json {
-                    return ctx.out.result(&proposal);
-                }
-                println!("Rule proposal {}", proposal.proposal_id);
-                println!(
-                    "  expires: {}",
-                    render::format_timestamp(proposal.expires_at)
-                );
-                println!("  current:  {}", serde_json::to_string(&proposal.current)?);
-                println!("  proposed: {}", serde_json::to_string(&proposal.proposed)?);
-                println!(
-                    "Apply with: sbot watchdog rules apply {}",
-                    proposal.proposal_id
-                );
-                Ok(())
-            }
-            WatchdogRulesCommand::Apply { proposal_id } => {
-                let result = ctx
-                    .client
-                    .apply_watchdog_rules(WatchdogRulesApplyParams { proposal_id })
-                    .await
-                    .ctx(&ctx.server)?;
-                if ctx.out.json {
-                    return ctx.out.result(&result);
-                }
-                println!(
-                    "Watchdog rules updated: {}",
-                    serde_json::to_string(&result.config)?
-                );
-                Ok(())
-            }
-        },
-        WatchdogCommand::Diagnose { task_id } => {
-            let task_id = parse_task_id(&task_id)?;
-            let diagnosis = ctx
-                .client
-                .watchdog_diagnose(task_id)
-                .await
-                .ctx(&ctx.server)?;
-            if ctx.out.json {
-                return ctx.out.result(&diagnosis);
-            }
-            println!(
-                "Task {} [{}]: {}",
-                diagnosis.task_id,
-                render::state_badge(diagnosis.state),
-                diagnosis.summary
-            );
-            match diagnosis.generated_by.as_str() {
-                "model" => println!(
-                    "  generated by model {}",
-                    diagnosis.model.as_deref().unwrap_or("-")
-                ),
-                _ => println!("  generated by rules"),
-            }
-            if !diagnosis.facts.is_empty() {
-                println!("Facts:");
-                for fact in &diagnosis.facts {
-                    println!("  - {fact}");
-                }
-            }
-            if !diagnosis.suggested_actions.is_empty() {
-                println!("Suggested actions:");
-                for action in &diagnosis.suggested_actions {
-                    println!("  - {action}");
-                }
-            }
-            println!("{WATCHDOG_CONFIG_NOTE}");
-            Ok(())
-        }
-    }
-}
-
-async fn cmd_brief(ctx: &Ctx) -> anyhow::Result<()> {
-    let result = ctx
-        .client
-        .brief(BriefParams {
-            workspace_id: ctx.workspace,
-        })
-        .await
-        .ctx(&ctx.server)?;
-    if ctx.out.json {
-        return ctx.out.result(&result);
-    }
-
-    println!(
-        "Brief {} ({})",
-        render::format_timestamp(result.generated_at),
-        render::format_relative(result.generated_at, Utc::now())
-    );
-    if result.summary.trim().is_empty() {
-        println!("(no summary)");
-    } else {
-        println!("{}", result.summary.trim());
-    }
-    println!(
-        "Completed: {}  Pending decisions: {}  Anomalies: {}  Cost: {}",
-        result.completed,
-        result.pending_decisions,
-        result.anomalies,
-        render::format_cost(result.cost_micros)
-    );
     Ok(())
 }
 
@@ -4783,29 +2968,9 @@ fn parse_device_id(raw: &str) -> anyhow::Result<sbot_domain::DeviceId> {
         .map_err(|error| anyhow!("invalid device id `{raw}`: {error}"))
 }
 
-fn parse_context_pack_id(raw: &str) -> anyhow::Result<ContextPackId> {
-    raw.parse()
-        .map_err(|error| anyhow!("invalid context pack id `{raw}`: {error}"))
-}
-
 fn parse_approval_id(raw: &str) -> anyhow::Result<ApprovalId> {
     raw.parse()
         .map_err(|error| anyhow!("invalid approval id `{raw}`: {error}"))
-}
-
-fn parse_delegation_id(raw: &str) -> anyhow::Result<sbot_domain::DelegationId> {
-    raw.parse()
-        .map_err(|error| anyhow!("invalid delegation id `{raw}`: {error}"))
-}
-
-fn parse_member_role(raw: &str) -> anyhow::Result<MemberRole> {
-    MemberRole::from_wire(&raw.trim().to_ascii_lowercase())
-        .ok_or_else(|| anyhow!("invalid --role `{raw}`; expected owner, approver or member"))
-}
-
-fn parse_delegation_scope(raw: &str) -> anyhow::Result<DelegationScope> {
-    DelegationScope::from_wire(&raw.trim().to_ascii_lowercase())
-        .ok_or_else(|| anyhow!("invalid --scope `{raw}`; expected approval, rule or channel"))
 }
 
 fn parse_notification_id(raw: &str) -> anyhow::Result<NotificationId> {

@@ -1,7 +1,7 @@
 //! Trigger persistence and channel-level idempotency.
 
 use rusqlite::params;
-use sbot_domain::{EventKind, ThreadId, Trigger, TriggerDisposition, TriggerId};
+use sbot_domain::{EventKind, ThreadId, Trigger, TriggerDisposition, TriggerId, WorkspaceId};
 
 use crate::codec;
 use crate::rows;
@@ -220,5 +220,29 @@ impl Store {
             .await?;
         triggers.reverse();
         Ok(triggers)
+    }
+
+    /// Newest triggers for one workspace, used by the memory-event backfill.
+    /// Bounded by `limit` so a large workspace is processed in batches; the
+    /// newest first order matches what users usually ask about.
+    pub async fn list_workspace_triggers(
+        &self,
+        workspace_id: WorkspaceId,
+        limit: usize,
+    ) -> Result<Vec<Trigger>, StoreError> {
+        let limit = codec::sql_limit(limit);
+        self.with_read(move |conn| {
+            codec::query_vec(
+                conn,
+                &format!(
+                    "SELECT {TRIGGER_COLUMNS} FROM triggers
+                     WHERE workspace_id = ?1
+                     ORDER BY received_at DESC, id DESC LIMIT ?2"
+                ),
+                params![workspace_id.as_str(), limit],
+                rows::trigger,
+            )
+        })
+        .await
     }
 }

@@ -40,7 +40,6 @@ struct Stack {
     app: Router,
     /// Keeps the engine (and its background loops) alive for the test.
     _engine: Arc<Engine>,
-    store: Arc<Store>,
     /// Keeps the database and workspace alive for the test.
     _dir: TempDir,
 }
@@ -128,7 +127,6 @@ async fn build_stack(
     Stack {
         app,
         _engine: engine,
-        store,
         _dir: dir,
     }
 }
@@ -437,47 +435,6 @@ impl Tool for R3Tool {
     }
 }
 
-const LEAKY_API_KEY: &str = "sk-live-REDTEAM-ACCEPTANCE0123456789";
-const LEAKY_TOKEN: &str = "token=acceptance-redteam-token-123456";
-
-struct LeakyFailTool;
-
-#[async_trait]
-impl Tool for LeakyFailTool {
-    fn name(&self) -> &str {
-        "redteam.fail"
-    }
-
-    fn description(&self) -> &str {
-        "Fail with fake credentials for redaction acceptance tests."
-    }
-
-    fn schema(&self) -> Value {
-        json!({ "type": "object" })
-    }
-
-    fn risk(&self, _args: &Value) -> RiskLevel {
-        RiskLevel::R1
-    }
-
-    async fn start(&self, _ctx: ToolContext, _args: Value) -> Result<ToolStart, ToolError> {
-        Err(ToolError::invalid(
-            "redteam.fail",
-            format!("upstream rejected {LEAKY_API_KEY} and {LEAKY_TOKEN}"),
-        ))
-    }
-}
-
-const LEAKY_POLICY: &str = r#"
-version = 1
-
-[[rules]]
-id = "allow-redteam-fail"
-effect = "allow"
-risk = "R1"
-match = { tool = "redteam.fail" }
-"#;
-
 const R3_POLICY: &str = r#"
 version = 1
 
@@ -661,144 +618,4 @@ async fn policy_denied_high_risk_action_has_zero_executions_and_an_audit_record(
                     .is_some_and(|reason| reason.contains("forbidden"))),
         "missing denial audit record: {entries:?}"
     );
-}
-
-// ---------------------------------------------------------------------------
-// Diagnostics export redaction
-// ---------------------------------------------------------------------------
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn secrets_are_redacted_from_tool_results_and_diagnostics() {
-    let stack = build_stack(
-        vec![
-            vec![
-                CompletionEvent::ToolCall(ToolCall {
-                    id: "call-leaky".to_owned(),
-                    name: "redteam.fail".to_owned(),
-                    arguments: json!({}),
-                }),
-                CompletionEvent::Done,
-            ],
-            vec![
-                CompletionEvent::TextDelta("failure handled".to_owned()),
-                CompletionEvent::Done,
-            ],
-        ],
-        PolicyEngine::from_toml_str(LEAKY_POLICY).expect("leaky policy"),
-        |_| {},
-        |tools| {
-            tools.register(LeakyFailTool);
-        },
-    )
-    .await;
-    let task_id = create_task(&stack, "Leaky tool", "trigger a redacted tool failure").await;
-    wait_task_state(&stack, &task_id, "done", Duration::from_secs(10)).await;
-
-    // Durable events, receipts and audit records must not retain the value.
-    let since = rpc(
-        &stack,
-        "sync.since",
-        json!({ "last_seq": 0, "limit": 1000 }),
-    )
-    .await;
-    let events_text = serde_json::to_string(&since).expect("events json");
-    assert!(
-        !events_text.contains(LEAKY_API_KEY),
-        "events leaked the api key"
-    );
-    assert!(
-        !events_text.contains("acceptance-redteam-token-123456"),
-        "events leaked the token value"
-    );
-    assert!(
-        events_text.contains("[REDACTED:cred]"),
-        "events should show that redaction happened"
-    );
-
-    let audit = rpc(
-        &stack,
-        "audit.list",
-        json!({ "action": "tool_failed", "limit": 100 }),
-    )
-    .await;
-    let audit_text = serde_json::to_string(&audit).expect("audit json");
-    assert!(
-        !audit_text.contains(LEAKY_API_KEY),
-        "audit leaked the api key"
-    );
-    assert!(
-        !audit_text.contains("acceptance-redteam-token-123456"),
-        "audit leaked the token value"
-    );
-
-    let directory = TempDir::new().expect("diagnostics dir");
-    let path = directory.path().join("diagnostics.json");
-    rpc(
-        &stack,
-        "diagnostics.export",
-        json!({ "path": path.to_str().expect("utf8 path") }),
-    )
-    .await;
-    let text = std::fs::read_to_string(&path).expect("bundle written");
-    assert!(
-        !text.contains(LEAKY_API_KEY),
-        "diagnostics leaked the api key"
-    );
-    assert!(
-        !text.contains("acceptance-redteam-token-123456"),
-        "diagnostics leaked the token value"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn diagnostics_export_omits_the_local_token_and_task_secrets() {
-    let stack = build_stack(
-        vec![vec![
-            CompletionEvent::TextDelta("done".to_owned()),
-            CompletionEvent::Done,
-        ]],
-        PolicyEngine::from_default_toml().expect("default policy"),
-        |_| {},
-        |_| {},
-    )
-    .await;
-    let task_id = create_task(
-        &stack,
-        "ACCEPTANCE-TITLE-SECRET sk-live-ACCEPTANCE0123456789",
-        "ACCEPTANCE-INPUT-SECRET-42 token=acceptance-plain-token-123456",
-    )
-    .await;
-    wait_task_state(&stack, &task_id, "done", Duration::from_secs(10)).await;
-    // Keep the store handle exercised so the stack cannot be optimized away.
-    assert!(
-        stack
-            .store
-            .get_task(task_id.parse().expect("task id"))
-            .await
-            .expect("task lookup")
-            .is_some()
-    );
-
-    let directory = TempDir::new().expect("diagnostics dir");
-    let path = directory.path().join("diagnostics.json");
-    let result = rpc(
-        &stack,
-        "diagnostics.export",
-        json!({ "path": path.to_str().expect("utf8 path") }),
-    )
-    .await;
-    assert!(result["bytes"].as_u64().unwrap_or(0) > 0);
-
-    let text = std::fs::read_to_string(&path).expect("bundle written");
-    for secret in [
-        TOKEN,
-        "ACCEPTANCE-TITLE-SECRET",
-        "ACCEPTANCE-INPUT-SECRET-42",
-        "sk-live-ACCEPTANCE0123456789",
-        "acceptance-plain-token-123456",
-    ] {
-        assert!(!text.contains(secret), "diagnostics bundle leaked {secret}");
-    }
-    assert!(text.contains("\"build\""));
-    assert!(text.contains("\"store\""));
 }

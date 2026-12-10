@@ -11,33 +11,7 @@ async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
-tracing = { workspace = true }
 chrono = { workspace = true }
-reqwest = { workspace = true }
-sha2 = { workspace = true }
-hex = { workspace = true }
-subtle = { workspace = true }
-feishu-ws = { version = "0.1", default-features = false, features = ["ring"] }
-hmac = "0.12"
-http = "1"
-async-imap = { version = "0.12", default-features = false, features = [
-    "runtime-tokio",
-] }
-mail-parser = "1.0"
-futures-util = { workspace = true }
-tokio-util = "0.7"
-tokio-rustls = "0.26"
-rustls = { version = "0.23", default-features = false, features = [
-    "ring",
-    "std",
-    "tls12",
-    "logging",
-] }
-webpki-roots = "1"
-lettre = { version = "0.11", default-features = false, features = [
-    "smtp-transport",
-    "builder",
-    "rustls-tls",
-    "hostname",
-] }
+
+[dev-dependencies]
+tokio = { workspace = true }

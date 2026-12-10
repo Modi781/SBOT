@@ -208,6 +208,8 @@ pub(crate) fn system_prompt(bot: &Bot, memory_block: Option<&str>, workers: &[Ta
            workspace defaults. Request them only when the task clearly needs it.\n\
          - Use memory.save for durable preferences, constraints and decisions. Use memory.search \
            only when past context actually matters.\n\
+         - Use memory.timeline for questions about a person, project or time range (for example \
+           \"what did I send last month\"); use memory.search for topic knowledge.\n\
          \n\
          Approval mode: {approval}\n\
          \n\
@@ -405,6 +407,30 @@ pub(crate) fn tools() -> Vec<ToolDefinition> {
                     "query": { "type": "string" }
                 },
                 "required": ["query"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "memory.timeline".to_owned(),
+            description: "List past interactions about a person, project or topic in chronological order. Use this for questions like \"what did I send last month\" or \"what happened with X\".".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "entity": { "type": "string", "description": "Entity id, email/IM handle or exact name." },
+                    "from": { "type": "string", "description": "Optional inclusive start time, RFC 3339." },
+                    "to": { "type": "string", "description": "Optional inclusive end time, RFC 3339." },
+                    "kind": {
+                        "type": "string",
+                        "enum": [
+                            "email_received", "email_sent", "chat_message", "commit",
+                            "pull_request", "issue", "document_update", "web_save",
+                            "task_run", "meeting"
+                        ],
+                        "description": "Optional event kind filter."
+                    },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Max events to return (default 10)." }
+                },
+                "required": ["entity"],
                 "additionalProperties": false
             }),
         },

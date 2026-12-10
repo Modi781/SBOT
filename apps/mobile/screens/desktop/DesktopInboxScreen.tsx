@@ -144,7 +144,6 @@ export function DesktopInboxScreen(props: {
   onOpenApproval: (approvalId: string) => void;
   onOpenTask: (taskId: string) => void;
   onOpenReceipt: (taskId: string) => void;
-  onOpenBrief: () => void;
   onOpenPairing: () => void;
   onAuthRequired: () => void;
 }) {
@@ -282,7 +281,6 @@ export function DesktopInboxScreen(props: {
                 按你需要做的事分组，而不是按会话。已静默的内容不会出现在默认视图里。
               </T>
             </View>
-            <Button label="每日简报" kind="secondary" size="md" icon="file-text" onPress={props.onOpenBrief} />
           </View>
 
           <View

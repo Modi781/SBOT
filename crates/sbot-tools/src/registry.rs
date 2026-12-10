@@ -9,13 +9,9 @@ use serde_json::{Value, json};
 use sbot_domain::RiskLevel;
 
 use crate::builtin::{
-    BrowserClickTool, BrowserExtractTool, BrowserNavigateTool, BrowserScreenshotTool,
-    CalendarDeleteTool, CalendarReadTool, CalendarUpcomingTool, CalendarWriteTool, DeviceTools,
-    DocxReadTool, DocxWriteTool, FsListTool, FsReadManyTool, FsReadTool, FsRestoreTool,
-    FsWriteTool, GitAddTool, GitCommitTool, GitDiffTool, GitLogTool, GitShowTool, GitStatusTool,
-    HttpRequestTool, PdfReadTool, PdfWriteTool, PptxReadTool, PptxWriteTool, PtyExecTool,
-    ReadObjectTool, ShellExecTool, TimerCancelTool, TimerCreateTool, TimerListTool, XlsxReadTool,
-    XlsxWriteTool,
+    BrowserClickTool, BrowserExtractTool, BrowserNavigateTool, BrowserScreenshotTool, FsListTool,
+    FsReadManyTool, FsReadTool, FsRestoreTool, FsWriteTool, GitAddTool, GitCommitTool, GitDiffTool,
+    GitLogTool, GitShowTool, GitStatusTool, HttpRequestTool, ReadObjectTool, ShellExecTool,
 };
 use crate::context::ToolContext;
 use crate::error::ToolError;
@@ -47,21 +43,6 @@ impl ToolRegistry {
             .register(FsListTool)
             .register(FsRestoreTool)
             .register(ReadObjectTool)
-            .register(DocxReadTool)
-            .register(DocxWriteTool)
-            .register(XlsxReadTool)
-            .register(XlsxWriteTool)
-            .register(PptxReadTool)
-            .register(PptxWriteTool)
-            .register(PdfReadTool)
-            .register(PdfWriteTool)
-            .register(CalendarReadTool)
-            .register(CalendarWriteTool)
-            .register(CalendarDeleteTool)
-            .register(CalendarUpcomingTool)
-            .register(TimerCreateTool)
-            .register(TimerListTool)
-            .register(TimerCancelTool)
             .register(ShellExecTool)
             .register(HttpRequestTool)
             .register(GitStatusTool)
@@ -70,16 +51,10 @@ impl ToolRegistry {
             .register(GitShowTool)
             .register(GitAddTool)
             .register(GitCommitTool)
-            .register(PtyExecTool)
             .register(BrowserNavigateTool::new())
             .register(BrowserExtractTool::new())
             .register(BrowserScreenshotTool::new())
             .register(BrowserClickTool::new());
-        let device = DeviceTools::new();
-        registry
-            .register(device.clipboard_read())
-            .register(device.clipboard_write())
-            .register(device.screenshot_capture());
         registry
     }
 
@@ -158,9 +133,7 @@ impl ToolRegistry {
     /// tools without undo support return `None`.
     pub fn compensator(&self, name: &str) -> Option<&'static str> {
         match name {
-            "fs.write" | "docx.write" | "xlsx.write" | "pptx.write" | "pdf.write"
-            | "calendar.write" | "calendar.delete" | "browser.screenshot"
-            | "screenshot.capture" => Some("fs.restore"),
+            "fs.write" | "browser.screenshot" => Some("fs.restore"),
             _ => None,
         }
     }
@@ -176,10 +149,7 @@ impl ToolRegistry {
     /// `browser.navigate` is deliberately absent: its effect is transient and
     /// not persisted.
     pub fn requires_compensation(&self, name: &str) -> bool {
-        matches!(
-            name,
-            "clipboard.write" | "git.add" | "timer.create" | "timer.cancel"
-        )
+        matches!(name, "git.add")
     }
 
     /// Execute `name` under `ctx`.
@@ -289,17 +259,7 @@ mod tests {
     #[test]
     fn compensable_tools_map_to_fs_restore() {
         let registry = ToolRegistry::builtin();
-        for name in [
-            "fs.write",
-            "docx.write",
-            "xlsx.write",
-            "pptx.write",
-            "pdf.write",
-            "calendar.write",
-            "calendar.delete",
-            "browser.screenshot",
-            "screenshot.capture",
-        ] {
+        for name in ["fs.write", "browser.screenshot"] {
             assert_eq!(registry.compensator(name), Some("fs.restore"), "{name}");
         }
     }
@@ -313,7 +273,6 @@ mod tests {
             "fs.restore",
             "browser.navigate",
             "shell.exec",
-            "timer.create",
             "does.not.exist",
         ] {
             assert_eq!(registry.compensator(name), None, "{name}");
@@ -325,10 +284,8 @@ mod tests {
     #[test]
     fn mutating_tools_without_compensation_require_compensation() {
         let registry = ToolRegistry::builtin();
-        for name in ["clipboard.write", "git.add", "timer.create", "timer.cancel"] {
-            assert!(registry.requires_compensation(name), "{name}");
-            assert_eq!(registry.compensator(name), None, "{name}");
-        }
+        assert!(registry.requires_compensation("git.add"));
+        assert_eq!(registry.compensator("git.add"), None);
         for name in [
             "fs.write",
             "browser.navigate",

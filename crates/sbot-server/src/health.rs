@@ -505,7 +505,7 @@ async fn channel_probe(
 
     let kind = channel.kind.as_str().to_owned();
     let name = channel_display_name(&channel).unwrap_or_else(|| kind.clone());
-    let (adapter_configured, adapter_detail) = channel_adapter_status(state, channel.kind);
+    let (adapter_configured, adapter_detail) = channel_adapter_status(channel.kind);
     let ok = channel.enabled && adapter_configured;
     let mut detail = format!(
         "{name} · {kind} adapter {} · inbound/outbound is not exercised (configuration probe only)",
@@ -532,54 +532,15 @@ async fn channel_probe(
 
 /// Configuration-only adapter availability. No network call or message is
 /// performed; secrets are only tested for presence.
-fn channel_adapter_status(state: &ServerState, kind: ChannelKind) -> (bool, Option<String>) {
+fn channel_adapter_status(kind: ChannelKind) -> (bool, Option<String>) {
     match kind {
         ChannelKind::Cli | ChannelKind::Web | ChannelKind::Timer => {
             (true, Some("built-in adapter".to_owned()))
         }
-        ChannelKind::Feishu => {
-            let webhook = state.webhook_config().feishu_verification_token.is_some();
-            let long_connection = env_present(sbot_channels::feishu_long::ENV_FEISHU_APP_ID)
-                && env_present(sbot_channels::feishu_long::ENV_FEISHU_APP_SECRET);
-            (
-                webhook || long_connection,
-                Some(match (webhook, long_connection) {
-                    (true, true) => "webhook ingress and long connection configured".to_owned(),
-                    (true, false) => "webhook ingress configured".to_owned(),
-                    (false, true) => "long connection configured".to_owned(),
-                    (false, false) => {
-                        "set SBOT_FEISHU_VERIFICATION_TOKEN or SBOT_FEISHU_APP_ID/SECRET".to_owned()
-                    }
-                }),
-            )
-        }
-        ChannelKind::Email => {
-            let smtp = env_present(sbot_channels::email::ENV_SMTP_HOST)
-                && env_present(sbot_channels::email::ENV_SMTP_FROM);
-            let imap = env_present(sbot_channels::imap::ENV_IMAP_HOST);
-            (
-                smtp || imap,
-                Some(match (smtp, imap) {
-                    (true, true) => "SMTP egress and IMAP ingress configured".to_owned(),
-                    (true, false) => "SMTP egress configured; IMAP ingress absent".to_owned(),
-                    (false, true) => "IMAP ingress configured; SMTP egress absent".to_owned(),
-                    (false, false) => {
-                        "set SBOT_SMTP_HOST/SBOT_SMTP_FROM or SBOT_IMAP_HOST".to_owned()
-                    }
-                }),
-            )
-        }
-        ChannelKind::Webhook | ChannelKind::GitHub => {
-            let configured = state.webhook_config().generic_hmac_secret.is_some();
-            (
-                configured,
-                Some(if configured {
-                    "generic webhook HMAC secret configured".to_owned()
-                } else {
-                    "set SBOT_WEBHOOK_HMAC_SECRET".to_owned()
-                }),
-            )
-        }
+        ChannelKind::Feishu | ChannelKind::Email | ChannelKind::Webhook | ChannelKind::GitHub => (
+            false,
+            Some("external channels are not supported in v1".to_owned()),
+        ),
     }
 }
 
@@ -637,10 +598,6 @@ async fn device_probe(
         latency_ms: elapsed_ms(started),
         detail,
     }
-}
-
-fn env_present(name: &str) -> bool {
-    std::env::var_os(name).is_some_and(|value| !value.is_empty())
 }
 
 fn elapsed_ms(started: Instant) -> u64 {

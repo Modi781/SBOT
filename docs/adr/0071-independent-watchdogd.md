@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | Accepted |
+| 状态 | Superseded by v1 scope（`sbot-watchdogd` 已删除，仅保留进程内 tick） |
 | 日期 | 2026-12-05 |
 | 关联 | ARCHITECTURE §4.10、§4.11 |
 

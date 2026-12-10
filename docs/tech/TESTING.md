@@ -4,7 +4,7 @@
 |---|---|
 | 状态 | M1-O1 已实现 |
 | 日期 | 2026-12-04 |
-| 关联 | [M1-O1](../plan/IMPLEMENTATION-PLAN.md) · [ADR-0043](../adr/0043-test-pyramid-and-coverage.md) · [ADR-0042](../adr/0042-chaos-fault-injection.md) · [ADR-0041](../adr/0041-performance-gates.md) · `scripts/coverage.sh` · `.github/workflows/ci.yml` |
+| 关联 | [M1-O1](../archive/IMPLEMENTATION-PLAN-v0.58.md) · [ADR-0043](../adr/0043-test-pyramid-and-coverage.md) · [ADR-0042](../adr/0042-chaos-fault-injection.md) · [ADR-0041](../adr/0041-performance-gates.md) · `scripts/coverage.sh` · `.github/workflows/ci.yml` |
 
 本文定义 SBOT 的测试分层、关键路径、覆盖率门禁、属性/契约测试约定与不稳定
 测试（flake）处理策略。目标是让每个 PR 都能用一条命令复现 CI 的核心验证，并
@@ -24,9 +24,8 @@
 
 安全红队（`crates/sbot-engine/tests/red_team.rs`）与记忆验收
 （`memory_acceptance.rs`）属于“集成 + 契约”的专项切片，随
-`cargo test -p sbot-engine` 一起运行。前端逻辑使用
-`node --test crates/sbot-server/web/logic.test.mjs` 与 `packages/ui-core` 的
-node 测试，不进入 Rust 覆盖率统计。
+`cargo test -p sbot-engine` 一起运行。`apps/mobile` 的 NSH 测试使用
+`(cd apps/mobile && nsh test)`，不进入 Rust 覆盖率统计。
 
 ## 2. 关键路径与覆盖率门禁
 
@@ -47,9 +46,9 @@ node 测试，不进入 Rust 覆盖率统计。
 
 | 排除项 | 原因 |
 |---|---|
-| `sbot-tools`、`sbot-channels` | 外部工具/IMAP 等适配器，已有独立集成测试（`crates/sbot-tools/tests/*`、`crates/sbot-channels/tests/imap.rs`），大量分支依赖宿主能力，纳入会稀释核心路径 |
+| `sbot-tools`、`sbot-channels` | 工具与出站适配器；已有独立集成测试（`crates/sbot-tools/tests/*`），大量分支依赖宿主能力，纳入会稀释核心路径 |
 | `sbot-server`、`sbot-client`、`sbot-daemon` | 传输/进程壳；由 E2E、全栈与安全验收测试覆盖 |
-| `sbot-relay`、`sbot-watchdog`、`sbot-memory` | 独立服务/监督器/记忆服务；`sbot-memory` 有自己的 `tests/*`，记忆行为另由 engine 的 `memory_acceptance` 覆盖 |
+| `sbot-watchdog`、`sbot-memory` | 进程内监督器/记忆服务；`sbot-memory` 有自己的 `tests/*`，记忆行为另由 engine 的 `memory_acceptance` 覆盖 |
 | `apps/`、`packages/`、`xtask/` | CLI 壳、共享 UI、构建工具；UI 用 node 测试，CLI 由 E2E 冒烟覆盖 |
 
 门禁阈值为**关键路径行覆盖率 ≥70%**。这是下限而非目标：新增核心逻辑应附带
@@ -185,7 +184,7 @@ scripts/coverage.sh
 scripts/perf-smoke.sh
 
 # 前端逻辑
-node --test crates/sbot-server/web/logic.test.mjs
+(cd apps/mobile && nsh test)
 ```
 
 ## 7. 覆盖率基线（本机实测）

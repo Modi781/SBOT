@@ -5,7 +5,7 @@
 | 版本 | v0.7 Draft |
 | 日期 | 2026-12-02 |
 | 状态 | 待评审 |
-| 关联 | [技术架构](ARCHITECTURE.md) · [PRD](../product/PRD.md) · [实施计划 M1-H](../plan/IMPLEMENTATION-PLAN.md) |
+| 关联 | [技术架构](ARCHITECTURE.md) · [PRD](../archive/PRD-v0.7.md) · [实施计划 M1-H](../archive/IMPLEMENTATION-PLAN-v0.58.md) |
 
 > 本文定义 SBOT 的内部记忆子系统：**原始对话记录经历，长期记忆积累知识，核心记忆影响行为，技能记忆复用经验**。子系统作为 Core 的进程内模块，只服务 Native Agent，并在应用重启、跨 Session、跨 Task 后保持连续。
 

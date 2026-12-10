@@ -8,7 +8,7 @@
 #
 # Excluded from the gate (they have dedicated suites and are mostly adapters):
 #   sbot-tools, sbot-channels, sbot-server, sbot-client, sbot-daemon,
-#   sbot-relay, sbot-watchdog, sbot-memory, apps/, packages/, xtask/
+#   sbot-watchdog, sbot-memory, apps/, packages/, xtask/
 # `--ignore-filename-regex` also keeps registry/toolchain sources out of the
 # report. The package list is explicit so engine-only dependencies are not
 # measured by accident.
@@ -66,13 +66,13 @@ for package in "${PACKAGES[@]}"; do
 done
 
 EXCLUDE_REGEX='(^|/)(apps|packages|xtask)/'
-EXCLUDE_REGEX+='|/crates/sbot-(tools|channels|server|client|daemon|relay|watchdog|memory)/'
+EXCLUDE_REGEX+='|/crates/sbot-(tools|channels|server|client|daemon|watchdog|memory)/'
 EXCLUDE_REGEX+='|/\.cargo/registry/|/rustlib/'
 
 echo "coverage: critical path = ${PACKAGES[*]}"
 echo "coverage: minimum line coverage = ${THRESHOLD}%"
 echo "coverage: excluded adapters = sbot-tools, sbot-channels, sbot-server, sbot-client,"
-echo "coverage:                     sbot-daemon, sbot-relay, sbot-watchdog, sbot-memory,"
+echo "coverage:                     sbot-daemon, sbot-watchdog, sbot-memory,"
 echo "coverage:                     apps/, packages/, xtask/"
 
 EXTRA_ARGS=()

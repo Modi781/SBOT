@@ -82,7 +82,7 @@ export function DesktopConnectScreen(props: { onPaired: (token: string) => void 
         <View style={{ gap: 12 }}>
           {[
             ["01", "启动本地 Core", "sbotd 或 sbot up，默认监听 127.0.0.1:8787"],
-            ["02", "选择预设与信道", "在桌面驾驶舱里接入飞书、邮件与 CLI"],
+            ["02", "选择模型", "在桌面驾驶舱里配置 Provider 与模型角色"],
             ["03", "配对手机", "打开远程控制，扫码即可接管"],
           ].map(([index, title, detail]) => (
             <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>

@@ -571,14 +571,6 @@ fn registry_exposes_model_definitions_and_lookup() {
             "browser.extract",
             "browser.navigate",
             "browser.screenshot",
-            "calendar.delete",
-            "calendar.read",
-            "calendar.upcoming",
-            "calendar.write",
-            "clipboard.read",
-            "clipboard.write",
-            "docx.read",
-            "docx.write",
             "fs.list",
             "fs.read",
             "fs.read_many",
@@ -591,28 +583,17 @@ fn registry_exposes_model_definitions_and_lookup() {
             "git.show",
             "git.status",
             "http.request",
-            "pdf.read",
-            "pdf.write",
-            "pptx.read",
-            "pptx.write",
-            "pty.exec",
             "read_object",
-            "screenshot.capture",
             "shell.exec",
-            "timer.cancel",
-            "timer.create",
-            "timer.list",
-            "xlsx.read",
-            "xlsx.write",
         ]
     );
-    assert_eq!(registry.list().len(), 37);
+    assert_eq!(registry.list().len(), 18);
     assert!(registry.get("fs.read").is_some());
     assert!(registry.get("fs.read_many").is_some());
     assert!(registry.definition("fs.read").is_some());
 
     let definitions = registry.definitions();
-    assert_eq!(definitions.len(), 37);
+    assert_eq!(definitions.len(), 18);
     for definition in &definitions {
         assert!(definition["name"].as_str().is_some());
         assert!(definition["description"].as_str().is_some());
@@ -620,7 +601,7 @@ fn registry_exposes_model_definitions_and_lookup() {
     }
 
     let openai = registry.openai_definitions();
-    assert_eq!(openai.len(), 37);
+    assert_eq!(openai.len(), 18);
     for definition in &openai {
         assert_eq!(definition["type"], "function");
         assert!(definition["function"]["name"].as_str().is_some());

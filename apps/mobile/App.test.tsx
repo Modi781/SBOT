@@ -1135,7 +1135,7 @@ test("bot cockpit reopens the last selected bot", async () => {
   ).toBe(false);
 });
 
-test("desktop rail keeps settings lit for folded workspace screens", async () => {
+test("desktop rail only exposes v1 screens", async () => {
   const state: MockState = {
     calls: [],
     tasks: [],
@@ -1151,16 +1151,20 @@ test("desktop rail keeps settings lit for folded workspace screens", async () =>
     },
   });
   await app.waitFor("id:nav-inbox");
-  await app.hover("id:nav-projects");
-  await app.wait(900);
-  expect(app.texts()).toContain("项目");
-  await app.press("nav-settings");
-  await app.waitFor("设置");
-  await app.press("label:高级");
-  await app.waitFor("工作区工具");
-  await app.press("label:监控中心");
-  await app.waitFor("id:desktop-monitoring-screen");
-  expect(app.accessibility("id:nav-settings")?.selected).toBe(true);
+  for (const id of [
+    "nav-bots",
+    "nav-inbox",
+    "nav-tasks",
+    "nav-approvals",
+    "nav-receipts",
+    "nav-memory",
+    "nav-devices",
+    "nav-settings",
+  ]) {
+    expect(app.accessibility(`id:${id}`)).toBeTruthy();
+  }
+  expect(app.accessibility("id:nav-projects")).toBeFalsy();
+  expect(app.accessibility("id:nav-monitoring")).toBeFalsy();
 });
 
 test("desktop rail is icon-only and the inspector overlays the chat", async () => {

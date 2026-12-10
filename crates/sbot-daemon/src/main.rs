@@ -11,12 +11,10 @@ use tracing_subscriber::registry::Registry;
 use tracing_subscriber::util::SubscriberInitExt as _;
 use tracing_subscriber::{EnvFilter, Layer};
 
-use sbot_channels::ChannelError;
-use sbot_channels::imap::{EmailPoller, ImapConfig, ImapMailbox, MailboxSource};
 use sbot_daemon::cli::Args;
-use sbot_domain::{AutonomyLevel, ChannelKind, RiskLevel};
+use sbot_domain::{AutonomyLevel, RiskLevel};
 use sbot_engine::attention::AttentionConfig;
-use sbot_engine::{Engine, EngineApi, EngineConfig, EngineDeps, InboundEvent};
+use sbot_engine::{Engine, EngineConfig, EngineDeps};
 use sbot_memory::{MemoryPort, MemorySettings, StoreMemoryRepository, StoreMemoryService};
 use sbot_policy::PolicyEngine;
 use sbot_server::{
@@ -249,50 +247,10 @@ async fn main() -> Result<()> {
     // the guard cancels a running executor listener.
     let _executor_shutdown = executor_cancel.drop_guard();
 
-    // Timer and calendar-reminder schedulers are cheap local pollers. Their
-    // cancellation token is dropped (cancelled) when main exits.
-    let scheduler_cancel = CancellationToken::new();
-    let _timer_scheduler = sbot_daemon::spawn_timer_scheduler(
-        engine.clone(),
-        config.workspace_root.clone(),
-        scheduler_cancel.clone(),
-    );
-    let _calendar_scheduler = sbot_daemon::spawn_calendar_reminders(
-        engine.clone(),
-        config.workspace_root.clone(),
-        scheduler_cancel.clone(),
-    );
-    let _scheduler_shutdown = scheduler_cancel.drop_guard();
-
-    // Scheduled daily/weekly briefs are enabled by default and disabled with
-    // SBOT_BRIEF_ENABLED=0. The last-run file lives in the data directory so a
-    // restart cannot duplicate the same day's brief; invalid configuration or
-    // delivery failures are logged and never abort the daemon.
-    let brief_cancel = CancellationToken::new();
-    let brief_schedule = match sbot_daemon::BriefSchedule::from_env_optional() {
-        Ok(Some(schedule)) => Some(schedule),
-        Ok(None) => {
-            tracing::info!("scheduled briefs disabled by SBOT_BRIEF_ENABLED");
-            None
-        }
-        Err(error) => {
-            tracing::warn!(error = %error, "scheduled briefs disabled: invalid configuration");
-            None
-        }
-    };
-    let _brief_scheduler = brief_schedule.map(|schedule| {
-        sbot_daemon::spawn_brief_scheduler(
-            store.clone(),
-            config.data_dir.join(sbot_daemon::BRIEF_STATE_FILE),
-            schedule,
-            brief_cancel.clone(),
-        )
-    });
-    let _brief_shutdown = _brief_scheduler.as_ref().map(|_| brief_cancel.drop_guard());
-
     // Outbox delivery runs after commit; rows left in `sending` by a previous
     // crash are requeued before the first drain. The drop guard cancels the
-    // worker when main exits.
+    // worker when main exits. v1 has no external channels, but the outbox stays
+    // as the single delivery path for future adapters.
     let outbox_cancel = CancellationToken::new();
     let _outbox_worker = sbot_daemon::spawn_outbox_worker(
         store.clone(),
@@ -300,21 +258,6 @@ async fn main() -> Result<()> {
         outbox_cancel.clone(),
     );
     let _outbox_shutdown = outbox_cancel.drop_guard();
-
-    // Task-completion replies to Feishu/email threads flow through the outbox.
-    // The dispatcher only logs failures and stops with its own cancellation
-    // token when main exits.
-    let replies_cancel = CancellationToken::new();
-    let _reply_dispatcher =
-        sbot_daemon::spawn_reply_dispatcher(store.clone(), engine.clone(), replies_cancel.clone());
-    let _replies_shutdown = replies_cancel.drop_guard();
-
-    // Feishu long-connection ingress is opt-in via SBOT_FEISHU_APP_ID/SECRET.
-    // The drop guard cancels the task when main exits.
-    let feishu_cancel = CancellationToken::new();
-    let _feishu_long =
-        sbot_daemon::spawn_feishu_long_connection(engine.clone(), feishu_cancel.clone());
-    let _feishu_shutdown = feishu_cancel.drop_guard();
 
     let bind: SocketAddr = config
         .bind
@@ -481,13 +424,6 @@ async fn main() -> Result<()> {
     );
     tracing::info!("open the console or run `sbot run \"...\"` from another shell");
 
-    // Inbound email is opt-in: nothing starts unless SBOT_IMAP_HOST is set.
-    let email_cancel = CancellationToken::new();
-    let _email_ingress = spawn_email_ingress(engine.clone(), email_cancel.clone());
-    // Dropped when main exits (including on a server error), cancelling the
-    // poller's run loop.
-    let _email_shutdown = email_cancel.drop_guard();
-
     let server = Server::from_config(store, engine, server_config);
     #[cfg(unix)]
     if !args.no_unix_socket {
@@ -514,81 +450,6 @@ async fn main() -> Result<()> {
         );
     }
     server.run().await.context("server stopped")
-}
-
-/// Start IMAP polling when `SBOT_IMAP_HOST` is configured.
-///
-/// Returns `None` when email ingress is not requested or its environment is
-/// invalid. Logs only connection metadata, never message bodies or secrets.
-fn spawn_email_ingress(
-    engine: Arc<Engine>,
-    cancel: CancellationToken,
-) -> Option<tokio::task::JoinHandle<()>> {
-    if std::env::var_os(sbot_channels::imap::ENV_IMAP_HOST).is_none() {
-        tracing::debug!("IMAP ingress disabled: SBOT_IMAP_HOST is not set");
-        return None;
-    }
-    let config = match ImapConfig::from_env() {
-        Ok(config) => config,
-        Err(error) => {
-            tracing::warn!(error = %error, "IMAP ingress disabled: invalid configuration");
-            return None;
-        }
-    };
-    let mailbox = match ImapMailbox::new(config.clone()) {
-        Ok(mailbox) => mailbox,
-        Err(error) => {
-            tracing::warn!(error = %error, "IMAP ingress disabled: invalid mailbox settings");
-            return None;
-        }
-    };
-    let source: Arc<dyn MailboxSource> = Arc::new(mailbox);
-    let poller = match EmailPoller::new(config.clone(), source) {
-        Ok(poller) => poller,
-        Err(error) => {
-            tracing::warn!(error = %error, "IMAP ingress disabled: invalid poller settings");
-            return None;
-        }
-    };
-    tracing::info!(
-        host = %config.host,
-        port = config.port,
-        mailbox = %config.mailbox,
-        tls = config.use_tls,
-        poll_interval_secs = config.poll_interval.as_secs(),
-        "IMAP email ingress starting"
-    );
-    Some(tokio::spawn(async move {
-        let result = poller
-            .run(cancel, move |event| {
-                let engine = engine.clone();
-                async move {
-                    let inbound = InboundEvent {
-                        workspace_id: None,
-                        channel: ChannelKind::Email,
-                        external_id: event.external_id,
-                        thread_external_id: event.thread_external_id,
-                        actor: event.actor,
-                        text: event.text,
-                        metadata: event.metadata,
-                        trust: None,
-                    };
-                    engine
-                        .submit_inbound(inbound)
-                        .await
-                        .map(|_| ())
-                        .map_err(|error| {
-                            ChannelError::Validation(format!(
-                                "engine rejected inbound email: {error}"
-                            ))
-                        })
-                }
-            })
-            .await;
-        if let Err(error) = result {
-            tracing::error!(error = %error, "IMAP email ingress stopped");
-        }
-    }))
 }
 
 /// Log one cleanup summary. Counts are sufficient for normal operation; only

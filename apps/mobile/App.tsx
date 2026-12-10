@@ -7,14 +7,11 @@ import { LoadingState, T } from "./components/design";
 import { DesktopShell, MobileShell, type DesktopTab, type MobileTab } from "./components/shell";
 import { InboxScreen } from "./screens/InboxScreen";
 import { TasksScreen } from "./screens/TasksScreen";
-import { ProjectsScreen } from "./screens/ProjectsScreen";
 import { DevicesScreen } from "./screens/DevicesScreen";
 import { MeScreen } from "./screens/MeScreen";
 import { ApprovalScreen } from "./screens/ApprovalScreen";
 import { TaskTakeoverScreen } from "./screens/TaskTakeoverScreen";
-import { BriefScreen } from "./screens/BriefScreen";
 import { ReceiptScreen } from "./screens/ReceiptScreen";
-import { VoiceScreen } from "./screens/VoiceScreen";
 import { NewTaskScreen } from "./screens/NewTaskScreen";
 import { PairingScreen } from "./screens/PairingScreen";
 import { DesktopBotsScreen } from "./screens/desktop/DesktopBotsScreen";
@@ -22,17 +19,13 @@ import { DesktopApprovalsScreen } from "./screens/desktop/DesktopApprovalsScreen
 import { DesktopInboxScreen } from "./screens/desktop/DesktopInboxScreen";
 import { DesktopPairingScreen } from "./screens/desktop/DesktopPairingScreen";
 import { DesktopConnectScreen } from "./screens/desktop/DesktopConnectScreen";
-import { DesktopProjectsScreen } from "./screens/desktop/DesktopProjectsScreen";
 import { DesktopTasksScreen } from "./screens/desktop/DesktopTasksScreen";
 import { DesktopMemoryScreen } from "./screens/desktop/DesktopMemoryScreen";
-import { DesktopChannelsScreen } from "./screens/desktop/DesktopChannelsScreen";
 import { DesktopDevicesScreen } from "./screens/desktop/DesktopDevicesScreen";
 import { DesktopReceiptsScreen } from "./screens/desktop/DesktopReceiptsScreen";
-import { DesktopMonitoringScreen } from "./screens/desktop/DesktopMonitoringScreen";
-import { DesktopThreadsScreen } from "./screens/desktop/DesktopThreadsScreen";
 import { DesktopSettingsScreen } from "./screens/desktop/DesktopSettingsScreen";
 import { clearToken, loadInitialToken, saveToken } from "./lib/auth";
-import { RpcClient, RpcError, resolveDaemonBase } from "./lib/rpc";
+import { RpcClient, RpcError, fetchSessionToken, resolveDaemonBase } from "./lib/rpc";
 import { usePolling } from "./lib/poll";
 import { startSync, stopSync } from "./lib/sync";
 import type {
@@ -47,9 +40,7 @@ import { fontSize, palette, setThemeMode } from "./theme";
 type MobileOverlay =
   | { name: "approval"; approvalId: string }
   | { name: "task"; taskId: string }
-  | { name: "brief" }
   | { name: "receipt"; taskId: string }
-  | { name: "voice" }
   | { name: "new" };
 
 const token = signal<string | null>(null);
@@ -65,7 +56,6 @@ const desktopTasks = signal(0);
 const desktopDevices = signal(0);
 const desktopApprovalId = signal<string | null>(null);
 const desktopModel = signal<string | null>(null);
-const desktopCost = signal("$0.00");
 const desktopTunnel = signal(false);
 const inboxCount = signal(0);
 const desktopTaskId = signal<string | null>(null);
@@ -191,14 +181,6 @@ function MobileDetail() {
           onAuthRequired={handleAuthRequired}
         />
       </If>
-      <If when={overlay()?.name === "brief"}>
-        <BriefScreen
-          rpc={rpc}
-          onBack={() => overlay.set(null)}
-          onOpenApproval={openApproval}
-          onAuthRequired={handleAuthRequired}
-        />
-      </If>
       <If when={overlay()?.name === "receipt"}>
         <ReceiptScreen
           rpc={rpc}
@@ -206,9 +188,6 @@ function MobileDetail() {
           onBack={() => overlay.set(null)}
           onAuthRequired={handleAuthRequired}
         />
-      </If>
-      <If when={overlay()?.name === "voice"}>
-        <VoiceScreen rpc={rpc} onBack={() => overlay.set(null)} onOpenApproval={openApproval} />
       </If>
       <If when={overlay()?.name === "new"}>
         <NewTaskScreen
@@ -230,17 +209,7 @@ function MobileMain() {
           rpc={rpc}
           onOpenTask={openTask}
           onOpenApproval={openApproval}
-          onOpenBrief={() => overlay.set({ name: "brief" })}
           onOpenReceipt={openReceipt}
-          onOpenVoice={() => overlay.set({ name: "voice" })}
-          onAuthRequired={handleAuthRequired}
-        />
-      </If>
-      <If when={mobileTab() === "projects"}>
-        <ProjectsScreen
-          rpc={rpc}
-          onOpenProject={() => undefined}
-          onNewProject={() => undefined}
           onAuthRequired={handleAuthRequired}
         />
       </If>
@@ -266,7 +235,6 @@ function MobileMain() {
           token={token()}
           onLogout={handleLogout}
           onOpenPairing={() => handleAuthRequired()}
-          onOpenVoice={() => overlay.set({ name: "voice" })}
           onAuthRequired={handleAuthRequired}
         />
       </If>
@@ -301,7 +269,6 @@ function DesktopContent() {
           onOpenApproval={openApproval}
           onOpenTask={openTask}
           onOpenReceipt={openReceipt}
-          onOpenBrief={() => desktopTab.set("brief")}
           onOpenPairing={() => desktopTab.set("pairing")}
           onAuthRequired={handleAuthRequired}
         />
@@ -318,16 +285,6 @@ function DesktopContent() {
           onAuthRequired={handleAuthRequired}
         />
       </If>
-      <If when={desktopTab() === "projects"}>
-        <DesktopProjectsScreen
-          rpc={rpc}
-          onOpenTask={(taskId) => {
-            desktopTaskId.set(taskId);
-            desktopTab.set("tasks");
-          }}
-          onAuthRequired={handleAuthRequired}
-        />
-      </If>
       <If when={desktopTab() === "tasks"}>
         <DesktopTasksScreen
           rpc={rpc}
@@ -336,12 +293,6 @@ function DesktopContent() {
           onNewTask={() => desktopTab.set("new")}
           onAuthRequired={handleAuthRequired}
         />
-      </If>
-      <If when={desktopTab() === "monitoring"}>
-        <DesktopMonitoringScreen rpc={rpc} onAuthRequired={handleAuthRequired} />
-      </If>
-      <If when={desktopTab() === "threads"}>
-        <DesktopThreadsScreen rpc={rpc} onAuthRequired={handleAuthRequired} />
       </If>
       <If when={desktopTab() === "settings"}>
         <DesktopSettingsScreen
@@ -352,9 +303,6 @@ function DesktopContent() {
       </If>
       <If when={desktopTab() === "memory"}>
         <DesktopMemoryScreen rpc={rpc} onAuthRequired={handleAuthRequired} />
-      </If>
-      <If when={desktopTab() === "channels"}>
-        <DesktopChannelsScreen rpc={rpc} onAuthRequired={handleAuthRequired} />
       </If>
       <If when={desktopTab() === "devices"}>
         <DesktopDevicesScreen rpc={rpc} onAuthRequired={handleAuthRequired} />
@@ -394,27 +342,6 @@ function DesktopContent() {
           </View>
         </View>
       </If>
-      <If when={desktopTab() === "brief"}>
-        <View style={{ flex: 1, alignItems: "center", paddingTop: 12 }}>
-          <View
-            style={{
-              width: 430,
-              height: "100%",
-              borderWidth: 1,
-              borderColor: palette.line,
-              borderRadius: 18,
-              overflow: "hidden",
-            }}
-          >
-            <BriefScreen
-              rpc={rpc}
-              onBack={() => desktopTab.set("inbox")}
-              onOpenApproval={() => desktopTab.set("inbox")}
-              onAuthRequired={handleAuthRequired}
-            />
-          </View>
-        </View>
-      </If>
     </View>
   );
 }
@@ -430,7 +357,6 @@ function DesktopMain() {
       inboxCount={desktopInbox()}
       taskCount={desktopTasks()}
       devicesOnline={desktopDevices()}
-      todayCost={desktopCost()}
       tunnelReady={desktopTunnel()}
       daemonUrl={daemon}
       model={desktopModel() ?? undefined}
@@ -495,6 +421,16 @@ function App() {
         auth.set("ready");
         return;
       }
+      // A loopback browser can obtain the local token without pairing; remote
+      // callers get 401 and stay on the pairing screen.
+      const session = await fetchSessionToken().catch(() => null);
+      if (stopped) return;
+      if (session) {
+        token.set(session);
+        auth.set("ready");
+        void saveToken(session);
+        return;
+      }
       auth.set("pairing");
     })().catch(() => {
       if (!stopped) auth.set("pairing");
@@ -543,7 +479,7 @@ function App() {
                   ? "inbox"
                   : tab === "receipts"
                     ? "tasks"
-                    : tab === "memory" || tab === "monitoring" || tab === "settings"
+                    : tab === "memory" || tab === "settings"
                       ? "me"
                       : tab;
               mobileTab.set(mapped);

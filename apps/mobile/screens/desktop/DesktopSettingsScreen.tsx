@@ -253,11 +253,6 @@ const settingsTabs: Array<{ id: SettingsTab; label: string }> = [
   { id: "general", label: "常规" },
   { id: "gateway", label: "模型网关" },
   { id: "policy", label: "策略与自治" },
-  { id: "channels", label: "信道" },
-  { id: "devices", label: "设备" },
-  { id: "notifications", label: "通知" },
-  { id: "privacy", label: "隐私" },
-  { id: "advanced", label: "高级" },
 ];
 
 const tabSubtitles: Record<SettingsTab, string> = {
@@ -856,7 +851,7 @@ export function DesktopSettingsScreen(props: {
   rpc: RpcClient;
   onAuthRequired: () => void;
   /** Opens a full-screen workspace tool that used to sit in the rail. */
-  onOpenArea: (area: "monitoring" | "threads" | "memory" | "receipts") => void;
+  onOpenArea: (area: "memory" | "receipts") => void;
 }) {
   const tab = signal<SettingsTab>("general");
   const subpage = signal<Subpage>(null);
@@ -2082,20 +2077,6 @@ export function DesktopSettingsScreen(props: {
     return (
       <>
         <SectionCard title="工作区工具" note="从左侧图标栏收起的高频页面">
-          <SettingsLink
-            icon="activity"
-            title="监控中心"
-            detail="值守规则、事件流与自动巡检"
-            onPress={() => props.onOpenArea("monitoring")}
-          />
-          <View style={{ height: 1, backgroundColor: palette.line }} />
-          <SettingsLink
-            icon="git-branch"
-            title="线程中心"
-            detail="群话题、邮件串与 PR 订阅"
-            onPress={() => props.onOpenArea("threads")}
-          />
-          <View style={{ height: 1, backgroundColor: palette.line }} />
           <SettingsLink
             icon="brain"
             title="记忆"

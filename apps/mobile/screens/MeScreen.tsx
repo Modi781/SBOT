@@ -91,7 +91,6 @@ export function MeScreen(props: {
   token: string | null;
   onLogout: () => void;
   onOpenPairing: () => void;
-  onOpenVoice?: () => void;
   onAuthRequired: () => void;
 }) {
   const info = signal<ServerInfo | null>(null);
@@ -259,13 +258,6 @@ export function MeScreen(props: {
                   }}
                 />
               }
-            />
-            <SettingRow
-              icon="mic"
-              name="语音助手"
-              value="长按说话，回到同一个 Bot"
-              right={<T style={{ fontSize: 10.5, color: palette.text3 }}>实验</T>}
-              onPress={props.onOpenVoice}
             />
             <SettingRow
               icon="qr-code"

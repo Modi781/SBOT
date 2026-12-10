@@ -15,7 +15,6 @@ import {
   Pressable,
   ProgressBar,
   SectionHeader,
-  StatusDot,
   T,
 } from "../../components/design";
 import { RpcClient, RpcError } from "../../lib/rpc";
@@ -163,13 +162,6 @@ function Note(props: { text: string }) {
     </View>
   );
 }
-
-const sourceChannels: Array<{ kind: string; label: string; icon: IconName }> = [
-  { kind: "feishu", label: "飞书", icon: "message-square" },
-  { kind: "email", label: "邮件", icon: "mail" },
-  { kind: "cli", label: "CLI", icon: "terminal" },
-  { kind: "github", label: "GitHub", icon: "git-pull-request" },
-];
 
 export function DesktopMemoryScreen(props: {
   rpc: RpcClient;
@@ -788,37 +780,6 @@ export function DesktopMemoryScreen(props: {
               ) : (
                 <EmptyState icon="brain" title="选择一条记忆" detail="左侧列表中的记忆会显示来源与版本。" compact />
               )}
-
-              <View style={{ gap: 7 }}>
-                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-                  <T style={{ fontSize: fontSize.body, fontWeight: 600, color: palette.text3, letterSpacing: 0.6 }}>
-                    信道
-                  </T>
-                  <T style={{ fontSize: fontSize.caption, color: palette.text3 }}>管理</T>
-                </View>
-                {sourceChannels.map((source) => {
-                  const channel = (health()?.channels ?? []).find((item) => item.kind === source.kind);
-                  const connected = Boolean(channel?.enabled);
-                  return (
-                    <View
-                      style={{ flexDirection: "row", alignItems: "center", gap: 9, paddingVertical: 5 }}
-                    >
-                      <Icon name={source.icon} size={12} color={connected ? palette.text2 : palette.text3} />
-                      <View style={{ flex: 1, minWidth: 0 }}>
-                        <T style={{ fontSize: fontSize.body, color: connected ? palette.text : palette.text2 }}>
-                          {source.label}
-                        </T>
-                        <T style={{ fontSize: fontSize.micro, color: palette.text3, numberOfLines: 1 }}>
-                          {channel
-                            ? `${connected ? "已连接" : "已停用"}${channel.name ? ` · ${channel.name}` : ""}`
-                            : "未连接 · 无配置"}
-                        </T>
-                      </View>
-                      <StatusDot color={connected ? palette.green : palette.text3} />
-                    </View>
-                  );
-                })}
-              </View>
 
               <View style={{ gap: 7 }}>
                 <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>

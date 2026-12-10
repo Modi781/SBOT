@@ -1,19 +1,16 @@
 //! SBOT control-plane server: JSON-RPC, authentication, pairing and web assets.
 
 pub mod auth;
-mod diagnostics;
 pub mod health;
 mod metrics;
 pub mod outbox;
 pub mod pairing;
-mod privacy;
 pub mod rpc;
 pub mod server;
 pub mod tunnel;
 pub mod tunnel_token;
 #[cfg(unix)]
 pub mod unix;
-mod webhooks;
 
 pub use auth::{AuthContext, AuthError, Authorizer};
 pub use outbox::{
@@ -31,4 +28,3 @@ pub use tunnel::{
 pub use tunnel_token::{
     ResolvedToken, TOKEN_FILE_MAX_BYTES, TokenSource, TokenStatus, TunnelTokenStore,
 };
-pub use webhooks::{DEFAULT_MAX_BODY_BYTES, WebhookIngressConfig};

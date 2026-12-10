@@ -1,6 +1,6 @@
 //! Tool runtime: async tool trait, registry, workspace path sandbox and the
-//! built-in tool set (`fs.*`, `shell.exec`, `http.request`, the `browser.*`
-//! CDP tools, and the `docx/xlsx/pptx/pdf` document tools).
+//! built-in tool set (`fs.*`, `shell.exec`, `git.*`, `http.request`,
+//! `browser.*`, and `read_object`).
 //!
 //! Risk classification is intentionally deterministic and colocated with each
 //! tool's [`Tool::risk`] implementation. The policy layer consumes the returned
@@ -25,17 +25,9 @@ pub mod types;
 
 pub use builtin::{
     BrowserClickTool, BrowserExtractTool, BrowserNavigateTool, BrowserScreenshotTool, BrowserTools,
-    CDP_URL_ENV, CalendarDeleteTool, CalendarEvent, CalendarReadTool, CalendarReminder,
-    CalendarUpcomingTool, CalendarWriteTool, CaptureRegion, ClipboardBackend, ClipboardReadResult,
-    ClipboardReadTool, ClipboardWriteTool, CommandClipboardBackend, CommandScreenshotBackend,
-    CommandSpec, DEFAULT_CALENDAR_PATH, DEFAULT_CDP_URL, DeviceTools, DocxReadTool, DocxWriteTool,
-    FsListTool, FsReadTool, FsRestoreTool, FsWriteTool, GitAddTool, GitCommitTool, GitDiffTool,
-    GitLogTool, GitShowTool, GitStatusTool, HttpRequestTool, MAX_CLIPBOARD_BYTES,
-    MAX_SCREENSHOT_BYTES, MAX_TIMERS, PdfReadTool, PdfWriteTool, PptxReadTool, PptxWriteTool,
-    PtyExecTool, RESTORE_TOOL, ScreenshotBackend, ScreenshotCaptureTool, ShellExecTool, TIMER_FILE,
-    Timer, TimerCancelTool, TimerCreateTool, TimerListTool, TimerStore, XlsxReadTool,
-    XlsxWriteTool, classify_shell_command, due_calendar_reminders, due_timers, mark_fired,
-    parse_ics, read_calendar_file, upcoming_events,
+    CDP_URL_ENV, DEFAULT_CDP_URL, FsListTool, FsReadTool, FsRestoreTool, FsWriteTool, GitAddTool,
+    GitCommitTool, GitDiffTool, GitLogTool, GitShowTool, GitStatusTool, HttpRequestTool,
+    RESTORE_TOOL, ShellExecTool, classify_shell_command,
 };
 pub use context::{
     DEFAULT_TOOL_TIMEOUT, ToolCompletion, ToolContext, ToolContextBuilder, ToolReporter,

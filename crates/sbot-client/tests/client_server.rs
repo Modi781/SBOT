@@ -336,58 +336,6 @@ async fn create_and_send_generate_idempotency_keys() {
 }
 
 #[tokio::test]
-async fn diagnostics_export_sends_path_and_parses_result() {
-    let state = RpcState::default();
-    let base_url = spawn_rpc_server(state.clone()).await;
-    let client = client_for(base_url);
-
-    let result = client
-        .diagnostics_export(sbot_protocol::params::DiagnosticsExportParams {
-            workspace_id: None,
-            path: "/tmp/sbot-diag.json".to_owned(),
-        })
-        .await
-        .unwrap();
-    assert_eq!(result.bytes, 128);
-    assert_eq!(result.sections, vec!["build", "store", "engine", "events"]);
-
-    let requests = state.requests.lock().unwrap();
-    assert_eq!(requests[0].body["method"], "diagnostics.export");
-    assert_eq!(requests[0].body["params"]["path"], "/tmp/sbot-diag.json");
-}
-
-#[tokio::test]
-async fn privacy_status_and_task_purge_parse_typed_results() {
-    let state = RpcState::default();
-    let base_url = spawn_rpc_server(state.clone()).await;
-    let client = client_for(base_url);
-
-    let status = client.privacy_status().await.unwrap();
-    assert!(status.local_first);
-    assert_eq!(status.telemetry, "disabled");
-    assert_eq!(status.data_retention_days, 30);
-    assert_eq!(status.export_targets, vec!["task.export"]);
-
-    let id = "task_01J8Z9V6R6A0M2N4P6Q8S0T2V0";
-    let report = client
-        .purge_task(sbot_protocol::params::TaskPurgeParams {
-            task_id: id.parse().unwrap(),
-            confirm: true,
-        })
-        .await
-        .unwrap();
-    assert_eq!(report.task_id.to_string(), id);
-    assert_eq!(report.events, 5);
-    assert_eq!(report.notifications, 6);
-
-    let requests = state.requests.lock().unwrap();
-    assert_eq!(requests[0].body["method"], "privacy.status");
-    assert_eq!(requests[1].body["method"], "task.purge");
-    assert_eq!(requests[1].body["params"]["task_id"], id);
-    assert_eq!(requests[1].body["params"]["confirm"], true);
-}
-
-#[tokio::test]
 async fn workspace_export_and_purge_parse_typed_results() {
     let state = RpcState::default();
     let base_url = spawn_rpc_server(state.clone()).await;

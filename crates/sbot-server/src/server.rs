@@ -9,7 +9,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
@@ -18,7 +18,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Json, Router, response::Redirect};
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -35,17 +35,7 @@ use sbot_store::Store;
 
 use crate::auth::{AuthContext, AuthError, Authorizer, is_loopback};
 use crate::rpc::dispatch;
-use crate::webhooks::{self, WebhookAdapterCache, WebhookIngressConfig};
 
-/// Embedded console assets. These are served exactly as built; the server
-/// never writes to the web directory.
-const INDEX_HTML: &str = include_str!("../web/index.html");
-const APP_JS: &str = include_str!("../web/app.js");
-const LOGIC_MJS: &str = include_str!("../web/logic.mjs");
-const STYLES_CSS: &str = include_str!("../web/styles.css");
-const TOKENS_CSS: &str = include_str!("../web/tokens.css");
-
-const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'";
 /// The NSH web runtime loads a wasm module and starts it from inline scripts.
 const MOBILE_CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob: 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; frame-ancestors 'none'";
 const MOBILE_BUILD_HINT: &str = "移动端 Web 包未构建：运行 scripts/build-mobile-web.sh，或用 --mobile-web-dir / SBOT_MOBILE_WEB_DIR 指定目录。";
@@ -164,10 +154,6 @@ pub struct ServerState {
     pub tunnel_demo_only: bool,
     pub started_at: Instant,
     pub rate_limiter: RateLimiter,
-    /// Per-source-IP budget for the public webhook ingress routes.
-    pub webhook_rate_limiter: RateLimiter,
-    webhook_config: Arc<RwLock<WebhookIngressConfig>>,
-    pub(crate) webhook_adapters: WebhookAdapterCache,
 }
 
 impl ServerState {
@@ -195,12 +181,6 @@ impl ServerState {
             tunnel_demo_only: false,
             started_at: Instant::now(),
             rate_limiter: RateLimiter::default(),
-            webhook_rate_limiter: RateLimiter::new(
-                webhooks::WEBHOOK_RATE_LIMIT_PER_MINUTE,
-                RATE_WINDOW,
-            ),
-            webhook_config: Arc::new(RwLock::new(WebhookIngressConfig::from_env())),
-            webhook_adapters: WebhookAdapterCache::default(),
         }
     }
 
@@ -231,12 +211,6 @@ impl ServerState {
             tunnel_demo_only: config.tunnel_demo_only,
             started_at: config.started_at,
             rate_limiter: RateLimiter::default(),
-            webhook_rate_limiter: RateLimiter::new(
-                webhooks::WEBHOOK_RATE_LIMIT_PER_MINUTE,
-                RATE_WINDOW,
-            ),
-            webhook_config: Arc::new(RwLock::new(WebhookIngressConfig::from_env())),
-            webhook_adapters: WebhookAdapterCache::default(),
         }
     }
 
@@ -285,25 +259,6 @@ impl ServerState {
         self.mobile_web_dir = config.resolved_mobile_web_dir();
         self.attention = config.attention.clone();
         self.started_at = config.started_at;
-    }
-
-    /// Current inbound webhook configuration.
-    pub fn webhook_config(&self) -> WebhookIngressConfig {
-        match self.webhook_config.read() {
-            Ok(config) => config.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
-    }
-
-    /// Replace the inbound webhook configuration.
-    ///
-    /// Intended for tests and local configuration overrides. Adapter caches
-    /// invalidate themselves when the token or secret differs.
-    pub fn set_webhook_config(&self, config: WebhookIngressConfig) {
-        match self.webhook_config.write() {
-            Ok(mut current) => *current = config,
-            Err(poisoned) => *poisoned.into_inner() = config,
-        }
     }
 }
 
@@ -398,20 +353,14 @@ impl Server {
     /// `tower::ServiceExt::oneshot`.
     pub fn build_router(&self) -> Router {
         Router::new()
-            .route("/", get(index_html))
-            .route("/index.html", get(index_html))
-            .route("/app.js", get(app_js))
-            .route("/logic.mjs", get(logic_mjs))
-            .route("/styles.css", get(styles_css))
-            .route("/tokens.css", get(tokens_css))
+            .route("/", get(root_redirect))
+            .route("/index.html", get(root_redirect))
             .route("/m", get(mobile_index))
             .route("/m/", get(mobile_index))
             .route("/m/{*path}", get(mobile_asset))
             .route("/api/session", get(api_session))
             .route("/api/pairing/{sid}/qr.svg", get(pairing_qr))
             .route("/rpc", post(rpc_handler))
-            .route("/webhook/feishu", post(webhooks::feishu_webhook))
-            .route("/webhook/generic", post(webhooks::generic_webhook))
             .route("/ws", get(ws_handler))
             .route("/health", get(health_handler))
             .route("/metrics", get(metrics_handler))
@@ -489,35 +438,10 @@ pub fn session_token_for(state: &ServerState, remote: IpAddr) -> Option<&str> {
     }
 }
 
-async fn index_html() -> Response {
-    static_response(INDEX_HTML, "text/html; charset=utf-8")
-}
-
-async fn app_js() -> Response {
-    static_response(APP_JS, "text/javascript; charset=utf-8")
-}
-
-async fn logic_mjs() -> Response {
-    static_response(LOGIC_MJS, "text/javascript; charset=utf-8")
-}
-
-async fn styles_css() -> Response {
-    static_response(STYLES_CSS, "text/css; charset=utf-8")
-}
-
-async fn tokens_css() -> Response {
-    static_response(TOKENS_CSS, "text/css; charset=utf-8")
-}
-
-fn static_response(body: &'static str, content_type: &'static str) -> Response {
-    (
-        [
-            (header::CONTENT_TYPE, content_type),
-            (header::CACHE_CONTROL, "no-cache"),
-        ],
-        body,
-    )
-        .into_response()
+/// v1 has a single web UI at `/m/`; old bookmarks go there instead of a
+/// second embedded console.
+async fn root_redirect() -> Redirect {
+    Redirect::temporary("/m/")
 }
 
 async fn not_found() -> Response {
@@ -1144,14 +1068,9 @@ async fn secure_headers(request: Request, next: Next) -> Response {
     let path = request.uri().path().to_owned();
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
-    let csp = if path == "/m" || path.starts_with("/m/") {
-        MOBILE_CONTENT_SECURITY_POLICY
-    } else {
-        CONTENT_SECURITY_POLICY
-    };
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(csp),
+        HeaderValue::from_static(MOBILE_CONTENT_SECURITY_POLICY),
     );
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,

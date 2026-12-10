@@ -4,7 +4,7 @@
 |---|---|
 | 状态 | M1-O3 已实现 |
 | 日期 | 2026-12-04 |
-| 关联 | [M1-O3](../plan/IMPLEMENTATION-PLAN.md) · [ADR-0041](../adr/0041-performance-gates.md) · `xtask load-bench` · `scripts/perf-smoke.sh` |
+| 关联 | [M1-O3](../archive/IMPLEMENTATION-PLAN-v0.58.md) · [ADR-0041](../adr/0041-performance-gates.md) · `xtask load-bench` · `scripts/perf-smoke.sh` |
 
 本文记录 M1-O3 的性能场景、预算、运行方式与已知边界。所有数字都是**当前机器的
 墙钟时间**，用于发现数量级回归，不作为跨机器的精确基准。
@@ -14,7 +14,7 @@
 | 场景 | 目标 | 测量位置 |
 |---|---|---|
 | 事件回放 | 10 万事件可追加、回放、重建投影 | `xtask replay-bench`（真实临时 SQLite 文件） |
-| 时间线 | 1000 条事件可合并、排序、截断，处理不卡顿 | Web `logic.mjs` 纯 reducer + `node --test` |
+| 时间线 | 1000 条事件可合并、排序、截断，处理不卡顿 | `apps/mobile` NSH 屏幕测试 |
 | 并发运行 | 4 个 Run 同时启动并全部 Done | `xtask load-bench` 的 `concurrent_runs` |
 | 入站触发器 | ≥ 1000 triggers/min | `xtask load-bench` 的 `inbound_triggers` |
 | 远程重连 | 首次重连延迟 < 2s | `backoffDelay` 单元测试 |
@@ -101,8 +101,8 @@ scripts/perf-smoke.sh
 # 复用已构建的 release 二进制
 SBOT_SKIP_BUILD=1 scripts/perf-smoke.sh
 
-# 只跑 Web 侧时间线与重连检查
-node --test crates/sbot-server/web/logic.test.mjs
+# 只跑 NSH 屏幕测试
+(cd apps/mobile && nsh test)
 ```
 
 减少规模做本机验证：

@@ -280,327 +280,6 @@ impl SbotClient {
         self.call(methods::TASK_GET, &params).await
     }
 
-    /// `email.draft.create`.
-    pub async fn create_email_draft(
-        &self,
-        params: EmailDraftCreateParams,
-    ) -> Result<EmailDraftResult, ClientError> {
-        self.call(methods::EMAIL_DRAFT_CREATE, &params).await
-    }
-
-    /// `email.draft.list`.
-    pub async fn list_email_drafts(
-        &self,
-        params: EmailDraftListParams,
-    ) -> Result<EmailDraftListResult, ClientError> {
-        self.call(methods::EMAIL_DRAFT_LIST, &params).await
-    }
-
-    /// `email.draft.submit`.
-    pub async fn submit_email_draft(
-        &self,
-        params: EmailDraftIdParams,
-    ) -> Result<EmailDraftResult, ClientError> {
-        self.call(methods::EMAIL_DRAFT_SUBMIT, &params).await
-    }
-
-    /// `email.draft.approve`.
-    pub async fn approve_email_draft(
-        &self,
-        params: EmailDraftApproveParams,
-    ) -> Result<EmailDraftResult, ClientError> {
-        self.call(methods::EMAIL_DRAFT_APPROVE, &params).await
-    }
-
-    /// `email.draft.reject`.
-    pub async fn reject_email_draft(
-        &self,
-        params: EmailDraftRejectParams,
-    ) -> Result<EmailDraftResult, ClientError> {
-        self.call(methods::EMAIL_DRAFT_REJECT, &params).await
-    }
-
-    /// `email.draft.cancel`. Cancels a draft and, when possible, its queued
-    /// outbox delivery. Fails with a conflict if delivery already started.
-    pub async fn cancel_email_draft(
-        &self,
-        params: EmailDraftCancelParams,
-    ) -> Result<EmailDraftResult, ClientError> {
-        self.call(methods::EMAIL_DRAFT_CANCEL, &params).await
-    }
-
-    /// `feedback.create`. Captures a rating, correction or remember/forget
-    /// signal; the server fills creator, timestamp and processing state.
-    pub async fn create_feedback(
-        &self,
-        params: FeedbackCreateParams,
-    ) -> Result<FeedbackResult, ClientError> {
-        self.call(methods::FEEDBACK_CREATE, &params).await
-    }
-
-    /// `feedback.list`. Newest first; `task_id` filters one task.
-    pub async fn list_feedback(
-        &self,
-        params: FeedbackListParams,
-    ) -> Result<FeedbackListResult, ClientError> {
-        self.call(methods::FEEDBACK_LIST, &params).await
-    }
-
-    /// `feedback.update` (local-only). Marks feedback processed or dismissed.
-    pub async fn update_feedback(
-        &self,
-        params: FeedbackUpdateParams,
-    ) -> Result<FeedbackResult, ClientError> {
-        self.call(methods::FEEDBACK_UPDATE, &params).await
-    }
-
-    /// `feedback.process` (local-only). Turns remember/forget/correction
-    /// feedback into a candidate memory for explicit review.
-    pub async fn process_feedback(
-        &self,
-        params: FeedbackProcessParams,
-    ) -> Result<FeedbackProcessResult, ClientError> {
-        self.call(methods::FEEDBACK_PROCESS, &params).await
-    }
-
-    /// `subscriptions.create`. Follows a thread, PR, mail thread or topic.
-    pub async fn create_subscription(
-        &self,
-        params: SubscriptionCreateParams,
-    ) -> Result<SubscriptionResult, ClientError> {
-        self.call(methods::SUBSCRIPTIONS_CREATE, &params).await
-    }
-
-    /// `subscriptions.list`. Rows include the computed direct-pass task.
-    pub async fn list_subscriptions(
-        &self,
-        params: SubscriptionListParams,
-    ) -> Result<SubscriptionListResult, ClientError> {
-        self.call(methods::SUBSCRIPTIONS_LIST, &params).await
-    }
-
-    /// `subscriptions.update` (local-only). Mutes, unmutes or archives.
-    pub async fn update_subscription(
-        &self,
-        params: SubscriptionUpdateParams,
-    ) -> Result<SubscriptionResult, ClientError> {
-        self.call(methods::SUBSCRIPTIONS_UPDATE, &params).await
-    }
-
-    /// `subscriptions.delete` (local-only). Removes a subscription.
-    pub async fn delete_subscription(
-        &self,
-        params: SubscriptionDeleteParams,
-    ) -> Result<SubscriptionResult, ClientError> {
-        self.call(methods::SUBSCRIPTIONS_DELETE, &params).await
-    }
-
-    /// `threads.get`. One read-only aggregate for a thread: channel, triggers,
-    /// tasks, subscriptions, direct-pass task and project attribution.
-    pub async fn get_thread(
-        &self,
-        params: ThreadGetParams,
-    ) -> Result<ThreadGetResult, ClientError> {
-        self.call(methods::THREADS_GET, &params).await
-    }
-
-    /// `watches.create` (local-only). Creates a deterministic watch rule.
-    pub async fn create_watch(
-        &self,
-        params: WatchCreateParams,
-    ) -> Result<WatchResult, ClientError> {
-        self.call(methods::WATCHES_CREATE, &params).await
-    }
-
-    /// `watches.list`. Oldest first; enabled-only filters disabled rules.
-    pub async fn list_watches(
-        &self,
-        params: WatchListParams,
-    ) -> Result<WatchListResult, ClientError> {
-        self.call(methods::WATCHES_LIST, &params).await
-    }
-
-    /// `watches.update` (local-only). Replaces only the supplied fields.
-    pub async fn update_watch(
-        &self,
-        params: WatchUpdateParams,
-    ) -> Result<WatchResult, ClientError> {
-        self.call(methods::WATCHES_UPDATE, &params).await
-    }
-
-    /// `watches.delete` (local-only). Removes a watch and its hit log.
-    pub async fn delete_watch(
-        &self,
-        params: WatchDeleteParams,
-    ) -> Result<WatchResult, ClientError> {
-        self.call(methods::WATCHES_DELETE, &params).await
-    }
-
-    /// `watches.test`. Evaluates a watch against synthetic text only.
-    pub async fn test_watch(
-        &self,
-        params: WatchTestParams,
-    ) -> Result<WatchTestResult, ClientError> {
-        self.call(methods::WATCHES_TEST, &params).await
-    }
-
-    /// `watches.hits`. Newest evaluation first, optionally for one watch.
-    pub async fn list_watch_hits(
-        &self,
-        params: WatchHitsParams,
-    ) -> Result<WatchHitsResult, ClientError> {
-        self.call(methods::WATCHES_HITS, &params).await
-    }
-
-    /// `watches.hit_feedback` (local-only). Rates one hit as useful or a
-    /// false positive; the verdict is stored on the hit and audited.
-    pub async fn set_watch_hit_feedback(
-        &self,
-        params: WatchHitFeedbackParams,
-    ) -> Result<WatchHitFeedbackResult, ClientError> {
-        self.call(methods::WATCHES_HIT_FEEDBACK, &params).await
-    }
-
-    /// `projects.create`. The server fills the creator and timestamps.
-    pub async fn create_project(
-        &self,
-        params: ProjectCreateParams,
-    ) -> Result<ProjectResult, ClientError> {
-        self.call(methods::PROJECTS_CREATE, &params).await
-    }
-
-    /// `projects.list`. Newest update first; `status` filters active/archived.
-    pub async fn list_projects(
-        &self,
-        params: ProjectListParams,
-    ) -> Result<ProjectListResult, ClientError> {
-        self.call(methods::PROJECTS_LIST, &params).await
-    }
-
-    /// `projects.get`. Returns the aggregate and its attribution rows.
-    pub async fn get_project(
-        &self,
-        params: ProjectIdParams,
-    ) -> Result<ProjectGetResult, ClientError> {
-        self.call(methods::PROJECTS_GET, &params).await
-    }
-
-    /// `projects.update`. Replaces only the supplied fields.
-    pub async fn update_project(
-        &self,
-        params: ProjectUpdateParams,
-    ) -> Result<ProjectResult, ClientError> {
-        self.call(methods::PROJECTS_UPDATE, &params).await
-    }
-
-    /// `projects.archive`. Rejects new tasks while archived.
-    pub async fn archive_project(
-        &self,
-        params: ProjectIdParams,
-    ) -> Result<ProjectResult, ClientError> {
-        self.call(methods::PROJECTS_ARCHIVE, &params).await
-    }
-
-    /// `projects.restore`. Reopens an archived project.
-    pub async fn restore_project(
-        &self,
-        params: ProjectIdParams,
-    ) -> Result<ProjectResult, ClientError> {
-        self.call(methods::PROJECTS_RESTORE, &params).await
-    }
-
-    /// `projects.delete` (local-only). Tasks keep their history; item rows cascade.
-    pub async fn delete_project(
-        &self,
-        params: ProjectIdParams,
-    ) -> Result<ProjectResult, ClientError> {
-        self.call(methods::PROJECTS_DELETE, &params).await
-    }
-
-    /// `projects.tasks`. Tasks attributed to one project, newest first.
-    pub async fn list_project_tasks(
-        &self,
-        params: ProjectTasksParams,
-    ) -> Result<ProjectTasksResult, ClientError> {
-        self.call(methods::PROJECTS_TASKS, &params).await
-    }
-
-    /// `projects.items`. Attribution rows, optionally filtered by kind.
-    pub async fn list_project_items(
-        &self,
-        params: ProjectItemsParams,
-    ) -> Result<ProjectItemsResult, ClientError> {
-        self.call(methods::PROJECTS_ITEMS, &params).await
-    }
-
-    /// `projects.overview`. Aggregate, bounded tasks, items by kind, project
-    /// memories and counts in one response.
-    pub async fn project_overview(
-        &self,
-        params: ProjectOverviewParams,
-    ) -> Result<ProjectOverviewResult, ClientError> {
-        self.call(methods::PROJECTS_OVERVIEW, &params).await
-    }
-
-    /// `skills.extract` (local controller). Persists a reviewable draft from a
-    /// Done task's trajectory; repeated calls return the same draft.
-    pub async fn extract_skill(
-        &self,
-        params: SkillExtractParams,
-    ) -> Result<SkillResult, ClientError> {
-        self.call(methods::SKILLS_EXTRACT, &params).await
-    }
-
-    /// `skills.list`. Newest update first, optionally filtered by state.
-    pub async fn list_skills(
-        &self,
-        params: SkillListParams,
-    ) -> Result<SkillListResult, ClientError> {
-        self.call(methods::SKILLS_LIST, &params).await
-    }
-
-    /// `skills.get`. One skill version with steps and permissions.
-    pub async fn get_skill(&self, params: SkillIdParams) -> Result<SkillResult, ClientError> {
-        self.call(methods::SKILLS_GET, &params).await
-    }
-
-    /// `skills.update` (local controller, drafts only). Replaces supplied
-    /// fields; absent fields keep their current value.
-    pub async fn update_skill(
-        &self,
-        params: SkillUpdateParams,
-    ) -> Result<SkillResult, ClientError> {
-        self.call(methods::SKILLS_UPDATE, &params).await
-    }
-
-    /// `skills.activate` (local controller). Archives the prior active version.
-    pub async fn activate_skill(&self, params: SkillIdParams) -> Result<SkillResult, ClientError> {
-        self.call(methods::SKILLS_ACTIVATE, &params).await
-    }
-
-    /// `skills.new_version` (local controller). Forks the next draft version of
-    /// the same lineage, copying the source content.
-    pub async fn new_skill_version(
-        &self,
-        params: SkillIdParams,
-    ) -> Result<SkillResult, ClientError> {
-        self.call(methods::SKILLS_NEW_VERSION, &params).await
-    }
-
-    /// `skills.archive` (local controller). Keeps the row for history.
-    pub async fn archive_skill(&self, params: SkillIdParams) -> Result<SkillResult, ClientError> {
-        self.call(methods::SKILLS_ARCHIVE, &params).await
-    }
-
-    /// `skills.reuse` (controller). Creates an ordinary task guided by an
-    /// active reviewed skill; policy and approvals still apply.
-    pub async fn reuse_skill(
-        &self,
-        params: SkillReuseParams,
-    ) -> Result<SkillReuseResult, ClientError> {
-        self.call(methods::SKILLS_REUSE, &params).await
-    }
-
     /// `device.register`.
     pub async fn register_device(
         &self,
@@ -693,62 +372,6 @@ impl SbotClient {
         self.call(methods::APPROVAL_RESPOND, &params).await
     }
 
-    /// `approval.batch_respond`.
-    pub async fn batch_respond_approvals(
-        &self,
-        params: ApprovalBatchRespondParams,
-    ) -> Result<ApprovalBatchRespondResult, ClientError> {
-        self.call(methods::APPROVAL_BATCH_RESPOND, &params).await
-    }
-
-    /// `member.list`.
-    pub async fn list_members(
-        &self,
-        params: MemberListParams,
-    ) -> Result<MemberListResult, ClientError> {
-        self.call(methods::MEMBER_LIST, &params).await
-    }
-
-    /// `member.invite` (local-only).
-    pub async fn invite_member(
-        &self,
-        params: MemberInviteParams,
-    ) -> Result<MemberInviteResult, ClientError> {
-        self.call(methods::MEMBER_INVITE, &params).await
-    }
-
-    /// `member.revoke` (local-only).
-    pub async fn revoke_member(
-        &self,
-        params: MemberRevokeParams,
-    ) -> Result<MemberRevokeResult, ClientError> {
-        self.call(methods::MEMBER_REVOKE, &params).await
-    }
-
-    /// `delegation.list`.
-    pub async fn list_delegations(
-        &self,
-        params: DelegationListParams,
-    ) -> Result<DelegationListResult, ClientError> {
-        self.call(methods::DELEGATION_LIST, &params).await
-    }
-
-    /// `delegation.create` (local-only).
-    pub async fn create_delegation(
-        &self,
-        params: DelegationCreateParams,
-    ) -> Result<DelegationCreateResult, ClientError> {
-        self.call(methods::DELEGATION_CREATE, &params).await
-    }
-
-    /// `delegation.revoke` (local-only).
-    pub async fn revoke_delegation(
-        &self,
-        params: DelegationRevokeParams,
-    ) -> Result<DelegationRevokeResult, ClientError> {
-        self.call(methods::DELEGATION_REVOKE, &params).await
-    }
-
     /// `receipt.get`.
     pub async fn get_receipt(
         &self,
@@ -792,11 +415,6 @@ impl SbotClient {
         params: InboxSummaryParams,
     ) -> Result<InboxSummaryResult, ClientError> {
         self.call(methods::INBOX_SUMMARY, &params).await
-    }
-
-    /// `brief.get`.
-    pub async fn brief(&self, params: BriefParams) -> Result<BriefResult, ClientError> {
-        self.call(methods::BRIEF_GET, &params).await
     }
 
     /// `device.list`.
@@ -857,6 +475,30 @@ impl SbotClient {
         params: MemoryEpisodesParams,
     ) -> Result<MemoryEpisodesResult, ClientError> {
         self.call(methods::MEMORY_EPISODES, &params).await
+    }
+
+    /// `memory.timeline` (requires `memory.read`).
+    pub async fn memory_timeline(
+        &self,
+        params: MemoryTimelineParams,
+    ) -> Result<MemoryTimelineResult, ClientError> {
+        self.call(methods::MEMORY_TIMELINE, &params).await
+    }
+
+    /// `memory.entity` (requires `memory.read`).
+    pub async fn memory_entity(
+        &self,
+        params: MemoryEntityParams,
+    ) -> Result<MemoryEntityResult, ClientError> {
+        self.call(methods::MEMORY_ENTITY, &params).await
+    }
+
+    /// `memory.backfill` (local-only).
+    pub async fn backfill_memory_events(
+        &self,
+        params: MemoryBackfillParams,
+    ) -> Result<MemoryBackfillResult, ClientError> {
+        self.call(methods::MEMORY_BACKFILL, &params).await
     }
 
     /// `memory.create`.
@@ -984,38 +626,6 @@ impl SbotClient {
         self.call(methods::POLICY_GET, &empty_params()).await
     }
 
-    /// `cost.summary`.
-    pub async fn cost_summary(
-        &self,
-        params: CostSummaryParams,
-    ) -> Result<CostSummaryResult, ClientError> {
-        self.call(methods::COST_SUMMARY, &params).await
-    }
-
-    /// `cost.budget.get`.
-    pub async fn cost_budget_get(
-        &self,
-        params: CostBudgetGetParams,
-    ) -> Result<CostBudgetGetResult, ClientError> {
-        self.call(methods::COST_BUDGET_GET, &params).await
-    }
-
-    /// `cost.budget.set` (local-only).
-    pub async fn cost_budget_set(
-        &self,
-        params: CostBudgetSetParams,
-    ) -> Result<CostBudgetGetResult, ClientError> {
-        self.call(methods::COST_BUDGET_SET, &params).await
-    }
-
-    /// `cost.export` (local-only).
-    pub async fn cost_export(
-        &self,
-        params: CostExportParams,
-    ) -> Result<CostExportResult, ClientError> {
-        self.call(methods::COST_EXPORT, &params).await
-    }
-
     /// `settings.get`.
     pub async fn settings_get(&self) -> Result<SettingsGetResult, ClientError> {
         self.call(methods::SETTINGS_GET, &empty_params()).await
@@ -1024,30 +634,6 @@ impl SbotClient {
     /// `settings.update`.
     pub async fn settings_update(&self, params: SettingsUpdateParams) -> Result<(), ClientError> {
         self.call_unit(methods::SETTINGS_UPDATE, &params).await
-    }
-
-    /// `onboarding.status`.
-    pub async fn onboarding_status(
-        &self,
-        params: OnboardingStatusParams,
-    ) -> Result<OnboardingStatusResult, ClientError> {
-        self.call(methods::ONBOARDING_STATUS, &params).await
-    }
-
-    /// `onboarding.start`. Idempotent: keeps the first start timestamp.
-    pub async fn onboarding_start(
-        &self,
-        params: OnboardingStartParams,
-    ) -> Result<OnboardingStatusResult, ClientError> {
-        self.call(methods::ONBOARDING_START, &params).await
-    }
-
-    /// `onboarding.complete`. Requires a configured model (real or mock).
-    pub async fn onboarding_complete(
-        &self,
-        params: OnboardingCompleteParams,
-    ) -> Result<OnboardingStatusResult, ClientError> {
-        self.call(methods::ONBOARDING_COMPLETE, &params).await
     }
 
     /// `sync.since`.
@@ -1169,72 +755,6 @@ impl SbotClient {
         params: BotDeleteParams,
     ) -> Result<BotDeleteResult, ClientError> {
         self.call(methods::BOT_DELETE, &params).await
-    }
-
-    /// `watchdog.status`.
-    pub async fn watchdog_status(&self) -> Result<WatchdogStatusResult, ClientError> {
-        self.call(methods::WATCHDOG_STATUS, &empty_params()).await
-    }
-
-    /// `watchdog.tick`: drive the loop and lease it to this process.
-    pub async fn watchdog_tick(
-        &self,
-        params: WatchdogTickParams,
-    ) -> Result<WatchdogStatusResult, ClientError> {
-        self.call(methods::WATCHDOG_TICK, &params).await
-    }
-
-    /// `watchdog.ask`: talk to the hidden Watchdog bot.
-    pub async fn ask_watchdog(
-        &self,
-        params: WatchdogAskParams,
-    ) -> Result<WatchdogAskResult, ClientError> {
-        self.call(methods::WATCHDOG_ASK, &params).await
-    }
-
-    /// `watchdog.rules.propose`: validate a rule patch.
-    pub async fn propose_watchdog_rules(
-        &self,
-        params: WatchdogRulesProposeParams,
-    ) -> Result<WatchdogRulesProposalResult, ClientError> {
-        self.call(methods::WATCHDOG_RULES_PROPOSE, &params).await
-    }
-
-    /// `watchdog.rules.apply`: apply a confirmed proposal.
-    pub async fn apply_watchdog_rules(
-        &self,
-        params: WatchdogRulesApplyParams,
-    ) -> Result<WatchdogRulesApplyResult, ClientError> {
-        self.call(methods::WATCHDOG_RULES_APPLY, &params).await
-    }
-
-    /// `watchdog.diagnose`.
-    pub async fn watchdog_diagnose(
-        &self,
-        task_id: sbot_domain::TaskId,
-    ) -> Result<WatchdogDiagnoseResult, ClientError> {
-        self.call(
-            methods::WATCHDOG_DIAGNOSE,
-            &WatchdogDiagnoseParams { task_id },
-        )
-        .await
-    }
-
-    /// `diagnostics.export` (local-only).
-    ///
-    /// Writes a redacted JSON bundle on the server host and returns its path,
-    /// size and section names.
-    pub async fn diagnostics_export(
-        &self,
-        params: DiagnosticsExportParams,
-    ) -> Result<DiagnosticsExportResult, ClientError> {
-        self.call(methods::DIAGNOSTICS_EXPORT, &params).await
-    }
-
-    /// `privacy.status` (local or paired `task.read`).
-    pub async fn privacy_status(&self) -> Result<PrivacyStatus, ClientError> {
-        self.call(methods::PRIVACY_STATUS, &PrivacyStatusParams {})
-            .await
     }
 
     /// `health.status` (local or paired `task.read`).

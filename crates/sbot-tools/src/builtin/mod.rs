@@ -1,16 +1,11 @@
 //! Built-in tools and shared helpers.
 
 mod browser;
-mod calendar;
 mod context;
-mod device;
-mod documents;
 mod fs;
 mod git;
 mod http;
-mod pty;
 mod shell;
-mod timer;
 
 use std::time::Duration;
 
@@ -23,30 +18,11 @@ pub use browser::{
     BrowserClickTool, BrowserExtractTool, BrowserNavigateTool, BrowserScreenshotTool, BrowserTools,
     CDP_URL_ENV, DEFAULT_CDP_URL, RESTORE_TOOL,
 };
-pub use calendar::{
-    CalendarDeleteTool, CalendarEvent, CalendarReadTool, CalendarReminder, CalendarUpcomingTool,
-    CalendarWriteTool, DEFAULT_CALENDAR_PATH, due_calendar_reminders, parse_ics,
-    read_calendar_file, upcoming_events,
-};
 pub use context::ReadObjectTool;
-pub use device::{
-    CaptureRegion, ClipboardBackend, ClipboardReadResult, ClipboardReadTool, ClipboardWriteTool,
-    CommandClipboardBackend, CommandScreenshotBackend, CommandSpec, DeviceTools,
-    MAX_CLIPBOARD_BYTES, MAX_SCREENSHOT_BYTES, ScreenshotBackend, ScreenshotCaptureTool,
-};
-pub use documents::{
-    DocxReadTool, DocxWriteTool, PdfReadTool, PdfWriteTool, PptxReadTool, PptxWriteTool,
-    XlsxReadTool, XlsxWriteTool,
-};
 pub use fs::{FsListTool, FsReadManyTool, FsReadTool, FsRestoreTool, FsWriteTool};
 pub use git::{GitAddTool, GitCommitTool, GitDiffTool, GitLogTool, GitShowTool, GitStatusTool};
 pub use http::HttpRequestTool;
-pub use pty::PtyExecTool;
 pub use shell::{ShellExecTool, classify_shell_command};
-pub use timer::{
-    MAX_TIMERS, TIMER_FILE, Timer, TimerCancelTool, TimerCreateTool, TimerListTool, TimerStore,
-    due_timers, mark_fired,
-};
 
 /// Parse a JSON argument object into a typed struct, reporting the tool name.
 pub(crate) fn parse_args<T: DeserializeOwned>(tool: &str, args: Value) -> Result<T, ToolError> {

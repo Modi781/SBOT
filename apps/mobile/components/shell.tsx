@@ -12,17 +12,12 @@ export type DesktopTab =
   | "bots"
   | "inbox"
   | "approvals"
-  | "projects"
   | "tasks"
-  | "monitoring"
-  | "threads"
   | "memory"
-  | "channels"
   | "devices"
   | "settings"
   | "pairing"
   | "receipts"
-  | "brief"
   | "new";
 
 interface RailEntry {
@@ -38,7 +33,6 @@ const desktopGroups: { label: string; items: RailEntry[] }[] = [
     items: [
       { id: "bots", label: "Bot 对话", icon: "message-square" },
       { id: "inbox", label: "收件箱", icon: "inbox", badge: "inbox" },
-      { id: "projects", label: "项目", icon: "folder" },
       { id: "tasks", label: "任务", icon: "list-checks", badge: "tasks" },
     ],
   },
@@ -53,10 +47,7 @@ const desktopGroups: { label: string; items: RailEntry[] }[] = [
   },
   {
     label: "系统",
-    items: [
-      { id: "monitoring", label: "监控", icon: "activity" },
-      { id: "settings", label: "设置", icon: "settings" },
-    ],
+    items: [{ id: "settings", label: "设置", icon: "settings" }],
   },
 ];
 
@@ -64,32 +55,19 @@ const desktopTitles: Record<DesktopTab, string> = {
   bots: "Bot 对话",
   inbox: "收件箱",
   approvals: "审批",
-  projects: "项目",
   tasks: "任务",
-  monitoring: "监控",
-  threads: "线程",
   memory: "记忆",
-  channels: "信道",
   devices: "设备",
   settings: "设置",
   pairing: "远程配对",
   receipts: "回执",
-  brief: "每日简报",
   new: "新建任务",
 };
 
 /** Screens that live under 设置 in the rail. Opening one keeps the settings
  * icon lit, so the rail never needs a second level of icons. */
 export function isDesktopSettingsArea(tab: DesktopTab): boolean {
-  return (
-    tab === "settings" ||
-    tab === "monitoring" ||
-    tab === "threads" ||
-    tab === "memory" ||
-    tab === "channels" ||
-    tab === "devices" ||
-    tab === "receipts"
-  );
+  return tab === "settings" || tab === "memory" || tab === "devices" || tab === "receipts";
 }
 
 /** The delayed hint shown next to an icon-only control. */
@@ -319,7 +297,7 @@ function TopBar(props: {
       >
         <Icon name="search" size={15} color={palette.text3} />
         <T style={{ flex: 1, fontSize: 12.5, color: palette.text3 }} numberOfLines={1}>
-          搜索任务、项目或记忆
+          搜索任务或记忆
         </T>
         <View
           style={{
@@ -381,13 +359,10 @@ function NavRail(props: {
   taskCount: number;
   approvals: number;
   devicesOnline: number;
-  todayCost: string;
   tunnelReady: boolean;
   daemonUrl: string;
 }) {
   const collapsed = railCollapsed();
-  const spent = Number.parseFloat(props.todayCost.replace(/[^0-9.]/g, "")) || 0;
-  const ratio = Math.max(4, Math.min(100, Math.round((spent / 8) * 100)));
   return (
     <View
       testID="desktop-rail"
@@ -551,33 +526,6 @@ function NavRail(props: {
           paddingHorizontal: collapsed ? 0 : 4,
         }}
       >
-        {collapsed ? null : (
-          <View style={{ gap: 5 }}>
-            <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
-              <T style={{ fontSize: 11, color: palette.text3 }}>今日预算</T>
-              <Mono style={{ fontSize: 11, color: palette.text2 }}>
-                {`${props.todayCost} / $8.00`}
-              </Mono>
-            </View>
-            <View
-              style={{
-                height: 4,
-                borderRadius: 2,
-                backgroundColor: palette.surface3,
-                overflow: "hidden",
-              }}
-            >
-              <View
-                style={{
-                  width: `${ratio}%`,
-                  height: 4,
-                  borderRadius: 2,
-                  backgroundColor: palette.accent,
-                }}
-              />
-            </View>
-          </View>
-        )}
         <View
           style={{
             flexDirection: "row",
@@ -631,7 +579,6 @@ export function DesktopShell(props: {
   inboxCount: number;
   taskCount: number;
   devicesOnline: number;
-  todayCost: string;
   tunnelReady: boolean;
   daemonUrl: string;
   model?: string;
@@ -653,7 +600,6 @@ export function DesktopShell(props: {
         taskCount={props.taskCount}
         approvals={props.needsYou}
         devicesOnline={props.devicesOnline}
-        todayCost={props.todayCost}
         tunnelReady={props.tunnelReady}
         daemonUrl={props.daemonUrl}
       />
@@ -675,7 +621,6 @@ export function DesktopShell(props: {
 
 export type MobileTab =
   | "inbox"
-  | "projects"
   | "tasks"
   | "devices"
   | "me"
@@ -683,12 +628,10 @@ export type MobileTab =
   | "approvals"
   | "receipts"
   | "memory"
-  | "monitoring"
   | "settings";
 
 const mobileTabs: { id: MobileTab; label: string; icon: IconName }[] = [
   { id: "inbox", label: "收件箱", icon: "inbox" },
-  { id: "projects", label: "项目", icon: "folder" },
   { id: "tasks", label: "任务", icon: "list-checks" },
   { id: "devices", label: "设备", icon: "monitor-smartphone" },
   { id: "me", label: "我", icon: "user-round" },
@@ -696,7 +639,6 @@ const mobileTabs: { id: MobileTab; label: string; icon: IconName }[] = [
 
 const mobileTitles: Record<MobileTab, string> = {
   inbox: "收件箱",
-  projects: "项目",
   tasks: "任务",
   devices: "设备",
   me: "我",
@@ -704,7 +646,6 @@ const mobileTitles: Record<MobileTab, string> = {
   approvals: "审批",
   receipts: "回执",
   memory: "记忆",
-  monitoring: "监控",
   settings: "设置",
 };
 
@@ -842,7 +783,6 @@ function MobileDrawer(props: {
       items: [
         { id: "bots", label: "Bot 对话", icon: "message-square" },
         { id: "inbox", label: "收件箱", icon: "inbox" },
-        { id: "projects", label: "项目", icon: "folder" },
         { id: "tasks", label: "任务", icon: "list-checks" },
       ],
     },
@@ -857,10 +797,7 @@ function MobileDrawer(props: {
     },
     {
       label: "系统",
-      items: [
-        { id: "monitoring", label: "监控", icon: "activity" },
-        { id: "settings", label: "设置", icon: "settings" },
-      ],
+      items: [{ id: "settings", label: "设置", icon: "settings" }],
     },
   ];
   return (

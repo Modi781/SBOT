@@ -16,7 +16,6 @@ import {
   LoadingState,
   Mono,
   Pressable,
-  ProgressBar,
   RiskBadge,
   StatusDot,
   T,
@@ -47,7 +46,6 @@ import { displayFamily, palette } from "../../theme";
 type TaskRecord = Task & {
   thread_id?: string | null;
   device_id?: string | null;
-  project_id?: string | null;
   policy_version?: number;
 };
 
@@ -120,17 +118,6 @@ interface TaskTraceResult {
   totals: TraceTotals;
 }
 
-interface ProjectRecord {
-  id: string;
-  name: string;
-  goal?: string | null;
-  status?: string;
-}
-
-interface ProjectListResult {
-  projects: ProjectRecord[];
-}
-
 interface ContextSource {
   kind: string;
   uri: string;
@@ -148,19 +135,6 @@ interface ContextPack {
 
 interface ContextPackListResult {
   context_packs: ContextPack[];
-}
-
-interface CostBudgetStatus {
-  daily_micros?: number | null;
-  monthly_micros?: number | null;
-  today_micros?: number;
-  month_micros?: number;
-  today_percent?: number | null;
-  month_percent?: number | null;
-}
-
-interface CostBudgetResult {
-  status: CostBudgetStatus;
 }
 
 function errorText(caught: unknown): string {
@@ -580,9 +554,7 @@ export function DesktopTasksScreen(props: {
   const tasks = signal<TaskRecord[]>([]);
   const detail = signal<TaskDetail | null>(null);
   const trace = signal<TaskTraceResult | null>(null);
-  const projects = signal<ProjectRecord[]>([]);
   const contextPacks = signal<ContextPack[]>([]);
-  const budget = signal<CostBudgetStatus | null>(null);
   const selectedId = signal<string | null>(null);
   const taskFilter = signal<"all" | "active" | "waiting" | "done">("all");
   const tab = signal<"receipt" | "context">("receipt");
@@ -622,20 +594,15 @@ export function DesktopTasksScreen(props: {
         detail.set(null);
         trace.set(null);
       }
-      const [detailResult, traceResult, projectResult, budgetResult, packResult] =
-        await Promise.all([
-          props.rpc.call<TaskDetail>("task.get", { task_id: target.id }),
-          props.rpc.call<TaskTraceResult>("task.trace", { task_id: target.id }),
-          props.rpc.call<ProjectListResult>("projects.list", { limit: 50 }).catch(() => null),
-          props.rpc.call<CostBudgetResult>("cost.budget.get", {}).catch(() => null),
-          props.rpc
-            .call<ContextPackListResult>("context_pack.list", {})
-            .catch(() => null),
-        ]);
+      const [detailResult, traceResult, packResult] = await Promise.all([
+        props.rpc.call<TaskDetail>("task.get", { task_id: target.id }),
+        props.rpc.call<TaskTraceResult>("task.trace", { task_id: target.id }),
+        props.rpc
+          .call<ContextPackListResult>("context_pack.list", {})
+          .catch(() => null),
+      ]);
       detail.set(detailResult);
       trace.set(traceResult);
-      projects.set(projectResult?.projects ?? []);
-      budget.set(budgetResult?.status ?? null);
       contextPacks.set(packResult?.context_packs ?? []);
       error.set(null);
       loaded.set(true);
@@ -657,12 +624,6 @@ export function DesktopTasksScreen(props: {
   const totals = () => trace()?.totals ?? { cost_micros: 0, tokens: 0, tool_calls: 0, approvals: 0, approval_wait_ms: 0 };
   const steps = () => (trace()?.runs ?? []).flatMap((run) => run.steps ?? []);
   const toolSteps = () => steps().filter((step) => step.kind === "tool");
-  const projectName = () => {
-    const selected = task();
-    if (!selected) return "—";
-    const project = projects().find((item) => item.id === selected.project_id);
-    return project?.name ?? "未归属项目";
-  };
   const pendingApproval = () => (detail()?.approvals ?? []).find((approval) => approval.state === "pending");
   const receipt = () => detail()?.receipt ?? null;
   const contextPack = () =>
@@ -921,7 +882,7 @@ export function DesktopTasksScreen(props: {
             <View style={{ gap: 4 }}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                 <T style={{ flex: 1, fontSize: 10.5, color: palette.text3 }} numberOfLines={1}>
-                  {`任务 › ${projectName()} / ${task()!.title}`}
+                  {`任务 › ${task()!.title}`}
                 </T>
                 <Button
                   label="新建任务"
@@ -990,7 +951,6 @@ export function DesktopTasksScreen(props: {
                   label={`设备 ${task()!.device_id ? shortId(String(task()!.device_id)) : "自动调度"}`}
                   mono
                 />
-                <MetaChip label={`项目 ${projectName()}`} />
                 <MetaChip label={`开始 ${formatAgo(task()!.created_at)}`} />
                 <MetaChip label={`成本 ${formatCost(totals().cost_micros)}`} mono />
               </View>
@@ -1088,7 +1048,7 @@ export function DesktopTasksScreen(props: {
                 onChange={(event) => message.set(event.value)}
                 onSubmit={() => void sendMessage()}
                 submitBehavior="submit"
-                placeholder="补充要求，或 @设备 / @技能 指定执行位置…"
+                placeholder="补充要求，或 @设备 指定执行位置…"
                 style={{
                   flex: 1,
                   minHeight: 30,
@@ -1249,29 +1209,14 @@ export function DesktopTasksScreen(props: {
                   >
                     <View style={{ flexDirection: "row", alignItems: "center" }}>
                       <T style={{ flex: 1, fontSize: 10.5, fontWeight: 600, color: palette.text2 }}>
-                        任务预算
+                        任务用量
                       </T>
                       <Mono style={{ fontSize: 11, color: palette.accent }}>
                         {formatCost(totals().cost_micros)}
                       </Mono>
                     </View>
-                    <ProgressBar
-                      value={budget()?.today_percent ?? 0}
-                      max={100}
-                      height={4}
-                      color={palette.accent}
-                    />
-                    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                      <T style={{ fontSize: 8.5, color: palette.text3 }} numberOfLines={1}>
-                        {budget()?.daily_micros
-                          ? `今日 ${formatCost(budget()!.today_micros ?? 0)} / ${formatCost(budget()!.daily_micros)}`
-                          : "未配置每日预算"}
-                      </T>
-                      <Mono style={{ fontSize: 8.5, color: palette.text3 }}>
-                        {`${formatCount(totals().tokens)} tok`}
-                      </Mono>
-                    </View>
                     <Divider />
+                    <Fact label="Tokens" value={formatCount(totals().tokens)} mono />
                     <Fact label="工具调用" value={`${totals().tool_calls}`} mono />
                     <Fact label="审批" value={`${totals().approvals}`} mono />
                     <Fact label="等待审批" value={formatDuration(totals().approval_wait_ms)} mono />

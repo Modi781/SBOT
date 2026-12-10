@@ -31,17 +31,6 @@ jobs:
       - name: Test
         run: cargo test --workspace --all-targets
 
-  web:
-    name: web logic tests
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - name: Test web logic
-        run: node --test crates/sbot-server/web/logic.test.mjs
-
   # Critical path: domain/store/policy/model/protocol/engine. Adapter crates
   # (tools/channels/server/client/daemon/relay/watchdog/memory), apps and
   # xtask are excluded; see docs/tech/TESTING.md and ADR-0043.

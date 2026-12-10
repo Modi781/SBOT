@@ -5,7 +5,7 @@
 | 版本 | v0.1 Draft |
 | 日期 | 2026-12-02 |
 | 状态 | 产品目标定义（不含实现） |
-| 关联 | [PRD](PRD.md) · [技术架构](../tech/ARCHITECTURE.md) · [路线图](../plan/ROADMAP.md) · [调研报告](../tech/RESEARCH.md) |
+| 关联 | [PRD](../archive/PRD-v0.7.md) · [技术架构](../tech/ARCHITECTURE.md) · [路线图](../archive/ROADMAP-v0.6.md) · [调研报告](../archive/RESEARCH-v0.5.md) |
 
 > 本文只定义**目标、范围与验收标准**，不包含代码实现。模型 Provider 属于 M0/M1 的工程工作项，需在产品评审通过后启动。
 

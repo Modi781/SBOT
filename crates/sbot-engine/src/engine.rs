@@ -25,12 +25,12 @@ use sbot_domain::{
     AutonomyLevel, Bot, BotBinding, BotBindingId, BotConversationSummary, BotId, BotKind,
     BotMessage, BotMessageId, BotMessageRole, BotThreadSummary, Channel, ChannelId, ChannelKind,
     ContextPackId, ContextPackState, Device, DeviceId, DeviceStatus, EventEnvelope, EventKind,
-    Mandate, Memory, MemoryId, MemoryKind, MemoryScope, MemorySessionMode, MemorySource,
-    MemoryState, MemoryTier, Notification, NotificationCategory, NotificationId, NotificationState,
-    ProjectItemKind, ProjectStatus, ReasoningEffort, Receipt, ReceiptAction, ReceiptId, RiskLevel,
-    Run, RunId, RunState, Sensitivity, SkillState, Task, TaskId, TaskReport, TaskState, ThreadId,
-    Trigger, TriggerContent, TriggerDisposition, TriggerId, UndoState, Watch, WatchAction,
-    WatchHit, WatchHitId, WatchOutcome, WorkspaceId, now, validate_text,
+    Mandate, Memory, MemoryEventKind, MemoryId, MemoryKind, MemoryScope, MemorySessionMode,
+    MemorySource, MemoryState, MemoryTier, Notification, NotificationCategory, NotificationId,
+    NotificationState, ProjectItemKind, ProjectStatus, ReasoningEffort, Receipt, ReceiptAction,
+    ReceiptId, RiskLevel, Run, RunId, RunState, Sensitivity, SkillState, Task, TaskId, TaskReport,
+    TaskState, ThreadId, Trigger, TriggerContent, TriggerDisposition, TriggerId, UndoState, Watch,
+    WatchAction, WatchHit, WatchHitId, WatchOutcome, WorkspaceId, now, validate_text,
 };
 use sbot_memory::MemoryPort;
 use sbot_model::{
@@ -8125,6 +8125,60 @@ impl Engine {
                     })
                     .collect();
                 json!({ "memories": entries }).to_string()
+            }
+            "memory.timeline" => {
+                let Some(entity_query) = args
+                    .get("entity")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                else {
+                    return json!({ "error": "entity must not be empty" }).to_string();
+                };
+                let from = args
+                    .get("from")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+                    .map(|time| time.with_timezone(&Utc));
+                let to = args
+                    .get("to")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+                    .map(|time| time.with_timezone(&Utc));
+                let kind = args
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .and_then(MemoryEventKind::from_wire);
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(10)
+                    .clamp(1, 50) as usize;
+                let entity = match self
+                    .deps
+                    .store
+                    .resolve_entity(bot.workspace_id, entity_query)
+                    .await
+                {
+                    Ok(Some(entity)) => entity,
+                    Ok(None) => {
+                        return json!({
+                            "error": "entity not found",
+                            "entity": entity_query,
+                        })
+                        .to_string();
+                    }
+                    Err(err) => return json!({ "error": err.to_string() }).to_string(),
+                };
+                match self
+                    .deps
+                    .store
+                    .list_memory_events(bot.workspace_id, Some(entity.id), kind, from, to, limit)
+                    .await
+                {
+                    Ok(events) => json!({ "entity": entity, "events": events }).to_string(),
+                    Err(err) => json!({ "error": err.to_string() }).to_string(),
+                }
             }
             other => json!({ "error": format!("unknown bot tool: {other}") }).to_string(),
         }

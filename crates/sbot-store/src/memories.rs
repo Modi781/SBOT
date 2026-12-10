@@ -185,7 +185,7 @@ fn versioned_fields_changed(left: &Memory, right: &Memory) -> bool {
 /// `<term>*`, so `记忆` matches the unicode61 token `记忆系统`. Reserved FTS5
 /// boolean words are quoted so user text is never interpreted as an operator,
 /// and all other operators/punctuation are stripped.
-fn fts_prefix_query(query: &str) -> Option<String> {
+pub(crate) fn fts_prefix_query(query: &str) -> Option<String> {
     let mut terms = Vec::new();
     let mut current = String::new();
     for ch in query.chars() {

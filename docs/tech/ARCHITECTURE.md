@@ -5,7 +5,7 @@
 | 版本 | v0.7 Draft |
 | 日期 | 2026-12-05 |
 | 状态 | 待评审 |
-| 关联 | [PRD](../product/PRD.md) · [路线图](../plan/ROADMAP.md) · [调研报告](RESEARCH.md) · [UI 架构](UI-ARCHITECTURE.md) |
+| 关联 | [PRD（归档）](../archive/PRD-v0.7.md) · [路线图（归档）](../archive/ROADMAP-v0.6.md) · [调研报告（归档）](../archive/RESEARCH-v0.5.md) · [UI 架构（归档）](../archive/UI-ARCHITECTURE-v0.3.md) |
 
 ---
 
@@ -35,6 +35,9 @@
 - 通用工作流编排器（BPMN）。
 - 完整 IDE 或代码编辑器替代品。
 - 多租户企业级合规平台（P2）。
+- 外部信道（邮件、飞书、通用 Webhook）；v1 只有网页与 CLI 入口。
+- 多用户、项目、技能、Watches/Subscriptions、Feedback、成本控制台、每日简报与语音。
+- 旧版根路径 Web 控制台；v1 只有 `/m/` 一份 NSH Web UI。
 
 ---
 
@@ -74,7 +77,7 @@ flowchart TB
     SBX["沙箱<br/>Seatbelt / Landlock / Container"]
   end
 
-  subgraph Sources["外部信道"]
+  subgraph Sources["外部信道（v1 不启用）"]
     IM["飞书 / Slack / Telegram"]
     Mail["Email"]
     Git["GitHub / GitLab"]
@@ -185,7 +188,7 @@ flowchart TB
 - 所有跨端界面在 `packages/ui-kit` 只实现一次；`apps/mobile` 只保留路由、启动与平台能力，禁止复制屏幕。
 - 网络/加密/存储放在 Rust `sbot-client`，通过 `nshm` 暴露；TSX 只做 UI 与状态。
 - 关键路径（配对、审批、同步）写端到端测试；锁定 NSH 版本，升级走适配层。
-- 设计令牌与 GPUI Kit 共享（JSON tokens → GPUI theme + NSH theme）；组件拆分与复用规则见 [UI 架构](UI-ARCHITECTURE.md)。
+- 设计令牌与 GPUI Kit 共享（JSON tokens → GPUI theme + NSH theme）；组件拆分与复用规则见 [UI 架构](../archive/UI-ARCHITECTURE-v0.3.md)。
 
 ### 3.4 版本与许可
 
@@ -212,17 +215,15 @@ crates/
 ├── sbot-engine/     编排、评估、任务、运行、Outbox、策略钩子
 ├── sbot-store/      SQLite/Postgres 仓储、事件日志、迁移
 ├── sbot-model/      模型网关、Provider 适配、结构化输出、成本
-├── sbot-tools/      内置工具、MCP 客户端、沙箱接口、技能加载
-├── sbot-channels/   Source 适配器（飞书/邮件/GitHub/...）
+├── sbot-tools/      内置工具、MCP 客户端、沙箱接口
+├── sbot-channels/   出站适配器（v1 仅 CLI）
 ├── sbot-policy/     规则引擎、风险分级、审批、凭据代理
 ├── sbot-memory/     记忆子系统：原始对话、语义/核心/技能、召回、索引、抽取、治理
 ├── sbot-protocol/   线协议、JSON-RPC、执行器帧、事件类型、版本
 ├── sbot-executor/   远程执行器（Core 会话中心 + 无状态端侧进程）
 ├── sbot-daemon/     sbotd：Core 进程、执行器监听与设备恢复
-├── sbot-server/     控制平面 API、鉴权、同步、推送（M2）
-├── sbot-relay/      E2EE 中继（M2）
-├── sbot-watchdog/   看门狗规则与观察模型
-└── sbot-watchdogd/  独立 Watchdog 进程（租约、告警、重启）
+├── sbot-server/     控制平面 API、鉴权、同步、推送
+└── sbot-watchdog/   看门狗规则与观察模型（进程内）
 ```
 
 依赖方向：`domain ← engine ← {store, model, tools, channels, policy} ← {server, daemon}`；`engine` 只依赖 `tools::RemoteToolDispatcher` 端口，`executor` 实现该端口并持有 mTLS 传输与端侧运行时。`memory` 只依赖 `domain/store/model` 端口，由 `engine` 通过 `MemoryPort` 调用，不反向依赖 Runtime。`protocol` 被所有层依赖，但不依赖业务。
@@ -243,7 +244,7 @@ crates/
 | Approval | 高风险动作必须先有批准；批准有 TTL 与范围 |
 | Device | 公钥注册；能力声明；在线状态；可吊销 |
 
-**Task 状态机**见 [PRD 4.1](../product/PRD.md#41-任务状态机)。实现上使用穷尽匹配，禁止字符串状态。
+**Task 状态机**见 [PRD 4.1](../archive/PRD-v0.7.md#41-任务状态机)。实现上使用穷尽匹配，禁止字符串状态。
 
 ```rust
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -372,13 +373,10 @@ Source → 归一化 → 幂等去重 → 程序快筛 → 线程映射 → 持�
 
 Core 在 NAT 后默认没有公网入站；每个 Source 必须显式选择接入方式：
 
-| Source | M1 接入方式 | 公网入站 | 安全 |
+| Source | v1 接入方式 | 公网入站 | 安全 |
 |---|---|---|---|
-| 飞书 | 长连接/WebSocket 出站订阅事件；可选 Webhook | 默认无 | 签名/Encrypt Key；事件去重；白名单 |
-| 邮件 | IMAP IDLE 或轮询；SMTP 出站发送 | 无 | OAuth/应用专用密码；发送审批 |
-| CLI / 桌面 | 本机 Unix Socket / 回环 WebSocket | 无 | 本地令牌；文件权限 |
-| Webhook | 专用 Cloudflare hostname/path | 显式启用时 | HMAC + 时间戳/nonce；重放窗口；限流 |
-| GitHub / 日历 | M2；Webhook 或轮询 | M2 | 签名校验；OAuth scope 最小化 |
+| CLI / 桌面 / 手机 Web | 本机回环；远程经 Cloudflare Tunnel + 配对 | Tunnel 显式启用 | 本地令牌 / 能力令牌；TLS 1.3 |
+| 外部信道（邮件、飞书、Webhook、GitHub） | 不属于 v1 | — | 适配器已删除 |
 
 - 远程控制面与 Webhook 入站面分离：默认只暴露远程控制端点与静态资源；启用 Webhook 时才增加独立 hostname/path，不复用控制面路径。
 - Webhook 请求必须验签、去重、限流；未验签请求直接丢弃并计数。
@@ -578,27 +576,23 @@ pub trait Tool: Send + Sync {
 
 ### 4.7 工具运行时
 
-| 类别 | 工具 | 风险 |
+| 类别 | v1 工具 | 风险 |
 |---|---|---|
-| 文件 | read/write/list/search/move | R0–R1 |
-| 终端 | shell/PTY、git | R1–R3 |
-| 网络 | HTTP、下载、搜索 | R0–R2 |
-| 浏览器 | CDP/Playwright：导航、点击、截图、提取 | R1–R2 |
-| 文档 | DOCX/XLSX/PDF/PPTX 读写 | R1–R2 |
-| 日程 | 日历读写、提醒 | R1–R2 |
-| 通信 | 发消息/邮件、创建 Issue/PR | R2 |
-| 设备 | 截图、剪贴板、通知、打开应用 | R1 |
-| 调度 | 定时器、延时任务 | R1 |
-| 扩展 | MCP、技能包、自定义 HTTP | 继承声明 |
+| 文件 | `fs.read` / `fs.read_many` / `fs.write` / `fs.list` / `fs.restore` | R0–R1 |
+| 终端 | `shell.exec`、`git.*` | R1–R3 |
+| 网络 | `http.request` | R0–R2 |
+| 浏览器 | `browser.navigate` / `extract` / `click` / `screenshot` | R1–R2 |
+| 上下文 | `read_object` | R0 |
+| 后续（v1 不注册） | 文档、日历、定时器、PTY、剪贴板/截图、设备、MCP、技能 | — |
 
-**MCP 客户端**
+**MCP 客户端（v1 不注册，以下为后续设计）**
 
 - 支持 stdio 与 SSE/HTTP；启动时握手、列工具、映射 schema。
 - 每个工具声明风险与所需能力；未声明默认 R2。
 - 进程隔离；超时、重启、日志脱敏。
 - 工具结果视为不可信内容，打标签。
 
-**技能（Skill）**
+**技能（Skill，v1 不启用）**
 
 ```text
 skill/
@@ -709,7 +703,7 @@ pub trait ModelProvider: Send + Sync {
 1. 工具调用前计算风险与策略。
 2. `allow`：直接执行。
 3. `ask`：创建 Approval，暂停 Run，通知桌面/手机 Web/信道。
-4. 审批人：工作区所有者、指定角色、信道管理员；M1 支持成员委托（`workspace_members` + `approval_delegations`），受托人收到审批卡片，委托与决定都写审计。
+4. 审批人：v1 只有本机所有者；成员、角色与审批委托不进入 v1，委托相关 RPC 已移除。
 5. 决定：批准 / 拒绝 / 修改后批准；TTL 超时自动拒绝。
 6. 拒绝/超时：Approval 进入 `Rejected/Expired`，Run 与 Task 进入 `WaitingInput`；用户回复后继续，取消则结束，不自动取消任务。
 7. 批准生成短时能力令牌，绑定工具、参数摘要、Run、过期时间。
@@ -735,13 +729,8 @@ Agent → tool(cred://github/work) → Credential Broker
 
 - 当前：独立 Tokio 任务 + 每个工作区一个 `BotKind::Watchdog` 系统 Bot（会话、模型与固定 `run.*`/`device.inspect` 工具）；系统 Bot 不出现在普通 Bot 列表，也不挂载任何执行工具。阈值告警写入其会话并标记 `requires_action`，由模型结合 `run.trace` 判断是否干预。
 - 干预边界：内置 tick 只做 `Notify` / `PromptRun`；`RestartRun` / `TerminateRun` 不直接执行，必须由 Watchdog Bot 调用 `run.restart` / `run.terminate`，再经策略与审批。无模型配置时只保留告警。
-- 独立进程：`sbot-watchdogd` 每 N 秒调用 `watchdog.tick` 驱动同一套观察逻辑，并把进程元数据写入 Core 的租约；租约在 3 个周期内有效，期间 Core 内置 tick 让位，租约过期后自动恢复本地降级模式。`watchdog.tick` 只允许本机控制器调用。
-- 告警外发：watchdogd 把 tick 返回的新告警按 `(task_id, run_id, action, at)` 去重后转发到可选 JSON webhook，不经过注意力门。
-- Core 不可达时，watchdogd 发送 `core_unreachable` webhook，并按冷却窗口执行可选的服务管理器重启命令；达到 `--max-restarts` 后停止重启并持续告警。观察范围包含设备心跳、执行器会话与设备队列（通过 tick 内的 `check_device_health`）。
-- 交互：`watchdog.ask` 把问题写入隐藏 Watchdog Bot 的会话并启动一个回合；CLI 为 `sbot watchdog ask "<question>"`，客户端可轮询 `bot.get` 或订阅 `bot.updated` 获取回复。
-- 规则热更新：`watchdog.rules.propose` 校验补丁并返回 10 分钟有效的 proposal；`watchdog.rules.apply`
-  单次消费 proposal，持久化到 `app_settings` 并替换运行中的规则。两步都只允许本机控制器
-  （`settings.write`），变更写审计；不经过任务审批表，因为规则不是某个 Task 的动作。
+- v1 只保留进程内 tick：`sbot-watchdogd`、`watchdog.status/tick/ask/diagnose` 与规则热更新 RPC 已移除。
+- 告警写入隐藏 Watchdog Bot 会话；干预仍受策略与审批约束。规则来自配置文件与内置默认值，运行中不可热更新。
 - `policy.preview` 已加入 Watchdog 工具集：只做策略判定预览，不执行任何工具。
 - 干预审批：`run.restart` / `run.terminate` 先按 `watchdog.<action>` 交给策略引擎。`deny`
   直接拒绝；`allow`（显式规则）直接执行；默认 `ask` 时在被影响任务的审批流中创建
@@ -810,6 +799,8 @@ Agent → tool(cred://github/work) → Credential Broker
 **边界**：`prepare_workspace` 只负责工作区根的存在性与可写性检查。上下文物化是单向、尽力而为的：Core 只推送 UTF-8 文本，不删除或覆盖设备侧文件；URL 源没有可推送的文件。执行器产生的文件与撤销备份仍只存在于设备工作区，Core 保存路径/摘要引用，不把设备文件拉回本地；跨设备双向文件流与二进制上下文仍是后续项。
 
 ### 4.12 产品增强能力映射
+
+> v1 只启用 README「保留」表中的能力；本表其余能力属于后续阶段设计，入口默认不暴露。
 
 产品层新增能力不改变五模块，而是对现有模块的扩展：
 
@@ -1157,20 +1148,11 @@ CREATE INDEX idx_outbox_state ON outbox (state, next_attempt_at);
 | `task.list` | C→S | 分页列出任务 |
 | `task.get` | C→S | 任务详情 + 最近事件 |
 | `task.pause` / `task.resume` | C→S | 暂停/继续任务 |
-| `task.take_over` | C→S | 接管运行中的任务 |
-| `task.hand_off` | C→S | 交还 Agent 继续执行 |
 | `receipt.get` | C→S | 查看任务回执 |
 | `receipt.undo` | C→S | 撤销可逆动作 |
-| `project.list` / `project.create` | C→S | 项目空间 |
-| `watch.list` / `watch.create` | C→S | 监控中心 |
 | `notification.list` / `notification.ack` | C→S | 注意力收件箱 |
-| `thread.subscribe` / `thread.unsubscribe` | C→S | 线程订阅 |
-| `feedback.submit` | C→S | 赞/踩、纠正 |
 | `approval.list` | C→S | 待审批列表 |
 | `approval.respond` | C→S | 批准/拒绝/修改后批准 |
-| `approval.delegate` | C→S | 将审批/规则委托给成员 |
-| `delegation.list` / `delegation.revoke` | C→S | 查看/撤销委托 |
-| `member.list` / `member.invite` / `member.revoke` | C→S | M1 最小成员管理 |
 | `device.list` | C→S | 设备与在线状态 |
 | `device.revoke` | C→S | 吊销设备 |
 | `sync.subscribe` | C→S | 订阅工作区事件 |
@@ -1183,7 +1165,7 @@ CREATE INDEX idx_outbox_state ON outbox (state, next_attempt_at);
 | `approval.decided` | S→C | 审批结果 |
 | `artifact.created` | S→C | 新交付物 |
 | `receipt.created` | S→C | 新回执 |
-| `notification.created` | S→C | 新通知/简报 |
+| `notification.created` | S→C | 新通知 |
 | `watch.triggered` | S→C | 监控命中 |
 | `device.status` | S→C | 设备上下线 |
 | `watchdog.alert` | S→C | 守护告警 |
@@ -1482,11 +1464,11 @@ nsh run packages/ui-kit/gallery --target web  # 组件画廊
 nsh package apps/mobile --target web  # 静态站点
 ```
 
-> NSH 的 `nsh-platform-gpui` 允许同一视图嵌入桌面端；共享设计令牌保证视觉一致。组件拆分、复用矩阵与例外规则见 [UI 架构](UI-ARCHITECTURE.md)。
+> NSH 的 `nsh-platform-gpui` 允许同一视图嵌入桌面端；共享设计令牌保证视觉一致。组件拆分、复用矩阵与例外规则见 [UI 架构](../archive/UI-ARCHITECTURE-v0.3.md)。
 
 ### 9.3 共享 UI 组件层（一次编写，多端复用）
 
-详细设计、组件清单、复用矩阵与例外流程见 [UI 架构](UI-ARCHITECTURE.md)。本节只约束架构边界。
+详细设计、组件清单、复用矩阵与例外流程见 [UI 架构](../archive/UI-ARCHITECTURE-v0.3.md)。本节只约束架构边界。
 
 **分层**
 
@@ -1656,11 +1638,11 @@ sbot/
 │   ├── sbot-client/     共享客户端运行时：WS/JSON-RPC/TLS/缓存（E2EE M2）
 │   ├── sbot-daemon/
 │   ├── sbot-server/
-│   ├── sbot-relay/
+│   ├── sbot-executor/
 │   └── sbot-watchdog/
 ├── apps/
 │   ├── desktop/         # GPUI Kit 壳 + 原生例外
-│   ├── mobile/          # NSH 壳：iOS / Android / Web / TUI
+│   ├── mobile/          # NSH Web：桌面宽屏 / 手机浏览器
 │   └── cli/             # CLI
 ├── packages/
 │   ├── ui-tokens/       # 设计令牌与主题生成
@@ -1683,7 +1665,7 @@ sbot/
 - 数据库：SQLx 编译期校验；迁移双向；备份测试。
 - 协议：版本化；兼容性测试；客户端/服务端契约测试。
 - 安全：`cargo audit`、`cargo deny`；SBOM；秘密扫描。
-- UI：共享组件分层与复用规则见 [UI 架构](UI-ARCHITECTURE.md)；`ui-kit` 禁止 I/O；新增屏幕必须映射到共享组件或登记原生例外。
+- UI：共享组件分层与复用规则见 [UI 架构](../archive/UI-ARCHITECTURE-v0.3.md)；`ui-kit` 禁止 I/O；新增屏幕必须映射到共享组件或登记原生例外。
 - CI：macOS/Windows/Linux 矩阵；缓存；产物签名。
 
 ---
@@ -1710,7 +1692,7 @@ sbot/
 ### 14.1 M0 技术验证清单
 
 1. Rust Core 跑通：Trigger → Eval → Task → Run → Tool → Report。
-2. 飞书或 CLI 单信道闭环。
+2. CLI / 网页单入口闭环。
 3. 异步工具 `start/stop` 与取消。
 4. GPUI Kit 桌面壳 + NSH 共享屏幕嵌入（收件箱/审批）。
 5. NSH Web 配对 + 审批，复用同一 `ui-kit` 组件。

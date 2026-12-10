@@ -32,6 +32,7 @@ mod feedback;
 mod maintenance;
 mod members;
 mod memories;
+mod memory_events;
 mod ops;
 mod projects;
 mod purge;
@@ -79,13 +80,14 @@ const MIGRATION_0022: &str =
     include_str!("../../../migrations/sqlite/0022_device_certificates.sql");
 const MIGRATION_0023: &str = include_str!("../../../migrations/sqlite/0023_bot_cockpit.sql");
 const MIGRATION_0024: &str = include_str!("../../../migrations/sqlite/0024_bot_worker_model.sql");
+const MIGRATION_0025: &str = include_str!("../../../migrations/sqlite/0025_memory_events.sql");
 
 /// Highest SQLite migration version embedded in this build.
 ///
 /// Bump this whenever a new `migrations/sqlite/NNNN_*.sql` file is added. The
 /// migration table below uses it as its array length, so adding an entry
 /// without updating this constant is a compile error.
-pub const LATEST_SCHEMA_VERSION: i64 = 24;
+pub const LATEST_SCHEMA_VERSION: i64 = 25;
 
 const MIGRATIONS: [(i64, &str); LATEST_SCHEMA_VERSION as usize] = [
     (1, MIGRATION_0001),
@@ -112,6 +114,7 @@ const MIGRATIONS: [(i64, &str); LATEST_SCHEMA_VERSION as usize] = [
     (22, MIGRATION_0022),
     (23, MIGRATION_0023),
     (24, MIGRATION_0024),
+    (25, MIGRATION_0025),
 ];
 
 /// Upper bound for embedding dimensions accepted by the store.
@@ -124,6 +127,7 @@ pub const MAX_VECTOR_DIM: usize = 8_192;
 pub use conflicts::{CONFLICT_THRESHOLD, conflict_score};
 pub use costs::{CostDayTotal, CostTaskBucket, CostTotals};
 pub use memories::MemoryVersion;
+pub use memory_events::MemoryBackfillReport;
 pub use ops::{
     AUDIT_QUERY_LIMIT_MAX, OutboxCancelOutcome, RevokedCertificate, redact_audit_detail,
 };

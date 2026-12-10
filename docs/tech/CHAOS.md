@@ -4,7 +4,7 @@
 |---|---|
 | 状态 | M1-O2 已实现 |
 | 日期 | 2026-12-04 |
-| 关联 | [M1-O2](../plan/IMPLEMENTATION-PLAN.md) · [ADR-0042](../adr/0042-chaos-fault-injection.md) · [ADR-0017](../adr/0017-crash-recovery-backup.md) · [ADR-0037](../adr/0037-named-tunnel-supervisor.md) |
+| 关联 | [M1-O2](../archive/IMPLEMENTATION-PLAN-v0.58.md) · [ADR-0042](../adr/0042-chaos-fault-injection.md) · [ADR-0017](../adr/0017-crash-recovery-backup.md) · [ADR-0037](../adr/0037-named-tunnel-supervisor.md) |
 
 本文把 M1-O2 要求的七类故障映射到仓库中的可执行测试。故障注入全部在进程内
 完成：真实 SQLite 文件与锁、真实 Engine 状态机、脚本化 Provider 和假
