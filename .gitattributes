@@ -1,0 +1,9 @@
+# Shell scripts run under bash (Linux, WSL, Git Bash). CRLF endings break them
+# with `$'\r': command not found`, so they are always checked out with LF even
+# when core.autocrlf is enabled.
+*.sh    text eol=lf
+*.bash  text eol=lf
+# Shebang scripts are also executed directly on Unix.
+*.mjs   text eol=lf
+# Keep this file itself free of CRLF as well.
+.gitattributes text eol=lf
